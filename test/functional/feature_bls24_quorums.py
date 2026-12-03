@@ -12,16 +12,15 @@ and from the switch height ChainLocks and InstantSend locks are signed by them a
 signed on BLS12-381 for those heights is refused.
 """
 
-from io import BytesIO
+from decimal import Decimal
 
 from test_framework.messages import (
-    CBlock,
     hash256,
     msg_clsig,
     msg_clsigbls24,
+    msg_isdlock,
     ser_string,
-    ser_uint256,
-    uint256_from_str,
+    tx_from_hex,
 )
 from test_framework.p2p import P2PInterface, P2PMnListDiffStore
 from test_framework.test_framework import DashTestFramework
@@ -107,15 +106,18 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_switch(quorum_hash)
         self.test_invalid_chainlocks()
         self.test_instantsend_after_switch()
+        self.test_invalid_instantsend_locks()
         self.test_masternode_list_diff()
+        self.test_signers_offline()
         self.test_restart_and_fresh_sync()
+        self.test_reorg_across_activation()
 
     def test_before_activation(self):
         node = self.nodes[0]
         self.log.info("Before activation: the deployment is known, defined or started, and changes nothing")
         info = node.getdeploymentinfo()["deployments"]["bls24"]
         assert_equal(info["type"], "bip9")
-        assert_equal(info["bip9"]["min_activation_height"], ACTIVATION_HEIGHT)
+        assert_equal(info["bip9"]["status"], "defined")
         assert not info["active"]
         assert "signing_height" not in info
 
@@ -359,6 +361,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
         self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
         txid = node.sendtoaddress(node.getnewaddress(), 1)
+        self.locked_txid = txid
         self.wait_for_instantlock(txid)
         for n in self.nodes:
             locks = n.getislocks([txid])
@@ -368,6 +371,184 @@ class Bls24QuorumsTest(DashTestFramework):
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         assert_equal(node.getrawtransaction(txid, True)["confirmations"], 1)
+
+    def test_invalid_instantsend_locks(self):
+        node = self.nodes[0]
+        self.log.info("InstantSend locks of the old version and locks with a bad signature lock nothing")
+        # A transaction that only this node knows, so that no quorum locks it
+        for i in range(1, len(self.nodes)):
+            self.disconnect_nodes(0, i)
+        address = node.getnewaddress()
+        utxo = next(u for u in node.listunspent() if u["amount"] > 1 and u["confirmations"] > 6)
+        raw = node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}], {address: utxo["amount"] - Decimal("0.001")})
+        signed = node.signrawtransactionwithwallet(raw)["hex"]
+        tx = tx_from_hex(signed)
+        tx.rehash()
+        # The cycle of the rotating type on BLS24-509 that signs now
+        cycle_height = node.getblockcount() - node.getblockcount() % DKG_INTERVAL
+        cycle_hash = int(node.getblockhash(cycle_height), 16)
+        inputs = [txin.prevout for txin in tx.vin]
+        valid_lock = node.getislocks([self.locked_txid])[0]
+
+        peer = node.add_p2p_connection(P2PInterface())
+        # Version 1 names the quorums on BLS12-381, which sign no more: dropped, as a lock that
+        # arrives from a peer still below the switch would be, without a score
+        old_version = msg_isdlock(1, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS12_381)
+        with node.assert_debug_log([], unexpected_msgs=["Misbehaving: peer=", "ISDLOCK txid="]):
+            peer.send_message(old_version)
+            peer.sync_with_ping()
+        assert peer.is_connected
+        # Version 2 with the valid signature of another transaction's lock: checked against the
+        # quorums of the cycle and of the one before, and scored
+        txid = node.sendrawtransaction(signed)
+        replayed = msg_isdlock(2, inputs, tx.sha256, cycle_hash, bytes.fromhex(valid_lock["signature"]))
+        with node.assert_debug_log(["Misbehaving: peer="], timeout=30):
+            peer.send_message(replayed)
+            peer.sync_with_ping()
+            self.bump_mocktime(1)
+        assert_equal(node.getislocks([txid]), ["None"])
+        assert not node.getrawtransaction(txid, True)["instantlock"]
+        # Version 2 with bytes that are no signature: fails as it does for a lock of BLS12-381
+        garbage = msg_isdlock(2, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
+        with node.assert_debug_log(["verification failed"], timeout=30):
+            peer.send_message(garbage)
+            peer.sync_with_ping()
+            self.bump_mocktime(1)
+        assert_equal(node.getislocks([txid]), ["None"])
+        node.disconnect_p2ps()
+
+        for i in range(1, len(self.nodes)):
+            self.connect_nodes(i, 0)
+        # The masternodes hear of the transaction now and lock it
+        for n in self.nodes[1:]:
+            n.sendrawtransaction(signed)
+        self.wait_for_instantlock(txid)
+        assert_equal(node.getislocks([txid])[0]["hex"][:2], "02")
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+
+    def chainlock_quorum_members(self, height):
+        """The masternodes of the quorum that signs the ChainLock of a block at this height"""
+        node = self.nodes[0]
+        quorum_hash = node.quorum("selectquorum", LLMQ_TEST_BLS24, self.clsig_request_id(height))["quorumHash"]
+        return self.get_quorum_masternodes(quorum_hash, llmq_type=LLMQ_TEST_BLS24)
+
+    def restart_masternodes_and_reconnect(self, masternodes):
+        for mn in masternodes:
+            self.start_masternode(mn)
+        for mn in masternodes:
+            self.connect_nodes(mn.nodeIdx, 0)
+        self.sync_blocks()
+        for mn in masternodes:
+            self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")
+        self.bump_mocktime(1)
+
+    def test_signers_offline(self):
+        node = self.nodes[0]
+        self.log.info("A threshold of members locks a block, one fewer does not")
+        # Let the quorums of the last cycles become the ones selected, which they are 8 blocks after being mined
+        self.generate(node, 8, sync_fun=self.sync_blocks)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
+
+        height = node.getblockcount() + 1
+        members = self.chainlock_quorum_members(height)
+        assert_equal(len(members), self.llmq_size)
+        self.stop_node(members[0].nodeIdx)
+        online = [n for i, n in enumerate(self.nodes) if i != members[0].nodeIdx]
+        # llmq_test_bls24 is 2 of 3: the two members left are exactly the threshold
+        at_threshold = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(online))[0]
+        for n in online:
+            self.wait_for_chainlocked_block(n, at_threshold)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS24_509)
+
+        height = node.getblockcount() + 1
+        next_members = self.chainlock_quorum_members(height)
+        stopped = [members[0]]
+        for mn in next_members:
+            if len([m for m in next_members if m in stopped]) >= 2:
+                break
+            if mn not in stopped:
+                self.stop_node(mn.nodeIdx)
+                stopped.append(mn)
+        online = [n for i, n in enumerate(self.nodes) if i not in [mn.nodeIdx for mn in stopped]]
+        below_threshold = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(online))[0]
+        self.wait_for_chainlocked_block(node, below_threshold, expected=False, timeout=5)
+        assert_equal(node.getbestchainlock()["blockhash"], at_threshold)
+
+        self.log.info("Members that were restarted sign with the shares they kept on disk")
+        self.restart_masternodes_and_reconnect(stopped)
+        # Restart the others too, so that every member's share has been read back from disk
+        others = [mn for mn in self.mninfo if mn not in stopped]
+        for mn in others:
+            self.stop_node(mn.nodeIdx)
+        self.restart_masternodes_and_reconnect(others)
+        self.wait_for_sporks_same()
+        height = node.getblockcount() + 1
+        members = self.chainlock_quorum_members(height)
+        for mn in members:
+            assert_equal(len(mn.get_node(self).quorum("info", LLMQ_TEST_BLS24, node.quorum(
+                "selectquorum", LLMQ_TEST_BLS24, self.clsig_request_id(height))["quorumHash"], True)["secretKeyShare"]),
+                2 * SECRET_SIZE_BLS24_509)
+        self.stop_node(members[0].nodeIdx)
+        online = [n for i, n in enumerate(self.nodes) if i != members[0].nodeIdx]
+        tip = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(online))[0]
+        for n in online:
+            self.wait_for_chainlocked_block(n, tip)
+        # The block that had too few signers is locked by its descendant
+        assert node.getblock(below_threshold)["chainlock"]
+        self.restart_masternodes_and_reconnect([members[0]])
+
+    def test_reorg_across_activation(self):
+        node = self.nodes[0]
+        self.log.info("Disconnecting the chain to below the activation and connecting it again gives the same state")
+        for i in range(1, len(self.nodes)):
+            self.disconnect_nodes(0, i)
+        # A ChainLock keeps its chain: let go of them for the node that is rewound
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800)
+        tip = node.getbestblockhash()
+        height = node.getblockcount()
+        before = {
+            "quorums": node.quorum("list"),
+            "masternodes": {mn.proTxHash: node.protx("info", mn.proTxHash)["state"] for mn in self.mninfo},
+            "deployment": node.getdeploymentinfo()["deployments"]["bls24"],
+            "utxos": node.gettxoutsetinfo()["hash_serialized_3"],
+        }
+
+        # To below the switch: the quorums on BLS12-381 are the ones that count again
+        node.invalidateblock(node.getblockhash(SWITCH_HEIGHT - 1))
+        assert_equal(node.getblockcount(), SWITCH_HEIGHT - 2)
+        assert softfork_active(node, "bls24")
+        assert_greater_than(len(node.quorum("list")["llmq_test"]), 0)
+        cbtx = self.coinbase_payload(node)
+        assert_equal(cbtx["version"], 5)
+        assert_equal(cbtx["bestCLScheme"], SCHEME_BLS12_381)
+
+        # To below the activation: no key on BLS24-509, no quorum on it, the old coinbase
+        node.invalidateblock(node.getblockhash(ACTIVATION_HEIGHT - 1))
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 2)
+        assert not softfork_active(node, "bls24")
+        assert "llmq_test_bls24" not in node.quorum("list")
+        for mn in self.mninfo:
+            assert "pubKeyOperatorBls24" not in node.protx("info", mn.proTxHash)["state"]
+        assert_equal(self.coinbase_payload(node)["version"], 4)
+
+        node.reconsiderblock(node.getblockhash(ACTIVATION_HEIGHT - 2))
+        self.wait_until(lambda: node.getblockcount() == height, timeout=120)
+        assert_equal(node.getbestblockhash(), tip)
+        after = {
+            "quorums": node.quorum("list"),
+            "masternodes": {mn.proTxHash: node.protx("info", mn.proTxHash)["state"] for mn in self.mninfo},
+            "deployment": node.getdeploymentinfo()["deployments"]["bls24"],
+            "utxos": node.gettxoutsetinfo()["hash_serialized_3"],
+        }
+        assert_equal(after, before)
+
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        for i in range(1, len(self.nodes)):
+            self.connect_nodes(i, 0)
+        self.wait_for_sporks_same()
+        new_tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(new_tip)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS24_509)
 
     def test_masternode_list_diff(self):
         node = self.nodes[0]

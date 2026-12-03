@@ -2548,7 +2548,8 @@ class msg_isdlock:
         self.inputs = deser_vector(f, COutPoint)
         self.txid = deser_uint256(f)
         self.cycleHash = deser_uint256(f)
-        self.sig = f.read(96)
+        # version 2 is signed by a quorum on BLS24-509
+        self.sig = f.read(64 if self.nVersion == 2 else 96)
 
     def serialize(self):
         r = b""
