@@ -815,6 +815,242 @@ BOOST_AUTO_TEST_CASE(another_signer_is_detected)
     BOOST_CHECK(c.man.GetStatefulEnded()->another_signer);
 }
 
+BOOST_AUTO_TEST_CASE(what_each_sign_of_a_second_signer_does)
+{
+    // The table of the DIP's "When the promise is broken". A wallet signs statefully with the
+    // keys of `signed_a` and `signed_b` and with none of `unsigned_c`. Then it comes by one
+    // piece of evidence that it is not the only one with its seed. For each: does stateful
+    // signing end, is another signer on record, and which keys are marked as reused, which
+    // is what has their coins moved now and whenever more arrive.
+    enum class How { VALIDATED, REFUSED, AFTER_RELOAD };
+    struct Expected {
+        bool ended;
+        bool another_signer;
+        bool evidence_key_reused;
+        bool signed_keys_reused;
+    };
+    uint8_t seed{40};
+    // The wallet, and a copy of its whole data directory made at the given moment
+    struct Pair {
+        std::unique_ptr<TestWallet> holder, twin;
+        CTxDestination signed_a, signed_b, unsigned_c;
+    };
+    const auto make{[&](bool twin_before_signing, bool holder_signs = true) {
+        Pair pair;
+        pair.holder = std::make_unique<TestWallet>(m_node.chain.get(), ++seed, true);
+        TestWallet& w{*pair.holder};
+        pair.signed_a = w.NewAddress(PQAddressType::SHRINCS);
+        pair.signed_b = w.NewAddress(PQAddressType::HYBRID);
+        pair.unsigned_c = w.NewAddress(PQAddressType::SHRINCS);
+        const auto copy{[&] { pair.twin = std::make_unique<TestWallet>(m_node.chain.get(), seed, false, w.Records(), CopyOfPermitDir(w.permit_dir)); }};
+        if (twin_before_signing) copy();
+        if (holder_signs) {
+            BOOST_REQUIRE_EQUAL(Spend(w.man, pair.signed_a, 1).State(), 0U);
+            BOOST_REQUIRE_EQUAL(Spend(w.man, pair.signed_b, 2).State(), 0U);
+        }
+        if (!twin_before_signing) copy();
+        BOOST_REQUIRE(pair.twin->man.IsStatefulAllowed());
+        return pair;
+    }};
+    const auto check{[&](const std::string& row, Pair& pair, const CTxDestination& evidence_key, const Expected& expected, TestWallet* reloaded = nullptr) {
+        BOOST_TEST_CONTEXT(row)
+        {
+            TestWallet& w{reloaded ? *reloaded : *pair.holder};
+            BOOST_CHECK_EQUAL(!w.man.IsStatefulAllowed(), expected.ended);
+            BOOST_CHECK_EQUAL(w.man.GetStatefulEnded().has_value(), expected.ended);
+            if (expected.ended) BOOST_CHECK_EQUAL(w.man.GetStatefulEnded()->another_signer, expected.another_signer);
+            std::set<CScript> wanted;
+            if (expected.evidence_key_reused) wanted.insert(GetScriptForDestination(evidence_key));
+            if (expected.signed_keys_reused) {
+                wanted.insert(GetScriptForDestination(pair.signed_a));
+                wanted.insert(GetScriptForDestination(pair.signed_b));
+            }
+            const std::vector<CScript> reused{w.man.ReusedScripts()};
+            BOOST_CHECK(std::set<CScript>(reused.begin(), reused.end()) == wanted);
+            for (const CTxDestination& dest : {pair.signed_a, pair.signed_b, pair.unsigned_c}) {
+                BOOST_CHECK_EQUAL(w.Info(dest).reused, wanted.count(GetScriptForDestination(dest)) > 0);
+                // No key signs with a state again once stateful signing has ended
+                if (expected.ended) BOOST_CHECK(!Spend(w.man, dest, 9).IsStateful());
+            }
+            // What is known stays known when the wallet is opened again
+            TestWallet reopened{m_node.chain.get(), w.seed_byte, false, w.Records(), w.permit_dir};
+            const std::vector<CScript> still{reopened.man.ReusedScripts()};
+            BOOST_CHECK(std::set<CScript>(still.begin(), still.end()) == wanted);
+            BOOST_CHECK_EQUAL(!reopened.man.IsStatefulAllowed(), expected.ended);
+        }
+    }};
+    const auto show{[&](Pair& pair, const CTxDestination& key, const CMutableTransaction& tx, How how) -> std::unique_ptr<TestWallet> {
+        TestWallet& w{*pair.holder};
+        if (how == How::VALIDATED) {
+            w.Observe(key, tx);
+        } else if (how == How::REFUSED) {
+            w.ObserveUnvalidated(key, tx);
+        } else {
+            // The wallet was closed, and finds the signature in a block when it rescans
+            auto reloaded{std::make_unique<TestWallet>(m_node.chain.get(), w.seed_byte, false, w.Records(), w.permit_dir)};
+            BOOST_REQUIRE(reloaded->man.IsStatefulAllowed());
+            reloaded->Observe(key, tx);
+            return reloaded;
+        }
+        return nullptr;
+    }};
+
+    for (const How how : {How::VALIDATED, How::REFUSED, How::AFTER_RELOAD}) {
+        const std::string by{how == How::VALIDATED ? " (in a block or the mempool)" : how == How::REFUSED ? " (in a refused transaction)" : " (in a block, after a reload)"};
+        {
+            // The copy was made before the wallet signed: both signed with state 0 of the key
+            Pair pair{make(/*twin_before_signing=*/true)};
+            const Spend theirs{pair.twin->man, pair.signed_a, 1, COIN - 2000};
+            BOOST_REQUIRE_EQUAL(theirs.State(), 0U);
+            const auto reloaded{show(pair, pair.signed_a, theirs.tx, how)};
+            check("a state this wallet signed with, under another message" + by, pair, pair.signed_a,
+                  {.ended = true, .another_signer = true, .evidence_key_reused = true, .signed_keys_reused = true}, reloaded.get());
+        }
+        {
+            // The copy signed twice. The wallet is never shown its first signature, which used
+            // the state the wallet used: the transaction lost against the wallet's own.
+            Pair pair{make(/*twin_before_signing=*/true)};
+            BOOST_REQUIRE_EQUAL(Spend(pair.twin->man, pair.signed_a, 1, COIN - 2000).State(), 0U);
+            const Spend later{pair.twin->man, pair.signed_a, 3};
+            BOOST_REQUIRE_EQUAL(later.State(), 1U);
+            const auto reloaded{show(pair, pair.signed_a, later.tx, how)};
+            check("a state this wallet did not use, of a key it signed with" + by, pair, pair.signed_a,
+                  {.ended = true, .another_signer = true, .evidence_key_reused = true, .signed_keys_reused = true}, reloaded.get());
+        }
+        {
+            // The same, and the signature the wallet is shown is of a key it never signed with.
+            // The copy takes the states of the other keys as the wallet does all the same.
+            Pair pair{make(/*twin_before_signing=*/true)};
+            const Spend other_key{pair.twin->man, pair.unsigned_c, 4};
+            BOOST_REQUIRE_EQUAL(other_key.State(), 0U);
+            const auto reloaded{show(pair, pair.unsigned_c, other_key.tx, how)};
+            check("a state of a key this wallet never signed with" + by, pair, pair.unsigned_c,
+                  {.ended = true, .another_signer = true, .evidence_key_reused = false, .signed_keys_reused = true}, reloaded.get());
+        }
+        {
+            // A wallet that signed with no state has none that another signer can have used too
+            Pair pair{make(/*twin_before_signing=*/true, /*holder_signs=*/false)};
+            const Spend theirs{pair.twin->man, pair.signed_a, 5};
+            const auto reloaded{show(pair, pair.signed_a, theirs.tx, how)};
+            check("a state of a key, in a wallet that signed with none" + by, pair, pair.signed_a,
+                  {.ended = true, .another_signer = true, .evidence_key_reused = false, .signed_keys_reused = false}, reloaded.get());
+        }
+    }
+    {
+        // Two signatures of one state that are both someone else's
+        Pair pair{make(/*twin_before_signing=*/true)};
+        TestWallet third{m_node.chain.get(), pair.holder->seed_byte, false, pair.twin->Records(), CopyOfPermitDir(pair.twin->permit_dir)};
+        const Spend one{pair.twin->man, pair.unsigned_c, 6};
+        const Spend two{third.man, pair.unsigned_c, 7};
+        BOOST_REQUIRE_EQUAL(one.State(), two.State());
+        pair.holder->Observe(pair.unsigned_c, one.tx);
+        pair.holder->ObserveUnvalidated(pair.unsigned_c, two.tx);
+        check("two signatures of one state, neither of them this wallet's", pair, pair.unsigned_c,
+              {.ended = true, .another_signer = true, .evidence_key_reused = true, .signed_keys_reused = true});
+    }
+    {
+        // The wallet's own signatures, however it comes by them, are no evidence of anything
+        Pair pair{make(/*twin_before_signing=*/false)};
+        const Spend own{pair.holder->man, pair.signed_a, 8};
+        pair.holder->Observe(pair.signed_a, own.tx);
+        pair.holder->ObserveUnvalidated(pair.signed_a, own.tx);
+        check("its own signature", pair, pair.signed_a, {.ended = false, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false});
+    }
+    {
+        // The permit outside the file is not the file's: another copy of the file took a state.
+        // The permit is what makes sure that no two copies of one file take the same state, so
+        // no state was used twice, and nothing has to move.
+        Pair pair{make(/*twin_before_signing=*/false)};
+        const MockableData older{pair.holder->Records()};
+        BOOST_REQUIRE(Spend(pair.holder->man, pair.signed_a, 8).IsStateful());
+        TestWallet stale{m_node.chain.get(), pair.holder->seed_byte, false, older, pair.holder->permit_dir};
+        check("a permit that does not match when the file is loaded", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &stale);
+        // The same file then sees the signature the newer file made, with a state it did not
+        // use. That is what it has to expect: the file that holds the permission goes on.
+        const Spend newer{pair.holder->man, pair.signed_a, 8};
+        BOOST_REQUIRE_EQUAL(newer.State(), 1U);
+        stale.Observe(pair.signed_a, newer.tx);
+        check("and then a state it did not use", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &stale);
+        // A state it did use, under another message, is what no file of the wallet expects:
+        // a copy of the data directory signed as the wallet did
+        const Spend theirs{pair.twin->man, pair.signed_a, 1, COIN - 2000};
+        BOOST_REQUIRE_EQUAL(theirs.State(), 1U);
+        TestWallet stale_again{m_node.chain.get(), pair.holder->seed_byte, false, pair.holder->Records(), CopyOfPermitDir(pair.twin->permit_dir)};
+        BOOST_REQUIRE(!stale_again.man.IsStatefulAllowed());
+        stale_again.ObserveUnvalidated(pair.signed_a, theirs.tx);
+        check("a state it has on record, under another message, in a file that is a copy", pair, pair.signed_a,
+              {.ended = true, .another_signer = true, .evidence_key_reused = true, .signed_keys_reused = true}, &stale_again);
+    }
+    {
+        // A wallet that was told to stop signing statefully held the permission until then
+        Pair pair{make(/*twin_before_signing=*/true)};
+        pair.holder->man.DisableStateful();
+        check("stateful signing turned off", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false});
+        BOOST_REQUIRE_EQUAL(Spend(pair.twin->man, pair.signed_a, 1, COIN - 2000).State(), 0U);
+        const Spend later{pair.twin->man, pair.signed_a, 3};
+        pair.holder->Observe(pair.signed_a, later.tx);
+        check("and then a state it did not use", pair, pair.signed_a,
+              {.ended = true, .another_signer = true, .evidence_key_reused = true, .signed_keys_reused = true});
+    }
+    {
+        // More states were taken than the permit says: the file was copied while it was written
+        Pair pair{make(/*twin_before_signing=*/false)};
+        MockableData torn{pair.holder->Records()};
+        PQStatefulPermit permit{*pair.holder->StoredPermit()};
+        permit.states_taken += 1;
+        DataStream key, value;
+        key << DBKeys::PQ_STATEFUL_PERMIT;
+        value << permit;
+        torn[SerializeData{key.begin(), key.end()}] = SerializeData{value.begin(), value.end()};
+        TestWallet copy{m_node.chain.get(), pair.holder->seed_byte, false, torn, CopyOfPermitDir(pair.holder->permit_dir)};
+        check("a count of states that does not match when the file is loaded", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &copy);
+    }
+    {
+        // A copy made by backupwallet, wherever it is loaded
+        Pair pair{make(/*twin_before_signing=*/false)};
+        TestWallet backup{m_node.chain.get(), pair.holder->seed_byte, false, pair.holder->Records(), CopyOfPermitDir(pair.holder->permit_dir), /*is_copy=*/true};
+        check("a file that backupwallet made", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &backup);
+        backup.Observe(pair.signed_a, Spend(pair.holder->man, pair.signed_a, 8).tx);
+        check("and then a state it did not use", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &backup);
+    }
+    {
+        // Coins at an address the wallet has not handed out: another wallet holds the seed.
+        // One that was restored from the seed signs with no state, so nothing has to move
+        // until a signature shows that this one does.
+        Pair pair{make(/*twin_before_signing=*/false)};
+        const CTxDestination beyond{pair.twin->NewAddress(PQAddressType::SHRINCS)};
+        {
+            WalletBatch batch{pair.holder->wallet.GetDatabase()};
+            pair.holder->man.MarkUnusedAddresses(batch, GetScriptForDestination(beyond), std::nullopt);
+        }
+        check("coins at an address this wallet did not hand out", pair, beyond,
+              {.ended = true, .another_signer = true, .evidence_key_reused = false, .signed_keys_reused = false});
+        const Spend theirs{pair.twin->man, beyond, 5};
+        BOOST_REQUIRE(theirs.IsStateful());
+        pair.holder->Observe(beyond, theirs.tx);
+        check("and then a stateful signature that is not this wallet's", pair, beyond,
+              {.ended = true, .another_signer = true, .evidence_key_reused = false, .signed_keys_reused = true});
+    }
+    {
+        // A wallet that was restored from the seed signs stateless. That shows nothing.
+        Pair pair{make(/*twin_before_signing=*/false)};
+        TestWallet restored{m_node.chain.get(), pair.holder->seed_byte, false};
+        BOOST_REQUIRE(restored.NewAddress(PQAddressType::SHRINCS) == pair.signed_a);
+        const Spend stateless{restored.man, pair.signed_a, 5};
+        BOOST_REQUIRE(stateless.complete && !stateless.IsStateful());
+        pair.holder->Observe(pair.signed_a, stateless.tx);
+        pair.holder->ObserveUnvalidated(pair.signed_a, stateless.tx);
+        check("a stateless signature that is not this wallet's", pair, pair.signed_a,
+              {.ended = false, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false});
+    }
+}
+
 BOOST_AUTO_TEST_CASE(the_size_is_exact_where_the_state_is_known)
 {
     TestWallet w{m_node.chain.get(), 21, true};
@@ -993,14 +1229,14 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
     BOOST_REQUIRE(from_a.tx.vin[0].prevout == from_b.tx.vin[0].prevout);
     BOOST_REQUIRE(from_b.Verifies());
     // Such a transaction is told apart from others by its shape before anyone looks closer
-    BOOST_CHECK(pqsig::HasPQSpendShape(CTransaction{from_b.tx}));
-    BOOST_CHECK(pqsig::HasPQSpendShape(CTransaction{Spend{a.man, hybrid, 7}.tx}));
+    BOOST_CHECK(pqsig::HasPQSpendShape(from_b.tx.vin[0]));
+    BOOST_CHECK(pqsig::HasPQSpendShape(Spend{a.man, hybrid, 7}.tx.vin[0]));
     {
         CMutableTransaction legacy{from_b.tx};
         legacy.vin[0].scriptSig = CScript{} << std::vector<unsigned char>(72, 0x30) << std::vector<unsigned char>(33, 0x02);
-        BOOST_CHECK(!pqsig::HasPQSpendShape(CTransaction{legacy}));
+        BOOST_CHECK(!pqsig::HasPQSpendShape(legacy.vin[0]));
         legacy.vin[0].scriptSig.clear();
-        BOOST_CHECK(!pqsig::HasPQSpendShape(CTransaction{legacy}));
+        BOOST_CHECK(!pqsig::HasPQSpendShape(legacy.vin[0]));
     }
 
     const auto with_script_sig{[](const CMutableTransaction& tx, const CScript& script_sig) {
@@ -1064,9 +1300,10 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
     BOOST_REQUIRE(a.man.GetStatefulEnded());
     BOOST_CHECK(a.man.GetStatefulEnded()->another_signer);
     BOOST_CHECK(a.Info(dest).reused);
-    BOOST_CHECK(!a.Info(hybrid).reused);
-    BOOST_REQUIRE_EQUAL(a.man.ReusedScripts().size(), 1U);
-    BOOST_CHECK(a.man.ReusedScripts().at(0) == GetScriptForDestination(dest));
+    // The wallet signed with the key of its other address as well, for the transaction whose
+    // shape was looked at above. The other copy may have used that state too.
+    BOOST_CHECK(a.Info(hybrid).reused);
+    BOOST_CHECK_EQUAL(a.man.ReusedScripts().size(), 2U);
     BOOST_CHECK(!Spend(a.man, dest, 2).IsStateful());
 
     // A wallet that has not signed with the state learns of the other signer, not yet of a reuse

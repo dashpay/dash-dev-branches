@@ -148,7 +148,13 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     instantsend::InstantSendLockPtr GetInstantSendLockByTxid(const uint256& txid) const;
 
-    void TransactionIsRemoved(const CTransactionRef& tx)
+    /**
+     * The transaction left the mempool or was refused. Its lock, if it has one, goes with it,
+     * unless keep_lock: a lock is kept when the transaction left the mempool because ECDSA was
+     * retired, and when it is refused after that. It then goes on binding the inputs it locked,
+     * as it did when it was relied on, until a ChainLocked block spends them otherwise.
+     */
+    void TransactionIsRemoved(const CTransactionRef& tx, bool keep_lock = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
     void RemoveConflictingLock(const uint256& islockHash, const instantsend::InstantSendLock& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);

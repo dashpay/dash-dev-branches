@@ -208,8 +208,8 @@ public:
     struct PQOptions {
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         std::optional<int> retirement_grace{};
-        std::optional<int> instantsend_cutoff{};
         std::optional<int> masternode_payout_height{};
+        std::optional<bool> masternode_payouts_with_retirement{};
         std::optional<std::vector<unsigned char>> test_tripwire_key{};
     };
 

@@ -255,11 +255,25 @@ struct PackageMempoolAcceptResult
  * @param[in]  bypass_limits      When true, don't enforce mempool fee and capacity limits,
  *                                and set entry_sequence to zero.
  * @param[in]  test_accept        When true, run validation checks but don't submit to mempool.
+ * @param[in]  show_refused_pq_spend  When false, the caller decides whether wallets are shown a
+ *                                transaction that is refused (see IsRefusedPQSpendToShow).
  *
  * @returns a MempoolAcceptResult indicating whether the transaction was accepted/rejected with reason.
  */
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
-                                       int64_t accept_time, bool bypass_limits, bool test_accept)
+                                       int64_t accept_time, bool bypass_limits, bool test_accept,
+                                       bool show_refused_pq_spend = true)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/**
+ * Whether wallets are to be shown a transaction that the mempool refused with this state,
+ * because it may carry a signature that a second signer made with one of their keys. That is
+ * so if an input that is shaped like a spend of a post-quantum output spends such an output,
+ * or one that is not there if the transaction was refused for that. Not for a transaction that
+ * breaks a consensus rule, and not while many notifications wait to be delivered: block
+ * connection waits for the same queue.
+ */
+bool IsRefusedPQSpendToShow(Chainstate& active_chainstate, const CTransaction& tx, const TxValidationState& state)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
@@ -1310,8 +1324,10 @@ public:
      * @param[in]  tx              The transaction to submit for mempool acceptance.
      * @param[in]  test_accept     When true, run validation checks but don't submit to mempool.
      * @param[in]  bypass_limits   When true, don't enforce mempool fee and capacity limits.
+     * @param[in]  show_refused_pq_spend  See AcceptToMemoryPool().
      */
-    [[nodiscard]] MempoolAcceptResult ProcessTransaction(const CTransactionRef& tx, bool test_accept=false, bool bypass_limits=false)
+    [[nodiscard]] MempoolAcceptResult ProcessTransaction(const CTransactionRef& tx, bool test_accept=false, bool bypass_limits=false,
+                                                         bool show_refused_pq_spend=true)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     //! Load the block tree and coins database from disk, initializing state if we're running with -reindex

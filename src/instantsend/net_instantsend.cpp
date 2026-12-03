@@ -567,7 +567,7 @@ void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockI
 void NetInstantSend::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason,
                                                    uint64_t mempool_sequence)
 {
-    m_is_manager.TransactionIsRemoved(tx);
+    m_is_manager.TransactionIsRemoved(tx, /*keep_lock=*/reason == MemPoolRemovalReason::PQ_RULES);
 }
 
 void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex)

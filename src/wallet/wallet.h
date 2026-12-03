@@ -719,6 +719,21 @@ public:
     int GetTxDepthInMainChain(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     bool IsTxLockedByInstantSend(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * Whether the transaction has an InstantSend lock that says what a lock is relied on for:
+     * that the transaction will be mined. The lock of a transaction that the retirement of
+     * ECDSA takes with it does not say that. It still binds the inputs, which is what
+     * IsTxLockedByInstantSend() is asked for.
+     */
+    bool IsTxFinalByInstantSend(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * Whether the retirement of ECDSA-only spending, which is foreseen or here, makes this
+     * unconfirmed transaction invalid, or may do so. Nothing that rests on the transaction
+     * being mined holds then: not an InstantSend lock, and not that its change is our own.
+     */
+    bool MayBeLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA is retired, and what spends from it. */
+    void AbandonLostToEcdsaRetirement(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsTxChainLocked(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**

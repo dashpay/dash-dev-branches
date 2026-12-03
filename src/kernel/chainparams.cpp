@@ -161,8 +161,8 @@ void CChainParams::ApplyPQOptions(const PQOptions& opts)
         dep.useEHF = false;
     }
     if (opts.retirement_grace) consensus.nPQRetirementGrace = *opts.retirement_grace;
-    if (opts.instantsend_cutoff) consensus.nPQInstantSendCutoff = *opts.instantsend_cutoff;
     if (opts.masternode_payout_height) consensus.PQMasternodePayoutHeight = *opts.masternode_payout_height;
+    if (opts.masternode_payouts_with_retirement) consensus.fPQMasternodePayoutsWithRetirement = *opts.masternode_payouts_with_retirement;
     if (opts.test_tripwire_key) consensus.pqTestTripwirePubKey = *opts.test_tripwire_key;
 }
 
@@ -728,6 +728,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
         consensus.nPQRetirementGrace = 576;
+        consensus.fPQMasternodePayoutsWithRetirement = true;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -1049,7 +1050,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
         consensus.nPQRetirementGrace = 100;
-        consensus.nPQInstantSendCutoff = 4;
+        consensus.fPQMasternodePayoutsWithRetirement = true;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};

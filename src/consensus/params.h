@@ -164,15 +164,16 @@ struct Params {
      *  DEPLOYMENT_PQ_LOCKDOWN becoming active) and the first block in which a spend that rests on
      *  ECDSA signatures alone is invalid. At least 1. */
     int nPQRetirementGrace{4032};
-    /** For this many blocks before the first block in which ECDSA-only spends are invalid,
-     *  masternodes sign no InstantSend lock for a transaction that would be invalid in that
-     *  block: one that is not mined by then never can be, whatever was promised for it. Not a
-     *  consensus rule. About an hour of blocks. */
-    int nPQInstantSendCutoff{24};
     /** Height from which a masternode's payout scripts may be post-quantum outputs. Separate from
      *  DEPLOYMENT_PQ because Dash Platform cannot parse such a masternode list entry until it is
      *  upgraded. std::numeric_limits<int>::max() while not scheduled. */
     int PQMasternodePayoutHeight{std::numeric_limits<int>::max()};
+    /** Whether a masternode's payout scripts may also be post-quantum outputs from the moment a
+     *  retirement of ECDSA is foreseen (a tripwire proof in a block, or DEPLOYMENT_PQ_LOCKDOWN
+     *  locked in), whatever PQMasternodePayoutHeight says. Without it, payouts stay ECDSA-only
+     *  through a retirement that comes before that height, and are frozen by it. With it, the
+     *  first such payout reaches a Dash Platform that may not be able to parse it. */
+    bool fPQMasternodePayoutsWithRetirement{false};
     /** A compressed secp256k1 key that replaces the tripwire key, so that a devnet or a regtest can
      *  rehearse a break of ECDSA with a key whose private key is known. Empty everywhere else: the
      *  tripwire key is then the one nobody has the private key of. */

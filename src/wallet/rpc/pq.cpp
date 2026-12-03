@@ -209,7 +209,7 @@ RPCHelpMan pqgetwalletinfo()
                         {RPCResult::Type::BOOL, "handed_out", ""},
                         {RPCResult::Type::NUM, "shrincs_state", /*optional=*/true, "Stateful signatures issued, or possibly issued"},
                         {RPCResult::Type::NUM, "shrincs_stateful_left", /*optional=*/true, "Stateful signatures left. 0: the next signature is stateless"},
-                        {RPCResult::Type::BOOL, "shrincs_reused", /*optional=*/true, "Two messages were signed with one state of this address's key: its coins are not safe here"},
+                        {RPCResult::Type::BOOL, "shrincs_reused", /*optional=*/true, "Two messages were signed with one state of this address's key, or another wallet signs with the key and may have done that: its coins are not safe here"},
                     }},
                 }},
             }},

@@ -110,26 +110,19 @@ std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scrip
     return tree;
 }
 
-bool HasPQSpendShape(const CTransaction& tx)
+bool HasPQSpendShape(const CTxIn& txin)
 {
-    for (const CTxIn& txin : tx.vin) {
-        CScript::const_iterator pc{txin.scriptSig.begin()};
-        opcodetype opcode;
-        std::vector<unsigned char> element, last;
-        bool pushes_only{true};
-        while (pc < txin.scriptSig.end()) {
-            if (!txin.scriptSig.GetOp(pc, opcode, element) || opcode > OP_PUSHDATA4) {
-                pushes_only = false;
-                break;
-            }
-            last.swap(element);
-        }
-        if (!pushes_only || last.size() < PQ_CONTROL_BASE_SIZE) continue;
-        if ((last.size() - PQ_CONTROL_BASE_SIZE) % PQ_CONTROL_NODE_SIZE != 0) continue;
-        if ((last.size() - PQ_CONTROL_BASE_SIZE) / PQ_CONTROL_NODE_SIZE > PQ_CONTROL_MAX_NODE_COUNT) continue;
-        if ((last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1) return true;
+    CScript::const_iterator pc{txin.scriptSig.begin()};
+    opcodetype opcode;
+    std::vector<unsigned char> element, last;
+    while (pc < txin.scriptSig.end()) {
+        if (!txin.scriptSig.GetOp(pc, opcode, element) || opcode > OP_PUSHDATA4) return false;
+        last.swap(element);
     }
-    return false;
+    if (last.size() < PQ_CONTROL_BASE_SIZE) return false;
+    if ((last.size() - PQ_CONTROL_BASE_SIZE) % PQ_CONTROL_NODE_SIZE != 0) return false;
+    if ((last.size() - PQ_CONTROL_BASE_SIZE) / PQ_CONTROL_NODE_SIZE > PQ_CONTROL_MAX_NODE_COUNT) return false;
+    return (last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1;
 }
 
 CScript ScriptForMerkleRoot(const uint256& root)

@@ -110,8 +110,19 @@ struct PQStatefulEnded {
     std::string reason;
     //! A signature this wallet did not make was seen for one of its keys.
     bool another_signer{false};
+    //! It ended because the permission is with another file: this one is a copy, or was put back
+    //! from one, or was left behind by one. What such a file has not seen signed, the file that
+    //! holds the permission signed, and the permit kept the two from taking the same state.
+    bool superseded{false};
 
-    SERIALIZE_METHODS(PQStatefulEnded, obj) { READWRITE(obj.reason, obj.another_signer); }
+    SERIALIZE_METHODS(PQStatefulEnded, obj)
+    {
+        uint8_t flags{0};
+        SER_WRITE(obj, flags = (obj.another_signer ? 1 : 0) | (obj.superseded ? 2 : 0));
+        READWRITE(obj.reason, flags);
+        SER_READ(obj, obj.another_signer = (flags & 1) != 0);
+        SER_READ(obj, obj.superseded = (flags & 2) != 0);
+    }
 };
 
 /** What is known of one state of a SHRINCS key. */
@@ -220,8 +231,9 @@ public:
      * Learn from a spend of one of our outputs that was seen in the mempool or in a block.
      * Every stateful signature this wallet makes is recorded with the message it signs before
      * it is made. A stateful signature of one of our keys that is not one of those was made
-     * by another signer, which ends stateful signing here for good. If it used a state for
-     * which another signature is known, the key is marked as reused.
+     * by another signer, which ends stateful signing here for good. The key is marked as
+     * reused if it used a state for which another signature is known, and so is every key this
+     * wallet signed statefully with: the other signer may have used the same states.
      */
     void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CScript& script_sig);
     /**
@@ -329,6 +341,8 @@ private:
     std::function<bool()> m_caught_up;
     //! What FinishLoad() decided and CommitLoad() has yet to record.
     bool m_load_is_copy{false};
+    //! The keys this wallet signed statefully with are marked as reused. None is added after that.
+    bool m_signed_keys_marked{false};
     bool m_load_committed{false};
 
     /** The 64 bytes all keys of one address derive from for the given role, or nullopt without the seed. */
@@ -343,8 +357,12 @@ private:
      * Stop signing statefully, for good. In memory first, so that it holds for this session
      * whatever happens to the writes. Returns whether it is recorded.
      */
-    bool EndStateful(const std::string& reason, bool another_signer) const;
+    bool EndStateful(const std::string& reason, bool another_signer, bool superseded = false) const;
+    /** Whether the states this file recorded as signed with could have been used by a copy too: it held the permission. */
+    bool HeldPermission() const;
+    bool SetReused(WalletBatch& batch, const KeyId& id, const std::string& message);
     void MarkReused(WalletBatch& batch, const KeyId& id, uint64_t state);
+    void MarkSignedKeysReused(WalletBatch& batch);
     /** A stateful signature of one of our keys that is known to be valid, at the state it names. */
     void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature);
     /** The sum the permit is bound to. */

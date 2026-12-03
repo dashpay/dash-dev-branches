@@ -135,7 +135,7 @@ void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsen
     pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock});
 }
 
-void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
+void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx, bool keep_lock)
 {
     if (!instantsend::HasLockInputs(*tx)) {
         return;
@@ -149,6 +149,11 @@ void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
         return;
     }
 
+    if (keep_lock) {
+        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- transaction %s is gone or refused with ECDSA retired, its lock stays\n",
+                 __func__, tx->GetHash().ToString());
+        return;
+    }
     LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- transaction %s was removed from mempool\n", __func__,
              tx->GetHash().ToString());
     RemoveConflictingLock(::SerializeHash(*islock), *islock);

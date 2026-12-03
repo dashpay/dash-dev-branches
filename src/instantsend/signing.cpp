@@ -175,15 +175,16 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
 
 bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const
 {
-    // A lock tells the recipient that the payment is final. Close to the retirement of ECDSA
-    // that is not true of a transaction the retirement makes invalid, nor of one that spends
-    // from such a transaction in the mempool: if no block takes them before then, none ever
-    // can. What was recorded of each when the mempool accepted it says whether it is one; a
-    // transaction that is already in a block is not asked.
+    // A lock tells the recipient that the payment is final. Once a retirement of ECDSA is
+    // foreseen that is not true of a transaction the retirement makes invalid, nor of one that
+    // spends from such a transaction in the mempool: if no block takes them before then, none
+    // ever can, and whoever paid has every block until then to see to that. What was recorded
+    // of each when the mempool accepted it says whether it is one; a transaction that is
+    // already in a block is not asked.
     if (pqsig::IsInstantSendCutoffAtTip()) {
         if (WITH_LOCK(m_mempool.cs, return m_mempool.LeavesAtEcdsaRetirement(tx.GetHash()))) {
             if (printDebug) {
-                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked, the retirement of ECDSA-only spending is too close\n", __func__,
+                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked, a retirement of ECDSA-only spending is foreseen\n", __func__,
                          tx.GetHash().ToString());
             }
             return false;

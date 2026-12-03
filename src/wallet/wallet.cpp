@@ -1496,6 +1496,19 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
     return true;
 }
 
+void CWallet::AbandonLostToEcdsaRetirement(const uint256& txid)
+{
+    AssertLockHeld(cs_wallet);
+    RecursiveUpdateTxState(txid, [this](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+        if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || wtx.isAbandoned()) return TxUpdate::UNCHANGED;
+        // An InstantSend lock goes on binding what the transaction spends: nodes refuse any
+        // other spend of it. The transaction stays as it is, and so does what it spends.
+        if (IsTxLockedByInstantSend(wtx)) return TxUpdate::UNCHANGED;
+        wtx.m_state = TxStateInactive{/*abandoned=*/true};
+        return TxUpdate::NOTIFY_CHANGED;
+    });
+}
+
 bool CWallet::ResendTransaction(const uint256& hashTx)
 {
     LOCK(cs_wallet);
@@ -1635,48 +1648,32 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx)
     // signature. Anyone can make a transaction that is refused, so nothing here is evidence
     // but a signature that the wallet verifies itself.
     LOCK(cs_wallet);
-    if (!m_pq_spk_man) return;
-    // Anyone can have transactions refused that name outputs of this wallet, at no cost to
-    // themselves. What is looked at in one of them is bounded: a number of inputs that a
-    // payment of a second signer does not reach, each once.
-    static constexpr size_t MAX_INPUTS_LOOKED_AT{32};
+    if (!m_pq_spk_man || mapWallet.count(tx->GetHash())) return;
+    // The message a post-quantum signature signs commits to every output the transaction
+    // spends, so each has to be known, and here that means known to the wallet: a second
+    // signer spends what this wallet holds. Nothing is asked of the chain state for a
+    // transaction that anyone can have refused at no cost, and what is verified in one is
+    // bounded: a number of inputs that a payment of a second signer does not reach, each once.
+    static constexpr size_t MAX_INPUTS_VERIFIED{32};
     std::vector<unsigned int> ours;
-    std::map<COutPoint, Coin> coins;
+    std::set<COutPoint> ours_seen;
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(tx->vin.size());
     for (unsigned int i = 0; i < tx->vin.size(); ++i) {
         const COutPoint& prevout{tx->vin[i].prevout};
         const auto prev_it = mapWallet.find(prevout.hash);
-        if (prev_it != mapWallet.end() && prevout.n < prev_it->second.tx->vout.size()) {
-            const CTxOut& txout{prev_it->second.tx->vout[prevout.n]};
-            // Known from the wallet's own records, also when the chain has spent it since
-            const bool first_time{coins.try_emplace(prevout, Coin{txout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}).second};
-            if (first_time && ours.size() < MAX_INPUTS_LOOKED_AT && m_pq_spk_man->IsMine(txout.scriptPubKey) == ISMINE_SPENDABLE) {
-                ours.push_back(i);
-            }
-        } else {
-            coins[prevout];
+        if (prev_it == mapWallet.end() || prevout.n >= prev_it->second.tx->vout.size()) return;
+        const CTxOut& txout{spent_outputs.emplace_back(prev_it->second.tx->vout[prevout.n])};
+        if (ours.size() < MAX_INPUTS_VERIFIED && m_pq_spk_man->IsMine(txout.scriptPubKey) == ISMINE_SPENDABLE && ours_seen.insert(prevout).second) {
+            ours.push_back(i);
         }
     }
-    if (ours.empty() || mapWallet.count(tx->GetHash())) return;
-
-    // The message a post-quantum signature signs commits to every output the transaction
-    // spends. Without one of them there is nothing to verify the signature against.
-    std::map<COutPoint, Coin> unknown;
-    for (const auto& [outpoint, coin] : coins) {
-        if (coin.IsSpent()) unknown[outpoint];
-    }
-    if (!unknown.empty()) chain().findCoins(unknown);
-    std::vector<CTxOut> spent_outputs;
-    for (const CTxIn& txin : tx->vin) {
-        const Coin& known{coins.at(txin.prevout)};
-        const Coin& coin{known.IsSpent() ? unknown.at(txin.prevout) : known};
-        if (coin.IsSpent()) return;
-        spent_outputs.push_back(coin.out);
-    }
+    if (ours.empty()) return;
     PrecomputedTransactionData txdata;
     txdata.Init(*tx, std::move(spent_outputs), /*force=*/true);
     WalletBatch batch(GetDatabase());
     for (const unsigned int i : ours) {
-        m_pq_spk_man->ObserveUnvalidatedSpend(batch, coins.at(tx->vin[i].prevout).out.scriptPubKey, *tx, i, txdata);
+        m_pq_spk_man->ObserveUnvalidatedSpend(batch, txdata.m_spent_outputs[i].scriptPubKey, *tx, i, txdata);
     }
 }
 
@@ -1696,17 +1693,11 @@ void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRe
     if (reason == MemPoolRemovalReason::PQ_RULES) {
         // With ECDSA retired, a transaction that left the mempool for it can never be in a
         // block. Whatever was promised for it, an InstantSend lock included, it is not money
-        // received and its inputs are not spent: it is put aside as an abandoned one is.
+        // received. Without a lock its inputs are not spent either, and it is put aside as an
+        // abandoned one is.
         LOCK(cs_wallet);
         RefreshPQChainState();
-        if (m_pq_chain_state.ecdsa_retired && mapWallet.count(tx->GetHash())) {
-            RecursiveUpdateTxState(tx->GetHash(), [](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
-                if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || wtx.isAbandoned()) return TxUpdate::UNCHANGED;
-                wtx.fIsInstantSendLocked = false;
-                wtx.m_state = TxStateInactive{/*abandoned=*/true};
-                return TxUpdate::NOTIFY_CHANGED;
-            });
-        }
+        if (m_pq_chain_state.ecdsa_retired && mapWallet.count(tx->GetHash())) AbandonLostToEcdsaRetirement(tx->GetHash());
     }
     // Handle transactions that were removed from the mempool because they
     // conflict with transactions in a newly connected block.
@@ -2526,9 +2517,18 @@ void CWallet::ResubmitWalletTransactions(bool relay, bool force)
             to_submit.insert(&wtx);
         }
         // Now try submitting the transactions to the memory pool and (optionally) relay them.
+        RefreshPQChainState();
         for (auto wtx : to_submit) {
             bilingual_str unused_err_string;
-            if (SubmitTxMemoryPoolAndRelay(*wtx, unused_err_string, relay) == TransactionError::OK) ++submitted_tx_count;
+            const auto result{SubmitTxMemoryPoolAndRelay(*wtx, unused_err_string, relay)};
+            if (result == TransactionError::OK) {
+                ++submitted_tx_count;
+            } else if (result == TransactionError::MEMPOOL_REJECTED && m_pq_chain_state.ecdsa_retired && chain().refusedForEcdsaRetirement(wtx->tx)) {
+                // A wallet that was loaded when ECDSA was retired saw this transaction leave the
+                // mempool for it. One that was not finds out here, and frees what it spends.
+                WalletLogPrintf("Transaction %s rests on ECDSA alone, which is retired: abandoning it\n", wtx->GetHash().ToString());
+                AbandonLostToEcdsaRetirement(wtx->GetHash());
+            }
         }
     } // cs_wallet
 
@@ -4818,6 +4818,21 @@ bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
         wtx.fIsInstantSendLocked = chain().isInstantSendLockedTx(wtx.GetHash());
     }
     return wtx.fIsInstantSendLocked;
+}
+
+bool CWallet::IsTxFinalByInstantSend(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    return IsTxLockedByInstantSend(wtx) && !MayBeLostToEcdsaRetirement(wtx);
+}
+
+bool CWallet::MayBeLostToEcdsaRetirement(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_pq_chain_state.instantsend_cutoff && !m_pq_chain_state.ecdsa_retired) return false;
+    if (wtx.isConfirmed()) return false;
+    // One that is not in the mempool may be such a transaction
+    return !wtx.InMempool() || chain().leavesMempoolAtEcdsaRetirement(wtx.GetHash());
 }
 
 bool CWallet::IsTxChainLocked(const CWalletTx& wtx) const

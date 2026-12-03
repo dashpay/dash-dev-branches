@@ -15,7 +15,7 @@
 #include <optional>
 #include <vector>
 
-class CTransaction;
+class CTxIn;
 
 /** Building and reading the script trees of post-quantum outputs. */
 namespace pqsig {
@@ -60,11 +60,11 @@ std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scrip
 CScript ScriptForMerkleRoot(const uint256& root);
 
 /**
- * Whether an input of the transaction has a scriptSig that ends the way a spend of a
- * post-quantum output does: its last element has the size and version of a control block.
- * Says nothing about what the input spends; a cheap test for what is worth a closer look.
+ * Whether the scriptSig of an input ends the way a spend of a post-quantum output does: its
+ * last element has the size and version of a control block. Says nothing about what the input
+ * spends; a cheap test for what is worth a closer look.
  */
-bool HasPQSpendShape(const CTransaction& tx);
+bool HasPQSpendShape(const CTxIn& txin);
 
 } // namespace pqsig
 

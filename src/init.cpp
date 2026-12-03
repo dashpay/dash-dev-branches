@@ -2337,7 +2337,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             return InitError(error);
         }
         if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {
-            pqsig::SetStateAtTip(GetPQRetirementState(tip, chainman), tip->nHeight + 1, chainparams.GetConsensus());
+            pqsig::SetStateAtTip(GetPQRetirementState(tip, chainman));
         }
     }
 

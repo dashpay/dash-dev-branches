@@ -65,7 +65,7 @@ static CAmount GetReceived(const CWallet& wallet, const UniValue& params, bool b
         {
             continue;
         }
-        if (depth < min_depth && !(fAddLocked && wallet.IsTxLockedByInstantSend(wtx))) continue;
+        if (depth < min_depth && !(fAddLocked && wallet.IsTxFinalByInstantSend(wtx))) continue;
 
         for (const CTxOut& txout : wtx.tx->vout) {
             if (std::find(output_scripts.begin(), output_scripts.end(), txout.scriptPubKey) != output_scripts.end()) {

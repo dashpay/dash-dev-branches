@@ -105,7 +105,7 @@ static UniValue ListReceived(const CWallet& wallet, const UniValue& params, cons
         const CWalletTx& wtx = pairWtx.second;
 
         int nDepth = wallet.GetTxDepthInMainChain(wtx);
-        if ((nDepth < nMinDepth) && !(fAddLocked && wallet.IsTxLockedByInstantSend(wtx)))
+        if ((nDepth < nMinDepth) && !(fAddLocked && wallet.IsTxFinalByInstantSend(wtx)))
             continue;
 
         // Coinbase with less than 1 confirmation is no longer in the main chain
@@ -367,7 +367,7 @@ static void ListTransactions(const CWallet& wallet, const CWalletTx& wtx, int nM
     }
 
     // Received
-    if (listReceived.size() > 0 && ((wallet.GetTxDepthInMainChain(wtx) >= nMinDepth) || wallet.IsTxLockedByInstantSend(wtx))) {
+    if (listReceived.size() > 0 && ((wallet.GetTxDepthInMainChain(wtx) >= nMinDepth) || wallet.IsTxFinalByInstantSend(wtx))) {
         for (const COutputEntry& r : listReceived)
         {
             std::string label;

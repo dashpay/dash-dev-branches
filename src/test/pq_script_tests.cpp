@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <addresstype.h>
+#include <chain.h>
 #include <chainparams.h>
 #include <key.h>
 #include <key_io.h>
@@ -25,6 +26,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <array>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -248,6 +250,8 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
         BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].bit, 18);
         BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit, 19);
         BOOST_CHECK(params->GetConsensus().PQMasternodePayoutHeight == std::numeric_limits<int>::max());
+        // Where Dash Platform runs, a retirement does not open post-quantum payouts by itself
+        BOOST_CHECK_EQUAL(params->GetConsensus().fPQMasternodePayoutsWithRetirement, chain == ChainType::REGTEST);
         // While the deployments are not scheduled, their bits are as unknown to the check of
         // EHF signals as any bit that no deployment has
         BOOST_CHECK(params->IsValidMNActivation(18, /*timePast=*/1700000000));
@@ -255,6 +259,111 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
         BOOST_CHECK(params->IsValidMNActivation(20, /*timePast=*/1700000000));
         BOOST_CHECK_GE(params->GetConsensus().nPQRetirementGrace, 1);
     }
+}
+
+BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
+{
+    // What is recorded of a block holds under one value of this hash. Everything the
+    // post-quantum rules read when a block is connected is in it, and nothing else.
+    const auto params = CreateChainParams(*m_node.args, ChainType::REGTEST);
+    const Consensus::Params base{params->GetConsensus()};
+    const uint256 hash{pqsig::TripwireMarkParamsHash(base)};
+    BOOST_CHECK(pqsig::TripwireMarkParamsHash(base) == hash);
+
+    const auto changed{[&](const std::function<void(Consensus::Params&)>& change) {
+        Consensus::Params other{base};
+        change(other);
+        return pqsig::TripwireMarkParamsHash(other) != hash;
+    }};
+    BOOST_CHECK(changed([](Consensus::Params& p) { p.pqTestTripwirePubKey = ToByteVector(MakeEcdsaKey(3).GetPubKey()); }));
+    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nStartTime = 0; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nTimeout = 1; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].min_activation_height += 1; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nWindowSize += 1; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nThresholdStart += 1; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nThresholdMin += 1; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nFalloffCoeff += 1; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].useEHF = !p.vDeployments[pos].useEHF; }));
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].bit += 1; }));
+    }
+    BOOST_CHECK(changed([](Consensus::Params& p) { p.nPQRetirementGrace += 1; }));
+    BOOST_CHECK(changed([](Consensus::Params& p) { p.PQMasternodePayoutHeight = 1000; }));
+    BOOST_CHECK(changed([](Consensus::Params& p) { p.fPQMasternodePayoutsWithRetirement = !p.fPQMasternodePayoutsWithRetirement; }));
+
+    // A parameter these rules do not read sends no node back over its chain
+    BOOST_CHECK(!changed([](Consensus::Params& p) { p.vDeployments[Consensus::DEPLOYMENT_V24].nStartTime = 0; }));
+    BOOST_CHECK(!changed([](Consensus::Params& p) { p.nPowTargetSpacing += 1; }));
+    BOOST_CHECK(!changed([](Consensus::Params& p) { p.IPv4OptionalHeight += 1; }));
+
+    // The revision of the rules is in it: the hash of the parameters of the main network is
+    // fixed here, so that whoever changes it sees that nodes will connect their blocks again
+    const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 2);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "5c265e652cc35837d8930d1dac2a33f80fecd4c03968e4236ab1ef6ef69818a3");
+}
+
+BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
+{
+    // A wallet does not sign with a state while headers show blocks it has not seen. A single
+    // header of next to no work does not count: where a block of the least difficulty is
+    // allowed, a peer makes one for nothing and never sends the block.
+    const auto block{[](const CBlockIndex* prev, uint32_t bits) {
+        auto index{std::make_unique<CBlockIndex>()};
+        index->pprev = const_cast<CBlockIndex*>(prev);
+        index->nHeight = prev ? prev->nHeight + 1 : 0;
+        index->nBits = bits;
+        index->nChainWork = (prev ? prev->nChainWork : arith_uint256{}) + GetBlockProof(*index);
+        return index;
+    }};
+    constexpr uint32_t HARD{0x1b0404cb};
+    constexpr uint32_t EASY{0x1e0fffff};
+    const auto genesis{block(nullptr, HARD)};
+    const auto tip{block(genesis.get(), HARD)};
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), nullptr));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(nullptr, tip.get()));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), tip.get()));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), genesis.get()));
+
+    // A block as hard as the tip, or two thirds as hard, is one to wait for
+    const auto next{block(tip.get(), HARD)};
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), next.get()));
+    const auto easier{block(tip.get(), 0x1b060730)};
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), easier.get()));
+    // A rival of the tip with a little more work is not a block ahead
+    const auto rival{block(genesis.get(), 0x1b0404ca)};
+    BOOST_REQUIRE(rival->nChainWork > tip->nChainWork);
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), rival.get()));
+
+    // One header of the least difficulty on a tip that took work is not
+    const auto cheap{block(tip.get(), EASY)};
+    BOOST_REQUIRE(cheap->nChainWork > tip->nChainWork);
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), cheap.get()));
+    // Two of them are: the second cannot be had for nothing while the tip is recent
+    const auto cheap_again{block(cheap.get(), EASY)};
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), cheap_again.get()));
+    // Where every block is of the least difficulty, as on a regtest chain, each one counts
+    const auto easy_tip{block(genesis.get(), EASY)};
+    const auto easy_next{block(easy_tip.get(), EASY)};
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(easy_tip.get(), easy_next.get()));
+}
+
+BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)
+{
+    // Where the outputs are not scheduled, the block index is what a version without this code
+    // writes: no entry carries a bit of ours, and nothing is stored next to the entries
+    LOCK(::cs_main);
+    ChainstateManager& chainman{*m_node.chainman};
+    BOOST_REQUIRE_EQUAL(chainman.ActiveChain().Height(), 100);
+    bilingual_str error;
+    BOOST_REQUIRE(chainman.DropStalePQTripwireMarks(error));
+    for (const auto& [hash, index] : chainman.m_blockman.m_block_index) {
+        BOOST_CHECK_EQUAL(index.nStatus & (BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED), 0U);
+    }
+    uint256 stored;
+    BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(std::string{"pqtripwiremarkparams"}, stored));
+    BOOST_REQUIRE(chainman.DisconnectPQUntrackedBlocks(error));
+    BOOST_CHECK_EQUAL(chainman.ActiveChain().Height(), 100);
 }
 
 BOOST_AUTO_TEST_CASE(dip_test_vectors)

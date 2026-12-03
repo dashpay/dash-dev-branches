@@ -353,13 +353,13 @@ bool PQScriptPubKeyMan::CommitLoad()
         // This file is a copy made by backupwallet, or the wallet stopped while making one. The
         // original may have signed since, or may sign with keys this copy has not made yet.
         LogPrintf("PQScriptPubKeyMan: this wallet file is a backup copy\n");
-        recorded = EndStateful("this wallet file is a copy made by backupwallet", /*another_signer=*/false);
+        recorded = EndStateful("this wallet file is a copy made by backupwallet", /*another_signer=*/false, /*superseded=*/true);
         // The mark goes last: if a write failed, this session is stateless all the same, and
         // the next load finds the mark and tries again.
         recorded = recorded && WalletBatch(m_storage.GetDatabase()).ErasePQBackupMarker();
     } else if (m_ended && m_permit) {
         // A write failed when the permission ended. It ended.
-        recorded = EndStateful(m_ended->reason, m_ended->another_signer);
+        recorded = EndStateful(m_ended->reason, m_ended->another_signer, m_ended->superseded);
     } else if (!m_permit) {
         // No permission: whatever states are left were given to another file. They are used up,
         // so that nothing in this file ever takes one.
@@ -406,6 +406,7 @@ void PQScriptPubKeyMan::VerifyPermit()
     LOCK(m_wallet_mutex);
     if (!m_permit || m_permit_verified) return;
     std::optional<std::string> failure;
+    bool superseded{true};
     {
         LOCK(g_permit_file_mutex);
         const auto outside{ReadPermitFile(m_permit_dir, m_permit->id)};
@@ -423,12 +424,13 @@ void PQScriptPubKeyMan::VerifyPermit()
         } else if (!WalletBatch(m_storage.GetDatabase()).WritePQStatefulPermit(replaced) ||
                    !WritePermitFile(m_permit_dir, replaced.id, replaced.token)) {
             failure = "the permit could not be replaced when the wallet was loaded";
+            superseded = false;
         } else {
             m_permit = replaced;
             m_permit_verified = true;
         }
     }
-    if (failure) EndStateful(*failure, /*another_signer=*/false);
+    if (failure) EndStateful(*failure, /*another_signer=*/false, superseded);
 }
 
 uint32_t PQScriptPubKeyMan::ReadyCount(PQAddressType type) const
@@ -710,7 +712,8 @@ void PQScriptPubKeyMan::BeginSizeEstimate(bool exact)
         // ten times the size, for a fee worked out for the small one.
         const bool matches{WITH_LOCK(g_permit_file_mutex, return ReadPermitFile(m_permit_dir, m_permit->id) == m_permit->token)};
         if (!matches) {
-            EndStateful("the permit outside the wallet file no longer matches: another copy of this wallet file was used", /*another_signer=*/false);
+            EndStateful("the permit outside the wallet file no longer matches: another copy of this wallet file was used", /*another_signer=*/false,
+                        /*superseded=*/true);
         }
     }
     m_size_estimates.emplace_back();
@@ -754,6 +757,7 @@ std::optional<uint64_t> PQScriptPubKeyMan::TakeState(const KeyId& id, const uint
     if (!state) return std::nullopt;
 
     std::optional<std::string> ended;
+    bool superseded{false};
     {
         LOCK(g_permit_file_mutex);
         // The file outside the wallet has the last word. It is read each time: a copy of this
@@ -761,6 +765,7 @@ std::optional<uint64_t> PQScriptPubKeyMan::TakeState(const KeyId& id, const uint
         const auto outside{ReadPermitFile(m_permit_dir, m_permit->id)};
         if (!outside || *outside != m_permit->token) {
             ended = "the permit outside the wallet file no longer matches: another copy of this wallet file was used";
+            superseded = true;
         } else {
             // The state, the message it signs and the next token go to disk together, before
             // the signature exists. If that fails nothing is signed. If anything fails after
@@ -788,7 +793,7 @@ std::optional<uint64_t> PQScriptPubKeyMan::TakeState(const KeyId& id, const uint
         }
     }
     if (ended) {
-        EndStateful(*ended, /*another_signer=*/false);
+        EndStateful(*ended, /*another_signer=*/false, superseded);
         return std::nullopt;
     }
     return state;
@@ -933,16 +938,26 @@ void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint6
         batch.WritePQUsedState(static_cast<uint8_t>(id.first), id.second, state, seen);
         LogPrintf("PQScriptPubKeyMan: a spend of %s address %u is signed with SHRINCS state %u, which this wallet did not use\n",
                   FormatPQAddressType(id.first), id.second, state);
-        if (m_permit) {
-            EndStateful(strprintf("a spend of %s address %u is signed with SHRINCS state %u, which this wallet did not use: another wallet signs with this seed",
-                                  FormatPQAddressType(id.first), id.second, state), /*another_signer=*/true);
+        // For a file that holds the permission, or held it until stateful signing ended in it,
+        // nobody else should be signing with a state. For any other this is what is expected:
+        // a wallet restored from the seed sees the signatures of the wallet it was restored
+        // from, and a copy of a wallet file those of the file that went on.
+        if (HeldPermission()) {
+            if (m_permit || !m_ended->another_signer) {
+                EndStateful(strprintf("a spend of %s address %u is signed with SHRINCS state %u, which this wallet did not use: another wallet signs with this seed",
+                                      FormatPQAddressType(id.first), id.second, state), /*another_signer=*/true);
+            }
+            MarkSignedKeysReused(batch);
         }
         return;
     }
     const bool same{used_it->second.kind == PQUsedState::SIGNED_HERE
                         ? pqsig::ShrincsVerify(used_it->second.hash, signature, Span{pubkey}.subspan(1))
                         : used_it->second.hash == SignatureId(signature)};
-    if (!same) MarkReused(batch, id, state);
+    if (!same) {
+        MarkReused(batch, id, state);
+        MarkSignedKeysReused(batch);
+    }
 }
 
 void PQScriptPubKeyMan::ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
@@ -988,25 +1003,53 @@ void PQScriptPubKeyMan::ObserveUnvalidatedSpend(WalletBatch& batch, const CScrip
     }
 }
 
-void PQScriptPubKeyMan::MarkReused(WalletBatch& batch, const KeyId& id, uint64_t state)
+bool PQScriptPubKeyMan::SetReused(WalletBatch& batch, const KeyId& id, const std::string& message)
 {
     PQKeyState& key_state{m_states[id]};
-    if (!key_state.reused) {
-        key_state.reused = true;
-        key_state.next = SHRINCS_CAPACITY;
-        batch.WritePQState(static_cast<uint8_t>(id.first), id.second, key_state);
-        CTxDestination dest;
-        ExtractDestination(m_entries.at(id).script, dest);
-        const std::string message{strprintf("Two different messages were signed with SHRINCS state %u of %s: whoever saw both signatures can forge more and take the coins at that address. They have to move to another address now.",
-                                            state, EncodeDestination(dest))};
-        LogPrintf("PQScriptPubKeyMan: %s\n", message);
-        m_alerts.push_back(message);
-    }
+    if (key_state.reused) return false;
+    key_state.reused = true;
+    key_state.next = SHRINCS_CAPACITY;
+    batch.WritePQState(static_cast<uint8_t>(id.first), id.second, key_state);
+    LogPrintf("PQScriptPubKeyMan: %s\n", message);
+    m_alerts.push_back(message);
+    return true;
+}
+
+void PQScriptPubKeyMan::MarkReused(WalletBatch& batch, const KeyId& id, uint64_t state)
+{
+    CTxDestination dest;
+    ExtractDestination(m_entries.at(id).script, dest);
+    SetReused(batch, id, strprintf("Two different messages were signed with SHRINCS state %u of %s: whoever saw both signatures can forge more and take the coins at that address. They have to move to another address now.",
+                                   state, EncodeDestination(dest)));
     EndStateful(strprintf("SHRINCS state %u of %s address %u signed two different messages: another wallet signs with this seed and these states",
                           state, FormatPQAddressType(id.first), id.second), /*another_signer=*/true);
 }
 
-bool PQScriptPubKeyMan::EndStateful(const std::string& reason, bool another_signer) const
+void PQScriptPubKeyMan::MarkSignedKeysReused(WalletBatch& batch)
+{
+    // A stateful signature that this wallet did not make shows a second signer that takes
+    // states as this wallet does: a copy of it. Which of this wallet's signatures the copy was
+    // made before is not known, so every state this wallet signed with may have signed another
+    // message there, whichever key the signature that was seen belongs to. Once is enough:
+    // stateful signing has ended by now, and no state is taken after that.
+    if (std::exchange(m_signed_keys_marked, true)) return;
+    for (const auto& [id, states] : m_used) {
+        const bool signed_here{std::any_of(states.begin(), states.end(), [](const auto& used) { return used.second.kind == PQUsedState::SIGNED_HERE; })};
+        const auto entry_it = m_entries.find(id);
+        if (!signed_here || entry_it == m_entries.end()) continue;
+        CTxDestination dest;
+        ExtractDestination(entry_it->second.script, dest);
+        SetReused(batch, id, strprintf("Another wallet signs with this wallet's seed and states, and this wallet signed with the SHRINCS key of %s: one of its states may have signed two different messages, and whoever saw both signatures can forge more and take the coins at that address. They have to move to another address now.",
+                                       EncodeDestination(dest)));
+    }
+}
+
+bool PQScriptPubKeyMan::HeldPermission() const
+{
+    return m_ended ? !m_ended->superseded : m_permit.has_value();
+}
+
+bool PQScriptPubKeyMan::EndStateful(const std::string& reason, bool another_signer, bool superseded) const
 {
     LOCK(m_wallet_mutex);
     const bool was_allowed{m_permit.has_value()};
@@ -1017,7 +1060,7 @@ bool PQScriptPubKeyMan::EndStateful(const std::string& reason, bool another_sign
     m_permit.reset();
     m_permit_verified = false;
     if (!m_ended) {
-        m_ended = PQStatefulEnded{reason, another_signer};
+        m_ended = PQStatefulEnded{reason, another_signer, superseded};
     } else if (another_signer) {
         m_ended->another_signer = true;
     }
@@ -1146,7 +1189,7 @@ std::vector<std::string> PQScriptPubKeyMan::Warnings() const
     for (const CScript& script : ReusedScripts()) {
         CTxDestination dest;
         ExtractDestination(script, dest);
-        out.push_back(strprintf("The SHRINCS key of %s signed two different messages with one state. Coins at that address can be taken by whoever saw both signatures: do not use the address, and move what is there (pqsweepreused).", EncodeDestination(dest)));
+        out.push_back(strprintf("The SHRINCS key of %s signed two different messages with one state, or another wallet signs with it and may have made it do so. Coins at that address can be taken by whoever saw both signatures: do not use the address, and move what is there (pqsweepreused).", EncodeDestination(dest)));
     }
     if (m_ended && m_ended->another_signer) {
         out.push_back(strprintf("Another wallet signs with this wallet's seed (%s).", m_ended->reason));

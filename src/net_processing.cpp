@@ -415,6 +415,11 @@ struct Peer {
     std::chrono::microseconds m_addr_token_timestamp GUARDED_BY(NetEventsInterface::g_msgproc_mutex){GetTime<std::chrono::microseconds>()};
     /** Total number of addresses that were dropped due to rate limiting. */
     std::atomic<uint64_t> m_addr_rate_limited{0};
+    /** Refused transactions of this peer that wallets were shown since m_pq_refused_since, of at
+     *  most MAX_REFUSED_PQ_SPENDS_SHOWN in a minute. */
+    Mutex m_pq_refused_mutex;
+    std::chrono::seconds m_pq_refused_since GUARDED_BY(m_pq_refused_mutex){0};
+    unsigned int m_pq_refused_shown GUARDED_BY(m_pq_refused_mutex){0};
     /** Total number of addresses that were processed (excludes rate-limited ones). */
     std::atomic<uint64_t> m_addr_processed{0};
 
@@ -748,6 +753,13 @@ private:
                                  bool via_compact_block, const std::string& message = "")
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
 
+    /**
+     * Show wallets a transaction of this peer that the mempool refused, if it may be the spend
+     * of a second signer with one of their keys. A peer pays nothing for a refused transaction,
+     * and each one that is shown is work for every wallet, so a peer is allowed a few a minute.
+     */
+    void MaybeShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& state)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /**
      * Potentially ban a node based on the contents of a TxValidationState object
      *
@@ -2089,6 +2101,23 @@ bool PeerManagerImpl::MaybePunishNodeForBlock(NodeId nodeid, const BlockValidati
         LogPrint(BCLog::NET, "peer=%d: %s\n", nodeid, message);
     }
     return false;
+}
+
+void PeerManagerImpl::MaybeShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& state)
+{
+    static constexpr unsigned int MAX_REFUSED_PQ_SPENDS_SHOWN{10};
+    const PeerRef peer{GetPeerRef(nodeid)};
+    if (peer == nullptr) return;
+    const auto now{GetTime<std::chrono::seconds>()};
+    LOCK(peer->m_pq_refused_mutex);
+    if (now < peer->m_pq_refused_since || now - peer->m_pq_refused_since >= 1min) {
+        peer->m_pq_refused_since = now;
+        peer->m_pq_refused_shown = 0;
+    }
+    if (peer->m_pq_refused_shown >= MAX_REFUSED_PQ_SPENDS_SHOWN) return;
+    if (!IsRefusedPQSpendToShow(m_chainman.ActiveChainstate(), *tx, state)) return;
+    ++peer->m_pq_refused_shown;
+    GetMainSignals().PQSpendRefused(tx);
 }
 
 bool PeerManagerImpl::MaybePunishNodeForTx(NodeId nodeid, const TxValidationState& state)
@@ -3438,8 +3467,10 @@ bool PeerManagerImpl::ProcessOrphanTx(NodeId node_id)
     CTransactionRef porphanTx = nullptr;
 
     while (CTransactionRef porphanTx = m_orphanage.GetTxToReconsider(node_id)) {
-        const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx);
+        const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx, /*test_accept=*/false, /*bypass_limits=*/false,
+                                                                         /*show_refused_pq_spend=*/false);
         const TxValidationState& state = result.m_state;
+        if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) MaybeShowRefusedPQSpend(node_id, porphanTx, state);
         const Txid& orphanHash = porphanTx->GetHash();
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
@@ -5016,8 +5047,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
-        const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
+        const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx, /*test_accept=*/false, /*bypass_limits=*/false,
+                                                                         /*show_refused_pq_spend=*/false);
         const TxValidationState& state = result.m_state;
+        if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) MaybeShowRefusedPQSpend(pfrom.GetId(), ptx, state);
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
             // Process custom txes, this changes AlreadyHave to "true"
@@ -5087,7 +5120,9 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // parents so avoid re-requesting it from other peers.
                 m_recent_rejects.insert(tx.GetHash().ToUint256());
                 ForgetTx(tx.GetHash());
-                m_isman.TransactionIsRemoved(ptx);
+                // With ECDSA retired, a lock is not given up because its transaction is
+                // refused: see below
+                m_isman.TransactionIsRemoved(ptx, /*keep_lock=*/pqsig::IsEcdsaRetiredAtTip());
             }
         } else {
             if (!state.IsError()) m_recent_rejects.insert(relay_hash);
@@ -5104,7 +5139,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             MaybePunishNodeForTx(pfrom.GetId(), state);
             // A rejected instance of a version 2 asset unlock says nothing about another instance
             // sharing its txid, which may be held in the mempool and locked
-            if (!is_stable_unlock) m_isman.TransactionIsRemoved(ptx);
+            // Nor does any transaction lose its lock for being refused once ECDSA is retired.
+            // One that was locked before and that the retirement made invalid is refused by
+            // every node from then on, and whoever paid with it can send it round again. Its
+            // lock goes on binding the inputs it locked, whatever this node refuses it for:
+            // the fee check comes before the scripts.
+            if (!is_stable_unlock) m_isman.TransactionIsRemoved(ptx, /*keep_lock=*/pqsig::IsEcdsaRetiredAtTip());
         }
         return;
     }

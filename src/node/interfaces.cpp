@@ -1642,6 +1642,14 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->LeavesAtEcdsaRetirement(txid);
     }
+    bool refusedForEcdsaRetirement(const CTransactionRef& tx) override
+    {
+        if (!m_node.mempool) return false;
+        LOCK(::cs_main);
+        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true)};
+        return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
+               result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
+    }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;
@@ -1737,8 +1745,7 @@ public:
                 .retirement_scheduled = state.retirement_height.has_value(),
                 .ecdsa_retired = state.ecdsa_retired,
                 .height = tip ? tip->nHeight : -1,
-                .synced = tip != nullptr && !chainman().IsInitialBlockDownload() &&
-                          (best_header == nullptr || best_header->nChainWork <= tip->nChainWork),
+                .synced = tip != nullptr && !chainman().IsInitialBlockDownload() && !pqsig::HeadersShowBlocksAhead(tip, best_header),
                 .instantsend_cutoff = pqsig::IsInstantSendCutoffAtTip()};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }

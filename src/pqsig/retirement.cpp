@@ -101,11 +101,16 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
 
 uint256 TripwireMarkParamsHash(const Consensus::Params& params)
 {
-    const Consensus::BIP9Deployment& pq{params.vDeployments[Consensus::DEPLOYMENT_PQ]};
-    const CPubKey key{TripwirePubKeyFor(params)};
-    return (HashWriter{} << std::string{"DashPQ/tripwire marks/1"} << Span{key} << pq.bit << pq.nStartTime << pq.nTimeout
-                         << pq.min_activation_height << pq.nWindowSize << pq.nThresholdStart << pq.nThresholdMin
-                         << pq.nFalloffCoeff << pq.useEHF).GetSHA256();
+    HashWriter hasher{};
+    hasher << std::string{"DashPQ/tripwire marks"} << PQ_RULES_REVISION << Span{TripwirePubKeyFor(params)};
+    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
+        const Consensus::BIP9Deployment& deployment{params.vDeployments[pos]};
+        hasher << deployment.bit << deployment.nStartTime << deployment.nTimeout << deployment.min_activation_height
+               << deployment.nWindowSize << deployment.nThresholdStart << deployment.nThresholdMin
+               << deployment.nFalloffCoeff << deployment.useEHF;
+    }
+    hasher << params.nPQRetirementGrace << params.PQMasternodePayoutHeight << params.fPQMasternodePayoutsWithRetirement;
+    return hasher.GetSHA256();
 }
 
 unsigned int ScriptFlagsFor(const RetirementState& state)
@@ -121,18 +126,27 @@ unsigned int PQScriptFlagsMask()
     return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_ECDSA_RETIRED;
 }
 
+bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header)
+{
+    if (!tip || !best_header || best_header->nChainWork <= tip->nChainWork) return false;
+    return best_header->nHeight > tip->nHeight + 1 || best_header->nChainWork - tip->nChainWork > GetBlockProof(*tip) / 2;
+}
+
 static std::atomic<bool> g_outputs_active_at_tip{false};
 
 static std::atomic<bool> g_instantsend_cutoff_at_tip{false};
+static std::atomic<bool> g_ecdsa_retired_at_tip{false};
 
 bool AreOutputsActiveAtTip() { return g_outputs_active_at_tip; }
 void SetOutputsActiveAtTip(bool active) { g_outputs_active_at_tip = active; }
 bool IsInstantSendCutoffAtTip() { return g_instantsend_cutoff_at_tip; }
+bool IsEcdsaRetiredAtTip() { return g_ecdsa_retired_at_tip; }
 
-void SetStateAtTip(const RetirementState& state, int next_height, const Consensus::Params& params)
+void SetStateAtTip(const RetirementState& state)
 {
     g_outputs_active_at_tip = state.pq_active;
-    g_instantsend_cutoff_at_tip = state.retirement_height.has_value() && next_height >= *state.retirement_height - params.nPQInstantSendCutoff;
+    g_instantsend_cutoff_at_tip = state.retirement_foreseen;
+    g_ecdsa_retired_at_tip = state.ecdsa_retired;
 }
 
 static std::atomic<bool> g_tracks_tripwire{true};

@@ -75,9 +75,19 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
                                    VersionBitsCache& versionbitscache, const std::set<const CBlockIndex*>& tripwire_blocks);
 
 /**
- * Identifies everything besides the chain that decides which blocks hold a tripwire proof: the
- * tripwire key and the parameters of the deployment of post-quantum outputs. Marks made under
- * one value say nothing under another.
+ * The revision of the post-quantum rules a block is connected under. It goes up with every
+ * change to what these rules accept in a block, so that a node connects again the blocks that
+ * a version with other rules connected.
+ */
+inline constexpr int32_t PQ_RULES_REVISION{2};
+
+/**
+ * Identifies everything besides the chain that the post-quantum rules read when a block is
+ * connected: the revision of the rules, the tripwire key, the two deployments (the outputs and
+ * the miner lockdown), the grace period, and the two parameters that say from when a masternode
+ * payout may be a post-quantum output. What is recorded of a block under one value (that this
+ * version connected it, and whether it holds a tripwire proof) says nothing under another.
+ * Nothing else is in it: a parameter that these rules do not read changes no answer.
  */
 uint256 TripwireMarkParamsHash(const Consensus::Params& params);
 
@@ -95,12 +105,22 @@ bool AreOutputsActiveAtTip();
 void SetOutputsActiveAtTip(bool active);
 
 /**
- * Whether the next block is so close to the retirement of ECDSA-only spending, or past it, that
- * a transaction the retirement makes invalid gets no InstantSend lock any more. Follows the tip.
+ * Whether a retirement of ECDSA-only spending is foreseen at the tip or has come: from then on a
+ * transaction the retirement makes invalid gets no InstantSend lock any more. Follows the tip.
  */
 bool IsInstantSendCutoffAtTip();
-/** Record what the two questions above answer for the block that follows the one state is for. */
-void SetStateAtTip(const RetirementState& state, int next_height, const Consensus::Params& params);
+/** Whether a spend that rests on ECDSA alone is invalid in the block after the tip. Follows the tip. */
+bool IsEcdsaRetiredAtTip();
+/** Record what the questions above answer for the block that follows the one state is for. */
+void SetStateAtTip(const RetirementState& state);
+
+/**
+ * Whether best_header shows blocks beyond tip that a wallet has to see before it signs with a
+ * state: more than one block, or one that took work to make. A single header of next to no
+ * work is what a peer makes for nothing where the rules allow a block of the least difficulty,
+ * and it stays the best header for as long as its block does not come.
+ */
+bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header);
 
 /**
  * Whether this node records which blocks hold a tripwire proof, which it always does. A test
