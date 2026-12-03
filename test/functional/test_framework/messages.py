@@ -1451,21 +1451,23 @@ class CFinalCommitment:
         self.nVersion = int.from_bytes(f.read(2), "little")
         self.llmqType = int.from_bytes(f.read(1), "little")
         self.quorumHash = deser_uint256(f)
-        if self.nVersion == 2 or self.nVersion == 4:
+        if self.nVersion in (2, 4, 6):
             self.quorumIndex = int.from_bytes(f.read(2), "little")
         self.signers = deser_dyn_bitset(f, False)
         self.validMembers = deser_dyn_bitset(f, False)
-        self.quorumPublicKey = f.read(48)
+        # versions 5 and 6 are of a quorum on BLS24-509: a 256-byte key and 64-byte signatures
+        pubkey_size, sig_size = (256, 64) if self.nVersion in (5, 6) else (48, 96)
+        self.quorumPublicKey = f.read(pubkey_size)
         self.quorumVvecHash = deser_uint256(f)
-        self.quorumSig = f.read(96)
-        self.membersSig = f.read(96)
+        self.quorumSig = f.read(sig_size)
+        self.membersSig = f.read(sig_size)
 
     def serialize(self):
         r = b""
         r += self.nVersion.to_bytes(2, "little")
         r += self.llmqType.to_bytes(1, "little")
         r += ser_uint256(self.quorumHash)
-        if self.nVersion == 2 or self.nVersion == 4:
+        if self.nVersion in (2, 4, 6):
             r += self.quorumIndex.to_bytes(2, "little")
         r += ser_dyn_bitset(self.signers, False)
         r += ser_dyn_bitset(self.validMembers, False)
@@ -2459,7 +2461,13 @@ class msg_mnlistdiff:
             self.newQuorums.append(qc)
         self.quorumsCLSigs = {}
         for _ in range(deser_compact_size(f)):
-            signature = f.read(96)
+            if self.nVersion >= 2:
+                # a scheme id (0: BLS12-381, 1: BLS24-509) and the signature as a byte string
+                scheme = int.from_bytes(f.read(1), "little")
+                signature = deser_string(f)
+                assert len(signature) == (64 if scheme == 1 else 96)
+            else:
+                signature = f.read(96)
             idx_set = set()
             for _ in range(deser_compact_size(f)):
                 set_element = int.from_bytes(f.read(2), "little")

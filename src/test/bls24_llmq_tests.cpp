@@ -11,6 +11,7 @@
 #include <evo/cbtx.h>
 #include <evo/dmnstate.h>
 #include <evo/mnhftx.h>
+#include <evo/smldiff.h>
 #include <evo/specialtx.h>
 #include <hash.h>
 #include <instantsend/lock.h>
@@ -19,6 +20,7 @@
 #include <llmq/params.h>
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
+#include <node/protocol_version.h>
 #include <primitives/transaction.h>
 #include <streams.h>
 #include <test/util/random.h>
@@ -644,6 +646,80 @@ BOOST_AUTO_TEST_CASE(asset_unlock_version_3)
     CMutableTransaction tx_long{tx_a};
     tx_long.vExtraPayload.resize(ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE + 1);
     BOOST_CHECK(!IsAssetUnlockPayload(tx_long));
+}
+
+BOOST_AUTO_TEST_CASE(masternode_list_diff_version_2)
+{
+    const auto params{ProtocolSerParams::Network(PROTOCOL_VERSION)};
+    const auto bytes_of = [&](const CSimplifiedMNListDiff& diff) {
+        DataStream ss{};
+        ss << params(diff);
+        return std::vector<uint8_t>{UCharCast(ss.data()), UCharCast(ss.data() + ss.size())};
+    };
+    const auto read = [&](const std::vector<uint8_t>& bytes, CSimplifiedMNListDiff& diff) {
+        try {
+            DataStream ss{bytes};
+            ss >> params(diff);
+            return ss.empty();
+        } catch (const std::ios_base::failure&) {
+            return false;
+        }
+    };
+    const uint256 hash{InsecureRand256()};
+    const CBLSSignature sig_381{NewKey(BLSCurve::Bls12_381).Sign(hash)};
+    const CBLSSignature sig_bls24{NewKey().Sign(hash)};
+
+    // Only ChainLock signatures of BLS12-381 and the place of one that is missing: version 1 as it was
+    CSimplifiedMNListDiff v1;
+    v1.quorumsCLSigs[sig_381] = {0, 2};
+    v1.quorumsCLSigs[CBLSSignature()] = {1};
+    BOOST_CHECK_EQUAL(v1.nVersion, CSimplifiedMNListDiff::CURRENT_VERSION);
+    const auto v1_bytes{bytes_of(v1)};
+    CSimplifiedMNListDiff v1_read;
+    BOOST_REQUIRE(read(v1_bytes, v1_read));
+    BOOST_CHECK(v1_read.quorumsCLSigs == v1.quorumsCLSigs);
+    const size_t before_sigs{v1_bytes.size() - (1 + (SIG_381 + 1 + 2 * 2) + (SIG_381 + 1 + 2))};
+
+    // With one of BLS24-509 among them every entry names its scheme
+    CSimplifiedMNListDiff v2{v1};
+    v2.quorumsCLSigs[sig_bls24] = {3, 4};
+    v2.nVersion = CSimplifiedMNListDiff::CLSIG_SCHEME_VERSION;
+    const auto v2_bytes{bytes_of(v2)};
+    BOOST_CHECK_EQUAL(v2_bytes.size(), before_sigs + 1 + (1 + 1 + SIG_381 + 1 + 2 * 2) + (1 + 1 + SIG_381 + 1 + 2) +
+                                           (1 + 1 + SIG + 1 + 2 * 2));
+    // Nothing ahead of the signatures differs but the version, which is first
+    BOOST_CHECK(std::equal(v1_bytes.begin() + 2, v1_bytes.begin() + before_sigs, v2_bytes.begin() + 2));
+    CSimplifiedMNListDiff v2_read;
+    BOOST_REQUIRE(read(v2_bytes, v2_read));
+    BOOST_CHECK_EQUAL(v2_read.nVersion, 2);
+    BOOST_CHECK(v2_read.quorumsCLSigs == v2.quorumsCLSigs);
+    BOOST_CHECK(v2_read.quorumsCLSigs.at(sig_bls24) == (std::set<uint16_t>{3, 4}));
+    BOOST_CHECK(v2_read.quorumsCLSigs.at(CBLSSignature()) == (std::set<uint16_t>{1}));
+    BOOST_CHECK(bytes_of(v2_read) == v2_bytes);
+
+    // What version 2 does not read: a scheme that is not known and a signature of the size of
+    // the other scheme. The entries are in the order of the map, so the first is looked up.
+    const auto entries{v2.GetCLSigEntries()};
+    BOOST_REQUIRE_EQUAL(entries.size(), 3U);
+    for (size_t i{0}; i < entries.size(); i++) {
+        auto bad{entries};
+        bad[i].first = 2;
+        CSimplifiedMNListDiff rejected;
+        BOOST_CHECK_THROW(rejected.SetCLSigEntries(bad), std::ios_base::failure);
+        bad = entries;
+        bad[i].first ^= 1;
+        BOOST_CHECK_THROW(rejected.SetCLSigEntries(bad), std::ios_base::failure);
+        bad = entries;
+        bad[i].second.first.pop_back();
+        BOOST_CHECK_THROW(rejected.SetCLSigEntries(bad), std::ios_base::failure);
+    }
+    std::vector<uint8_t> wrong_version{v2_bytes};
+    wrong_version[0] = 1;
+    CSimplifiedMNListDiff rejected;
+    BOOST_CHECK(!read(wrong_version, rejected));
+    wrong_version = v1_bytes;
+    wrong_version[0] = 2;
+    BOOST_CHECK(!read(wrong_version, rejected));
 }
 
 BOOST_AUTO_TEST_CASE(operator_key_transaction)

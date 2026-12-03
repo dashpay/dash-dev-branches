@@ -23,7 +23,7 @@ from test_framework.messages import (
     ser_uint256,
     uint256_from_str,
 )
-from test_framework.p2p import P2PInterface
+from test_framework.p2p import P2PInterface, P2PMnListDiffStore
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import (
     append_config,
@@ -35,6 +35,7 @@ from test_framework.util import (
 )
 
 DKG_INTERVAL = 24
+V24_HEIGHT = 300
 ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
 SWITCH_DELAY = 6 * DKG_INTERVAL
 SWITCH_HEIGHT = ACTIVATION_HEIGHT + SWITCH_DELAY
@@ -57,7 +58,9 @@ class Bls24QuorumsTest(DashTestFramework):
 
     def set_test_params(self):
         args = [
-            "-vbparams=v24:0:999999999999:0:10:8:6:5:0",
+            # v24 after the masternodes are registered: the framework reads their entries of the
+            # masternode list as they were before it
+            f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
             f"-bls24activationheight={ACTIVATION_HEIGHT}",
             f"-bls24switchdelay={SWITCH_DELAY}",
         ]
@@ -104,6 +107,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_switch(quorum_hash)
         self.test_invalid_chainlocks()
         self.test_instantsend_after_switch()
+        self.test_masternode_list_diff()
         self.test_restart_and_fresh_sync()
 
     def test_before_activation(self):
@@ -114,7 +118,6 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(info["bip9"]["min_activation_height"], ACTIVATION_HEIGHT)
         assert not info["active"]
         assert "signing_height" not in info
-        assert softfork_active(node, "v24")
 
         key = node.bls24("generate")
         assert_equal(len(key["secret"]), 2 * SECRET_SIZE_BLS24_509)
@@ -137,7 +140,7 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS12_381)
         self.generate(node, 1, sync_fun=self.sync_blocks)
         cbtx = self.coinbase_payload(node)
-        assert_equal(cbtx["version"], 4)
+        assert_equal(cbtx["version"], 4 if softfork_active(node, "v24") else 3)
         assert "bestCLScheme" not in cbtx
         assert_equal(cbtx["bestCLSignature"], best["signature"])
         assert "llmq_test_bls24" not in node.quorum("list")
@@ -145,6 +148,7 @@ class Bls24QuorumsTest(DashTestFramework):
     def test_key_registration(self):
         node = self.nodes[0]
         self.log.info("After activation: masternodes register operator keys on BLS24-509")
+        assert softfork_active(node, "v24")
         info = node.getdeploymentinfo()["deployments"]["bls24"]
         assert info["active"]
         assert_equal(info["height"], ACTIVATION_HEIGHT)
@@ -364,6 +368,49 @@ class Bls24QuorumsTest(DashTestFramework):
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         assert_equal(node.getrawtransaction(txid, True)["confirmations"], 1)
+
+    def test_masternode_list_diff(self):
+        node = self.nodes[0]
+        self.log.info("The masternode list diff carries the new quorums and the ChainLock signatures they were shuffled by")
+        tip = node.getbestblockhash()
+        peer = node.add_p2p_connection(P2PMnListDiffStore())
+        diff = peer.getmnlistdiff(0, int(tip, 16))
+        rpc_diff = node.protx("diff", 1, node.getblockcount())
+        # One of the ChainLock signatures is of BLS24-509, which the 96 bytes of version 1 have no place for
+        assert_equal(diff.nVersion, 2)
+        assert_equal(rpc_diff["nVersion"], 2)
+        self.log.info(f"Diff of {len(diff.newQuorums)} quorums: {sorted((qc.llmqType, qc.nVersion) for qc in diff.newQuorums)}, "
+                      f"signature sizes {sorted(len(signature) for signature in diff.quorumsCLSigs)}")
+        bls24_commitments = [qc for qc in diff.newQuorums if qc.llmqType in (LLMQ_TEST_BLS24, LLMQ_TEST_DIP0024_BLS24)]
+        assert_greater_than(len(bls24_commitments), 0)
+        for qc in bls24_commitments:
+            assert qc.nVersion in (5, 6)
+            assert_equal(len(qc.quorumPublicKey), PUBKEY_SIZE_BLS24_509)
+            assert_equal(len(qc.quorumSig), SIG_SIZE_BLS24_509)
+        for qc in diff.newQuorums:
+            if qc.llmqType not in (LLMQ_TEST_BLS24, LLMQ_TEST_DIP0024_BLS24, 113):
+                assert qc.nVersion in (3, 4)
+                assert_equal(len(qc.quorumPublicKey), 48)
+        sizes = {len(signature) for signature in diff.quorumsCLSigs}
+        assert SIG_SIZE_BLS24_509 in sizes
+        assert sizes <= {SIG_SIZE_BLS24_509, SIG_SIZE_BLS12_381}
+        rpc_sigs = {sig for entry in rpc_diff["quorumsCLSigs"] for sig in entry}
+        assert_equal(rpc_sigs, {signature.hex() for signature in diff.quorumsCLSigs})
+        # Every new quorum is named by one of the signatures
+        named = sorted(index for indexes in diff.quorumsCLSigs.values() for index in indexes)
+        assert_equal(named, list(range(len(diff.newQuorums))))
+        # A diff over a range before the switch is of version 1, as it always was
+        before = node.getblockhash(ACTIVATION_HEIGHT - 1)
+        old_diff = peer.getmnlistdiff(0, int(before, 16))
+        assert_equal(old_diff.nVersion, 1)
+        assert all(len(signature) == SIG_SIZE_BLS12_381 for signature in old_diff.quorumsCLSigs)
+        # The rotation info of the rotating type that signs now
+        rotation = node.quorum("rotationinfo", tip)
+        assert_greater_than(len(rotation["lastCommitmentPerIndex"]), 0)
+        for commitment in rotation["lastCommitmentPerIndex"]:
+            assert_equal(commitment["llmqType"], LLMQ_TEST_DIP0024_BLS24)
+            assert_equal(len(commitment["quorumPublicKey"]), 2 * PUBKEY_SIZE_BLS24_509)
+        node.disconnect_p2ps()
 
     def test_restart_and_fresh_sync(self):
         node = self.nodes[0]

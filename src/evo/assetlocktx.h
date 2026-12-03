@@ -101,18 +101,16 @@ private:
     uint8_t scheme{0};
     CBLSSignature quorumSig{};
 
-    template <typename Stream>
-    void WriteProof(Stream& s) const
+    //! The signature as version 3 writes it: the bytes of one of BLS24-509, or none. What a quorum
+    //! signs is the payload without a proof.
+    [[nodiscard]] std::vector<uint8_t> GetProof() const
     {
-        std::vector<uint8_t> proof;
-        if (quorumSig.IsBls24()) proof = quorumSig.ToByteVector(BLSScheme::Bls24);
-        s << scheme << proof;
+        return quorumSig.IsBls24() ? quorumSig.ToByteVector(BLSScheme::Bls24) : std::vector<uint8_t>{};
     }
-    template <typename Stream>
-    void ReadProof(Stream& s)
+    //! Takes what version 3 read. Fails the read on a scheme that is not known, on a proof of the
+    //! wrong size and on one that is no signature.
+    void SetProof(const std::vector<uint8_t>& proof)
     {
-        std::vector<uint8_t> proof;
-        s >> scheme >> LIMITED_VECTOR(proof, CBLSSignature::SizeFor(BLSScheme::Bls24));
         if (scheme != SCHEME_BLS24_509 || (!proof.empty() && proof.size() != CBLSSignature::SizeFor(BLSScheme::Bls24))) {
             throw std::ios_base::failure("unknown asset unlock scheme or proof size");
         }
@@ -146,8 +144,10 @@ public:
             obj.quorumHash
         );
         if (obj.nVersion >= SCHEME_VERSION) {
-            SER_WRITE(obj, obj.WriteProof(s));
-            SER_READ(obj, obj.ReadProof(s));
+            std::vector<uint8_t> proof;
+            SER_WRITE(obj, proof = obj.GetProof());
+            READWRITE(obj.scheme, LIMITED_VECTOR(proof, CBLSSignature::SizeFor(BLSScheme::Bls24)));
+            SER_READ(obj, obj.SetProof(proof));
         } else {
             READWRITE(BLSEncoded(const_cast<CBLSSignature&>(obj.quorumSig), BLSScheme::Basic));
         }
