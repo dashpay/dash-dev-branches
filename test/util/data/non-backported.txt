@@ -126,3 +126,4 @@ src/test/pqsig_*.cpp
 src/rpc/pq.cpp
 src/wallet/pqscriptpubkeyman.*
 src/wallet/rpc/pq.cpp
+src/bench/pq_sig.cpp
