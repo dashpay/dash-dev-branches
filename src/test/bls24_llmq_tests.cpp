@@ -5,8 +5,8 @@
 #include <bls/bls.h>
 #include <bls/bls_ies.h>
 #include <chain.h>
-#include <chainparams.h>
 #include <chainlock/chainlock.h>
+#include <chainparams.h>
 #include <consensus/validation.h>
 #include <evo/assetlocktx.h>
 #include <evo/bls24keytx.h>
@@ -241,7 +241,9 @@ BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
     for (const bool height : {false, true}) {
         CChainParams::RegTestOptions signalled;
         if (height) signalled.bls24.activation_height = 37;
-        signalled.version_bits_parameters[Consensus::DEPLOYMENT_BLS24] = {.start_time = 0, .timeout = 999999999999, .min_activation_height = 0};
+        signalled.version_bits_parameters[Consensus::DEPLOYMENT_BLS24] = {.start_time = 0,
+                                                                          .timeout = 999999999999,
+                                                                          .min_activation_height = 0};
         BOOST_CHECK_EXCEPTION(CChainParams::RegTest(signalled), std::runtime_error,
                               HasReason("The bls24 deployment takes no -vbparams"));
     }

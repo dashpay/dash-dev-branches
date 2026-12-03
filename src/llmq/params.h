@@ -152,6 +152,7 @@ struct LLMQParams {
     // hardware masternodes run on: until one has, an honest member that is only slow is not to lose its payments.
     // Off for every type on BLS24-509.
     bool dkgPoSePenalty{true};
+
 public:
     [[nodiscard]] constexpr int max_cycles(int quorums_count) const
     {

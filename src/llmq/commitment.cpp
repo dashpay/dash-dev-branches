@@ -276,7 +276,8 @@ bool CheckLLMQCommitment(const llmq::UtilParameters& util_params, const CFinalCo
     // valid as it has been, at any version
     const auto& consensus{util_params.m_chainman.GetConsensus()};
     if (DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24)) {
-        const bool active{DeploymentActiveAfter(util_params.m_base_index, util_params.m_chainman, Consensus::DEPLOYMENT_BLS24)};
+        const bool active{
+            DeploymentActiveAfter(util_params.m_base_index, util_params.m_chainman, Consensus::DEPLOYMENT_BLS24)};
         if ((active || llmq_params_opt->bls24) &&
             !util_params.m_chainman.IsQuorumTypeEnabled(qcTx.commitment.llmqType, util_params.m_base_index)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-qc-type-not-enabled");

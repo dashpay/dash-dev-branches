@@ -163,8 +163,9 @@ MessageProcessingResult ChainlockHandler::ProcessNewChainLock(const NodeId from,
     if (const auto& checkpoints{m_chainman.GetParams().Checkpoints().mapCheckpoints};
         m_chainman.GetConsensus().HasBls24Quorums() && !checkpoints.empty() &&
         clsig.IsSupersededByCheckpoint(checkpoints.rbegin()->first)) {
-        LogPrint(BCLog::CHAINLOCKS, "ChainlockHandler::%s -- CLSIG of BLS12-381 at or below the last checkpoint (%s), peer=%d\n",
-                 __func__, clsig.ToString(), from);
+        LogPrint(BCLog::CHAINLOCKS,
+                 "ChainlockHandler::%s -- CLSIG of BLS12-381 at or below the last checkpoint (%s), peer=%d\n", __func__,
+                 clsig.ToString(), from);
         return {};
     }
 
