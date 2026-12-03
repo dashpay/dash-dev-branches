@@ -699,7 +699,7 @@ static RPCHelpMan quorum_verify()
     const uint256 msgHash(ParseHashV(request.params[2], "msgHash"));
 
     CBLSSignature sig;
-    if (!sig.SetHexStr(request.params[3].get_str())) {
+    if (!sig.SetHexStr(request.params[3].get_str(), llmq::GetBLSScheme(llmqType))) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "invalid signature format");
     }
 

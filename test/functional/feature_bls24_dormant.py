@@ -122,6 +122,13 @@ EXPECTED = json.loads(r"""
    "parse_exception": true,
    "unknown_command": false
   },
+  "isdlock_v2_sig96": {
+   "accounted_as": "isdlock",
+   "connected": true,
+   "misbehaving": [],
+   "parse_exception": false,
+   "unknown_command": false
+  },
   "mnauth_two_sigs": {
    "accounted_as": "mnauth",
    "connected": true,
@@ -424,6 +431,8 @@ class Bls24DormantTest(DashTestFramework):
             "qfcommit_v6_bls12": (b"qfcommit", struct.pack("<HB", 6, LLMQ_TEST) + commitment_bls12),
             # An InstantSend lock of version 2 with a signature of 64 bytes
             "isdlock_v2": (b"isdlock", b"\x02" + ser_compact_size(1) + outpoint + b"\x55" * 32 + tip_bytes + sig24),
+            # and the same version with a signature of BLS12-381, which is what develop reads whatever the version says
+            "isdlock_v2_sig96": (b"isdlock", b"\x02" + ser_compact_size(1) + outpoint + b"\x55" * 32 + tip_bytes + b"\x98" * SIG_BLS12_381),
             # A Platform ban with a signature of 64 bytes
             "platformban_64": (b"platformban", ser_uint256(int(mn.proTxHash, 16)) + struct.pack("<i", height) + quorum_bytes + sig24),
             # MNAUTH with a second signature

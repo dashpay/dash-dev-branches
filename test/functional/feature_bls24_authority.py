@@ -93,6 +93,8 @@ class Bls24AuthorityTest(Bls24RolesTest):
             return signers[0].get_node(self).quorum("hasrecsig", quorum_type, request_id, msg_hash)
         self.wait_until(recovered, timeout=60)
         msg.sig = bytes.fromhex(signers[0].get_node(self).quorum("getrecsig", quorum_type, request_id, msg_hash)["sig"])
+        # "quorum verify" reads a signature by the curve of the quorum type
+        assert self.nodes[0].quorum("verify", quorum_type, request_id, msg_hash, msg.sig.hex(), quorum_hash)
         return msg
 
     def run_test(self):

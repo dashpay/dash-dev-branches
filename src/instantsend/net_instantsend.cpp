@@ -302,8 +302,8 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     // it. A version this network has no quorums for is dropped here, without a score, as a version
     // that is not known is: peers that predate this check accept and relay such locks.
     const auto& consensus{Params().GetConsensus()};
-    const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION};
-    if (bls24::Enabled() && (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock)) {
+    const bool bls24_lock{bls24::Enabled() && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION};
+    if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock) {
         return;
     }
     const Consensus::LLMQType llmqType{bls24::Enabled() ? consensus.InstantSendType(bls24_lock)
