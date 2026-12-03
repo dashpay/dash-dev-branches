@@ -1,7 +1,8 @@
 # Dash Core version v24.0.4
 
 This is a new patch version release. It changes how nodes treat transactions
-with an InstantSend lock when the mempool is full, and raises the default
+with an InstantSend lock when the mempool is full, makes an InstantSend lock
+cost more as locked transactions fill the mempool, and raises the default
 mempool size limit.
 
 Like v24.0.0 to v24.0.3, this release carries the `v24` network upgrade (hard
@@ -91,6 +92,51 @@ activation has caveats. See "Downgrade warning" in the
   check follows the new default: a masternode started with `-maxmempool` below
   500 refuses to start.
 
+## InstantSend lock fee
+
+- Every valid transaction is still accepted to the mempool at the minimum
+  relay fee, and unlocked transactions paying little are still the first to
+  be evicted from a full mempool. What changes is which unconfirmed
+  transactions masternodes lock: as locked transactions take up more of a
+  masternode's mempool, it signs locks only for transactions paying a higher
+  feerate.
+
+  | Locked transactions in the mempool | Feerate needed for a lock |
+  |---|---|
+  | below 24 MB | the minimum relay fee (1 duff/B by default) |
+  | from 24 MB | 2 times that |
+  | from 48 MB | 4 times |
+  | from 72 MB | 8 times |
+  | from 96 MB | 16 times |
+  | from 120 MB | 32 times |
+  | from 144 MB | 64 times |
+  | from 168 MB | 128 times |
+  | from 192 MB | 256 times |
+  | from 216 MB | 512 times |
+  | from 240 MB | 1024 times |
+
+  Above 250 MB of locked transactions, no locks are signed until they are
+  mined, as described above.
+- A transaction left out is still locked once it is mined, and it is locked
+  earlier if it pays enough once blocks have lowered the feerate needed.
+- Fee deltas count, so CoinJoin mixing transactions are still locked. Asset
+  unlocks, whose fee Platform sets, are locked whatever they pay.
+- `getmempoolinfo` has a new field, `instantsendminfee`: the feerate a
+  masternode with this mempool needs for a lock. A wallet that wants a payment
+  locked while many locked transactions wait to be mined should pay at least
+  that. Wallet fee estimation does not change.
+- A transaction whose input a quorum has already locked to it is accepted
+  below the rolling minimum fee, as a transaction with a known InstantSend
+  lock already is.
+
+## Wallet
+
+- Migrating a large legacy wallet to a descriptor wallet with `migratewallet`
+  or the GUI "Migrate Wallet" action is much faster. Wallets with many non-HD
+  keys or a long transaction history could take hours on earlier v24.0
+  releases and now finish in seconds to minutes. Descriptor wallets with many
+  descriptors also detect their transactions faster. (#8294)
+
 # v24.0.4 Change log
 
 See detailed [set of changes][set-of-changes].
@@ -99,6 +145,7 @@ See detailed [set of changes][set-of-changes].
 
 Thanks to everyone who directly contributed to this release:
 
+- Konstantin Akimov
 - PastaPastaPasta
 
 As well as everyone that submitted issues and reviewed pull requests.
