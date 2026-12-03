@@ -2313,20 +2313,29 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     {
         // A block that holds a post-quantum tripwire proof is marked in the block index when it
-        // is connected. A version that does not know the tripwire connects such a block without
-        // the mark, and this version would then never start the retirement that the rest of the
-        // network starts. The block index says whether every block was connected by a version
-        // that knows; if not, and post-quantum outputs are already active, the chain state has
-        // to be built again.
+        // is connected. The marks are only as good as the version and the parameters the blocks
+        // were connected under: a version that does not know the tripwire leaves none, and
+        // another tripwire key or deployment schedule leaves the wrong ones. The block index
+        // records what the marks were made under. If that is not what is in force now, they
+        // are dropped, and where post-quantum outputs are already active the chain state has
+        // to be built again, which makes them anew.
         LOCK(::cs_main);
-        bool pq_aware{false};
-        chainman.m_blockman.m_block_tree_db->ReadFlag("pqaware", pq_aware);
-        if (!pq_aware) {
+        static const std::string DB_PQ_MARK_PARAMS{"pqtripwiremarkparams"};
+        if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {
+            pqsig::SetOutputsActiveAtTip(GetPQRetirementState(tip, chainman).pq_active);
+        }
+        const uint256 mark_params{pqsig::TripwireMarkParamsHash(chainparams.GetConsensus())};
+        uint256 stored_mark_params;
+        const bool marks_current{chainman.m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params) &&
+                                 stored_mark_params == mark_params};
+        if (!marks_current || fReindexChainState) {
             const CBlockIndex* tip{chainman.ActiveChain().Tip()};
             if (tip && !fReindex && !fReindexChainState && GetPQRetirementState(tip, chainman).pq_active) {
-                return InitError(_("Post-quantum outputs are active on this chain, and its blocks were connected by a version that does not track the post-quantum tripwire. Restart with -reindex-chainstate."));
+                return InitError(_("Post-quantum outputs are active on this chain, and its blocks were connected by a version that does not track the post-quantum tripwire, or under another tripwire key or deployment schedule. Restart with -reindex-chainstate."));
             }
-            if (!chainman.m_blockman.m_block_tree_db->WriteFlag("pqaware", true)) {
+            chainman.m_blockman.ClearPQTripwireMarks();
+            if (!chainman.m_blockman.WriteBlockIndexDB() ||
+                !chainman.m_blockman.m_block_tree_db->Write(DB_PQ_MARK_PARAMS, mark_params)) {
                 return InitError(_("Failed to write to the block index database"));
             }
         }

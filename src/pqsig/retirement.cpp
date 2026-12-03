@@ -10,6 +10,7 @@
 #include <crypto/common.h>
 #include <crypto/sha256.h>
 #include <deploymentstatus.h>
+#include <hash.h>
 #include <script/interpreter.h>
 #include <script/solver.h>
 #include <versionbits.h>
@@ -75,6 +76,8 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
     const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ)};
 
     for (const CBlockIndex* marked : tripwire_blocks) {
+        // A proof counts only in a block for which post-quantum outputs are active
+        if (marked->nHeight < pq_height) continue;
         if (marked->nHeight > pindexPrev->nHeight || pindexPrev->GetAncestor(marked->nHeight) != marked) continue;
         if (!state.tripwire_height || marked->nHeight < *state.tripwire_height) state.tripwire_height = marked->nHeight;
     }
@@ -94,6 +97,15 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
     return state;
 }
 
+uint256 TripwireMarkParamsHash(const Consensus::Params& params)
+{
+    const Consensus::BIP9Deployment& pq{params.vDeployments[Consensus::DEPLOYMENT_PQ]};
+    const CPubKey key{TripwirePubKeyFor(params)};
+    return (HashWriter{} << std::string{"DashPQ/tripwire marks/1"} << Span{key} << pq.bit << pq.nStartTime << pq.nTimeout
+                         << pq.min_activation_height << pq.nWindowSize << pq.nThresholdStart << pq.nThresholdMin
+                         << pq.nFalloffCoeff << pq.useEHF).GetSHA256();
+}
+
 unsigned int ScriptFlagsFor(const RetirementState& state)
 {
     unsigned int flags{SCRIPT_VERIFY_NONE};
@@ -106,6 +118,11 @@ unsigned int PQScriptFlagsMask()
 {
     return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_ECDSA_RETIRED;
 }
+
+static std::atomic<bool> g_outputs_active_at_tip{false};
+
+bool AreOutputsActiveAtTip() { return g_outputs_active_at_tip; }
+void SetOutputsActiveAtTip(bool active) { g_outputs_active_at_tip = active; }
 
 static std::atomic<bool> g_lockdown_signal{false};
 

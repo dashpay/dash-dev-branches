@@ -776,6 +776,17 @@ bool BlockManager::LoadBlockIndex()
     return true;
 }
 
+void BlockManager::ClearPQTripwireMarks()
+{
+    AssertLockHeld(::cs_main);
+    for (const CBlockIndex* marked : m_pq_tripwire_blocks) {
+        CBlockIndex* pindex{LookupBlockIndex(marked->GetBlockHash())};
+        pindex->nStatus &= ~BLOCK_PQ_TRIPWIRE;
+        m_dirty_blockindex.insert(pindex);
+    }
+    m_pq_tripwire_blocks.clear();
+}
+
 bool BlockManager::WriteBlockIndexDB()
 {
     AssertLockHeld(::cs_main);

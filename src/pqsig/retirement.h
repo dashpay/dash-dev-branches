@@ -7,6 +7,7 @@
 
 #include <pubkey.h>
 #include <script/script.h>
+#include <uint256.h>
 
 #include <optional>
 #include <set>
@@ -71,11 +72,25 @@ struct RetirementState {
 RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensus::Params& params,
                                    VersionBitsCache& versionbitscache, const std::set<const CBlockIndex*>& tripwire_blocks);
 
+/**
+ * Identifies everything besides the chain that decides which blocks hold a tripwire proof: the
+ * tripwire key and the parameters of the deployment of post-quantum outputs. Marks made under
+ * one value say nothing under another.
+ */
+uint256 TripwireMarkParamsHash(const Consensus::Params& params);
+
 /** The script verification flags a state adds. */
 unsigned int ScriptFlagsFor(const RetirementState& state);
 
 /** Every flag ScriptFlagsFor can return. */
 unsigned int PQScriptFlagsMask();
+
+/**
+ * What the active chain's tip says about the next block, for code that has no chain at hand
+ * and whose answer is not a consensus rule. Updated when the tip changes.
+ */
+bool AreOutputsActiveAtTip();
+void SetOutputsActiveAtTip(bool active);
 
 /** Whether blocks this node creates signal for the miner lockdown. Off unless the miner asks. */
 bool GetLockdownSignal();

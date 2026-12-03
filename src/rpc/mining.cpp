@@ -32,6 +32,7 @@
 #include <node/context.h>
 #include <node/miner.h>
 #include <pow.h>
+#include <pqsig/retirement.h>
 #include <rpc/blockchain.h>
 #include <rpc/mining.h>
 #include <rpc/server.h>
@@ -939,6 +940,13 @@ static RPCHelpMan getblocktemplate()
     for (int j = 0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
         Consensus::DeploymentPos pos = Consensus::DeploymentPos(j);
         ThresholdState state = chainman.m_versionbitscache.State(pindexPrev, consensusParams, pos);
+        if (pos == Consensus::DEPLOYMENT_PQ_LOCKDOWN && state == ThresholdState::STARTED && !pqsig::GetLockdownSignal()) {
+            // Signalling for the miner lockdown retires ECDSA-only spending. That is a decision
+            // and not a sign of readiness, so the bit is not offered to a miner who has not
+            // asked for it: software that sets every available bit would signal by accident.
+            pblock->nVersion &= ~chainman.m_versionbitscache.Mask(consensusParams, pos);
+            continue;
+        }
         switch (state) {
             case ThresholdState::DEFINED:
             case ThresholdState::FAILED:

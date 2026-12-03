@@ -333,6 +333,7 @@ private:
     unsigned int nFlags;
     bool cacheStore;
     ScriptError error{SCRIPT_ERR_UNKNOWN_ERROR};
+    bool m_rests_on_ecdsa_alone{false};
     PrecomputedTransactionData *txdata;
 
 public:
@@ -351,6 +352,8 @@ public:
     bool operator()();
 
     ScriptError GetScriptError() const { return error; }
+    /** After a successful check: whether the input is authorised by ECDSA signatures and nothing else. */
+    bool RestsOnEcdsaAlone() const { return m_rests_on_ecdsa_alone; }
 };
 
 // CScriptCheck is used a lot in std::vector, make sure that's efficient
@@ -783,7 +786,7 @@ private:
     bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostWork, const std::shared_ptr<const CBlock>& pblock, bool& fInvalidFound, ConnectTrace& connectTrace) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     /** Drop mempool transactions that the next block rejects, after the post-quantum rules changed. */
-    void RecheckMempoolForPQRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    void UpdateMempoolForPQRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     //! The post-quantum rules of the next block changed since the mempool was last checked against them.
     bool m_pq_rules_changed GUARDED_BY(::cs_main){false};
 

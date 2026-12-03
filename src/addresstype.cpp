@@ -73,6 +73,11 @@ bool IsLegacyAddressDestination(const CTxDestination& dest)
     return std::holds_alternative<PKHash>(dest) || std::holds_alternative<ScriptHash>(dest);
 }
 
+bool IsPayableAddressDestination(const CTxDestination& dest)
+{
+    return IsLegacyAddressDestination(dest) || std::holds_alternative<PQMerkleRoot>(dest);
+}
+
 bool ExtractLegacyDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
 {
     if (ExtractDestination(scriptPubKey, addressRet)) {

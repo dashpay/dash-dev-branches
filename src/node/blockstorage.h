@@ -224,6 +224,8 @@ public:
 
     /** Blocks with BLOCK_PQ_TRIPWIRE set, on any chain. */
     std::set<const CBlockIndex*> m_pq_tripwire_blocks GUARDED_BY(cs_main);
+    /** Forget every mark: connecting the blocks under the parameters in force makes them anew. */
+    void ClearPQTripwireMarks() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     PrevBlockMap m_prev_block_index GUARDED_BY(cs_main);
 
     std::vector<CBlockIndex*> GetAllBlockIndices() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

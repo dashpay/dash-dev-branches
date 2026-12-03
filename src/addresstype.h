@@ -81,6 +81,8 @@ using CTxDestination = std::variant<CNoDestination, PubKeyDestination, PKHash, S
 /** Whether a destination is one of those that predate post-quantum outputs and has an address: P2PKH or P2SH.
  *  Interfaces that other software parses as 20-byte addresses must only carry these. */
 bool IsLegacyAddressDestination(const CTxDestination& dest);
+/** A destination of a kind that can be paid: an address of the two kinds above, or a post-quantum output. */
+bool IsPayableAddressDestination(const CTxDestination& dest);
 
 /** Check whether a CTxDestination corresponds to one with an address. */
 bool IsValidDestination(const CTxDestination& dest);

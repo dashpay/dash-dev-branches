@@ -179,8 +179,9 @@ void BlockAssembler::FillBlockPayments(CMutableTransaction& txNew, const CBlockI
     std::vector<CTxOut>& voutMasternodePaymentsRet{pblocktemplate->voutMasternodePayments};
     std::vector<CTxOut>& voutSuperblockPaymentsRet{pblocktemplate->voutSuperblockPayments};
 
-    // Only create superblocks when one is actually triggered.
-    if (const auto& superblock_status{m_chainstate.m_chainman.m_options.superblock_status}) {
+    // Only create superblocks when one is actually triggered, and none once ECDSA is retired.
+    const bool superblocks_suspended{WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, m_chainstate.m_chainman).ecdsa_retired)};
+    if (const auto& superblock_status{m_chainstate.m_chainman.m_options.superblock_status}; superblock_status && !superblocks_suspended) {
         SuperblockStatus superblock{superblock_status(mn_list, nBlockHeight)};
         if (superblock.state == SuperblockStatus::State::Triggered) {
             LogPrint(BCLog::GOBJECT, "%s -- Triggered superblock creation at height %d\n", __func__, nBlockHeight);
