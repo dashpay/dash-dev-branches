@@ -15,12 +15,15 @@ signed on BLS12-381 for those heights is refused.
 from decimal import Decimal
 
 from test_framework.messages import (
+    CInv,
     hash256,
     msg_clsig,
     msg_clsigbls24,
+    msg_inv,
     msg_isdlock,
     ser_string,
     tx_from_hex,
+    uint256_from_str,
 )
 from test_framework.p2p import P2PInterface, P2PMnListDiffStore
 from test_framework.test_framework import DashTestFramework
@@ -49,6 +52,29 @@ SIG_SIZE_BLS12_381 = 96
 SIG_SIZE_BLS24_509 = 64
 PUBKEY_SIZE_BLS24_509 = 256
 SECRET_SIZE_BLS24_509 = 52
+
+
+MSG_CLSIG = 29
+
+
+class ChainLockPeer(P2PInterface):
+    """Announces a ChainLock and sends it when the node asks for it: a node does not look at one it
+    has not asked for"""
+    def __init__(self):
+        super().__init__()
+        self.clsigs = {}
+
+    def announce_clsig(self, clsig):
+        inv_hash = uint256_from_str(hash256(clsig.serialize()))
+        self.clsigs[inv_hash] = clsig
+        self.send_message(msg_inv([CInv(MSG_CLSIG, inv_hash)]))
+        self.wait_until(lambda: inv_hash not in self.clsigs)
+        self.sync_with_ping()
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash in self.clsigs:
+                self.send_message(self.clsigs.pop(inv.hash))
 
 
 class Bls24QuorumsTest(DashTestFramework):
@@ -339,6 +365,14 @@ class Bls24QuorumsTest(DashTestFramework):
         with node.assert_debug_log(["unrequested clsig"]):
             peer.send_message(old_scheme)
             peer.sync_with_ping()
+        assert not node.getblock(block_hash)["chainlock"]
+        assert_equal(node.getbestchainlock()["height"], tip_height)
+
+        # The same two when the node has asked for them: now the signature is looked at
+        asked = node.add_p2p_connection(ChainLockPeer())
+        for refused in (replay, old_scheme):
+            with node.assert_debug_log(["invalid CLSIG"]):
+                asked.announce_clsig(refused)
         assert not node.getblock(block_hash)["chainlock"]
         assert_equal(node.getbestchainlock()["height"], tip_height)
 
