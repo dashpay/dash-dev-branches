@@ -125,6 +125,12 @@ bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
     for (int index = 0; index < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++index) {
         if (consensus.vDeployments[index].bit == nBit) {
             auto& deployment = consensus.vDeployments[index];
+            // The post-quantum deployments do not exist for any purpose while they are not
+            // scheduled: their bits are then as unknown as they were before.
+            if ((index == Consensus::DEPLOYMENT_PQ || index == Consensus::DEPLOYMENT_PQ_LOCKDOWN) &&
+                deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) {
+                continue;
+            }
             if (timePast > deployment.nTimeout || timePast < deployment.nStartTime) {
                 LogPrintf("%s: activation by bit=%d deployment='%s' is out of time range start=%lld timeout=%lld\n", __func__, nBit, VersionBitsDeploymentInfo[Consensus::DeploymentPos(index)].name, deployment.nStartTime, deployment.nTimeout);
                 continue;
@@ -266,7 +272,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdStart = 3226; // 80% of 4032
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdMin = 3226;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = true;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = false;
 
         // Miner lockdown: signalling by a hash rate supermajority retires ECDSA-only spending.
         // Never signalled unless a miner opts in. Not scheduled on any network.
@@ -500,7 +506,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdStart = 80; // 80% of 100
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdMin = 80;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = true;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = false;
 
         // Miner lockdown: signalling by a hash rate supermajority retires ECDSA-only spending.
         // Never signalled unless a miner opts in. Not scheduled on any network.

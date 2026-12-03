@@ -291,15 +291,21 @@ bool WalletBatch::WritePQMeta(const PQMeta& meta)
     return WriteIC(DBKeys::PQ_META, meta, true);
 }
 
-bool WalletBatch::WritePQFreshSeed()
+bool WalletBatch::WritePQFreshSeed(const uint256& seed_id)
 {
-    return WriteIC(DBKeys::PQ_FRESH_SEED, uint8_t{1}, true);
+    return WriteIC(DBKeys::PQ_FRESH_SEED, seed_id, true);
 }
 
-bool WalletBatch::ReadPQFreshSeed()
+std::optional<uint256> WalletBatch::ReadPQFreshSeed()
 {
-    uint8_t flag{0};
-    return m_batch->Read(DBKeys::PQ_FRESH_SEED, flag) && flag == 1;
+    uint256 seed_id;
+    if (!m_batch->Read(DBKeys::PQ_FRESH_SEED, seed_id)) return std::nullopt;
+    return seed_id;
+}
+
+bool WalletBatch::ErasePQFreshSeed()
+{
+    return EraseIC(DBKeys::PQ_FRESH_SEED);
 }
 
 bool WalletBatch::WritePQBackupMarker()
@@ -1340,15 +1346,19 @@ static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_
     PQMeta meta;
     if (batch.Read(DBKeys::PQ_META, meta)) man->LoadMeta(meta);
 
-    uint8_t flag{0};
-    const bool fresh_seed{batch.Read(DBKeys::PQ_FRESH_SEED, flag) && flag == 1};
+    std::optional<uint256> fresh_seed_id;
+    if (uint256 seed_id; batch.Read(DBKeys::PQ_FRESH_SEED, seed_id)) fresh_seed_id = seed_id;
     const bool is_backup_copy{batch.Exists(DBKeys::PQ_BACKUP_MARKER)};
-    man->FinishLoad(/*stateful_default=*/fresh_seed && !is_backup_copy);
+    man->FinishLoad(is_backup_copy ? std::nullopt : fresh_seed_id);
     if (is_backup_copy) {
         // This file is a copy made by backupwallet, or the wallet stopped while making one. The
-        // original may have signed since, so no SHRINCS state in here can be trusted.
+        // original may have signed since, or may sign with keys this copy has not made yet, so
+        // nothing in here may sign statefully: not the keys it has, and not the seed either.
         pwallet->WalletLogPrintf("This wallet file is a backup copy: its SHRINCS keys sign on the stateless path from now on\n");
-        if (!man->SetStatefulAllowed(false) || !batch.Erase(DBKeys::PQ_BACKUP_MARKER)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
+        // The marker goes last. If a write fails, this session is stateless all the same, and
+        // the next load finds the marker and tries again.
+        const bool recorded{man->SetStatefulAllowed(false) && (!fresh_seed_id || batch.Erase(DBKeys::PQ_FRESH_SEED))};
+        if (!recorded || !batch.Erase(DBKeys::PQ_BACKUP_MARKER)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
     }
     return result;
 }

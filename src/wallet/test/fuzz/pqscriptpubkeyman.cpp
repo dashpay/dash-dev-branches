@@ -58,7 +58,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
                 if (const auto meta{ConsumeDeserializable<PQMeta>(provider)}) man.LoadMeta(*meta);
             });
     }
-    man.FinishLoad(provider.ConsumeBool());
+    man.FinishLoad(provider.ConsumeBool() ? std::optional<uint256>{ConsumeUInt256(provider)} : std::nullopt);
 
     const CScript script_sig{ConsumeScript(provider)};
     for (const auto& info : man.ListAddresses()) {

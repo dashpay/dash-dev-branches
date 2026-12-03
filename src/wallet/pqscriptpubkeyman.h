@@ -42,7 +42,7 @@ inline constexpr unsigned int DEFAULT_PQ_KEYPOOL_SIZE{5};
 /** The unbalanced tree depth of the wallet's SHRINCS keys: 256 stateful signatures per key. */
 inline constexpr uint8_t PQ_WALLET_SHRINCS_DEPTH{255};
 /** How many states past the next one the size estimate of a SHRINCS signature allows for. */
-inline constexpr uint64_t PQ_SIGNATURE_SIZE_STATE_HEADROOM{3};
+inline constexpr uint64_t PQ_SIGNATURE_SIZE_STATE_HEADROOM{8};
 /** DIP-9 feature index of the branch the post-quantum keys derive from: m/9'/coin'/64'/0'. */
 inline constexpr uint32_t PQ_DERIVATION_FEATURE{64};
 
@@ -109,8 +109,15 @@ public:
     void LoadState(PQAddressType type, uint32_t index, const PQKeyState& state);
     void LoadNextIndex(PQAddressType type, uint32_t next);
     void LoadMeta(const PQMeta& meta);
-    //! Hand the loaded scripts to the wallet. stateful_default applies when no metadata was loaded.
-    void FinishLoad(bool stateful_default);
+    /**
+     * Hand the loaded scripts to the wallet. fresh_seed_id identifies the seed that was generated
+     * in this wallet file, if one was and the file is not a copy: only keys of that seed may
+     * sign statefully without being told to.
+     */
+    void FinishLoad(const std::optional<uint256>& fresh_seed_id);
+    /** Identifies the seed the keys derive from now, or nullopt without the seed. */
+    std::optional<uint256> SeedId() const;
+    static std::optional<uint256> ComputeSeedId(const DeriveFn& derive, uint32_t coin_type);
 
     /** A new address of the given type. Needs the seed unless an unused address is ready. */
     util::Result<CTxDestination> GetNewPQDestination(PQAddressType type);
@@ -181,8 +188,10 @@ private:
     std::map<pqsig::TypedPubKey, KeyId> m_typed_keys;
     std::map<CKeyID, KeyId> m_ecdsa_keys;
     std::optional<PQMeta> m_meta;
-    //! What stateful_allowed becomes when the metadata is first written.
-    bool m_stateful_default{false};
+    //! The seed that was generated in this wallet file, unless the file is a copy.
+    std::optional<uint256> m_fresh_seed_id;
+    //! What the user asked for before the metadata existed.
+    std::optional<bool> m_stateful_choice;
     PQChainState m_chain_state;
 
     /** The 64 bytes all keys of one address derive from for the given role, or nullopt without the seed. */

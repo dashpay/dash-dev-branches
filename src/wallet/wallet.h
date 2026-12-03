@@ -550,6 +550,8 @@ private:
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
+    //! Held while a backup copy is made, see BackupWallet().
+    mutable Mutex m_pq_backup_mutex;
 
     // Appends spk managers into the main 'm_spk_managers'.
     // Must be the only method adding data to it.

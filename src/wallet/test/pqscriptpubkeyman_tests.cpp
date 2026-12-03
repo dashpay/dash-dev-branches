@@ -53,7 +53,7 @@ struct TestWallet {
               },
               /*coin_type=*/1, TEST_KEYPOOL}
     {
-        man.FinishLoad(stateful);
+        man.FinishLoad(stateful ? man.SeedId() : std::nullopt);
     }
 
     MockableDatabase& Database() { return dynamic_cast<MockableDatabase&>(wallet.GetDatabase()); }
@@ -269,6 +269,47 @@ BOOST_AUTO_TEST_CASE(a_used_up_or_forbidden_key_signs_stateless)
     Spend slh_spend{w.man, slhdsa};
     BOOST_CHECK(slh_spend.Verifies());
     BOOST_CHECK_EQUAL(slh_spend.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
+}
+
+BOOST_AUTO_TEST_CASE(who_may_sign_statefully)
+{
+    // The record of a seed generated in this file does not speak for another seed that
+    // became the wallet's later, for example by importing descriptors
+    TestWallet generated{m_node.chain.get(), 12, true};
+    TestWallet imported{m_node.chain.get(), 13, false};
+    imported.man.FinishLoad(generated.man.SeedId());
+    const CTxDestination from_imported{imported.NewAddress(PQAddressType::SHRINCS)};
+    BOOST_CHECK(!imported.man.IsStatefulAllowed());
+    BOOST_CHECK_EQUAL(Spend(imported.man, from_imported).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+
+    // A key made while the stateful path is forbidden stays stateless when the path is allowed:
+    // another holder of the seed has the same key
+    TestWallet restored{m_node.chain.get(), 14, false};
+    const CTxDestination before{restored.NewAddress(PQAddressType::SHRINCS)};
+    BOOST_CHECK_EQUAL(restored.StoredState(PQAddressType::SHRINCS, 0)->next, CAPACITY);
+    BOOST_CHECK(restored.man.SetStatefulAllowed(true));
+    BOOST_CHECK(restored.man.IsStatefulAllowed());
+    BOOST_CHECK_EQUAL(Spend(restored.man, before).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+    CTxDestination later;
+    do {
+        later = restored.NewAddress(PQAddressType::SHRINCS);
+    } while (restored.Info(later).stateful_left == 0U);
+    BOOST_CHECK_EQUAL(Spend(restored.man, later).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
+
+    // Asked for before the first key exists, it holds for every key
+    TestWallet chosen{m_node.chain.get(), 15, false};
+    BOOST_CHECK(chosen.man.SetStatefulAllowed(true));
+    BOOST_CHECK_EQUAL(Spend(chosen.man, chosen.NewAddress(PQAddressType::SHRINCS)).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
+
+    // Forbidding takes effect in this session even if it cannot be written down
+    TestWallet failing{m_node.chain.get(), 16, true};
+    const CTxDestination dest{failing.NewAddress(PQAddressType::SHRINCS)};
+    failing.Database().m_pass = false;
+    BOOST_CHECK(!failing.man.SetStatefulAllowed(false));
+    BOOST_CHECK(!failing.man.IsStatefulAllowed());
+    BOOST_CHECK_EQUAL(*failing.Info(dest).stateful_left, 0U);
+    failing.Database().m_pass = true;
+    BOOST_CHECK_EQUAL(Spend(failing.man, dest).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
 }
 
 BOOST_AUTO_TEST_CASE(another_signer_ends_the_stateful_path)

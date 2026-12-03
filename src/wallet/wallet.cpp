@@ -4105,10 +4105,14 @@ bool CWallet::BackupWallet(const std::string& strDest) const
 {
     // TODO: bitcoin#30678 added a best block write here that bitcoin#30221 then replaced with this call; drop its hunk when backporting it
     WITH_LOCK(cs_wallet, WriteBestBlock());
-    // The copy carries the SHRINCS states as they are now, while this wallet goes on signing.
-    // A marker tells whoever loads the copy not to trust them. It is only in the file during
-    // the copy; if the wallet stops before removing it, it too falls back to stateless signing.
-    const bool mark{WITH_LOCK(cs_wallet, return m_pq_spk_man && m_pq_spk_man->IsInUse())};
+    // The copy carries the SHRINCS states as they are now, and the seed that every later key
+    // derives from, while this wallet goes on signing. A marker tells whoever loads the copy
+    // not to sign statefully with any of it, whether or not post-quantum keys exist yet. It is
+    // only in the file during the copy; if the wallet stops before removing it, it too falls
+    // back to stateless signing. One copy at a time, or the marker of one could be removed
+    // while another is still being made.
+    LOCK(m_pq_backup_mutex);
+    const bool mark{IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)};
     if (mark && !WalletBatch(GetDatabase()).WritePQBackupMarker()) return false;
     const bool ok{GetDatabase().Backup(strDest)};
     if (mark && !WalletBatch(GetDatabase()).ErasePQBackupMarker()) return false;
@@ -5028,7 +5032,7 @@ PQScriptPubKeyMan* CWallet::GetPQScriptPubKeyMan()
     // A wallet created in this session had no flags yet when its records were loaded.
     PQScriptPubKeyMan* man{SetupPQScriptPubKeyMan()};
     if (!man) return nullptr;
-    man->FinishLoad(/*stateful_default=*/WalletBatch(GetDatabase()).ReadPQFreshSeed());
+    man->FinishLoad(WalletBatch(GetDatabase()).ReadPQFreshSeed());
     RefreshPQChainState();
     return man;
 }
@@ -5141,7 +5145,15 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const SecureString& mnemonic_arg, 
             SetupOwnDescriptorScriptPubKeyMans(batch, mnemonic_arg, mnemonic_passphrase);
             // A seed generated here has never signed anywhere else, which is what lets the
             // SHRINCS keys derived from it keep state. A seed that was given to us may have.
-            if (mnemonic_arg.empty() && !batch.WritePQFreshSeed()) return false;
+            // The record names the seed, so that it does not speak for another one that
+            // becomes this wallet's later.
+            if (mnemonic_arg.empty()) {
+                const auto derive = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+                    return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
+                };
+                const auto seed_id{PQScriptPubKeyMan::ComputeSeedId(derive, static_cast<uint32_t>(Params().ExtCoinType()))};
+                if (seed_id && !batch.WritePQFreshSeed(*seed_id)) return false;
+            }
             return true;
         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
     } else {

@@ -879,6 +879,12 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 {
     AssertLockHeld(wallet.cs_wallet);
 
+    // Before activation such an output can be spent by anyone, or is not relayed at all
+    if (!wallet.GetPQChainState().active &&
+        std::any_of(vecSend_in.cbegin(), vecSend_in.cend(), [](const CRecipient& r) { return std::holds_alternative<PQMerkleRoot>(r.dest); })) {
+        return util::Error{_("Post-quantum outputs are not active on this chain")};
+    }
+
     // DIP-27 v2: when platform recipients are present, build asset-lock payload
     // and replace platform recipients with an OP_RETURN output.
     std::optional<CAssetLockPayload> opt_assetLockPayload;

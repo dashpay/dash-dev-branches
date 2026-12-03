@@ -2264,7 +2264,11 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
             // support, to avoid splitting the network (but this
             // depends on the details of how net_processing handles
             // such errors).
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
+            // A spend that rests on ECDSA alone was valid one block ago for a peer that is
+            // one block behind at the retirement, so it is not a reason to punish the peer.
+            const TxValidationResult result{check.GetScriptError() == SCRIPT_ERR_ECDSA_RETIRED ? TxValidationResult::TX_RECENT_CONSENSUS_CHANGE
+                                                                                                : TxValidationResult::TX_CONSENSUS};
+            return state.Invalid(result, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
         }
     }
 

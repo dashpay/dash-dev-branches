@@ -109,18 +109,39 @@ uint256 PQScriptPubKeyMan::GetID() const
     return (HashWriter{} << std::string{"DashPQ/scriptpubkeyman"}).GetSHA256();
 }
 
-std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id) const
+namespace {
+platformkeys::Path BranchPath(uint32_t coin_type)
 {
     using platformkeys::PathElement;
-    const platformkeys::Path path{PathElement::Hardened(platformkeys::FEATURE_PURPOSE), PathElement::Hardened(m_coin_type),
-                                  PathElement::Hardened(PQ_DERIVATION_FEATURE), PathElement::Hardened(0)};
-    platformkeys::ExtKey256 branch;
-    if (!m_derive(path, branch) || !branch.key.IsValid()) return std::nullopt;
+    return {PathElement::Hardened(platformkeys::FEATURE_PURPOSE), PathElement::Hardened(coin_type),
+            PathElement::Hardened(PQ_DERIVATION_FEATURE), PathElement::Hardened(0)};
+}
 
-    if (seed_id) {
-        const CPubKey pubkey{branch.key.GetPubKey()};
-        *seed_id = (HashWriter{} << std::string{"DashPQ/seedid"} << Span{pubkey}).GetSHA256();
-    }
+uint256 SeedIdOfBranch(const platformkeys::ExtKey256& branch)
+{
+    const CPubKey pubkey{branch.key.GetPubKey()};
+    return (HashWriter{} << std::string{"DashPQ/seedid"} << Span{pubkey}).GetSHA256();
+}
+} // namespace
+
+std::optional<uint256> PQScriptPubKeyMan::ComputeSeedId(const DeriveFn& derive, uint32_t coin_type)
+{
+    platformkeys::ExtKey256 branch;
+    if (!derive(BranchPath(coin_type), branch) || !branch.key.IsValid()) return std::nullopt;
+    return SeedIdOfBranch(branch);
+}
+
+std::optional<uint256> PQScriptPubKeyMan::SeedId() const
+{
+    return ComputeSeedId(m_derive, m_coin_type);
+}
+
+std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id) const
+{
+    platformkeys::ExtKey256 branch;
+    if (!m_derive(BranchPath(m_coin_type), branch) || !branch.key.IsValid()) return std::nullopt;
+
+    if (seed_id) *seed_id = SeedIdOfBranch(branch);
 
     // HMAC-SHA512(branch key, tag | branch chain code | address type | index | role)
     unsigned char message_tail[6];
@@ -224,14 +245,14 @@ void PQScriptPubKeyMan::LoadMeta(const PQMeta& meta)
     m_meta = meta;
 }
 
-void PQScriptPubKeyMan::FinishLoad(bool stateful_default)
+void PQScriptPubKeyMan::FinishLoad(const std::optional<uint256>& fresh_seed_id)
 {
     LOCK(m_wallet_mutex);
+    m_fresh_seed_id = fresh_seed_id;
     if (!m_meta && !m_entries.empty()) {
         // Keys without metadata: nothing says the stateful path is safe.
-        stateful_default = false;
+        m_fresh_seed_id.reset();
     }
-    m_stateful_default = stateful_default;
     std::set<CScript> scripts;
     for (const auto& [id, entry] : m_entries) scripts.insert(entry.script);
     if (!scripts.empty()) m_storage.TopUpCallback(scripts, this);
@@ -287,11 +308,14 @@ bool PQScriptPubKeyMan::GenerateKey(WalletBatch& batch, PQAddressType type, uint
     if (!BuildEntry(entry, type)) return false;
 
     // The state record is written with the key, so a key this wallet generated always has one.
-    // The counter only matters while the stateful path is allowed.
+    // A key made while the stateful path is forbidden starts used up: allowing the path later
+    // is a statement about keys made from then on, not about this one.
     const KeyId id{type, index};
+    PQKeyState initial;
+    if (!IsStatefulAllowed()) initial.next = shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
     if (!batch.WritePQKey(static_cast<uint8_t>(type), index, entry.record)) return false;
-    if (HasShrincs(type) && !batch.WritePQState(static_cast<uint8_t>(type), index, PQKeyState{})) return false;
-    if (HasShrincs(type)) m_states[id] = PQKeyState{};
+    if (HasShrincs(type) && !batch.WritePQState(static_cast<uint8_t>(type), index, initial)) return false;
+    if (HasShrincs(type)) m_states[id] = initial;
     IndexEntry(id, entry);
     m_storage.TopUpCallback({entry.script}, this);
     m_entries[id] = std::move(entry);
@@ -311,7 +335,9 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
         memory_cleanse(secret->data(), secret->size());
         PQMeta meta;
         meta.seed_id = seed_id;
-        meta.stateful_allowed = m_stateful_default;
+        // Without being told otherwise, only the seed that was generated in this file may keep
+        // state: any other seed came from somewhere, and may be in use there.
+        meta.stateful_allowed = m_stateful_choice ? *m_stateful_choice : (m_fresh_seed_id && *m_fresh_seed_id == seed_id);
         if (!WalletBatch(m_storage.GetDatabase()).WritePQMeta(meta)) {
             error = _("Failed to write to the wallet database");
             return false;
@@ -619,42 +645,46 @@ void PQScriptPubKeyMan::DistrustStates()
     if (!IsStatefulAllowed()) return;
     LogPrintf("PQScriptPubKeyMan: another copy of this wallet is in use, or this file is out of date: SHRINCS keys sign on the stateless path from now on\n");
     if (!SetStatefulAllowed(false)) {
-        // Without a durable record, at least this session must not sign statefully.
-        const uint64_t capacity{shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)};
-        for (auto& [state_id, state] : m_states) state.next = capacity;
-        m_stateful_default = false;
-        if (m_meta) m_meta->stateful_allowed = false;
+        LogPrintf("PQScriptPubKeyMan: could not record that in the wallet database; it holds for this session\n");
     }
 }
 
 bool PQScriptPubKeyMan::IsStatefulAllowed() const
 {
     LOCK(m_wallet_mutex);
-    return m_meta ? m_meta->stateful_allowed : m_stateful_default;
+    if (m_meta) return m_meta->stateful_allowed;
+    if (m_stateful_choice) return *m_stateful_choice;
+    return m_fresh_seed_id.has_value();
 }
 
 bool PQScriptPubKeyMan::SetStatefulAllowed(bool allowed)
 {
     LOCK(m_wallet_mutex);
+    if (!allowed) {
+        // In memory first: whatever happens to the writes, this session does not sign statefully
+        // again. The states are used up too, so that allowing the path later cannot reuse one.
+        m_stateful_choice = false;
+        m_fresh_seed_id.reset();
+        const uint64_t capacity{shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)};
+        for (auto& [id, state] : m_states) state.next = capacity;
+        if (!m_meta) return true;
+        m_meta->stateful_allowed = false;
+        WalletBatch batch(m_storage.GetDatabase());
+        bool written{true};
+        for (const auto& [id, state] : m_states) {
+            written &= batch.WritePQState(static_cast<uint8_t>(id.first), id.second, state);
+        }
+        written &= batch.WritePQMeta(*m_meta);
+        return written;
+    }
     if (!m_meta) {
-        m_stateful_default = allowed;
+        m_stateful_choice = true;
         return true;
     }
-    if (m_meta->stateful_allowed == allowed) return true;
-    WalletBatch batch(m_storage.GetDatabase());
-    if (!allowed) {
-        // Burn the states too, so that allowing the stateful path again later cannot reuse one.
-        const uint64_t capacity{shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)};
-        for (auto& [id, state] : m_states) {
-            PQKeyState exhausted;
-            exhausted.next = capacity;
-            if (!batch.WritePQState(static_cast<uint8_t>(id.first), id.second, exhausted)) return false;
-            state = exhausted;
-        }
-    }
+    if (m_meta->stateful_allowed) return true;
     PQMeta meta{*m_meta};
-    meta.stateful_allowed = allowed;
-    if (!batch.WritePQMeta(meta)) return false;
+    meta.stateful_allowed = true;
+    if (!WalletBatch(m_storage.GetDatabase()).WritePQMeta(meta)) return false;
     m_meta = meta;
     return true;
 }

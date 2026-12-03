@@ -48,7 +48,7 @@ RPCHelpMan pqgetnewaddress()
         "Fails while post-quantum outputs are not active on the chain, as anyone could spend such an output.\n",
         {
             {"label", RPCArg::Type::STR, RPCArg::Default{""}, "The label for the address"},
-            {"type", RPCArg::Type::STR, RPCArg::Default{"shrincs"}, TYPE_HELP},
+            {"address_type", RPCArg::Type::STR, RPCArg::Default{"shrincs"}, TYPE_HELP},
         },
         RPCResult{RPCResult::Type::STR, "address", "The new post-quantum Dash address"},
         RPCExamples{HelpExampleCli("pqgetnewaddress", "") + HelpExampleCli("pqgetnewaddress", "\"\" hybrid")},
@@ -80,7 +80,7 @@ RPCHelpMan pqkeypoolrefill()
         "A wallet restored from its seed finds its earlier post-quantum addresses this way: refill each\n"
         "type that was in use with at least as many addresses as were handed out, then rescan.\n",
         {
-            {"type", RPCArg::Type::STR, RPCArg::Default{"shrincs"}, TYPE_HELP},
+            {"address_type", RPCArg::Type::STR, RPCArg::Default{"shrincs"}, TYPE_HELP},
             {"count", RPCArg::Type::NUM, RPCArg::Default{DEFAULT_PQ_KEYPOOL_SIZE}, "How many unused addresses to have ready"},
         },
         RPCResult{RPCResult::Type::NONE, "", ""},

@@ -394,7 +394,10 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) {
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_KEY_TYPE);
         }
+        // It counts as a post-quantum check, so that defining the type later only narrows
+        // what is valid, also after ECDSA is retired.
         fSuccess = !vchSig.empty();
+        if (fSuccess) ++execdata.m_pq_sig_checks;
         return true;
     }
     if (vchPubKey.size() != pubkey_size) return set_error(serror, SCRIPT_ERR_PUBKEYTYPE);

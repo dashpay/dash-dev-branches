@@ -259,8 +259,9 @@ public:
     bool WritePQNextIndex(uint8_t type, uint32_t next);
     bool WritePQMeta(const PQMeta& meta);
     //! Marks a wallet whose seed was generated in this file and has never been anywhere else
-    bool WritePQFreshSeed();
-    bool ReadPQFreshSeed();
+    bool WritePQFreshSeed(const uint256& seed_id);
+    std::optional<uint256> ReadPQFreshSeed();
+    bool ErasePQFreshSeed();
     //! Present in a copy made by backupwallet, and in a wallet that crashed while making one
     bool WritePQBackupMarker();
     bool ErasePQBackupMarker();

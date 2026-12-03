@@ -849,6 +849,8 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
     const pqsig::ScriptTree slh_tree = SingleLeaf(pqsig::AllOfLeafScript({slh_key.typed}));
     const pqsig::ScriptTree hashlock_tree = SingleLeaf(CScript{} << OP_SHA256 << OP_SIZE << 32 << OP_EQUALVERIFY << OP_DROP << OP_TRUE);
     const pqsig::ScriptTree reserved_tree = SingleLeaf(CScript{} << valtype(20, 0x55) << OP_CHECKSIG);
+    // An ECDSA key and a key of a type that a later fork may define
+    const pqsig::ScriptTree upgrade_tree = SingleLeaf(CScript{} << ecdsa << OP_CHECKSIGVERIFY << valtype(20, 0x55) << OP_CHECKSIG);
     // Either an ECDSA signature or a SHRINCS one
     const pqsig::ScriptTree either_tree = SingleLeaf(CScript{} << OP_IF << ecdsa << OP_ELSE << shrincs_key.typed << OP_ENDIF << OP_CHECKSIG);
 
@@ -861,7 +863,7 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
 
     SpendContext ctx{{CTxOut{COIN, p2pkh}, CTxOut{COIN, p2pk}, CTxOut{COIN, multisig}, CTxOut{COIN, p2sh}, CTxOut{COIN, datasig}, CTxOut{COIN, anyone},
                       PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree), PQOutput(slh_tree), PQOutput(hashlock_tree),
-                      PQOutput(reserved_tree), PQOutput(either_tree), PQOutput(either_tree)}};
+                      PQOutput(reserved_tree), PQOutput(either_tree), PQOutput(either_tree), PQOutput(upgrade_tree)}};
     const auto legacy_sig = [&](size_t in, const CScript& script_code) {
         valtype sig;
         BOOST_REQUIRE(ecdsa_key.Sign(SignatureHash(script_code, ctx.tx, in, SIGHASH_ALL, COIN, SigVersion::BASE), sig));
@@ -890,11 +892,15 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
     const auto& el{either_tree.leaves[0]};
     ctx.tx.vin[12].scriptSig = SpendScriptSig({EcdsaSig(ctx, 12, LeafHash(el), ecdsa_key), valtype{1}}, el);
     ctx.tx.vin[13].scriptSig = SpendScriptSig({ShrincsSig(ctx, 13, LeafHash(el), shrincs_key, 2), valtype{}}, el);
+    const auto& ul{upgrade_tree.leaves[0]};
+    ctx.tx.vin[14].scriptSig = SpendScriptSig({valtype{1}, EcdsaSig(ctx, 14, LeafHash(ul), ecdsa_key)}, ul);
 
     const unsigned int before{(PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ)};
     const unsigned int after{before | SCRIPT_VERIFY_ECDSA_RETIRED};
     // What rests on ECDSA alone: every legacy signature check, and a leaf that only checks ECDSA.
-    const std::vector<bool> ecdsa_only{true, true, true, true, true, false, true, false, false, false, false, false, true, false};
+    // A check against a key of an unknown type counts as a post-quantum one: if it did not, a
+    // fork that defines the type would make a spend valid that is invalid now.
+    const std::vector<bool> ecdsa_only{true, true, true, true, true, false, true, false, false, false, false, false, true, false, false};
     BOOST_REQUIRE_EQUAL(ecdsa_only.size(), ctx.tx.vin.size());
     for (size_t in = 0; in < ctx.tx.vin.size(); ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in, before) == SCRIPT_ERR_OK, "input " << in << " before: " << ScriptErrorString(ctx.Verify(in, before)));

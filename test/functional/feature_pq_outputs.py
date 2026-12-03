@@ -88,10 +88,15 @@ class PQOutputsTest(BitcoinTestFramework):
         validated = node.validateaddress(early_address)
         assert_equal(validated["isvalid"], True)
         assert_equal(validated["scriptPubKey"], "5220" + root.hex())
-        # Paying it is not relayed
+        # The wallet does not pay it, as it did not when the address was not one
+        assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", node.sendtoaddress, early_address, 1)
         raw = node.createrawtransaction([], {early_address: 1})
-        funded = node.fundrawtransaction(raw)["hex"]
-        signed = node.signrawtransactionwithwallet(funded)["hex"]
+        assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.fundrawtransaction, raw)
+        # A transaction made by other means that pays it is not relayed
+        utxo = node.listunspent()[0]
+        raw = node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}],
+                                        {early_address: 1, node.getnewaddress(): utxo["amount"] - 1 - Decimal("0.001")})
+        signed = node.signrawtransactionwithwallet(raw)["hex"]
         assert_equal(node.testmempoolaccept([signed])[0]["reject-reason"], "scriptpubkey")
         # Where it gets into a block anyway, anyone can spend it with an empty scriptSig,
         # and a spend that would be valid after activation is not
@@ -296,6 +301,29 @@ class PQOutputsTest(BitcoinTestFramework):
         node.sendrawtransaction(stateless["hex"])
         restored.unloadwallet()
         self.generate(node, 1)
+
+        self.log.info("A copy made before the wallet had any post-quantum address is no different")
+        node1.createwallet("early")
+        early = node1.get_wallet_rpc("early")
+        early_backup = node1.datadir_path / "pq-early-backup.dat"
+        early.backupwallet(str(early_backup))
+        node1.restorewallet("early_copy", str(early_backup))
+        early_copy = node1.get_wallet_rpc("early_copy")
+        # Both derive the same keys from the same seed; only the original may keep state
+        original_address = early.pqgetnewaddress()
+        assert_equal(early_copy.pqgetnewaddress(), original_address)
+        assert_equal(early.pqgetwalletinfo()["stateful_allowed"], True)
+        assert_equal(early_copy.pqgetwalletinfo()["stateful_allowed"], False)
+        copy_state = {a["address"]: a for a in early_copy.pqgetwalletinfo(True)["addresses"]}
+        assert_equal(copy_state[original_address]["shrincs_stateful_left"], 0)
+        # The copy does not forget what it is
+        early_copy.unloadwallet()
+        node1.loadwallet("early_copy")
+        assert_equal(early_copy.pqgetwalletinfo()["stateful_allowed"], False)
+        early_copy.pqkeypoolrefill("shrincs", 8)
+        assert all(a["shrincs_stateful_left"] == 0 for a in early_copy.pqgetwalletinfo(True)["addresses"])
+        early.unloadwallet()
+        early_copy.unloadwallet()
 
         self.log.info("A locked wallet signs nothing and uses no state")
         node1.createwallet("locked", passphrase="pass")
