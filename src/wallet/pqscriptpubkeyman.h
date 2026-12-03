@@ -41,6 +41,8 @@ std::string FormatPQAddressType(PQAddressType type);
 inline constexpr unsigned int DEFAULT_PQ_KEYPOOL_SIZE{5};
 /** The unbalanced tree depth of the wallet's SHRINCS keys: 256 stateful signatures per key. */
 inline constexpr uint8_t PQ_WALLET_SHRINCS_DEPTH{255};
+/** How many states past the next one the size estimate of a SHRINCS signature allows for. */
+inline constexpr uint64_t PQ_SIGNATURE_SIZE_STATE_HEADROOM{3};
 /** DIP-9 feature index of the branch the post-quantum keys derive from: m/9'/coin'/64'/0'. */
 inline constexpr uint32_t PQ_DERIVATION_FEATURE{64};
 

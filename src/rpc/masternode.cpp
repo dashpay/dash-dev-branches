@@ -375,7 +375,8 @@ static RPCHelpMan masternode_payments()
                             {
                                 {RPCResult::Type::OBJ, "", "",
                                 {
-                                    {RPCResult::Type::STR, "address", "Payee address"},
+                                    {RPCResult::Type::STR, "address", /*optional=*/true, "Payee address"},
+                                    {RPCResult::Type::STR, "pqAddress", /*optional=*/true, "Payee address if it is a post-quantum one, given instead of address"},
                                     {RPCResult::Type::STR_HEX, "script", "Payee scriptPubKey"},
                                     {RPCResult::Type::NUM, "amount", "Amount received by this payee"},
                                 }},

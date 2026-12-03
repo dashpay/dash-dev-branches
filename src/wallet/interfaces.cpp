@@ -565,7 +565,10 @@ public:
         std::vector<COutput> address_coins;
         for (const auto& output : AvailableCoinsListUnspent(*m_wallet).All()) {
             CTxDestination destination;
-            if (ExtractLegacyDestination(output.txout.scriptPubKey, destination) && destination == fund_destination) {
+            const CScript& script{output.txout.scriptPubKey};
+            if ((ExtractLegacyDestination(script, destination) ||
+                 (script.IsPayToMerkleRoot() && ExtractDestination(script, destination))) &&
+                destination == fund_destination) {
                 address_coins.push_back(output);
             }
         }

@@ -462,7 +462,15 @@ size_t PQScriptPubKeyMan::SignatureSize(Span<const unsigned char> typed_pubkey) 
     const auto it = m_typed_keys.find(pqsig::TypedPubKey{typed_pubkey.begin(), typed_pubkey.end()});
     if (it == m_typed_keys.end()) return 0;
     if (typed_pubkey[0] == pqsig::KEY_TYPE_SLHDSA_SHA2_128S) return pqsig::SLHDSA_SIG_SIZE;
-    return shrincs::SignatureSize(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, NextStatefulCounter(it->second));
+    // A stateful signature grows with the state it uses, and the state may move before the
+    // signature is made: a transaction built in steps is signed more than once, and each
+    // attempt uses a state. Fees are worked out from this size, so it must not be too small.
+    std::optional<uint64_t> state{NextStatefulCounter(it->second)};
+    if (state) {
+        *state += PQ_SIGNATURE_SIZE_STATE_HEADROOM;
+        if (*state >= shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)) state.reset();
+    }
+    return shrincs::SignatureSize(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, state);
 }
 
 bool PQScriptPubKeyMan::SignPQ(Span<const unsigned char> typed_pubkey, const uint256& sighash, std::vector<unsigned char>& sig) const
