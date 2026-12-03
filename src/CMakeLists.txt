@@ -93,6 +93,8 @@ set(consensus_sources
   hash.cpp
   primitives/block.cpp
   primitives/transaction.cpp
+  pqsig/pqsig.cpp
+  pqsig/shrincs.cpp
   pubkey.cpp
   script/bitcoinconsensus.cpp
   script/interpreter.cpp
@@ -110,6 +112,7 @@ target_link_libraries(bitcoin_consensus
     bitcoin_crypto
     blst
     secp256k1
+    slhdsa_c
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
 )
 
@@ -137,6 +140,7 @@ if(BUILD_CONSENSUS_LIB)
       core_interface
       blst
       secp256k1
+      slhdsa_c
   )
   # Releases built with Autotools installed libdashconsensus.so.0.0.0 with an
   # .so.0 soname (libtool's 0:0:0). Keep that, otherwise consumers linked
