@@ -66,6 +66,9 @@ struct Bls24State {
 Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 //! The height from which the deployment is active, which it has to be for the block after pindexPrev
 int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
+//! Whether Platform's withdrawals can pass to a quorum on BLS24-509 with the block after
+//! pindexPrev: their payload for it is one of the v24 deployment
+bool CanSwitchPlatformToBls24(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 //! ChainstateManager::Bls24SwitchHeight and RecordBls24Decision, for code that does not see the class
 int GetBls24SwitchHeight(const ChainstateManager& chainman, const CBlockIndex* known);
 void RecordBls24Decision(const ChainstateManager& chainman, const CBlockIndex& index, int switch_height);

@@ -686,6 +686,11 @@ int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pi
                                                                      Consensus::DEPLOYMENT_BLS24);
 }
 
+bool CanSwitchPlatformToBls24(const ChainstateManager& chainman, const CBlockIndex* pindexPrev)
+{
+    return DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24);
+}
+
 int GetBls24SwitchHeight(const ChainstateManager& chainman, const CBlockIndex* known)
 {
     return chainman.Bls24SwitchHeight(known);

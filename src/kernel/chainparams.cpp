@@ -768,6 +768,9 @@ public:
             AddLLMQ(Consensus::LLMQType::LLMQ_50_60_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_60_75_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_25_67_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_400_60_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_400_85_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_100_67_BLS24);
             consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
             consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24;
             consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24;

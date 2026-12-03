@@ -189,9 +189,13 @@ public:
         };
         //! For each type on BLS24-509 that takes over a role: the quorums it has and the number it signs with
         std::vector<Quorums> quorums;
+        //! False while Platform is to pass to a quorum on BLS24-509 and v24 is not active: an
+        //! asset unlock signed on that curve is a payload of v24, so the switch would stop
+        //! every withdrawal
+        bool withdrawals_ready{true};
         [[nodiscard]] bool Ready() const
         {
-            return registered >= required && registered_evo >= required_evo &&
+            return withdrawals_ready && registered >= required && registered_evo >= required_evo &&
                    std::ranges::all_of(quorums, [](const auto& q) { return q.mined >= q.needed; });
         }
     };

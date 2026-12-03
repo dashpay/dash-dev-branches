@@ -60,6 +60,10 @@ enum class LLMQType : uint8_t {
     LLMQ_50_60_BLS24 = 117,           // as LLMQ_50_60
     LLMQ_60_75_BLS24 = 118,           // as LLMQ_60_75
     LLMQ_25_67_BLS24 = 119,           // as LLMQ_25_67
+    // The shapes of mainnet. No network has them among its types by default.
+    LLMQ_400_60_BLS24 = 140,          // as LLMQ_400_60
+    LLMQ_400_85_BLS24 = 141,          // as LLMQ_400_85
+    LLMQ_100_67_BLS24 = 142,          // as LLMQ_100_67
 };
 
 // Configures a LLMQ and its DKG
@@ -157,7 +161,7 @@ static_assert(std::is_trivially_copyable_v<Consensus::LLMQParams>, "LLMQParams i
 static_assert(std::is_trivially_assignable_v<Consensus::LLMQParams, Consensus::LLMQParams>, "LLMQParams is not trivially assignable");
 
 
-static constexpr std::array<LLMQParams, 23> available_llmqs = {
+static constexpr std::array<LLMQParams, 26> available_llmqs = {
 
     /**
      * llmq_test
@@ -750,6 +754,81 @@ static constexpr std::array<LLMQParams, 23> available_llmqs = {
         .keepOldConnections = 25,
         .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
         .recoveryMembers = 12,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_400_60 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_400_60_BLS24,
+        .name = "llmq_400_60_bls24",
+        .useRotation = false,
+        .size = 400,
+        .minSize = 300,
+        .threshold = 240,
+
+        .dkgInterval = 24 * 12, // one DKG every 12 hours
+        .dkgPhaseBlocks = 4,
+        .dkgMiningWindowStart = 20, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 28,
+        .dkgBadVotesThreshold = 300,
+
+        .signingActiveQuorumCount = 4, // two days worth of LLMQs
+
+        .keepOldConnections = 5,
+        .keepOldKeys = 8,
+        .recoveryMembers = 100,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_400_85 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_400_85_BLS24,
+        .name = "llmq_400_85_bls24",
+        .useRotation = false,
+        .size = 400,
+        .minSize = 350,
+        .threshold = 340,
+
+        .dkgInterval = 24 * 24, // one DKG every 24 hours
+        .dkgPhaseBlocks = 4,
+        .dkgMiningWindowStart = 20, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 48,   // give it a larger mining window to make sure it is mined
+        .dkgBadVotesThreshold = 300,
+
+        .signingActiveQuorumCount = 4, // four days worth of LLMQs
+
+        .keepOldConnections = 5,
+        .keepOldKeys = 8,
+        .recoveryMembers = 100,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_100_67 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_100_67_BLS24,
+        .name = "llmq_100_67_bls24",
+        .useRotation = false,
+        .size = 100,
+        .minSize = 80,
+        .threshold = 67,
+
+        .dkgInterval = 24, // one DKG per hour
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 80,
+
+        .signingActiveQuorumCount = 24, // a full day worth of LLMQs
+
+        .keepOldConnections = 25,
+        .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
+        .recoveryMembers = 50,
         .bls24 = true,
     },
 

@@ -117,6 +117,7 @@ CSpecialTxProcessor::Bls24SwitchStatus CSpecialTxProcessor::GetBls24SwitchStatus
     status.next_decision_height = (earliest + window - 1) / window * window;
 
     const bool count_evo{m_consensus_params.llmqTypePlatformBls24 != Consensus::LLMQType::LLMQ_NONE};
+    status.withdrawals_ready = !count_evo || llmq::CanSwitchPlatformToBls24(m_chainman, pindexPrev);
     m_dmnman.GetListForBlock(pindexPrev).ForEachMN(/*onlyValid=*/true, [&](const auto& dmn) {
         const bool has_key{dmn.pdmnState->HasBls24OperatorKey()};
         ++status.valid;
@@ -139,7 +140,7 @@ CSpecialTxProcessor::Bls24SwitchStatus CSpecialTxProcessor::GetBls24SwitchStatus
             std::ranges::any_of(status.quorums, [&](const auto& q) { return q.type == type; })) {
             continue;
         }
-        const auto& llmq_params{*Assert(Params().GetLLMQ(type))};
+        const auto llmq_params{*Assert(Params().GetLLMQ(type))};
         const auto needed{static_cast<size_t>(llmq_params.signingActiveQuorumCount)};
         bool unreadable{false};
         const size_t mined{llmq_params.useRotation

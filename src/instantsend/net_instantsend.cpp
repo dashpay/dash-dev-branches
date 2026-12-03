@@ -145,6 +145,13 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
             const int next_cycle_height = *cycleHeightOpt + dkgInterval;
             const int sign_height = next_cycle_height < active_chain.Height() ? next_cycle_height - 1 : -1;
             pindex_start = llmq::SelectQuorumForSigningStartBlock(active_chain, sign_height, signOffset);
+            // A type the switch to BLS24-509 retired has quorums up to the block below the switch
+            // and none from there: a lock it signed just before is checked against those
+            if (const int switch_height{m_chainman.Bls24SwitchHeight(active_chain.Tip())};
+                switch_height >= 2 && !llmq_params.bls24 && pindex_start != nullptr &&
+                pindex_start->nHeight > switch_height - 2 && Params().GetConsensus().IsRetiredByBls24(llmq_params.type)) {
+                pindex_start = active_chain[switch_height - 2];
+            }
         }
         // For RegTest non-rotating quorum cycleHash has directly quorum hash
         llmq::CQuorumCPtr quorum;
@@ -291,12 +298,19 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
 
     WITH_LOCK(::cs_main, m_peer_manager->PeerEraseObjectRequest(from, CInv{MSG_ISDLOCK, hash}));
 
-    // One quorum type signs the locks of a height, and the version of a lock follows its curve. A
-    // lock of the other version is one that a peer on the other side of the switch to BLS24-509
-    // holds, so it is dropped without a score, as a version that is not known is: peers that
-    // predate this check accept and relay such locks.
-    const Consensus::LLMQType llmqType{llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
-    if (islock->nVersion != instantsend::InstantSendLock::VersionFor(llmqType)) {
+    // On a network with BLS24-509 the version of a lock names the curve of the quorum that signed
+    // it. A version this network has no quorums for is dropped here, without a score, as a version
+    // that is not known is: peers that predate this check accept and relay such locks.
+    const auto& consensus{Params().GetConsensus()};
+    const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION};
+    if (bls24::Enabled() && (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock)) {
+        return;
+    }
+    const Consensus::LLMQType llmqType{bls24::Enabled() ? consensus.InstantSendType(bls24_lock)
+                                                        : consensus.llmqTypeDIP0024InstantSend};
+    const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
+    assert(llmq_params_opt);
+    if (bls24::Enabled() && bls24_lock != llmq_params_opt->bls24) {
         return;
     }
 
@@ -311,10 +325,23 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         return;
     }
 
-    const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
-    assert(llmq_params_opt);
     if (!ValidateDeterministicCycleHeight(*cycle_height, *llmq_params_opt, from)) {
         return;
+    }
+
+    if (bls24::Enabled()) {
+        // Which curve signed is a matter of the cycle the lock names and of the switch height the
+        // chain decided, not of this node's tip: at the switch that is a block ahead of the
+        // signers' or behind. A lock of the other side is dropped without a score.
+        const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+        const int switch_height{consensus.llmqTypeDIP0024InstantSendBls24 != Consensus::LLMQType::LLMQ_NONE
+                                    ? m_chainman.Bls24SwitchHeight(tip)
+                                    : 0};
+        if (tip == nullptr || !instantsend::InstantSendLock::VersionFitsCycle(islock->nVersion, *cycle_height,
+                                                                              llmq_params_opt->dkgInterval,
+                                                                              switch_height, tip->nHeight)) {
+            return;
+        }
     }
 
     if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash})) {

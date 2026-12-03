@@ -63,6 +63,25 @@ struct InstantSendLock {
         return Consensus::IsBls24LLMQ(type) ? BLS24_VERSION : CURRENT_VERSION;
     }
 
+    /** Blocks past the switch to BLS24-509 during which a lock of the quorums of BLS12-381 is
+     *  still taken: one signed just below the switch reaches nodes whose tip is already past it.
+     *  No longer than that: from the switch on such a lock is one a forger of BLS12-381 can make. */
+    static constexpr int SWITCH_GRACE_BLOCKS{8};
+
+    /** Whether a lock of this version can be one of the cycle it names, on a chain that has
+     *  decided the switch at switch_height (0: not decided, or InstantSend has no quorums on
+     *  BLS24-509). The quorums on BLS24-509 sign from the switch height, so their locks name a
+     *  cycle that reaches it; those of BLS12-381 name a cycle that began below it. The answer
+     *  comes from the cycle and from a height the chain fixed a window of blocks ahead, and not
+     *  from whether this node's tip is a block ahead of the signers' or behind. */
+    [[nodiscard]] static bool VersionFitsCycle(uint8_t version, int cycle_height, int dkg_interval, int switch_height,
+                                               int tip_height)
+    {
+        if (version == BLS24_VERSION) return switch_height != 0 && cycle_height + dkg_interval > switch_height;
+        if (version != CURRENT_VERSION) return false;
+        return switch_height == 0 || (cycle_height < switch_height && tip_height < switch_height + SWITCH_GRACE_BLOCKS);
+    }
+
     uint256 GetRequestId() const;
     bool TriviallyValid() const;
 };

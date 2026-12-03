@@ -1550,6 +1550,7 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
             quorums.pushKV(std::string{Assert(Params().GetLLMQ(q.type))->name}, entry);
         }
         sw.pushKV("quorums", quorums);
+        if (status.required_evo != 0) sw.pushKV("v24_active", status.withdrawals_ready);
         sw.pushKV("ready", status.Ready());
         if (status.switch_height != 0) rv.pushKV("signing_height", status.switch_height);
         rv.pushKV("bls24_switch", sw);
@@ -1685,6 +1686,7 @@ const std::vector<RPCResult> RPCHelpForDeployment{
                 {RPCResult::Type::NUM, "needed", "the number of quorums the type signs with"},
             }},
         }},
+        {RPCResult::Type::BOOL, "v24_active", /*optional=*/true, "whether v24 is active, which the asset unlocks of a Platform quorum on BLS24-509 need (only if Platform passes to one)"},
         {RPCResult::Type::BOOL, "ready", "whether the conditions of the switch hold"},
     }},
     {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
