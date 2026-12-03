@@ -1,7 +1,7 @@
 # RELIC in Dash Core
 
 This directory is a subset of [RELIC](https://github.com/relic-toolkit/relic), an
-elliptic-curve and pairing library, unmodified.
+elliptic-curve and pairing library, with one local change (see below).
 
 | | |
 |---|---|
@@ -19,7 +19,8 @@ RELIC's headers.
 
 ## What was copied
 
-From the upstream tree at the commit above, without changes to any file:
+From the upstream tree at the commit above, without changes to any file but
+`src/relic_core.c`:
 
 - `COPYRIGHT`, `LICENSE*`, `README.md`
 - `include/` (all headers)
@@ -33,6 +34,18 @@ Left out: the other arithmetic backends (`src/low/*` except `easy`), binary
 fields and curves, Edwards curves, the protocol collection (`src/cp`), block
 ciphers, multi-party code, benchmarks, demos, presets, documentation and
 upstream's CMake files.
+
+## Local change
+
+`src/relic_core.c`: with `DASH_RELIC_NO_DEFAULT_CTX` defined the default context
+`first_ctx` is not defined and `core_init()` fails when the thread has no context
+set. Upstream keeps `first_ctx` in thread-local storage, 258 kB that every thread
+of the process is given whether it uses the library or not: 17 MiB of resident
+memory for a node and 38 MiB for a masternode, measured. `src/bls24` allocates a
+thread's context when the thread first uses the curve and passes it with
+`core_set()`. The define is set in `src/bls24/relic/relic_conf.h` for every build
+but that of RELIC's own tests, which use the default context. `git diff
+974e426484b -- src/relic` shows the change.
 
 ## How it is built
 

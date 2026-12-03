@@ -79,7 +79,13 @@
 /**
  * Default library context.
  */
-#if RLC_MULTI
+#if defined(DASH_RELIC_NO_DEFAULT_CTX)
+/*
+ * Dash Core: a default context would be 258 kB of thread-local storage in every
+ * thread of the process, whether the thread uses the library or not. The caller
+ * gives a thread its context with core_set() before core_init().
+ */
+#elif RLC_MULTI
 rlc_thread ctx_t first_ctx;
 #else
 static ctx_t first_ctx;
@@ -101,7 +107,11 @@ ctx_t *core_ctx = NULL;
 
 int core_init(void) {
 	if (core_ctx == NULL) {
+#if defined(DASH_RELIC_NO_DEFAULT_CTX)
+		return RLC_ERR;
+#else
 		core_ctx = &(first_ctx);
+#endif
 	}
 
 #ifdef RLC_CHECK
