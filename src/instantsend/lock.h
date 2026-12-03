@@ -68,18 +68,17 @@ struct InstantSendLock {
      *  No longer than that: from the switch on such a lock is one a forger of BLS12-381 can make. */
     static constexpr int SWITCH_GRACE_BLOCKS{8};
 
-    /** Whether a lock of this version can be one of the cycle it names, on a chain that has
-     *  decided the switch at switch_height (0: not decided, or InstantSend has no quorums on
-     *  BLS24-509). The quorums on BLS24-509 sign from the switch height, so their locks name a
-     *  cycle that reaches it; those of BLS12-381 name a cycle that began below it. The answer
-     *  comes from the cycle and from a height the chain fixed a window of blocks ahead, and not
-     *  from whether this node's tip is a block ahead of the signers' or behind. */
-    [[nodiscard]] static bool VersionFitsCycle(uint8_t version, int cycle_height, int dkg_interval, int switch_height,
-                                               int tip_height)
+    /** Whether a lock of this version is taken on a chain that has decided the switch at
+     *  switch_height (0: not decided, or InstantSend has no quorums on BLS24-509). The quorums on
+     *  BLS24-509 sign from the switch height and formed in cycles below it, so the cycle a lock
+     *  names says nothing here. Their locks are taken from the block that decides the switch, a
+     *  window of blocks ahead of it, and those of BLS12-381 until the grace has passed: a node
+     *  whose tip is a few blocks ahead of the signers' or behind them takes the same locks. */
+    [[nodiscard]] static bool VersionInForce(uint8_t version, int switch_height, int tip_height)
     {
-        if (version == BLS24_VERSION) return switch_height != 0 && cycle_height + dkg_interval > switch_height;
+        if (version == BLS24_VERSION) return switch_height != 0;
         if (version != CURRENT_VERSION) return false;
-        return switch_height == 0 || (cycle_height < switch_height && tip_height < switch_height + SWITCH_GRACE_BLOCKS);
+        return switch_height == 0 || tip_height < switch_height + SWITCH_GRACE_BLOCKS;
     }
 
     uint256 GetRequestId() const;

@@ -598,32 +598,27 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
     bad[0] = 2;
     BOOST_CHECK(!Reads<instantsend::InstantSendLock>(bad));
 
-    // Which version a lock of a cycle can have, around a switch at height 1000 with cycles of 24
+    // Which version of a lock is taken around a switch at height 1000
     using Lock = instantsend::InstantSendLock;
-    const int interval{24}, switch_height{1000};
-    // No switch decided: the first version, whatever the cycle
-    BOOST_CHECK(Lock::VersionFitsCycle(1, 960, interval, 0, 990));
-    BOOST_CHECK(!Lock::VersionFitsCycle(2, 960, interval, 0, 990));
-    // A cycle that ended below the switch: the first version, and only until the grace has passed
-    BOOST_CHECK(Lock::VersionFitsCycle(1, 960, interval, switch_height, 990));
-    BOOST_CHECK(!Lock::VersionFitsCycle(2, 960, interval, switch_height, 990));
-    BOOST_CHECK(Lock::VersionFitsCycle(1, 960, interval, switch_height, switch_height + Lock::SWITCH_GRACE_BLOCKS - 1));
-    BOOST_CHECK(!Lock::VersionFitsCycle(1, 960, interval, switch_height, switch_height + Lock::SWITCH_GRACE_BLOCKS));
-    // The cycle the switch falls into: both, for a node whose tip is below the switch, at it or
-    // a few blocks past it
-    for (const int tip : {997, 998, 999, 1000, 1001}) {
-        BOOST_CHECK(Lock::VersionFitsCycle(1, 984, interval, switch_height, tip));
-        BOOST_CHECK(Lock::VersionFitsCycle(2, 984, interval, switch_height, tip));
+    const int switch_height{1000};
+    // No switch decided: the first version only
+    BOOST_CHECK(Lock::VersionInForce(1, 0, 990));
+    BOOST_CHECK(!Lock::VersionInForce(2, 0, 990));
+    // Decided: both for a node whose tip is below the switch, at it or a few blocks past it. The
+    // quorum that signs at the switch formed in a cycle that ended at it or below it, so no cycle
+    // is asked for
+    for (const int tip : {976, 997, 998, 999, 1000, 1001, switch_height + Lock::SWITCH_GRACE_BLOCKS - 1}) {
+        BOOST_CHECK(Lock::VersionInForce(1, switch_height, tip));
+        BOOST_CHECK(Lock::VersionInForce(2, switch_height, tip));
     }
-    BOOST_CHECK(!Lock::VersionFitsCycle(1, 984, interval, switch_height, switch_height + Lock::SWITCH_GRACE_BLOCKS));
-    BOOST_CHECK(Lock::VersionFitsCycle(2, 984, interval, switch_height, switch_height + Lock::SWITCH_GRACE_BLOCKS));
-    // A cycle that began at the switch or after it: the second version
-    BOOST_CHECK(!Lock::VersionFitsCycle(1, 1008, interval, switch_height, 1010));
-    BOOST_CHECK(Lock::VersionFitsCycle(2, 1008, interval, switch_height, 1010));
-    BOOST_CHECK(!Lock::VersionFitsCycle(1, 1000, 25, switch_height, 1001));
+    // Once the grace has passed: the second version only
+    for (const int tip : {switch_height + Lock::SWITCH_GRACE_BLOCKS, 1100}) {
+        BOOST_CHECK(!Lock::VersionInForce(1, switch_height, tip));
+        BOOST_CHECK(Lock::VersionInForce(2, switch_height, tip));
+    }
     // No other version
-    BOOST_CHECK(!Lock::VersionFitsCycle(0, 984, interval, switch_height, 999));
-    BOOST_CHECK(!Lock::VersionFitsCycle(3, 984, interval, switch_height, 999));
+    BOOST_CHECK(!Lock::VersionInForce(0, switch_height, 999));
+    BOOST_CHECK(!Lock::VersionInForce(3, switch_height, 999));
 
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(BLS24_ROTATED_TYPE), 2);
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024), 1);

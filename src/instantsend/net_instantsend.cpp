@@ -330,16 +330,14 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     }
 
     if (bls24::Enabled()) {
-        // Which curve signed is a matter of the cycle the lock names and of the switch height the
-        // chain decided, not of this node's tip: at the switch that is a block ahead of the
-        // signers' or behind. A lock of the other side is dropped without a score.
+        // Which curve signs is a matter of the switch height the chain decided a window of blocks
+        // ahead: at the switch this node's tip is a block ahead of the signers' or behind. A lock
+        // of the other side is dropped without a score.
         const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
         const int switch_height{consensus.llmqTypeDIP0024InstantSendBls24 != Consensus::LLMQType::LLMQ_NONE
                                     ? m_chainman.Bls24SwitchHeight(tip)
                                     : 0};
-        if (tip == nullptr || !instantsend::InstantSendLock::VersionFitsCycle(islock->nVersion, *cycle_height,
-                                                                              llmq_params_opt->dkgInterval,
-                                                                              switch_height, tip->nHeight)) {
+        if (tip == nullptr || !instantsend::InstantSendLock::VersionInForce(islock->nVersion, switch_height, tip->nHeight)) {
             return;
         }
     }

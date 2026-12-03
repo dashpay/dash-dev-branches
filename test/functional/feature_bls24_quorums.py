@@ -437,6 +437,10 @@ class Bls24QuorumsTest(DashTestFramework):
             assert_equal(len(locks), 1)
             assert_equal(len(locks[0]["signature"]), 2 * SIG_SIZE_BLS24_509)
             assert_equal(locks[0]["hex"][:2], "02")
+        # The quorum that signs at the switch formed below it: the cycle its lock names ended at the
+        # switch height or before
+        cycle_height = node.getblockheader(node.getislocks([txid])[0]["cycleHash"])["height"]
+        assert_greater_than(self.switch_height + 1, cycle_height + DKG_INTERVAL)
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         assert_equal(node.getrawtransaction(txid, True)["confirmations"], 1)
@@ -459,13 +463,14 @@ class Bls24QuorumsTest(DashTestFramework):
         cycle_hash = int(valid_lock["cycleHash"], 16)
 
         peer = node.add_p2p_connection(P2PInterface())
-        # Version 1 names the quorums on BLS12-381, which sign no more: dropped, as a lock that
-        # arrives from a peer still below the switch would be, without a score
+        # Version 1 names the quorums on BLS12-381. For eight blocks from the switch a lock of
+        # theirs is still looked at, as one signed just below the switch can arrive that late; no
+        # quorum on BLS12-381 signed this one, so it locks nothing
+        assert_greater_than(self.switch_height + 8, node.getblockcount())
         old_version = msg_isdlock(1, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS12_381)
-        with node.assert_debug_log([], unexpected_msgs=["Misbehaving: peer=", "ISDLOCK txid="]):
+        with node.assert_debug_log(["ISDLOCK txid="]):
             peer.send_message(old_version)
             peer.sync_with_ping()
-        assert peer.is_connected
         # Version 2 with the valid signature of another transaction's lock: checked against the
         # quorums of the cycle and of the one before, and scored
         txid = node.sendrawtransaction(signed)
@@ -493,6 +498,19 @@ class Bls24QuorumsTest(DashTestFramework):
         self.wait_for_instantlock(txid)
         assert_equal(node.getislocks([txid])[0]["hex"][:2], "02")
         self.generate(node, 1, sync_fun=self.sync_blocks)
+
+        # Past the eight blocks a lock of version 1 is one a forger of BLS12-381 can make: dropped
+        # unseen and without a score, as one from a peer far behind would be
+        while node.getblockcount() < self.switch_height + 8:
+            self.bump_mocktime(1)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+        peer = node.add_p2p_connection(P2PInterface())
+        late = msg_isdlock(1, inputs, tx.sha256 ^ 1, cycle_hash, b"\x01" * SIG_SIZE_BLS12_381)
+        with node.assert_debug_log([], unexpected_msgs=["Misbehaving: peer=", "ISDLOCK txid="]):
+            peer.send_message(late)
+            peer.sync_with_ping()
+        assert peer.is_connected
+        node.disconnect_p2ps()
 
     def chainlock_quorum_members(self, height):
         """The masternodes of the quorum that signs the ChainLock of a block at this height"""
