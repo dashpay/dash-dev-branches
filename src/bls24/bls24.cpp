@@ -4,6 +4,7 @@
 
 #include <bls24/bls24.h>
 
+#include <bls24/fr.h>
 #include <crypto/common.h>
 #include <crypto/sha256.h>
 #include <support/cleanse.h>
@@ -12,7 +13,6 @@
 #include <atomic>
 #include <cassert>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <new>
 #include <utility>
@@ -110,121 +110,7 @@ void SubMod(Number& out, const Number& a, const Number& b, const Number& order)
     bn_mod(out.get(), out.get(), order.get());
 }
 
-/**
- * Numbers modulo the group order in seven 64-bit words, least significant first, for the
- * arithmetic on secrets: the polynomial a secret share is a value of, and the sum of secret
- * keys. Every operation runs the same instructions on the same number of words whatever the
- * values are. RELIC's multiple precision numbers do not: they shorten themselves to the value
- * they hold, and its multiplication and reduction take time by it.
- */
-namespace fr {
-constexpr size_t WORDS{7};
-using Element = std::array<uint64_t, WORDS>;
-__extension__ using uint128 = unsigned __int128;
-
-//! The group order
-constexpr Element ORDER{0x7c943998457fe001ULL, 0xbc647746ae3ecb62ULL, 0x07ff7c311a80d7caULL, 0xc9e193b724ed58b9ULL, 0xb5b6f3ebd1e08c94ULL, 0xfff870ff91ce195dULL, 0x000000000100000fULL};
-//! -1 / ORDER modulo 2^64
-constexpr uint64_t NEGATIVE_INVERSE{0xbb4e0a78417fdfffULL};
-//! 2^896 modulo ORDER: a number times this, in Montgomery's sense, is the number times 2^448
-constexpr Element R_SQUARED{0x6e76e5452cb7044fULL, 0x507b8d4a5770d26aULL, 0x4bde25cb8fe30cdbULL, 0x89888fa46a70f530ULL, 0x4a98eb9c5c148436ULL, 0x539b779ac0ecae42ULL, 0x00000000006c226eULL};
-
-//! a - ORDER if that is not negative or carry is set, else a
-Element Reduced(const Element& a, uint64_t carry)
-{
-    Element difference;
-    uint64_t borrow{0};
-    for (size_t i{0}; i < WORDS; i++) {
-        // 2^64 more than the difference, so that it is never below zero
-        const uint128 d{(uint128{1} << 64) + a[i] - ORDER[i] - borrow};
-        difference[i] = static_cast<uint64_t>(d);
-        borrow = 1 - static_cast<uint64_t>(d >> 64);
-    }
-    // All ones to take the difference, all zeros to keep a
-    const uint64_t take{((carry | (borrow ^ 1)) & 1) * std::numeric_limits<uint64_t>::max()};
-    Element out;
-    for (size_t i{0}; i < WORDS; i++) {
-        out[i] = (difference[i] & take) | (a[i] & ~take);
-    }
-    return out;
-}
-
-//! a + b modulo ORDER, for a and b below ORDER
-Element Add(const Element& a, const Element& b)
-{
-    Element sum;
-    uint64_t carry{0};
-    for (size_t i{0}; i < WORDS; i++) {
-        const uint128 s{uint128{a[i]} + b[i] + carry};
-        sum[i] = static_cast<uint64_t>(s);
-        carry = static_cast<uint64_t>(s >> 64);
-    }
-    return Reduced(sum, carry);
-}
-
-//! a * b / 2^448 modulo ORDER (Montgomery's multiplication, word by word), for a * b below
-//! ORDER * 2^448
-Element MontgomeryMul(const Element& a, const Element& b)
-{
-    std::array<uint64_t, WORDS + 2> t{};
-    for (size_t i{0}; i < WORDS; i++) {
-        uint64_t carry{0};
-        for (size_t j{0}; j < WORDS; j++) {
-            const uint128 p{uint128{a[j]} * b[i] + t[j] + carry};
-            t[j] = static_cast<uint64_t>(p);
-            carry = static_cast<uint64_t>(p >> 64);
-        }
-        uint128 top{uint128{t[WORDS]} + carry};
-        t[WORDS] = static_cast<uint64_t>(top);
-        t[WORDS + 1] = static_cast<uint64_t>(top >> 64);
-
-        const uint64_t m{static_cast<uint64_t>(uint128{t[0]} * NEGATIVE_INVERSE)};
-        uint128 p{uint128{m} * ORDER[0] + t[0]};
-        carry = static_cast<uint64_t>(p >> 64);
-        for (size_t j{1}; j < WORDS; j++) {
-            p = uint128{m} * ORDER[j] + t[j] + carry;
-            t[j - 1] = static_cast<uint64_t>(p);
-            carry = static_cast<uint64_t>(p >> 64);
-        }
-        top = uint128{t[WORDS]} + carry;
-        t[WORDS - 1] = static_cast<uint64_t>(top);
-        t[WORDS] = t[WORDS + 1] + static_cast<uint64_t>(top >> 64);
-    }
-    Element out;
-    std::copy(t.begin(), t.begin() + WORDS, out.begin());
-    out = Reduced(out, t[WORDS]);
-    memory_cleanse(t.data(), sizeof(t));
-    return out;
-}
-
-//! The number times 2^448: the form in which one factor of MontgomeryMul gives a plain product
-Element ToMontgomery(const Element& a) { return MontgomeryMul(a, R_SQUARED); }
-
-//! The number of the bytes, big-endian, modulo ORDER. `size` is public; the value need not be
-//! below ORDER.
-Element Load(const uint8_t* bytes, size_t size)
-{
-    Element raw{};
-    for (size_t i{0}; i < size; i++) {
-        const size_t bit{8 * (size - 1 - i)};
-        raw[bit / 64] |= uint64_t{bytes[i]} << (bit % 64);
-    }
-    // Times 2^448 and then by one: reduced on the way, whatever the value
-    Element one{};
-    one[0] = 1;
-    const Element out{MontgomeryMul(ToMontgomery(raw), one)};
-    memory_cleanse(raw.data(), sizeof(raw));
-    return out;
-}
-
-void Store(uint8_t* out, const Element& a)
-{
-    for (size_t i{0}; i < SCALAR_SIZE; i++) {
-        const size_t bit{8 * (SCALAR_SIZE - 1 - i)};
-        out[i] = static_cast<uint8_t>(a[bit / 64] >> (bit % 64));
-    }
-}
-} // namespace fr
+static_assert(fr::BYTES == SCALAR_SIZE);
 
 //! The three flag bits of an encoding, or no value when they are no valid combination
 bool ReadFlags(Span<const uint8_t> bytes, bool& infinity, bool& sign)
@@ -593,31 +479,13 @@ bool IsSecretScalar(const uint8_t* scalar)
     return !bn_is_zero(k.get()) && bn_cmp(k.get(), order.get()) == RLC_LT;
 }
 
-void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b)
-{
-    fr::Element x{fr::Load(a, SCALAR_SIZE)}, y{fr::Load(b, SCALAR_SIZE)};
-    fr::Element sum{fr::Add(x, y)};
-    fr::Store(out, sum);
-    memory_cleanse(x.data(), sizeof(x));
-    memory_cleanse(y.data(), sizeof(y));
-    memory_cleanse(sum.data(), sizeof(sum));
-}
+void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b) { fr::Native::AddBytes(out, a, b); }
 
 bool SecretKeyShare(uint8_t* out, Span<const uint8_t* const> coefficients, const uint256& id)
 {
-    Enter();
     // The share of id zero is the secret itself
     if (coefficients.empty() || id.IsNull()) return false;
-    // Horner's method, in words of fixed width: the coefficients and what is summed are secret
-    const fr::Element x{fr::ToMontgomery(fr::Load(id.begin(), id.size()))};
-    fr::Element y{fr::Load(coefficients.back(), SCALAR_SIZE)};
-    for (size_t i{coefficients.size() - 1}; i > 0; --i) {
-        fr::Element coefficient{fr::Load(coefficients[i - 1], SCALAR_SIZE)};
-        y = fr::Add(fr::MontgomeryMul(y, x), coefficient);
-        memory_cleanse(coefficient.data(), sizeof(coefficient));
-    }
-    fr::Store(out, y);
-    memory_cleanse(y.data(), sizeof(y));
+    fr::Native::Evaluate(out, coefficients.data(), coefficients.size(), id.begin(), id.size());
     return true;
 }
 

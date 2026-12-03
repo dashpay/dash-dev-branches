@@ -6,6 +6,7 @@
 
 #include <bls/bls.h>
 #include <bls/bls_batchverifier.h>
+#include <bls24/fr.h>
 #include <random.h>
 #include <streams.h>
 #include <test/util/random.h>
@@ -925,6 +926,86 @@ BOOST_AUTO_TEST_CASE(secret_arithmetic_at_the_edges)
             BOOST_CHECK(bls24::PublicKeyOf(share.data()) == expected);
         }
     }
+}
+
+BOOST_AUTO_TEST_CASE(secret_arithmetic_in_words_of_32_and_64_bits)
+{
+    // A host without an integer of 128 bits computes on words of 32 bits, a host with one on
+    // words of 64. Both are instances of one template, so the words of 32 bits can be run on
+    // any host: here against what the build computes with, and where the host has both, one
+    // against the other in the products the public functions do not reach.
+    using Narrow = bls24::fr::Field<uint32_t>;
+    FastRandomContext rng{uint256{35}};
+    const bls24::Scalar order{bls24::GroupOrder()};
+    std::vector<Secret> values;
+    Secret zero{}, all_ones;
+    std::fill(all_ones.begin(), all_ones.end(), 0xff);
+    values.push_back(zero);
+    values.push_back(all_ones);
+    for (const int delta : {-1, 0, 1}) {
+        Secret near_order;
+        std::copy(order.begin(), order.end(), near_order.begin());
+        near_order.back() = static_cast<uint8_t>(near_order.back() + delta);
+        values.push_back(near_order);
+    }
+    // Around every boundary of a word of 32 bits: 2^(32k) and the number below it
+    for (size_t k{0}; k < bls24::SCALAR_SIZE / 4; k++) {
+        Secret power{}, below{};
+        power[bls24::SCALAR_SIZE - 1 - 4 * k] = 1;
+        std::fill(below.end() - 4 * k, below.end(), 0xff);
+        values.push_back(power);
+        values.push_back(below);
+    }
+    // Every byte random: above the group order as often as not
+    for (int i{0}; i < 30; i++) {
+        Secret random;
+        rng.fillrand(MakeWritableByteSpan(random));
+        values.push_back(random);
+    }
+
+    for (const Secret& a : values) {
+        for (const Secret& b : values) {
+            Secret narrow, built;
+            Narrow::AddBytes(narrow.data(), a.data(), b.data());
+            bls24::ScalarAdd(built.data(), a.data(), b.data());
+            BOOST_REQUIRE(narrow == built);
+            BOOST_CHECK(std::lexicographical_compare(narrow.begin(), narrow.end(), order.begin(), order.end()));
+#ifdef __SIZEOF_INT128__
+            using Wide = bls24::fr::Field<uint64_t>;
+            Secret narrow_product, wide_product;
+            Narrow::Store(narrow_product.data(),
+                          Narrow::MontgomeryMul(Narrow::ToMontgomery(Narrow::Load(a.data(), a.size())),
+                                                Narrow::Load(b.data(), b.size())));
+            Wide::Store(wide_product.data(), Wide::MontgomeryMul(Wide::ToMontgomery(Wide::Load(a.data(), a.size())),
+                                                                 Wide::Load(b.data(), b.size())));
+            BOOST_REQUIRE(narrow_product == wide_product);
+#endif
+        }
+    }
+
+    // Polynomials of one to nine of these coefficients at ids that are the edges of an id
+    uint256 id_one{1}, id_max, id_high;
+    std::fill(id_max.begin(), id_max.end(), 0xff);
+    *(id_high.end() - 1) = 0x80;
+    for (size_t first{0}; first < values.size(); first++) {
+        const size_t count{1 + first % 9};
+        std::vector<const uint8_t*> coefficients;
+        for (size_t i{0}; i < count; i++)
+            coefficients.push_back(values[(first + 7 * i) % values.size()].data());
+        for (const uint256& id : {id_one, id_max, id_high, rng.rand256()}) {
+            Secret narrow, built;
+            Narrow::Evaluate(narrow.data(), coefficients.data(), coefficients.size(), id.begin(), id.size());
+            BOOST_REQUIRE(bls24::SecretKeyShare(built.data(), coefficients, id));
+            BOOST_REQUIRE(narrow == built);
+        }
+    }
+
+    // The constants of both widths are the same numbers
+    BOOST_CHECK_EQUAL(Narrow::WORDS, 14U);
+    for (size_t i{0}; i < Narrow::WORDS; i++) {
+        BOOST_CHECK_EQUAL(Narrow::ORDER[i], static_cast<uint32_t>(bls24::fr::ORDER_64[i / 2] >> (32 * (i % 2))));
+    }
+    BOOST_CHECK_EQUAL(static_cast<uint32_t>(uint64_t{Narrow::ORDER[0]} * Narrow::NEGATIVE_INVERSE), 0xffffffffU);
 }
 
 BOOST_AUTO_TEST_CASE(no_share_for_id_zero)

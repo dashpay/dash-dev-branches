@@ -9,15 +9,24 @@
 #
 #   contrib/bls24/kat/build.sh powerpc64-linux-gnu- /tmp/kat-ppc64 && qemu-ppc64 /tmp/kat-ppc64/kat
 #
-# With an empty prefix it builds for the machine it runs on.
+# With an empty prefix it builds for the machine it runs on. Flags after the directory go to
+# every compiler and linker call, which is how a 32-bit build is made with a multilib compiler:
+#
+#   contrib/bls24/kat/build.sh "" /tmp/kat-i686 -m32 && /tmp/kat-i686/kat
+#   contrib/bls24/kat/build.sh arm-linux-gnueabihf- /tmp/kat-arm && qemu-arm /tmp/kat-arm/kat
+#
+# `kat --transcript` prints every result of a fixed run of the wrapper instead; two hosts agree
+# if what they print is the same bytes.
 export LC_ALL=C
 set -e
 PREFIX=$1
 OUT=$2
 if [ -z "$OUT" ]; then
-  echo "usage: $0 <prefix of the compiler, or \"\"> <output directory>" >&2
+  echo "usage: $0 <prefix of the compiler, or \"\"> <output directory> [compiler flags]" >&2
   exit 1
 fi
+shift 2
+FLAGS=("$@")
 SRC="$(cd "$(dirname "$0")/../../.." && pwd)/src"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RELIC="$SRC/relic"
@@ -38,11 +47,11 @@ INCLUDES=("-I$SRC/bls24/relic" "-I$RELIC/include" "-I$RELIC/include/low" "-I$REL
 n=0
 for source in "${SOURCES[@]}"; do
   n=$((n + 1))
-  "${PREFIX}gcc" -std=gnu99 -O2 -w "${INCLUDES[@]}" -c "$source" -o "$OUT/relic_$n.o"
+  "${PREFIX}gcc" "${FLAGS[@]}" -std=gnu99 -O2 -w "${INCLUDES[@]}" -c "$source" -o "$OUT/relic_$n.o"
 done
 for source in bls24/bls24.cpp crypto/sha256.cpp support/cleanse.cpp; do
-  "${PREFIX}g++" -std=c++20 -O2 -w -DHAVE_CONFIG_H -I"$OUT" -I"$SRC" "${INCLUDES[@]}" -c "$SRC/$source" -o "$OUT/$(basename "$source" .cpp).o"
+  "${PREFIX}g++" "${FLAGS[@]}" -std=c++20 -O2 -w -DHAVE_CONFIG_H -I"$OUT" -I"$SRC" "${INCLUDES[@]}" -c "$SRC/$source" -o "$OUT/$(basename "$source" .cpp).o"
 done
-"${PREFIX}g++" -std=c++20 -O2 -w -I"$OUT" -I"$SRC" "${INCLUDES[@]}" -c "$HERE/kat.cpp" -o "$OUT/kat.o"
-"${PREFIX}g++" -static -o "$OUT/kat" "$OUT"/kat.o "$OUT"/bls24.o "$OUT"/sha256.o "$OUT"/cleanse.o "$OUT"/relic_*.o -lpthread
+"${PREFIX}g++" "${FLAGS[@]}" -std=c++20 -O2 -w -I"$OUT" -I"$SRC" "${INCLUDES[@]}" -c "$HERE/kat.cpp" -o "$OUT/kat.o"
+"${PREFIX}g++" "${FLAGS[@]}" -static -o "$OUT/kat" "$OUT"/kat.o "$OUT"/bls24.o "$OUT"/sha256.o "$OUT"/cleanse.o "$OUT"/relic_*.o -lpthread
 echo "built $OUT/kat"

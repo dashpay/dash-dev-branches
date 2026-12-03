@@ -2,12 +2,18 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-// A known-answer harness for src/bls24 on a big-endian host: the vectors of
-// contrib/bls24/reference.py, encodings both ways, signing, verification with the pairing,
-// shares and recovery. Exits 0 only if every check holds.
+// A known-answer harness for src/bls24 on a host Dash Core is not built for here, such as a
+// big-endian one or one of 32 bits: the vectors of contrib/bls24/reference.py, encodings both
+// ways, signing, verification with the pairing, shares and recovery. Exits 0 only if every
+// check holds.
 #include <bls24/bls24.h>
+#include <bls24/fr.h>
+#include <crypto/sha256.h>
+#include <span.h>
 #include <uint256.h>
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -48,11 +54,154 @@ static uint256 Id(const char* hex)
 
 #include <vectors.inc>
 
-int main()
+//! Bytes that are the same on every host: SHA-256 of a seed and a counter, both written byte by byte
+static void Fill(uint8_t* out, size_t size, uint32_t seed, uint32_t counter)
 {
+    size_t done = 0;
+    while (done < size) {
+        const uint8_t in[8] = {static_cast<uint8_t>(seed), static_cast<uint8_t>(seed >> 8), static_cast<uint8_t>(seed >> 16),
+                               static_cast<uint8_t>(seed >> 24), static_cast<uint8_t>(counter), static_cast<uint8_t>(counter >> 8),
+                               static_cast<uint8_t>(counter >> 16), static_cast<uint8_t>(counter >> 24)};
+        uint8_t hash[CSHA256::OUTPUT_SIZE];
+        CSHA256().Write(in, sizeof(in)).Finalize(hash);
+        const size_t take = std::min(sizeof(hash), size - done);
+        std::memcpy(out + done, hash, take);
+        done += take;
+        counter += 1000003;
+    }
+}
+
+static std::vector<uint8_t> Secret(uint32_t seed, uint32_t counter)
+{
+    std::vector<uint8_t> secret(bls24::SCALAR_SIZE);
+    do {
+        Fill(secret.data(), secret.size(), seed, counter++);
+        secret[0] &= 1;
+    } while (!bls24::IsSecretScalar(secret.data()));
+    return secret;
+}
+
+template <typename Point, size_t Size>
+static std::string Encoded(const Point& point)
+{
+    std::array<uint8_t, Size> bytes;
+    point.Encode(bytes.data());
+    return ToHex(bytes);
+}
+
+/** Everything the wrapper computes, from inputs that do not depend on the host, one result a
+ *  line. Two builds agree if their transcripts are the same bytes. */
+static void Transcript()
+{
+    for (uint32_t round = 0; round < 6; round++) {
+        const auto secret = Secret(round, 1);
+        uint256 hash;
+        Fill(hash.begin(), 32, round, 2);
+        std::vector<uint8_t> context(64);
+        Fill(context.data(), context.size(), round, 9);
+        const bls24::G2 pk = bls24::PublicKeyOf(secret.data());
+        const bls24::G1 sig = bls24::Sign(secret.data(), hash);
+        const bls24::G1 pop = bls24::ProvePossession(secret.data(), context);
+        std::cout << "pk " << Encoded<bls24::G2, bls24::G2_SIZE>(pk) << "\nsig " << Encoded<bls24::G1, bls24::G1_SIZE>(sig) << "\npop "
+                  << Encoded<bls24::G1, bls24::G1_SIZE>(pop) << "\nverify " << bls24::Verify(pk, hash, sig) << " "
+                  << bls24::VerifyPossession(pk, pop, context) << " " << bls24::VerifyPossession(pk, pop, {}) << "\n";
+
+        // Bytes that are mostly no point, some a point outside the group
+        for (uint32_t k = 0; k < 20; k++) {
+            std::array<uint8_t, bls24::G1_SIZE> b1;
+            Fill(b1.data(), b1.size(), round * 100 + k, 3);
+            b1[0] = static_cast<uint8_t>((b1[0] & 0x3f) | 0x80);
+            bls24::G1 g1;
+            const bool on_curve1 = bls24::DecodeAnyCurvePoint(g1, b1);
+            std::cout << "decode1 " << on_curve1;
+            if (on_curve1) std::cout << " " << bls24::InSubgroupByOrder(g1) << " " << bls24::G1().Decode(b1);
+            std::array<uint8_t, bls24::G2_SIZE> b2;
+            Fill(b2.data(), b2.size(), round * 100 + k, 4);
+            for (size_t c = 0; c < 4; c++) b2[c * 64] &= 0x0f;
+            b2[0] |= static_cast<uint8_t>(0x80 | (k & 1 ? 0x20 : 0));
+            bls24::G2 g2;
+            const bool on_curve2 = bls24::DecodeAnyCurvePoint(g2, b2);
+            std::cout << " decode2 " << on_curve2;
+            if (on_curve2) {
+                std::cout << " " << bls24::InSubgroupByOrder(g2) << " " << bls24::G2().Decode(b2);
+                g2.Mul(bls24::GroupOrder().data());
+                std::cout << " " << Encoded<bls24::G2, bls24::G2_SIZE>(g2);
+            }
+            std::cout << "\n";
+        }
+
+        // A polynomial of degree four, eight shares, recovery from five
+        std::vector<std::vector<uint8_t>> coefficients;
+        std::vector<const uint8_t*> coefficient_pointers;
+        std::vector<bls24::G2> vvec;
+        for (uint32_t c = 0; c < 5; c++) {
+            coefficients.push_back(Secret(round * 7 + c, 5));
+        }
+        for (const auto& c : coefficients) {
+            coefficient_pointers.push_back(c.data());
+            vvec.push_back(bls24::PublicKeyOf(c.data()));
+        }
+        std::vector<const bls24::G2*> vvec_pointers;
+        for (const auto& v : vvec) vvec_pointers.push_back(&v);
+        std::vector<bls24::G1> share_sigs;
+        std::vector<uint256> ids;
+        for (uint32_t m = 0; m < 8; m++) {
+            uint256 id;
+            Fill(id.begin(), 32, round * 13 + m, 6);
+            std::array<uint8_t, bls24::SCALAR_SIZE> share;
+            const bool share_ok = bls24::SecretKeyShare(share.data(), coefficient_pointers, id);
+            bls24::G2 pk_share;
+            const bool pk_share_ok = bls24::PublicKeyShare(pk_share, vvec_pointers, id);
+            std::cout << "share " << share_ok << " " << ToHex(share) << " " << pk_share_ok << " "
+                      << (bls24::PublicKeyOf(share.data()) == pk_share) << " " << ToHex(bls24::ScalarFromId(id)) << "\n";
+            share_sigs.push_back(bls24::Sign(share.data(), hash));
+            ids.push_back(id);
+        }
+        std::vector<const bls24::G1*> sig_pointers;
+        for (size_t m = 2; m < 7; m++) sig_pointers.push_back(&share_sigs[m]);
+        bls24::G1 recovered;
+        const bool recover_ok = bls24::Recover(recovered, sig_pointers, Span<const uint256>{ids}.subspan(2, 5));
+        std::cout << "recover " << recover_ok << " " << Encoded<bls24::G1, bls24::G1_SIZE>(recovered) << " "
+                  << bls24::Verify(vvec[0], hash, recovered) << "\n";
+
+        // The weights of an aggregate, and sums by the short path and by the bucket method
+        const auto factors = bls24::SecureAggregationFactors(vvec_pointers);
+        for (const auto& f : factors) std::cout << "weight " << ToHex(f) << "\n";
+        std::cout << "sum5 " << Encoded<bls24::G2, bls24::G2_SIZE>(bls24::WeightedSum(Span<const bls24::G2* const>{vvec_pointers}, factors)) << "\n";
+        std::vector<bls24::G2> many;
+        std::vector<bls24::Scalar> many_factors;
+        for (uint32_t k = 0; k < 13; k++) {
+            many.push_back(vvec[k % vvec.size()]);
+            bls24::Scalar factor;
+            // Factors of all 52 bytes: above the group order as often as not
+            Fill(factor.data(), factor.size(), round * 31 + k, 7);
+            many_factors.push_back(factor);
+        }
+        std::vector<const bls24::G2*> many_pointers;
+        for (const auto& point : many) many_pointers.push_back(&point);
+        std::cout << "sum13 " << Encoded<bls24::G2, bls24::G2_SIZE>(bls24::WeightedSum(Span<const bls24::G2* const>{many_pointers}, many_factors)) << "\n";
+
+        // Sums of numbers that are not below the group order
+        std::array<uint8_t, bls24::SCALAR_SIZE> a, b, sum;
+        Fill(a.data(), a.size(), round, 8);
+        Fill(b.data(), b.size(), round + 50, 8);
+        bls24::ScalarAdd(sum.data(), a.data(), b.data());
+        std::cout << "add " << ToHex(sum) << "\n";
+    }
+}
+
+int main(int argc, char** argv)
+{
+    if (argc > 1 && std::string{argv[1]} == "--transcript") {
+        bls24::SetEnabled(true);
+        Transcript();
+        return 0;
+    }
     bls24::SetEnabled(true);
     const unsigned probe = 1;
-    std::cout << "host is " << (*reinterpret_cast<const unsigned char*>(&probe) ? "little" : "big") << "-endian\n";
+    std::cout << "host is " << (*reinterpret_cast<const unsigned char*>(&probe) ? "little" : "big") << "-endian, pointers of "
+              << 8 * sizeof(void*) << " bits, numbers modulo the group order in words of "
+              << bls24::fr::Native::WORD_BITS << " bits\n";
     CHECK(ToHex(bls24::GroupOrder()) == "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe001");
 
     for (const auto& v : HASH_VECTORS) {
@@ -142,6 +291,21 @@ int main()
         proof.Encode(enc.data());
         CHECK(ToHex(enc) == v.proof);
         CHECK(bls24::VerifyPossession(bls24::PublicKeyOf(secret.data()), proof, context));
+    }
+    // Sums of secret keys at the edges: (r - 1) + 2, (2^416 - 1) + 0, (2^416 - 1) + (2^416 - 1)
+    {
+        const auto order_minus_one = Hex("0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe000");
+        const std::vector<uint8_t> all_ones(bls24::SCALAR_SIZE, 0xff);
+        std::vector<uint8_t> zero(bls24::SCALAR_SIZE, 0), one(zero), two(zero);
+        one.back() = 1;
+        two.back() = 2;
+        std::array<uint8_t, bls24::SCALAR_SIZE> sum;
+        bls24::ScalarAdd(sum.data(), order_minus_one.data(), two.data());
+        CHECK(ToHex(sum) == ToHex(one));
+        bls24::ScalarAdd(sum.data(), all_ones.data(), zero.data());
+        CHECK(ToHex(sum) == "00fff0100787716dc3b4bba7fec30819f153f7cae84ddc9237949fb108834b1699a90d0e57ed30986f7368e5e85aa152c59fdf00");
+        bls24::ScalarAdd(sum.data(), all_ones.data(), all_ones.data());
+        CHECK(ToHex(sum) == "00ffe0100f1671dbf59b5df247cf1c4810c7630106ba256d4a3be6a9090719fc18d14251f375e9ea30a806695421090d45bfddff");
     }
     // A sum of more than ten points goes by the bucket method
     {
