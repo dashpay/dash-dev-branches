@@ -632,6 +632,7 @@ class P2PInterface(P2PConnection):
 
     def on_mnlistdiff(self, message): pass
     def on_clsig(self, message): pass
+    def on_clsigbls24(self, message): pass
     def on_islock(self, message): pass
     def on_isdlock(self, message): pass
 

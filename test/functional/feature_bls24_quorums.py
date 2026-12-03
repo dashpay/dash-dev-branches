@@ -490,6 +490,10 @@ class Bls24QuorumsTest(DashTestFramework):
                 2 * SECRET_SIZE_BLS24_509)
         self.stop_node(members[0].nodeIdx)
         online = [n for i, n in enumerate(self.nodes) if i != members[0].nodeIdx]
+        # A share signed while a restarted member has no connection to the other one yet reaches nobody
+        for mn in members[1:]:
+            others = {other.proTxHash for other in members[1:] if other is not mn}
+            self.wait_until(lambda: others <= {peer.get("verified_proregtx_hash") for peer in mn.get_node(self).getpeerinfo()})
         tip = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(online))[0]
         for n in online:
             self.wait_for_chainlocked_block(n, tip)
