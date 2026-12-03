@@ -2401,11 +2401,12 @@ class DashTestFramework(BitcoinTestFramework):
         check_received = received.get(phase - 1) if messages else None
         self.wait_for_quorum_phase(offset_hash, phase - 1, 0, check_received, None, mninfos, all_types=True)
         if phase == 2 and messages:
-            # Only the rotating llmq_test_dip0024 has a session based on the offset block
-            has_offset_session = any(qs["status"]["quorumHash"] == offset_hash
-                                     for mn in mninfos for qs in mn.get_node(self).quorum("dkgstatus")["session"])
-            if has_offset_session:
-                self.wait_for_quorum_connections(offset_hash, 0, mninfos, llmq_type_name="llmq_test_dip0024",
+            # Only the rotating types (llmq_test_dip0024 and its counterpart on BLS24-509) have a session
+            # based on the offset block
+            offset_types = sorted({qs["llmqType"] for mn in mninfos for qs in mn.get_node(self).quorum("dkgstatus")["session"]
+                                   if qs["status"]["quorumHash"] == offset_hash})
+            for offset_type in offset_types:
+                self.wait_for_quorum_connections(offset_hash, 0, mninfos, llmq_type_name=offset_type,
                                                  wait_proc=lambda: self.bump_mocktime(1), all_types=True)
 
     def wait_for_offset_quorum_commitments(self, quorum_hash, mninfos, timeout=15):
