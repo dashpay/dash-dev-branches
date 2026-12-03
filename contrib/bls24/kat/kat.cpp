@@ -8,21 +8,23 @@
 #include <bls24/bls24.h>
 #include <uint256.h>
 
-#include <cstdio>
 #include <cstring>
+#include <iostream>
 #include <string>
 #include <vector>
 
 static int failures = 0;
-#define CHECK(cond) do { if (!(cond)) { std::printf("FAILED line %d: %s\n", __LINE__, #cond); failures++; } } while (0)
+#define CHECK(cond) do { if (!(cond)) { std::cout << "FAILED line " << __LINE__ << ": " << #cond << "\n"; failures++; } } while (0)
+
+static const char HEX_DIGITS[] = "0123456789abcdef";
+
+static uint8_t Nibble(char c) { return static_cast<uint8_t>(c <= '9' ? c - '0' : c - 'a' + 10); }
 
 static std::vector<uint8_t> Hex(const char* hex)
 {
     std::vector<uint8_t> out;
     for (size_t i = 0; hex[i] && hex[i + 1]; i += 2) {
-        unsigned v;
-        std::sscanf(hex + i, "%2x", &v);
-        out.push_back(static_cast<uint8_t>(v));
+        out.push_back(static_cast<uint8_t>(Nibble(hex[i]) << 4 | Nibble(hex[i + 1])));
     }
     return out;
 }
@@ -30,10 +32,9 @@ template <typename T>
 static std::string ToHex(const T& bytes)
 {
     std::string out;
-    char buf[3];
     for (uint8_t b : bytes) {
-        std::snprintf(buf, sizeof(buf), "%02x", b);
-        out += buf;
+        out += HEX_DIGITS[b >> 4];
+        out += HEX_DIGITS[b & 15];
     }
     return out;
 }
@@ -45,13 +46,13 @@ static uint256 Id(const char* hex)
     return id;
 }
 
-#include "vectors.inc"
+#include <vectors.inc>
 
 int main()
 {
     bls24::SetEnabled(true);
     const unsigned probe = 1;
-    std::printf("host is %s-endian\n", *reinterpret_cast<const unsigned char*>(&probe) ? "little" : "big");
+    std::cout << "host is " << (*reinterpret_cast<const unsigned char*>(&probe) ? "little" : "big") << "-endian\n";
     CHECK(ToHex(bls24::GroupOrder()) == "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe001");
 
     for (const auto& v : HASH_VECTORS) {
@@ -164,6 +165,6 @@ int main()
         for (const auto& p : points) pointers.push_back(&p);
         CHECK(bls24::WeightedSum(Span<const bls24::G2* const>{pointers}, factors) == expected);
     }
-    std::printf("%s: %d failures\n", failures ? "FAIL" : "PASS", failures);
+    std::cout << (failures ? "FAIL" : "PASS") << ": " << failures << " failures\n";
     return failures ? 1 : 0;
 }
