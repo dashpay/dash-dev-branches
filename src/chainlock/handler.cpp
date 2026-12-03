@@ -158,6 +158,16 @@ MessageProcessingResult ChainlockHandler::ProcessNewChainLock(const NodeId from,
         }
     }
 
+    // Only a node that has no ChainLock above the checkpoint yet gets here with such a one: a node that syncs, which
+    // would hold on to the block it names before it has the header of the checkpoint
+    if (const auto& checkpoints{m_chainman.GetParams().Checkpoints().mapCheckpoints};
+        m_chainman.GetConsensus().HasBls24Quorums() && !checkpoints.empty() &&
+        clsig.IsSupersededByCheckpoint(checkpoints.rbegin()->first)) {
+        LogPrint(BCLog::CHAINLOCKS, "ChainlockHandler::%s -- CLSIG of BLS12-381 at or below the last checkpoint (%s), peer=%d\n",
+                 __func__, clsig.ToString(), from);
+        return {};
+    }
+
     const CBlockIndex* pindex_start = WITH_LOCK(::cs_main,
         return llmq::SelectQuorumForSigningStartBlock(m_chainman.ActiveChain(), clsig.getHeight()));
     if (const auto ret = chainlock::VerifyChainLock(llmq::GetChainLockQuorumType(m_chainman, pindex_start, clsig.getHeight()), qman,

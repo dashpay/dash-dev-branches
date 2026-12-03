@@ -44,6 +44,14 @@ public:
     static constexpr uint8_t SCHEME_BLS24_509{1};
     [[nodiscard]] uint8_t GetScheme() const { return sig.IsBls24() ? SCHEME_BLS24_509 : SCHEME_BLS12_381; }
 
+    //! Whether a node of a network with quorums on BLS24-509 leaves this ChainLock aside: one of BLS12-381 for a
+    //! height at or below the last checkpoint of the release. There the chain is given by the release, and such a
+    //! ChainLock is one that a forger of that curve can make for a block of another chain.
+    [[nodiscard]] bool IsSupersededByCheckpoint(int checkpoint_height) const
+    {
+        return !sig.IsBls24() && nHeight <= checkpoint_height;
+    }
+
     /**
      * A ChainLock of BLS12-381 is written as it always was: height, block hash and the 96 bytes of
      * the signature, which is what the "clsig" message carries. One of another scheme is written

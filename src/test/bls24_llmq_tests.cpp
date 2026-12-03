@@ -483,6 +483,13 @@ BOOST_AUTO_TEST_CASE(chainlock_message_forms)
     BOOST_CHECK(::SerializeHash(read) == ::SerializeHash(clsig));
     BOOST_CHECK(::SerializeHash(clsig) != ::SerializeHash(clsig_381));
 
+    // Up to the last checkpoint of a release the chain is given by the release: a ChainLock of BLS12-381 there is
+    // left aside, one of BLS24-509 is not
+    BOOST_CHECK(clsig_381.IsSupersededByCheckpoint(height + 1));
+    BOOST_CHECK(clsig_381.IsSupersededByCheckpoint(height));
+    BOOST_CHECK(!clsig_381.IsSupersededByCheckpoint(height - 1));
+    BOOST_CHECK(!clsig.IsSupersededByCheckpoint(height + 1));
+
     chainlock::ChainLockSig rejected;
     std::vector<uint8_t> bad{bytes};
     bad[36] = 0; // the scheme of BLS12-381 has its own message
