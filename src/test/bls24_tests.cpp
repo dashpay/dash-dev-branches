@@ -838,6 +838,67 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
     }
 }
 
+BOOST_AUTO_TEST_CASE(secret_arithmetic_at_the_edges)
+{
+    // The sum of secret keys and the value of a polynomial with secret coefficients are computed
+    // in words of fixed width. Against the group: the key of a sum is the sum of the keys, and
+    // the key of a share is the verification vector at the id, which RELIC computes on its own.
+    FastRandomContext rng{uint256{33}};
+    const bls24::Scalar order{bls24::GroupOrder()};
+    Secret one{}, order_less_one;
+    one.back() = 1;
+    std::copy(order.begin(), order.end(), order_less_one.begin());
+    order_less_one.back() -= 1;
+    std::vector<Secret> edges{one, order_less_one};
+    // 2^384, the first number that needs the seventh word, and the largest number below it
+    Secret word_edge{};
+    word_edge[bls24::SCALAR_SIZE - 49] = 1;
+    edges.push_back(word_edge);
+    Secret below_word_edge{};
+    std::fill(below_word_edge.end() - 48, below_word_edge.end(), 0xff);
+    edges.push_back(below_word_edge);
+    for (int i{0}; i < 4; i++) edges.push_back(RandomSecret(rng));
+
+    for (const Secret& a : edges) {
+        for (const Secret& b : edges) {
+            Secret sum;
+            bls24::ScalarAdd(sum.data(), a.data(), b.data());
+            bls24::G2 expected{bls24::PublicKeyOf(a.data())};
+            expected.Add(bls24::PublicKeyOf(b.data()));
+            if (expected.IsInfinity()) {
+                // a + b is the order: the sum is zero, which is no secret key
+                BOOST_CHECK(std::all_of(sum.begin(), sum.end(), [](uint8_t byte) { return byte == 0; }));
+                continue;
+            }
+            BOOST_REQUIRE(bls24::IsSecretScalar(sum.data()));
+            BOOST_CHECK(bls24::PublicKeyOf(sum.data()) == expected);
+        }
+    }
+
+    // Polynomials whose coefficients are the edges, at ids that are the edges of an id
+    uint256 id_one{1}, id_max, id_random{rng.rand256()};
+    std::fill(id_max.begin(), id_max.end(), 0xff);
+    for (size_t first{0}; first + 3 <= edges.size(); first++) {
+        std::vector<const uint8_t*> coefficients;
+        std::vector<bls24::G2> keys;
+        for (size_t i{first}; i < first + 3; i++) {
+            coefficients.push_back(edges[i].data());
+            keys.push_back(bls24::PublicKeyOf(edges[i].data()));
+        }
+        std::vector<const bls24::G2*> vvec;
+        for (const bls24::G2& key : keys) vvec.push_back(&key);
+        for (const uint256& id : {id_one, id_max, id_random}) {
+            Secret share;
+            BOOST_REQUIRE(bls24::SecretKeyShare(share.data(), coefficients, id));
+            bls24::G2 expected;
+            BOOST_REQUIRE(bls24::PublicKeyShare(expected, vvec, id));
+            BOOST_CHECK(std::lexicographical_compare(share.begin(), share.end(), order.begin(), order.end()));
+            if (expected.IsInfinity()) continue;
+            BOOST_CHECK(bls24::PublicKeyOf(share.data()) == expected);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(no_share_for_id_zero)
 {
     // The polynomial at zero is the secret of the quorum: no member is given that share, and no

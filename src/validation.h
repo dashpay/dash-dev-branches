@@ -1191,8 +1191,31 @@ public:
     //! they decided, one per chain this node has followed across its decision. Kept in the
     //! block tree database as well. A block's coinbase is the authority; this is where it is
     //! looked up without reading a block.
-    mutable Mutex m_bls24_decisions_mutex;
-    mutable std::vector<std::pair<const CBlockIndex*, int>> m_bls24_decisions GUARDED_BY(m_bls24_decisions_mutex);
+    class Bls24Decisions
+    {
+        mutable Mutex m_mutex;
+        std::vector<std::pair<const CBlockIndex*, int>> m_decisions GUARDED_BY(m_mutex);
+
+    public:
+        //! The height decided by the block of them that `known` is built on or is, 0 if none
+        int SwitchHeight(const CBlockIndex& known) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+        {
+            LOCK(m_mutex);
+            for (const auto& [decision, switch_height] : m_decisions) {
+                if (known.GetAncestor(decision->nHeight) == decision) return switch_height;
+            }
+            return 0;
+        }
+        //! False if the block was known as one already
+        bool Add(const CBlockIndex* decision, int switch_height) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+        {
+            LOCK(m_mutex);
+            if (std::ranges::any_of(m_decisions, [&](const auto& known) { return known.first == decision; })) return false;
+            m_decisions.emplace_back(decision, switch_height);
+            return true;
+        }
+    };
+    mutable Bls24Decisions m_bls24_decisions;
     void LoadBls24Decisions() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     VersionBitsCache& VersionBitsCacheFor(const CBlockIndex* pindexPrev) const

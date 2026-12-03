@@ -6984,11 +6984,7 @@ bool ChainstateManager::IsBls24SigningActiveAtHeight(const CBlockIndex* known, i
 int ChainstateManager::Bls24SwitchHeight(const CBlockIndex* known) const
 {
     if (known == nullptr || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return 0;
-    LOCK(m_bls24_decisions_mutex);
-    for (const auto& [decision, switch_height] : m_bls24_decisions) {
-        if (known->GetAncestor(decision->nHeight) == decision) return switch_height;
-    }
-    return 0;
+    return m_bls24_decisions.SwitchHeight(*known);
 }
 
 static const std::string DB_BLS24_DECISION{"bls24_decision"};
@@ -6999,11 +6995,7 @@ void ChainstateManager::RecordBls24Decision(const CBlockIndex& index, int switch
     if (switch_height <= 0 || decided_at <= 0 || index.nHeight < decided_at) return;
     const CBlockIndex* decision{index.GetAncestor(decided_at)};
     if (decision == nullptr) return;
-    {
-        LOCK(m_bls24_decisions_mutex);
-        if (std::ranges::any_of(m_bls24_decisions, [&](const auto& known) { return known.first == decision; })) return;
-        m_bls24_decisions.emplace_back(decision, switch_height);
-    }
+    if (!m_bls24_decisions.Add(decision, switch_height)) return;
     LogPrintf("Block %s at height %d decided the switch to the quorums on BLS24-509 at height %d\n",
               decision->GetBlockHash().ToString(), decision->nHeight, switch_height);
     LOCK(::cs_main);
@@ -7033,14 +7025,13 @@ void ChainstateManager::LoadBls24Decisions()
     AssertLockHeld(::cs_main);
     if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || m_blockman.m_block_tree_db == nullptr) return;
     const std::unique_ptr<CDBIterator> it{m_blockman.m_block_tree_db->NewIterator()};
-    LOCK(m_bls24_decisions_mutex);
     for (it->Seek(std::make_pair(DB_BLS24_DECISION, uint256{})); it->Valid(); it->Next()) {
         std::pair<std::string, uint256> key;
         int switch_height{0};
         if (!it->GetKey(key) || key.first != DB_BLS24_DECISION) break;
         const CBlockIndex* decision{m_blockman.LookupBlockIndex(key.second)};
         if (decision == nullptr || !it->GetValue(switch_height)) continue;
-        m_bls24_decisions.emplace_back(decision, switch_height);
+        m_bls24_decisions.Add(decision, switch_height);
     }
 }
 
