@@ -305,7 +305,7 @@ template bool CActiveMasternodeManager::Decrypt(const CBLSIESMultiRecipientObjec
 void CActiveMasternodeManager::SetBls24OperatorKey(const CBLSSecretKey& sk)
 {
     AssertLockNotHeld(cs);
-    assert(sk.IsValid() && sk.IsBls24());
+    if (!Assume(sk.IsValid() && sk.IsBls24())) return;
     LOCK(cs);
     m_operator_sk_bls24 = sk;
     m_operator_pk_bls24 = sk.GetPublicKey();

@@ -253,16 +253,15 @@ static_assert(BLS24_SECKEY_SIZE == bls24::SCALAR_SIZE);
 static_assert(BLS24_PUBKEY_SIZE == bls24::G2_SIZE);
 static_assert(BLS24_SIG_SIZE == bls24::G1_SIZE);
 
-//! Whether every object is on BLS24-509. Objects of both curves in one operation are a mistake of
-//! the caller, which no input from outside can cause: an encoding is decoded under the scheme of
-//! the structure it is in. Such an operation has no result.
+//! Whether every object is on BLS24-509. An operation on objects of both curves has no result:
+//! the caller sees it fail as it does for an object that is not set.
 template <typename T>
 std::optional<bool> CommonCurve(Span<T> objects)
 {
     if (objects.empty()) return false;
     const bool is_bls24{objects[0].IsBls24()};
     for (const T& object : objects) {
-        if (!Assume(object.IsBls24() == is_bls24)) return std::nullopt;
+        if (object.IsBls24() != is_bls24) return std::nullopt;
     }
     return is_bls24;
 }
@@ -386,7 +385,7 @@ CBLSId::CBLSId(const uint256& nHash) : CBLSWrapper<uint256, BLS_CURVE_ID_SIZE, C
 void CBLSSecretKey::AggregateInsecure(const CBLSSecretKey& o)
 {
     assert(IsValid() && o.IsValid());
-    if (!Assume(IsBls24() == o.IsBls24())) {
+    if (IsBls24() != o.IsBls24()) {
         Reset();
         return;
     }
@@ -540,7 +539,7 @@ CBLSSignature CBLSSecretKey::ProvePossession() const
 void CBLSPublicKey::AggregateInsecure(const CBLSPublicKey& o)
 {
     assert(IsValid() && o.IsValid());
-    if (!Assume(IsBls24() == o.IsBls24())) {
+    if (IsBls24() != o.IsBls24()) {
         Reset();
         return;
     }
@@ -643,7 +642,7 @@ void CBLSPublicKey::MulInsecure(const CBLSSecretKey& factor)
         bls24 = std::move(product);
         return;
     }
-    if (!Assume(!factor.IsBls24())) {
+    if (factor.IsBls24()) {
         Reset();
         return;
     }
@@ -675,7 +674,7 @@ bool CBLSPublicKey::DHKeyExchange(const CBLSSecretKey& sk, const CBLSPublicKey& 
 void CBLSSignature::AggregateInsecure(const CBLSSignature& o)
 {
     assert(IsValid() && o.IsValid());
-    if (!Assume(IsBls24() == o.IsBls24())) {
+    if (IsBls24() != o.IsBls24()) {
         Reset();
         return;
     }
@@ -723,7 +722,7 @@ CBLSSignature CBLSSignature::AggregateSecure(Span<CBLSSignature> sigs,
         return {};
     }
     const auto sigs_bls24{CommonCurve(sigs)}, pks_bls24{CommonCurve(pks)};
-    if (!sigs_bls24 || !pks_bls24 || !Assume(*sigs_bls24 == *pks_bls24)) return {};
+    if (!sigs_bls24 || !pks_bls24 || *sigs_bls24 != *pks_bls24) return {};
     if (*sigs_bls24) {
         std::vector<const bls24::G2*> keys;
         std::vector<const bls24::G1*> points;
@@ -753,7 +752,7 @@ CBLSSignature CBLSSignature::AggregateSecure(Span<CBLSSignature> sigs,
 void CBLSSignature::SubInsecure(const CBLSSignature& o)
 {
     assert(IsValid() && o.IsValid());
-    if (!Assume(IsBls24() == o.IsBls24())) {
+    if (IsBls24() != o.IsBls24()) {
         Reset();
         return;
     }
@@ -780,7 +779,7 @@ void CBLSSignature::MulInsecure(const CBLSSecretKey& factor)
         bls24 = std::move(product);
         return;
     }
-    if (!Assume(!factor.IsBls24())) {
+    if (factor.IsBls24()) {
         Reset();
         return;
     }
