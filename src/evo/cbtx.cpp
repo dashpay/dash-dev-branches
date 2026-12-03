@@ -80,20 +80,24 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
         }
 
-        // The asset unlock commitment extends the version 3 fields, so it is only required once
-        // both forks are active (tests may activate v24 on a chain where v20 never activates).
-        const bool requires_unlock_root{is_v24_active && isV20};
-        if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
-            (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS)) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
-        }
-
         // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock,
-        // so that it can carry one of BLS24-509 once those are signed.
-        const bool requires_scheme{is_bls24_active && requires_unlock_root};
-        if ((requires_scheme && cbTx.nVersion < CCbTx::Version::CLSIG_SCHEME) ||
-            (!requires_scheme && cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME)) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+        // so that it can carry one of BLS24-509 once those are signed. The version that does has the
+        // asset unlock commitment too, whether or not v24 is active: without v24 no block has an
+        // unlock the commitment is over, and it is null.
+        const bool requires_scheme{is_bls24_active && isV20};
+        if (requires_scheme) {
+            if (cbTx.nVersion != CCbTx::Version::CLSIG_SCHEME) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+            }
+        } else {
+            // The asset unlock commitment extends the version 3 fields, so it is only required once
+            // both forks are active (tests may activate v24 on a chain where v20 never activates).
+            const bool requires_unlock_root{is_v24_active && isV20};
+            if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
+                (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
+                cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+            }
         }
     }
 

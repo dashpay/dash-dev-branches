@@ -115,8 +115,8 @@ static bool CalcCbTxBestChainlock(const chainlock::Chainlocks& chainlocks, const
         pindexPrev->GetAncestor(best_clsig.getHeight()) != pindexCL) {
         best_clsig = chainlock::ChainLockSig{};
     }
-    // Only version 5 of the coinbase payload has a place for a ChainLock of BLS24-509, and it
-    // extends version 4. Until v24 is active the coinbase keeps the ChainLock it carried before.
+    // Only version 5 of the coinbase payload has a place for a ChainLock of BLS24-509. A coinbase
+    // of an earlier version keeps the ChainLock it carried before.
     if (best_clsig.getSig().IsBls24() && !can_carry_bls24) {
         best_clsig = chainlock::ChainLockSig{};
     }
@@ -340,7 +340,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
         CCbTx cbTx;
 
-        if (fV24Active_context && fV20Active_context && fBls24Active_context) {
+        if (fV20Active_context && fBls24Active_context) {
             cbTx.nVersion = CCbTx::Version::CLSIG_SCHEME;
         } else if (fV24Active_context && fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS;

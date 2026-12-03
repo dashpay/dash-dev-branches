@@ -67,6 +67,11 @@ struct BIP9Deployment {
      *  boundary.
      */
     int min_activation_height{0};
+    /** Test chains only: a height from which the deployment is active without any signalling,
+     *  in place of everything else in this structure. -1 for a deployment that is signalled for.
+     *  A devnet considers no signalling below MinBIP9WarningHeight, which is days of blocks, so
+     *  a deployment that a devnet is to rehearse needs a way to be activated by its parameters. */
+    int nFixedActivationHeight{-1};
     /** The number of past blocks (including the block under consideration) to be taken into account for locking in a fork. */
     int64_t nWindowSize{0};
     /** A starting number of blocks, in the range of 1..nWindowSize, which must signal for a fork in order to lock it in. */

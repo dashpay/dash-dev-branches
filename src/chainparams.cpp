@@ -359,7 +359,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
 {
     SetupChainParamsBaseOptions(argsman);
 
-    argsman.AddArg("-bls24activationheight=<n>", "Signal for the bls24 deployment from the first block and activate the quorums on BLS24-509 no earlier than this height. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24activationheight=<n>", "Activate the bls24 deployment, with which quorums on BLS24-509 start to form, at this height, without signalling. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-bls24switchdelay=<n>", "Blocks between the activation of the bls24 deployment and the block from which ChainLocks, InstantSend, EHF signals and asset unlocks are signed by the quorums on BLS24-509 (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqchainlocksbls24=<quorum name>", "The quorum on BLS24-509 that takes over ChainLocks, or \"none\" to keep them on BLS12-381. (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqinstantsenddip0024bls24=<quorum name>", "The quorum on BLS24-509 that takes over InstantSend, or \"none\". (default: llmq_devnet_dip0024_bls24 on devnet, llmq_test_dip0024_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

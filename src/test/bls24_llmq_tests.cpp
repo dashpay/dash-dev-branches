@@ -4,6 +4,8 @@
 
 #include <bls/bls.h>
 #include <bls/bls_ies.h>
+#include <chain.h>
+#include <chainparams.h>
 #include <chainlock/chainlock.h>
 #include <consensus/validation.h>
 #include <evo/assetlocktx.h>
@@ -26,6 +28,7 @@
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
+#include <versionbits.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -126,6 +129,51 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
     }
     BOOST_CHECK_EQUAL(count, 9U);
     BOOST_CHECK(!Consensus::IsBls24LLMQ(Consensus::LLMQType::LLMQ_NONE));
+}
+
+BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
+{
+    // A chain of 60 blocks, longer than two of regtest's signalling windows
+    std::vector<CBlockIndex> blocks(60);
+    for (size_t i{0}; i < blocks.size(); i++) {
+        blocks[i].nHeight = static_cast<int>(i);
+        blocks[i].pprev = i == 0 ? nullptr : &blocks[i - 1];
+        blocks[i].nTime = 1700000000 + i;
+        blocks[i].nVersion = VERSIONBITS_TOP_BITS;
+        blocks[i].BuildSkip();
+    }
+    const auto& defaults{Params().GetConsensus()};
+    const uint32_t bit{VersionBitsCache::Mask(defaults, Consensus::DEPLOYMENT_BLS24)};
+    BOOST_CHECK_EQUAL(bit, uint32_t{1} << 15);
+
+    // As shipped the deployment never starts, on whatever chain
+    {
+        VersionBitsCache cache;
+        BOOST_CHECK_EQUAL(defaults.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
+        for (const CBlockIndex& block : blocks) {
+            BOOST_CHECK(cache.State(&block, defaults, Consensus::DEPLOYMENT_BLS24) == ThresholdState::FAILED);
+        }
+    }
+
+    // With a height it is active for the block at that height and every later one, whatever the
+    // blocks signal. It is never in a state in which a block signals for it.
+    Consensus::Params params{defaults};
+    params.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime = 0;
+    params.vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight = 37;
+    // A devnet looks at no signalling this low: the height holds there too
+    params.MinBIP9WarningHeight = 2018;
+    VersionBitsCache cache;
+    BOOST_CHECK(cache.State(nullptr, params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::DEFINED);
+    for (const CBlockIndex& parent : blocks) {
+        const bool active{parent.nHeight + 1 >= 37};
+        BOOST_CHECK(cache.State(&parent, params, Consensus::DEPLOYMENT_BLS24) ==
+                    (active ? ThresholdState::ACTIVE : ThresholdState::DEFINED));
+        BOOST_CHECK_EQUAL(cache.StateSinceHeight(&parent, params, Consensus::DEPLOYMENT_BLS24), active ? 37 : 0);
+    }
+    params.vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight = 0;
+    VersionBitsCache from_genesis;
+    BOOST_CHECK(from_genesis.State(nullptr, params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::ACTIVE);
+    BOOST_CHECK(from_genesis.State(&blocks[0], params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::ACTIVE);
 }
 
 BOOST_AUTO_TEST_CASE(dkg_messages)

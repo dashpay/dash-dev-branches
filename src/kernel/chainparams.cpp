@@ -174,10 +174,10 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
     if (opts.activation_height) {
         if (*opts.activation_height < 0) throw std::runtime_error("Invalid height for -bls24activationheight.");
         auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
+        // By height and not by signalling: a devnet considers no signalling in its first 2018 blocks
         deployment.nStartTime = 0;
-        deployment.min_activation_height = *opts.activation_height;
-        LogPrintf("Setting the bls24 deployment to signal from the first block and activate at height %d or later\n",
-                  *opts.activation_height);
+        deployment.nFixedActivationHeight = *opts.activation_height;
+        LogPrintf("Setting the bls24 deployment to activate at height %d\n", *opts.activation_height);
     }
     if (opts.switch_delay) {
         if (*opts.switch_delay < Consensus::Params::MIN_BLS24_SWITCH_DELAY) {
