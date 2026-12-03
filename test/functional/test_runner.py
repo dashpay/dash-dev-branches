@@ -109,6 +109,9 @@ BASE_SCRIPTS = [
     'feature_llmq_simplepose_capabilities.py', # NOTE: needs dash_hash to pass
     'p2p_instantsend.py',
     'feature_protx_version.py',
+    'feature_pq_outputs.py --descriptors',
+    'feature_pq_retirement.py --descriptors',
+    'feature_pq_lockdown.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass

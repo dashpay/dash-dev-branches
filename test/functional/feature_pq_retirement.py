@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""The tripwire and the retirement of ECDSA-only spending.
+
+The chain replaces the tripwire key with one the test holds, to rehearse a
+break of secp256k1. Spending an output of that key in a block starts the
+grace period on the chain that holds the block and on no other. When the
+grace period ends, spends that rest on ECDSA alone leave the mempool and are
+invalid in blocks, while post-quantum and hybrid spends go on. Nodes that
+restart, reindex or sync from nothing reach the same state.
+"""
+
+from decimal import Decimal
+
+from test_framework.key import ECKey
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
+from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
+from test_framework.script_util import key_to_p2pk_script, key_to_p2pkh_script
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+
+WINDOW = 10
+GRACE = 12
+RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone after ECDSA was retired)"
+SHRINCS_FIRST_SIG = 548
+
+
+def pushed_elements(script_sig_hex):
+    return [op for op in CScript(bytes.fromhex(script_sig_hex)) if isinstance(op, bytes)]
+
+
+class PQRetirementTest(BitcoinTestFramework):
+    def add_options(self, parser):
+        self.add_wallet_options(parser, legacy=False)
+
+    def set_test_params(self):
+        self.num_nodes = 4
+        self.tripwire_key = ECKey()
+        self.tripwire_key.generate()
+        self.pq_args = [
+            f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
+            f"-pqretirementgrace={GRACE}",
+            f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
+        ]
+        self.extra_args = [self.pq_args] * 4
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def setup_network(self):
+        # Node 3 stays apart until the end, to sync the finished chain from the others
+        self.setup_nodes()
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        self.sync_all(self.nodes[:3])
+
+    def net(self):
+        return self.nodes[:3]
+
+    def mine(self, count=1, node=None):
+        return self.generate(node or self.nodes[0], count, sync_fun=lambda: self.sync_all(self.net()))
+
+    def mine_empty(self):
+        """A block with no transactions from the mempool."""
+        block = self.generateblock(self.nodes[0], self.nodes[0].getnewaddress(), [], sync_fun=lambda: self.sync_blocks(self.net()))
+        return block["hash"]
+
+    def fund_script(self, node, script, amount):
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vout = [CTxOut(int(amount * COIN), script)]
+        funded = node.fundrawtransaction(tx.serialize().hex())["hex"]
+        signed = node.signrawtransactionwithwallet(funded)["hex"]
+        txid = node.sendrawtransaction(signed)
+        vout = next(o["n"] for o in node.decoderawtransaction(signed)["vout"] if o["scriptPubKey"]["hex"] == script.hex())
+        return txid, vout
+
+    def claim(self, txid, vout, amount, script, dest_script, *, p2pk):
+        """Spend an output of the tripwire key, as someone who can forge its signatures would."""
+        tx = CTransaction()
+        tx.nVersion = 2
+        tx.vin = [CTxIn(COutPoint(int(txid, 16), vout))]
+        tx.vout = [CTxOut(int(amount * COIN) - 10000, dest_script)]
+        sighash, err = LegacySignatureHash(script, tx, 0, SIGHASH_ALL)
+        assert err is None
+        sig = self.tripwire_key.sign_ecdsa(sighash) + bytes([SIGHASH_ALL])
+        tx.vin[0].scriptSig = CScript([sig]) if p2pk else CScript([sig, self.tripwire_key.get_pubkey().get_bytes()])
+        return tx.serialize().hex()
+
+    def fund(self, node, address, amount):
+        txid = node.sendtoaddress(address, amount)
+        tx = node.gettransaction(txid, True, True)["decoded"]
+        vout = next(o["n"] for o in tx["vout"] if o["scriptPubKey"].get("address") == address)
+        return txid, vout
+
+    def spend(self, node, txid, vout, amount, dest):
+        raw = node.createrawtransaction([{"txid": txid, "vout": vout}], {dest: amount - Decimal("0.001")})
+        signed = node.signrawtransactionwithwallet(raw)
+        assert signed["complete"], signed
+        return signed["hex"]
+
+    def assert_block_rejected(self, node, tx_hex):
+        tip = node.getbestblockhash()
+        assert_raises_rpc_error(-25, "block-validation-failed", self.generateblock, node, node.getnewaddress(), [tx_hex])
+        assert_equal(node.getbestblockhash(), tip)
+
+    def assert_same_state(self, nodes):
+        expected = self.nodes[0].getpqinfo()
+        for n in nodes:
+            assert_equal(n.getpqinfo(), expected)
+            assert_equal(n.getdeploymentinfo()["pq_retirement"], self.nodes[0].getdeploymentinfo()["pq_retirement"])
+
+    def run_test(self):
+        node, legacy_node, third, fresh = self.nodes
+        key = self.tripwire_key
+        p2pk = key_to_p2pk_script(key.get_pubkey().get_bytes())
+        p2pkh = key_to_p2pkh_script(key.get_pubkey().get_bytes())
+        info = node.getpqinfo()
+        assert_equal(info["tripwire"]["test_key"], True)
+        assert_equal(info["tripwire"]["pubkey"], key.get_pubkey().get_bytes().hex())
+        assert_equal(info["tripwire"]["p2pk_script"], p2pk.hex())
+        assert_equal(info["tripwire"]["p2pkh_script"], p2pkh.hex())
+        assert_equal(node.validateaddress(info["tripwire"]["address"])["scriptPubKey"], p2pkh.hex())
+        sink = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
+
+        self.log.info("Spending the tripwire key before activation proves nothing to the chain")
+        bounties = [self.fund_script(node, p2pk, 1), self.fund_script(node, p2pkh, 2), self.fund_script(node, p2pk, 3)]
+        self.mine()
+        node.sendrawtransaction(self.claim(*bounties[0], 1, p2pk, sink, p2pk=True))
+        self.mine()
+        while not node.getpqinfo()["active"]:
+            self.mine()
+        info = node.getpqinfo()
+        assert "tripwire_height" not in info and "retirement_height" not in info
+        assert_equal(info["ecdsa_retired"], False)
+
+        self.log.info("Prepare coins of every kind")
+        types = ("shrincs", "slhdsa", "hybrid", "fallback")
+        addresses = {t: node.pqgetnewaddress("", t) for t in types}
+        utxos = {t: [self.fund(node, addresses[t], 5) for _ in range(3)] for t in types}
+        assert_equal(len(node.getaddressinfo(addresses["fallback"])["leaves"]), 2)
+        legacy_address = legacy_node.getnewaddress()
+        legacy_utxos = [self.fund(node, legacy_address, 5) for _ in range(6)]
+        self.mine()
+
+        self.log.info("A block that spends an output of the tripwire key starts the grace period")
+        proof = self.claim(*bounties[1], 2, p2pkh, sink, p2pk=False)
+        proof_txid = node.sendrawtransaction(proof)
+        self.sync_mempools(self.net())
+        tripwire_block = self.mine()[0]
+        tripwire_height = node.getblockcount()
+        info = node.getpqinfo()
+        assert_equal(info["tripwire_height"], tripwire_height)
+        assert_equal(info["retirement_height"], tripwire_height + GRACE)
+        assert_equal(info["ecdsa_retired"], False)
+        assert "lockdown_height" not in info
+        self.assert_same_state(self.net())
+        # The state before the proof can still be asked for
+        assert "tripwire_height" not in node.getpqinfo(node.getblockhash(tripwire_height - 1))
+
+        self.log.info("The proof counts only on the chain that holds it")
+        for n in self.net():
+            n.invalidateblock(tripwire_block)
+        assert "tripwire_height" not in node.getpqinfo()
+        assert proof_txid in node.getrawmempool()
+        self.mine_empty()
+        assert "tripwire_height" not in node.getpqinfo()
+        self.mine()
+        tripwire_height = node.getblockcount()
+        assert proof_txid not in node.getrawmempool()
+        assert_equal(node.getpqinfo()["tripwire_height"], tripwire_height)
+        retirement_height = tripwire_height + GRACE
+        assert_equal(node.getpqinfo()["retirement_height"], retirement_height)
+        self.assert_same_state(self.net())
+
+        self.log.info("A later proof does not move the retirement")
+        node.sendrawtransaction(self.claim(*bounties[2], 3, p2pk, sink, p2pk=True))
+        self.mine()
+        assert_equal(node.getpqinfo()["tripwire_height"], tripwire_height)
+        assert_equal(node.getpqinfo()["retirement_height"], retirement_height)
+
+        self.log.info("The state survives a restart")
+        self.restart_node(0, self.pq_args)
+        self.connect_nodes(0, 1)
+        assert_equal(node.getpqinfo()["tripwire_height"], tripwire_height)
+        self.assert_same_state(self.net())
+
+        self.log.info("During the grace period ECDSA still works, and the wallet stops making ECDSA change")
+        wallet_info = node.pqgetwalletinfo()
+        assert_equal(wallet_info["retirement_scheduled"], True)
+        assert_equal(wallet_info["ecdsa_retired"], False)
+        txid = node.sendtoaddress(legacy_address, 1)
+        tx = node.gettransaction(txid, True, True)["decoded"]
+        change = next(o for o in tx["vout"] if o["scriptPubKey"]["address"] != legacy_address)
+        assert_equal(change["scriptPubKey"]["type"], "pqmerkleroot")
+        # The two-leaf address is spent through its SHRINCS leaf from now on
+        fallback_spend = self.spend(node, *utxos["fallback"].pop(), Decimal(5), addresses["shrincs"])
+        elements = pushed_elements(node.decoderawtransaction(fallback_spend)["vin"][0]["scriptSig"]["hex"])
+        assert_equal(len(elements[0]), SHRINCS_FIRST_SIG + 1)
+        node.sendrawtransaction(fallback_spend)
+        self.sync_mempools(self.net())
+        legacy_spend = self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), legacy_address)
+        legacy_node.sendrawtransaction(legacy_spend)
+        self.sync_mempools(self.net())
+        self.mine()
+
+        self.log.info("At the end of the grace period ECDSA-only spends leave the mempool")
+        while node.getblockcount() < retirement_height - 2:
+            self.mine()
+        assert_equal(node.getpqinfo()["ecdsa_retired"], False)
+        last_legacy = self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), legacy_address)
+        last_legacy_txid = legacy_node.sendrawtransaction(last_legacy)
+        pq_spend_txid = node.sendrawtransaction(self.spend(node, *utxos["shrincs"].pop(), Decimal(5), addresses["slhdsa"]))
+        hybrid_spend_txid = node.sendrawtransaction(self.spend(node, *utxos["hybrid"].pop(), Decimal(5), addresses["slhdsa"]))
+        self.sync_mempools(self.net())
+        self.mine_empty()
+        assert_equal(node.getblockcount(), retirement_height - 1)
+        for n in self.net():
+            assert_equal(n.getpqinfo()["ecdsa_retired"], True)
+            mempool = n.getrawmempool()
+            assert last_legacy_txid not in mempool
+            assert pq_spend_txid in mempool
+            assert hybrid_spend_txid in mempool
+        assert_equal(node.getdeploymentinfo()["pq_retirement"]["ecdsa_retired"], True)
+
+        self.log.info("ECDSA-only spends are refused by the mempool and in blocks")
+        assert_equal(node.testmempoolaccept([last_legacy])[0]["reject-reason"], RETIRED)
+        assert_raises_rpc_error(-26, RETIRED, legacy_node.sendrawtransaction, last_legacy)
+        self.assert_block_rejected(node, last_legacy)
+        # The wallet no longer offers the coins it could not spend
+        assert_raises_rpc_error(-6, "Insufficient funds", legacy_node.sendtoaddress, addresses["shrincs"], 1)
+        assert_equal(node.pqgetwalletinfo()["ecdsa_retired"], True)
+
+        self.log.info("Post-quantum and hybrid spends go on, and blocks are found")
+        self.mine()
+        assert_equal(node.getblockcount(), retirement_height)
+        assert_equal(node.getrawmempool(), [])
+        for t in types:
+            tx_hex = self.spend(node, *utxos[t].pop(), Decimal(5), addresses["shrincs"])
+            assert_equal(node.testmempoolaccept([tx_hex])[0]["allowed"], True)
+            node.sendrawtransaction(tx_hex)
+        # The wallet pays from its post-quantum coins alone, to any kind of address
+        txid = node.sendtoaddress(legacy_address, 2)
+        tx = node.gettransaction(txid, True, True)["decoded"]
+        for vin in tx["vin"]:
+            prev = node.getrawtransaction(vin["txid"], True)["vout"][vin["vout"]]
+            assert_equal(prev["scriptPubKey"]["type"], "pqmerkleroot")
+        self.sync_mempools(self.net())
+        # A miner can be paid to a post-quantum address
+        self.generatetoaddress(node, 1, addresses["shrincs"], sync_fun=lambda: self.sync_all(self.net()))
+        assert_equal(node.getrawmempool(), [])
+        coinbase = node.getblock(node.getbestblockhash(), 2)["tx"][0]
+        assert_equal(coinbase["vout"][0]["scriptPubKey"]["type"], "pqmerkleroot")
+        self.assert_same_state(self.net())
+
+        self.log.info("A reorganisation to before the retirement brings ECDSA back until the chain returns")
+        tip = node.getbestblockhash()
+        self.disconnect_nodes(0, 1)
+        boundary = node.getblockhash(retirement_height - 1)
+        node.invalidateblock(boundary)
+        assert_equal(node.getpqinfo()["ecdsa_retired"], False)
+        assert_equal(node.testmempoolaccept([last_legacy])[0]["allowed"], True)
+        node.sendrawtransaction(last_legacy)
+        node.reconsiderblock(boundary)
+        assert_equal(node.getbestblockhash(), tip)
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        assert last_legacy_txid not in node.getrawmempool()
+        self.connect_nodes(0, 1)
+
+        self.log.info("Nodes that restart, reindex or sync from nothing agree")
+        self.restart_node(0, self.pq_args)
+        self.restart_node(2, self.pq_args + ["-reindex"])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        self.connect_nodes(3, 0)
+        self.sync_blocks()
+        assert_equal(fresh.getbestblockhash(), tip)
+        self.assert_same_state(self.nodes)
+        assert_equal(fresh.getpqinfo()["tripwire_height"], tripwire_height)
+        assert_equal(fresh.testmempoolaccept([last_legacy])[0]["reject-reason"], RETIRED)
+        # The chain goes on with every node on it
+        self.generatetoaddress(third, 2, addresses["shrincs"])
+        self.assert_same_state(self.nodes)
+
+
+if __name__ == '__main__':
+    PQRetirementTest().main()
