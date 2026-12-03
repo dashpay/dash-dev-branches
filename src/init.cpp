@@ -2311,6 +2311,27 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         RegisterValidationInterface(node.cj_walletman.get());
     }
 
+    {
+        // A block that holds a post-quantum tripwire proof is marked in the block index when it
+        // is connected. A version that does not know the tripwire connects such a block without
+        // the mark, and this version would then never start the retirement that the rest of the
+        // network starts. The block index says whether every block was connected by a version
+        // that knows; if not, and post-quantum outputs are already active, the chain state has
+        // to be built again.
+        LOCK(::cs_main);
+        bool pq_aware{false};
+        chainman.m_blockman.m_block_tree_db->ReadFlag("pqaware", pq_aware);
+        if (!pq_aware) {
+            const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+            if (tip && !fReindex && !fReindexChainState && GetPQRetirementState(tip, chainman).pq_active) {
+                return InitError(_("Post-quantum outputs are active on this chain, and its blocks were connected by a version that does not track the post-quantum tripwire. Restart with -reindex-chainstate."));
+            }
+            if (!chainman.m_blockman.m_block_tree_db->WriteFlag("pqaware", true)) {
+                return InitError(_("Failed to write to the block index database"));
+            }
+        }
+    }
+
     bool fLoadCacheFiles = !(fReindex || fReindexChainState) && WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip() != nullptr);
 
     if (!node.netfulfilledman->LoadCache(fLoadCacheFiles)) {
