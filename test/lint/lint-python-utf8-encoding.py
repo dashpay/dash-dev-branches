@@ -13,6 +13,7 @@ import re
 from subprocess import check_output, CalledProcessError
 
 EXCLUDED_DIRS = ["src/blst/",
+                 "src/relic/",
                  "src/crc32c/",
                  "src/secp256k1/"]
 
