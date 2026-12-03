@@ -347,6 +347,10 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
 // Returns the script flags which should be checked for a given block
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+/** What of the post-quantum rules applies to the block built on pindexPrev, as one value to compare. */
+static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     AssertLockHeld(::cs_main);
@@ -2475,6 +2479,13 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Chainst
 
 /** The consensus script flags of the block that would follow tip, which differ from tip's own
  *  at the heights where post-quantum outputs activate and where ECDSA is retired. */
+static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    if (pindexPrev == nullptr) return {SCRIPT_VERIFY_NONE, false};
+    return {pqsig::ScriptFlagsFor(GetPQRetirementState(pindexPrev, chainman)), GetSpecialTxRules(pindexPrev, chainman).pq_mn_payouts};
+}
+
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
@@ -3511,6 +3522,9 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     m_chain.SetTip(*pindexDelete->pprev);
 
     UpdateTip(pindexDelete->pprev);
+    if (m_mempool && PQRulesAfter(pindexDelete, m_chainman) != PQRulesAfter(pindexDelete->pprev, m_chainman)) {
+        RecheckMempoolForPQRules();
+    }
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     if (this == &m_chainman.ActiveChainstate()) {
@@ -3572,47 +3586,48 @@ public:
     }
 };
 
+void Chainstate::RecheckMempoolForPQRules()
+{
+    AssertLockHeld(::cs_main);
+    AssertLockHeld(m_mempool->cs);
+
+    // The post-quantum rules of the next block differ from those the mempool was filled under:
+    // post-quantum outputs activate, ECDSA is retired, or a reorganisation undoes one of the
+    // two. Every transaction is checked again. Signatures are in the signature cache, which
+    // makes this mostly hashing, and it happens a few times in the life of a chain.
+    const unsigned int flags{GetNextBlockScriptFlags(m_chain.Tip(), m_chainman)};
+    CCoinsViewMemPool view_mempool{&CoinsTip(), *m_mempool};
+    CCoinsViewCache view{&view_mempool};
+
+    std::vector<CTransactionRef> rejected;
+    for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
+        const CTransaction& tx{entry.GetTx()};
+        PrecomputedTransactionData txdata;
+        TxValidationState tx_state;
+        if (!CheckInputScripts(tx, tx_state, view, flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/false, txdata)) {
+            rejected.push_back(entry.GetSharedTx());
+        } else if (IsProviderTx(tx) &&
+                   !m_special_tx.CheckSpecialTx(tx, m_chain.Tip(), GetSpecialTxRules(m_chain.Tip(), m_chainman), CoinsTip(),
+                                                /*check_sigs=*/true, tx_state)) {
+            // A provider transaction that names a post-quantum script, or that an ECDSA key authorises
+            rejected.push_back(entry.GetSharedTx());
+        }
+    }
+    for (const CTransactionRef& tx : rejected) {
+        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
+    }
+    if (!rejected.empty()) {
+        LogPrintf("Removed %u transactions from the mempool that the post-quantum rules of height %d do not allow\n",
+                  rejected.size(), m_chain.Height() + 1);
+    }
+}
+
 /**
  * Connect a new block to m_chain. pblock is either nullptr or a pointer to a CBlock
  * corresponding to pindexNew, to bypass loading it again from disk.
  *
  * The block is added to connectTrace if connection succeeds.
  */
-void Chainstate::RemoveRetiredEcdsaSpendsFromMempool()
-{
-    AssertLockHeld(::cs_main);
-    AssertLockHeld(m_mempool->cs);
-
-    // The next block is the first to enforce the retirement of ECDSA. Transactions were let in
-    // under the rules of earlier blocks, so every one of them is checked again. Signatures are
-    // in the signature cache, which makes this mostly hashing, and it happens once per chain.
-    const unsigned int flags{GetNextBlockScriptFlags(m_chain.Tip(), m_chainman)};
-    CCoinsViewMemPool view_mempool{&CoinsTip(), *m_mempool};
-    CCoinsViewCache view{&view_mempool};
-
-    std::vector<CTransactionRef> retired;
-    for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
-        const CTransaction& tx{entry.GetTx()};
-        PrecomputedTransactionData txdata;
-        TxValidationState tx_state;
-        if (!CheckInputScripts(tx, tx_state, view, flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/false, txdata)) {
-            retired.push_back(entry.GetSharedTx());
-        } else if (IsProviderTx(tx) &&
-                   !m_special_tx.CheckSpecialTx(tx, m_chain.Tip(), GetSpecialTxRules(m_chain.Tip(), m_chainman), CoinsTip(),
-                                                /*check_sigs=*/true, tx_state)) {
-            // A provider transaction authorised by an owner or collateral key
-            retired.push_back(entry.GetSharedTx());
-        }
-    }
-    for (const CTransactionRef& tx : retired) {
-        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
-    }
-    if (!retired.empty()) {
-        LogPrintf("Removed %u transactions that rest on ECDSA signatures alone from the mempool: ECDSA is retired from height %d\n",
-                  retired.size(), m_chain.Height() + 1);
-    }
-}
-
 bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool)
 {
     AssertLockHeld(cs_main);
@@ -3697,9 +3712,8 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
     UpdateTip(pindexNew);
-    if (m_mempool && !(GetBlockScriptFlags(pindexNew, m_chainman) & SCRIPT_VERIFY_ECDSA_RETIRED) &&
-        (pqsig::ScriptFlagsFor(GetPQRetirementState(pindexNew, m_chainman)) & SCRIPT_VERIFY_ECDSA_RETIRED)) {
-        RemoveRetiredEcdsaSpendsFromMempool();
+    if (m_mempool && PQRulesAfter(pindexNew->pprev, m_chainman) != PQRulesAfter(pindexNew, m_chainman)) {
+        RecheckMempoolForPQRules();
     }
     if (this == &m_chainman.ActiveChainstate()) {
         m_special_tx.ResetPlatformBans(blockConnecting, *pindexNew);

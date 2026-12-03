@@ -107,9 +107,11 @@ class PQOutputsTest(BitcoinTestFramework):
         big_push.vin[0].scriptSig = CScript([b"\x01" * 600, bytes([OP_TRUE]), b"\xd1"])
         assert_equal(loose.testmempoolaccept([big_push.serialize().hex()])[0]["reject-reason"], "mandatory-script-verify-flag-failed (Push value size limit exceeded)")
         self.assert_block_rejected(loose, big_push.serialize().hex())
+        # No mempool takes such a spend, so none can be waiting in one when the rules change
+        assert_equal(loose.testmempoolaccept([anyone.serialize().hex()])[0]["reject-reason"],
+                     "non-mandatory-script-verify-flag (Stack size must be exactly one after execution)")
         self.generateblock(loose, node.getnewaddress(), [anyone.serialize().hex()])
         assert_equal(node.getpqinfo()["active"], False)
-
         self.log.info("Miners signal, and post-quantum outputs activate")
         blocks = 0
         while not node.getpqinfo()["active"]:
@@ -319,16 +321,24 @@ class PQOutputsTest(BitcoinTestFramework):
         self.generate(node, 1)
 
         self.log.info("A reorganisation to before activation takes the rules away, and they come back with the chain")
+        # A post-quantum spend waits in every mempool
+        txid, vout = self.fund(node, addresses["shrincs"], 2)
+        self.generate(node, 1)
         tip = node.getbestblockhash()
+        pq_waiting = node.sendrawtransaction(self.spend_pq_utxo(node, txid, vout, Decimal(2), dest))
+        self.sync_mempools()
         # Activation was decided by the window of blocks that signalled, two windows before it
         signalled = node.getblockhash(activation_height - 2 * WINDOW + 1)
         for n in self.nodes:
             n.invalidateblock(signalled)
         assert_equal(node.getblockcount(), activation_height - 2 * WINDOW)
         assert_equal(node.getpqinfo()["active"], False)
-        # Transactions that depend on the rules are not kept by nodes that require standard ones
-        assert_equal([txid for txid in node.getrawmempool() if any(
-            vin["scriptSig"]["hex"].endswith("01d1") for vin in node.getrawtransaction(txid, True)["vin"])], [])
+        # No node keeps a transaction that only the rules of the abandoned chain allow
+        for n in self.nodes:
+            mempool = n.getrawmempool()
+            assert pq_waiting not in mempool
+            assert_equal([txid for txid in mempool if any(
+                vin["scriptSig"]["hex"].endswith("01d1") for vin in n.getrawtransaction(txid, True)["vin"])], [])
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.pqgetnewaddress)
         for n in self.nodes:
             n.reconsiderblock(signalled)
