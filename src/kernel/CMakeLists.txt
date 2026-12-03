@@ -14,6 +14,7 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../bls/bls.cpp
   ../bls/bls_worker.cpp
   ../bls/legacy.cpp
+  ../bls24/bls24.cpp
   ../chain.cpp
   ../chainlock/chainlock.cpp
   ../chainlock/clsig.cpp
@@ -154,6 +155,7 @@ target_link_libraries(bitcoinkernel
     $<TARGET_NAME_IF_EXISTS:PkgConfig::libzstd>
     Boost::headers
     blst
+    relic_bls24
     leveldb
     univalue
     secp256k1

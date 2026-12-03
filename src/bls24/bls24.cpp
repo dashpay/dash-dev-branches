@@ -1,0 +1,618 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <bls24/bls24.h>
+
+#include <crypto/common.h>
+#include <crypto/sha256.h>
+#include <support/cleanse.h>
+
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <new>
+#include <utility>
+
+#include <relic.h>
+
+namespace bls24 {
+namespace {
+static_assert(FP_PRIME == 509, "RELIC is not configured for BLS24-509");
+static_assert(RLC_FP_BYTES == G1_SIZE);
+static_assert(sizeof(ep_st) <= G1::STORAGE_SIZE && alignof(ep_st) <= 8);
+static_assert(sizeof(ep4_st) <= G2::STORAGE_SIZE && alignof(ep4_st) <= 8);
+static_assert(std::is_trivially_copyable_v<ep_st> && std::is_trivially_copyable_v<ep4_st>);
+
+constexpr uint8_t FLAG_COMPRESSED{0x80};
+constexpr uint8_t FLAG_INFINITY{0x40};
+constexpr uint8_t FLAG_SIGN{0x20};
+constexpr uint8_t FLAG_MASK{FLAG_COMPRESSED | FLAG_INFINITY | FLAG_SIGN};
+
+//! RELIC allocates on the stack in proportion to the number of points of a simultaneous
+//! multiplication or pairing, so both are run on a bounded number of points at a time.
+constexpr size_t SIM_CHUNK{8};
+
+/**
+ * RELIC keeps its curve parameters and its error state in a context of the thread. Every entry
+ * point of this file goes through here first, which sets the context up when the thread has
+ * none and clears a stale error.
+ */
+void Enter()
+{
+    thread_local bool ready{false};
+    if (!ready) {
+        const bool ok{core_init() == RLC_OK && ep_param_set_any_pairf() == RLC_OK && ep_param_get() == B24_P509 &&
+                      ep_curve_embed() == 24};
+        // Without the curve nothing below is defined
+        assert(ok);
+        ready = true;
+    }
+    (void)err_get_code();
+}
+
+//! Whether RELIC reported no error since Enter(). Clears the error.
+bool Ok() { return err_get_code() == RLC_OK; }
+
+ep_st* P(G1& point) { return std::launder(reinterpret_cast<ep_st*>(point.Data())); }
+const ep_st* P(const G1& point) { return std::launder(reinterpret_cast<const ep_st*>(point.Data())); }
+ep4_st* P(G2& point) { return std::launder(reinterpret_cast<ep4_st*>(point.Data())); }
+const ep4_st* P(const G2& point) { return std::launder(reinterpret_cast<const ep4_st*>(point.Data())); }
+
+//! A number of RELIC that is wiped when it goes out of scope, as it may hold a secret
+class Number
+{
+    bn_t m_value;
+
+public:
+    Number()
+    {
+        bn_null(m_value);
+        bn_new(m_value);
+    }
+    explicit Number(const uint8_t* scalar) : Number() { bn_read_bin(m_value, scalar, SCALAR_SIZE); }
+    explicit Number(const uint256& id) : Number() { bn_read_bin(m_value, id.begin(), id.size()); }
+    ~Number() { memory_cleanse(m_value, sizeof(m_value)); }
+    Number(const Number&) = delete;
+    Number& operator=(const Number&) = delete;
+
+    bn_st* get() { return m_value; }
+    const bn_st* get() const { return m_value; }
+    void Write(uint8_t* out) const { bn_write_bin(out, SCALAR_SIZE, m_value); }
+};
+
+void Order(bn_t order) { ep_curve_get_ord(order); }
+
+//! out = a * b modulo the group order
+void MulMod(Number& out, const Number& a, const Number& b, const Number& order)
+{
+    bn_mul(out.get(), a.get(), b.get());
+    bn_mod(out.get(), out.get(), order.get());
+}
+
+void AddMod(Number& out, const Number& a, const Number& b, const Number& order)
+{
+    bn_add(out.get(), a.get(), b.get());
+    bn_mod(out.get(), out.get(), order.get());
+}
+
+void SubMod(Number& out, const Number& a, const Number& b, const Number& order)
+{
+    bn_sub(out.get(), a.get(), b.get());
+    bn_mod(out.get(), out.get(), order.get());
+}
+
+//! The three flag bits of an encoding, or no value when they are no valid combination
+bool ReadFlags(Span<const uint8_t> bytes, bool& infinity, bool& sign)
+{
+    const uint8_t flags{static_cast<uint8_t>(bytes[0] & FLAG_MASK)};
+    if (!(flags & FLAG_COMPRESSED)) return false;
+    infinity = flags & FLAG_INFINITY;
+    sign = flags & FLAG_SIGN;
+    if (infinity) {
+        if (sign || (bytes[0] & ~FLAG_MASK) != 0) return false;
+        return std::all_of(bytes.begin() + 1, bytes.end(), [](uint8_t b) { return b == 0; });
+    }
+    return true;
+}
+
+template <size_t SIZE>
+std::array<uint8_t, SIZE + 1> ToRelic(Span<const uint8_t> bytes, bool sign)
+{
+    // RELIC's compressed form: a byte that is 2 or 3 with the sign, then the abscissa
+    std::array<uint8_t, SIZE + 1> relic;
+    relic[0] = sign ? 3 : 2;
+    std::memcpy(relic.data() + 1, bytes.data(), SIZE);
+    relic[1] &= ~FLAG_MASK;
+    return relic;
+}
+
+bool DecodeCurvePoint(G1& out, Span<const uint8_t> bytes, bool& infinity)
+{
+    out = G1{};
+    bool sign;
+    if (bytes.size() != G1_SIZE || !ReadFlags(bytes, infinity, sign)) return false;
+    if (infinity) return true;
+    const auto relic{ToRelic<G1_SIZE>(bytes, sign)};
+    // RELIC rejects an abscissa that is not below the modulus or is that of no point
+    if (ep_read_bin(P(out), relic.data(), relic.size()) != RLC_OK || !Ok() || ep_is_infty(P(out))) {
+        out = G1{};
+        return false;
+    }
+    return true;
+}
+
+bool DecodeCurvePoint(G2& out, Span<const uint8_t> bytes, bool& infinity)
+{
+    out = G2{};
+    bool sign;
+    if (bytes.size() != G2_SIZE || !ReadFlags(bytes, infinity, sign)) return false;
+    if (infinity) return true;
+    const auto relic{ToRelic<G2_SIZE>(bytes, sign)};
+    if (ep4_read_bin(P(out), relic.data(), relic.size()) != RLC_OK || !Ok() || ep4_is_infty(P(out))) {
+        out = G2{};
+        return false;
+    }
+    return true;
+}
+
+G2 NegativeGenerator()
+{
+    G2 generator;
+    ep4_curve_get_gen(P(generator));
+    ep4_neg(P(generator), P(generator));
+    return generator;
+}
+
+/**
+ * Whether the product of the pairings e(g1_i, g2_i) is one. Runs the pairs a few at a time and
+ * multiplies the results, at the price of one final exponentiation per run.
+ */
+bool PairingProductIsOne(const std::vector<ep_st>& g1, const std::vector<ep4_st>& g2)
+{
+    assert(g1.size() == g2.size());
+    fp24_t product, part;
+    fp24_null(product);
+    fp24_null(part);
+    fp24_new(product);
+    fp24_new(part);
+    fp24_set_dig(product, 1);
+    for (size_t done{0}; done < g1.size(); done += SIM_CHUNK) {
+        const size_t count{std::min(SIM_CHUNK, g1.size() - done)};
+        // An array of one-element arrays, which is what RELIC's point types are
+        pp_map_sim_oatep_k24(part, reinterpret_cast<const ep_t*>(g1.data() + done),
+                             reinterpret_cast<const ep4_t*>(g2.data() + done), static_cast<int>(count));
+        fp24_mul(product, product, part);
+    }
+    const bool one{fp24_cmp_dig(product, 1) == RLC_EQ};
+    return Ok() && one;
+}
+
+//! Bytes of RELIC numbers, one per factor, as its simultaneous multiplications take them
+std::vector<bn_st> Numbers(Span<const Scalar> factors)
+{
+    std::vector<bn_st> numbers(factors.size());
+    for (size_t i{0}; i < factors.size(); i++) {
+        bn_null(&numbers[i]);
+        bn_new(&numbers[i]);
+        bn_read_bin(&numbers[i], factors[i].data(), factors[i].size());
+    }
+    return numbers;
+}
+
+Scalar ToScalar(const Number& number)
+{
+    Scalar scalar;
+    number.Write(scalar.data());
+    return scalar;
+}
+} // namespace
+
+G1::G1()
+{
+    m_data.fill(0);
+    ep_set_infty(P(*this));
+}
+
+bool G1::IsInfinity() const { return ep_is_infty(P(*this)); }
+
+bool G1::operator==(const G1& other) const
+{
+    Enter();
+    return ep_cmp(P(*this), P(other)) == RLC_EQ;
+}
+
+bool G1::Decode(Span<const uint8_t> bytes)
+{
+    Enter();
+    bool infinity;
+    if (!DecodeCurvePoint(*this, bytes, infinity)) return false;
+    if (infinity) return true;
+    if (!g1_is_valid(P(*this)) || !Ok()) {
+        *this = G1{};
+        return false;
+    }
+    return true;
+}
+
+void G1::Encode(uint8_t* out) const
+{
+    Enter();
+    std::memset(out, 0, G1_SIZE);
+    if (IsInfinity()) {
+        out[0] = FLAG_COMPRESSED | FLAG_INFINITY;
+        return;
+    }
+    std::array<uint8_t, G1_SIZE + 1> relic;
+    ep_write_bin(relic.data(), relic.size(), P(*this), 1);
+    std::memcpy(out, relic.data() + 1, G1_SIZE);
+    out[0] |= FLAG_COMPRESSED | (relic[0] == 3 ? FLAG_SIGN : 0);
+}
+
+void G1::Add(const G1& other)
+{
+    Enter();
+    ep_add(P(*this), P(*this), P(other));
+}
+
+void G1::Sub(const G1& other)
+{
+    Enter();
+    ep_sub(P(*this), P(*this), P(other));
+}
+
+void G1::Mul(const uint8_t* scalar)
+{
+    Enter();
+    const Number k{scalar};
+    ep_mul(P(*this), P(*this), k.get());
+}
+
+G2::G2()
+{
+    m_data.fill(0);
+    ep4_set_infty(P(*this));
+}
+
+bool G2::IsInfinity() const { return ep4_is_infty(P(*this)); }
+
+bool G2::operator==(const G2& other) const
+{
+    Enter();
+    return ep4_cmp(P(*this), P(other)) == RLC_EQ;
+}
+
+bool G2::Decode(Span<const uint8_t> bytes)
+{
+    Enter();
+    bool infinity;
+    if (!DecodeCurvePoint(*this, bytes, infinity)) return false;
+    if (infinity) return true;
+    if (!g2_is_valid(P(*this)) || !Ok()) {
+        *this = G2{};
+        return false;
+    }
+    return true;
+}
+
+void G2::Encode(uint8_t* out) const
+{
+    Enter();
+    std::memset(out, 0, G2_SIZE);
+    if (IsInfinity()) {
+        out[0] = FLAG_COMPRESSED | FLAG_INFINITY;
+        return;
+    }
+    std::array<uint8_t, G2_SIZE + 1> relic;
+    ep4_write_bin(relic.data(), relic.size(), P(*this), 1);
+    std::memcpy(out, relic.data() + 1, G2_SIZE);
+    out[0] |= FLAG_COMPRESSED | (relic[0] == 3 ? FLAG_SIGN : 0);
+}
+
+void G2::Add(const G2& other)
+{
+    Enter();
+    ep4_add(P(*this), P(*this), P(other));
+}
+
+void G2::Mul(const uint8_t* scalar)
+{
+    Enter();
+    const Number k{scalar};
+    ep4_mul(P(*this), P(*this), k.get());
+}
+
+void G2::MulSecret(const uint8_t* scalar)
+{
+    Enter();
+    const Number k{scalar};
+    ep4_mul_lwreg(P(*this), P(*this), k.get());
+}
+
+bool IsSecretScalar(const uint8_t* scalar)
+{
+    Enter();
+    const Number k{scalar};
+    Number order;
+    Order(order.get());
+    return !bn_is_zero(k.get()) && bn_cmp(k.get(), order.get()) == RLC_LT;
+}
+
+void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b)
+{
+    Enter();
+    const Number x{a}, y{b};
+    Number order, sum;
+    Order(order.get());
+    AddMod(sum, x, y, order);
+    sum.Write(out);
+}
+
+bool SecretKeyShare(uint8_t* out, Span<const uint8_t* const> coefficients, const uint256& id)
+{
+    Enter();
+    if (coefficients.empty()) return false;
+    const Number x{id};
+    Number order, y;
+    Order(order.get());
+    // Horner's method
+    bn_read_bin(y.get(), coefficients.back(), SCALAR_SIZE);
+    for (size_t i{coefficients.size() - 1}; i > 0; --i) {
+        const Number coefficient{coefficients[i - 1]};
+        MulMod(y, y, x, order);
+        AddMod(y, y, coefficient, order);
+    }
+    y.Write(out);
+    return Ok();
+}
+
+G2 PublicKeyOf(const uint8_t* secret)
+{
+    Enter();
+    G2 pk;
+    ep4_curve_get_gen(P(pk));
+    pk.MulSecret(secret);
+    return pk;
+}
+
+G1 HashToG1(Span<const uint8_t> message, std::string_view dst)
+{
+    Enter();
+    G1 point;
+    ep_map_dst(P(point), message.data(), message.size(), reinterpret_cast<const uint8_t*>(dst.data()), dst.size());
+    // The mapping has no failing input
+    assert(Ok());
+    return point;
+}
+
+G1 Sign(const uint8_t* secret, const uint256& hash)
+{
+    G1 sig{HashToG1(hash, SIG_DST)};
+    const Number k{secret};
+    ep_mul_lwreg(P(sig), P(sig), k.get());
+    return sig;
+}
+
+G1 ProvePossession(const uint8_t* secret)
+{
+    std::array<uint8_t, G2_SIZE> pk;
+    PublicKeyOf(secret).Encode(pk.data());
+    G1 proof{HashToG1(pk, POP_DST)};
+    const Number k{secret};
+    ep_mul_lwreg(P(proof), P(proof), k.get());
+    return proof;
+}
+
+bool Verify(const G2& pk, const uint256& hash, const G1& sig)
+{
+    const G2* const pks[]{&pk};
+    return VerifyAggregated(pks, Span{&hash, 1}, sig);
+}
+
+bool VerifyAggregated(Span<const G2* const> pks, Span<const uint256> hashes, const G1& sig)
+{
+    Enter();
+    if (pks.empty() || pks.size() != hashes.size() || sig.IsInfinity()) return false;
+
+    // 1 == e(sig, -g2) * prod e(H(hash_i), pk_i)
+    std::vector<ep_st> g1(pks.size() + 1);
+    std::vector<ep4_st> g2(pks.size() + 1);
+    g1[0] = *P(sig);
+    g2[0] = *P(NegativeGenerator());
+    for (size_t i{0}; i < pks.size(); i++) {
+        if (pks[i]->IsInfinity()) return false;
+        g1[i + 1] = *P(HashToG1(hashes[i], SIG_DST));
+        g2[i + 1] = *P(*pks[i]);
+    }
+    return PairingProductIsOne(g1, g2);
+}
+
+bool VerifyPossession(const G2& pk, const G1& proof)
+{
+    Enter();
+    if (pk.IsInfinity() || proof.IsInfinity()) return false;
+    std::array<uint8_t, G2_SIZE> bytes;
+    pk.Encode(bytes.data());
+    return PairingProductIsOne({*P(proof), *P(HashToG1(bytes, POP_DST))}, {*P(NegativeGenerator()), *P(pk)});
+}
+
+G1 WeightedSum(Span<const G1* const> points, Span<const Scalar> factors)
+{
+    Enter();
+    assert(points.size() == factors.size());
+    std::vector<bn_st> numbers{Numbers(factors)};
+    G1 sum;
+    for (size_t done{0}; done < points.size(); done += SIM_CHUNK) {
+        const size_t count{std::min(SIM_CHUNK, points.size() - done)};
+        std::array<ep_st, SIM_CHUNK> chunk;
+        for (size_t i{0}; i < count; i++) {
+            chunk[i] = *P(*points[done + i]);
+        }
+        G1 part;
+        ep_mul_sim_lot(P(part), reinterpret_cast<const ep_t*>(chunk.data()),
+                       reinterpret_cast<const bn_t*>(numbers.data() + done), static_cast<int>(count));
+        ep_add(P(sum), P(sum), P(part));
+    }
+    return sum;
+}
+
+G2 WeightedSum(Span<const G2* const> points, Span<const Scalar> factors)
+{
+    Enter();
+    assert(points.size() == factors.size());
+    std::vector<bn_st> numbers{Numbers(factors)};
+    G2 sum;
+    for (size_t done{0}; done < points.size(); done += SIM_CHUNK) {
+        const size_t count{std::min(SIM_CHUNK, points.size() - done)};
+        std::array<ep4_st, SIM_CHUNK> chunk;
+        for (size_t i{0}; i < count; i++) {
+            chunk[i] = *P(*points[done + i]);
+        }
+        G2 part;
+        ep4_mul_sim_lot(P(part), reinterpret_cast<const ep4_t*>(chunk.data()),
+                        reinterpret_cast<const bn_t*>(numbers.data() + done), count);
+        ep4_add(P(sum), P(sum), P(part));
+    }
+    return sum;
+}
+
+bool PublicKeyShare(G2& out, Span<const G2* const> coefficients, const uint256& id)
+{
+    Enter();
+    if (coefficients.empty()) return false;
+    // Every coefficient times a power of the id
+    const Number x{id};
+    Number order, power;
+    Order(order.get());
+    bn_set_dig(power.get(), 1);
+    std::vector<Scalar> powers;
+    powers.reserve(coefficients.size());
+    for (size_t i{0}; i < coefficients.size(); i++) {
+        powers.push_back(ToScalar(power));
+        MulMod(power, power, x, order);
+    }
+    if (!Ok()) return false;
+    out = WeightedSum(coefficients, powers);
+    return Ok();
+}
+
+bool Recover(G1& out, Span<const G1* const> shares, Span<const uint256> ids)
+{
+    Enter();
+    if (shares.empty() || shares.size() != ids.size()) return false;
+
+    Number order;
+    Order(order.get());
+
+    // Lagrange interpolation at zero. The share of x_i is weighted by
+    //   prod_{j != i} x_j / (x_j - x_i) = (prod_j x_j) / (x_i * prod_{j != i} (x_j - x_i))
+    Number numerator;
+    bn_set_dig(numerator.get(), 1);
+    for (const uint256& id : ids) {
+        MulMod(numerator, numerator, Number{id}, order);
+    }
+    if (bn_is_zero(numerator.get())) return false;
+
+    std::vector<Scalar> weights;
+    weights.reserve(ids.size());
+    for (size_t i{0}; i < ids.size(); i++) {
+        const Number xi{ids[i]};
+        Number denominator;
+        bn_copy(denominator.get(), xi.get());
+        for (size_t j{0}; j < ids.size(); j++) {
+            if (j == i) continue;
+            Number difference;
+            SubMod(difference, Number{ids[j]}, xi, order);
+            // two shares of the same id
+            if (bn_is_zero(difference.get())) return false;
+            MulMod(denominator, denominator, difference, order);
+        }
+        Number weight;
+        bn_mod_inv(weight.get(), denominator.get(), order.get());
+        MulMod(weight, weight, numerator, order);
+        weights.push_back(ToScalar(weight));
+    }
+    if (!Ok()) return false;
+    out = WeightedSum(shares, weights);
+    return Ok();
+}
+
+std::vector<Scalar> SecureAggregationFactors(Span<const G2* const> pks)
+{
+    using Encoded = std::array<uint8_t, G2_SIZE>;
+    std::vector<std::pair<Encoded, size_t>> sorted;
+    sorted.reserve(pks.size());
+    for (size_t i{0}; i < pks.size(); i++) {
+        sorted.emplace_back(Encoded{}, i);
+        pks[i]->Encode(sorted.back().first.data());
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    CSHA256 hasher;
+    for (const auto& [bytes, _] : sorted) {
+        hasher.Write(bytes.data(), bytes.size());
+    }
+    std::array<uint8_t, 4 + CSHA256::OUTPUT_SIZE> preimage;
+    hasher.Finalize(preimage.data() + 4);
+
+    std::vector<Scalar> factors(pks.size());
+    for (size_t i{0}; i < sorted.size(); i++) {
+        WriteBE32(preimage.data(), i);
+        Scalar& factor{factors[sorted[i].second]};
+        factor.fill(0);
+        CSHA256().Write(preimage.data(), preimage.size()).Finalize(factor.data() + SCALAR_SIZE - CSHA256::OUTPUT_SIZE);
+    }
+    return factors;
+}
+
+Scalar ScalarFromId(const uint256& id)
+{
+    Scalar scalar{};
+    std::memcpy(scalar.data() + SCALAR_SIZE - id.size(), id.begin(), id.size());
+    return scalar;
+}
+
+bool InSubgroupByOrder(const G1& point)
+{
+    Enter();
+    if (point.IsInfinity() || !ep_on_curve(P(point))) return false;
+    Number order;
+    Order(order.get());
+    G1 product;
+    ep_mul_basic(P(product), P(point), order.get());
+    return Ok() && product.IsInfinity();
+}
+
+bool InSubgroupByOrder(const G2& point)
+{
+    Enter();
+    if (point.IsInfinity() || !ep4_on_curve(P(point))) return false;
+    Number order;
+    Order(order.get());
+    G2 product;
+    ep4_mul_basic(P(product), P(point), order.get());
+    return Ok() && product.IsInfinity();
+}
+
+bool DecodeAnyCurvePoint(G1& out, Span<const uint8_t> bytes)
+{
+    Enter();
+    bool infinity;
+    return DecodeCurvePoint(out, bytes, infinity);
+}
+
+bool DecodeAnyCurvePoint(G2& out, Span<const uint8_t> bytes)
+{
+    Enter();
+    bool infinity;
+    return DecodeCurvePoint(out, bytes, infinity);
+}
+
+Scalar GroupOrder()
+{
+    Enter();
+    Number order;
+    Order(order.get());
+    return ToScalar(order);
+}
+} // namespace bls24

@@ -10,20 +10,31 @@
 #include <serialize.h>
 #include <span.h>
 #include <support/allocators/secure.h>
+#include <prevector.h>
 #include <uint256.h>
 #include <util/strencodings.h>
 
 #include <blst.h>
 
 #include <array>
+#include <memory>
 #include <mutex>
 #include <ranges>
 #include <type_traits>
+#include <variant>
 #include <vector>
+
+namespace bls24 {
+class G1;
+class G2;
+} // namespace bls24
 
 //! The number a secret key is, in locked memory that is wiped when it is released.
 //! A key that was never set, or was moved from, holds none.
 using CBLSSecretScalar = std::vector<blst_scalar, secure_allocator<blst_scalar>>;
+
+//! The number a BLS24-509 secret key is, big-endian, in locked memory. Empty for any other key.
+using CBLS24SecretScalar = std::vector<uint8_t, secure_allocator<uint8_t>>;
 
 inline bool operator==(const blst_scalar& a, const blst_scalar& b) { return memcmp(a.b, b.b, sizeof(a.b)) == 0; }
 inline bool operator==(const blst_p1& a, const blst_p1& b) { return blst_p1_is_equal(&a, &b); }
@@ -64,9 +75,94 @@ constexpr int BLS_CURVE_SECKEY_SIZE{32};
 constexpr int BLS_CURVE_PUBKEY_SIZE{48};
 constexpr int BLS_CURVE_SIG_SIZE{96};
 
+// BLS24-509, where a signature is the short object and a public key the long one
+constexpr int BLS24_SECKEY_SIZE{52};
+constexpr int BLS24_PUBKEY_SIZE{256};
+constexpr int BLS24_SIG_SIZE{64};
+
+/**
+ * What an object holds when it is on BLS24-509, in place of the BLS12-381 form of the same role.
+ * Points are shared and never changed in place, as a point of G2 takes 776 bytes. An id is a
+ * number below either group order and has one form only.
+ */
+template <typename Impl>
+struct BLS24Form {
+    using type = std::monostate;
+    static constexpr size_t SIZE{0};
+};
+
+template <>
+struct BLS24Form<blst_p1> {
+    using type = std::shared_ptr<const bls24::G2>;
+    static constexpr size_t SIZE{BLS24_PUBKEY_SIZE};
+};
+
+template <>
+struct BLS24Form<blst_p2> {
+    using type = std::shared_ptr<const bls24::G1>;
+    static constexpr size_t SIZE{BLS24_SIG_SIZE};
+};
+
+template <>
+struct BLS24Form<CBLSSecretScalar> {
+    using type = CBLS24SecretScalar;
+    static constexpr size_t SIZE{BLS24_SECKEY_SIZE};
+};
+
+//! Decoding returns false, and leaves the object empty, for anything but the encoding of a point
+//! of the subgroup other than infinity, or of a number above zero and below the group order.
+bool BLS24Decode(std::shared_ptr<const bls24::G2>& out, Span<const uint8_t> bytes);
+bool BLS24Decode(std::shared_ptr<const bls24::G1>& out, Span<const uint8_t> bytes);
+bool BLS24Decode(CBLS24SecretScalar& out, Span<const uint8_t> bytes);
+inline bool BLS24Decode(std::monostate&, Span<const uint8_t>) { return false; }
+void BLS24Encode(uint8_t* out, const std::shared_ptr<const bls24::G2>& in);
+void BLS24Encode(uint8_t* out, const std::shared_ptr<const bls24::G1>& in);
+void BLS24Encode(uint8_t* out, const CBLS24SecretScalar& in);
+inline void BLS24Encode(uint8_t*, const std::monostate&) {}
+bool BLS24Equal(const std::shared_ptr<const bls24::G2>& a, const std::shared_ptr<const bls24::G2>& b);
+bool BLS24Equal(const std::shared_ptr<const bls24::G1>& a, const std::shared_ptr<const bls24::G1>& b);
+inline bool BLS24Equal(const CBLS24SecretScalar& a, const CBLS24SecretScalar& b) { return a == b; }
+inline bool BLS24Equal(const std::monostate&, const std::monostate&) { return true; }
+template <typename T>
+bool BLS24IsSet(const std::shared_ptr<T>& form) { return form != nullptr; }
+inline bool BLS24IsSet(const CBLS24SecretScalar& form) { return !form.empty(); }
+inline bool BLS24IsSet(const std::monostate&) { return false; }
+
+constexpr bool BLSIsBls24(BLSScheme scheme) { return scheme == BLSScheme::Bls24; }
+constexpr bool BLSIsBls24(BLSCurve curve) { return curve == BLSCurve::Bls24_509; }
+constexpr bool BLSIsBls24(BLSNoScheme) { return false; }
+constexpr BLSScheme BLSNativeArg(BLSScheme, bool is_bls24) { return is_bls24 ? BLSScheme::Bls24 : BLSScheme::Basic; }
+constexpr BLSCurve BLSNativeArg(BLSCurve, bool is_bls24) { return is_bls24 ? BLSCurve::Bls24_509 : BLSCurve::Bls12_381; }
+constexpr BLSNoScheme BLSNativeArg(BLSNoScheme, bool) { return {}; }
+//! A secret key is the same bytes under every scheme of its curve
+inline bool BLSDecode(CBLSSecretScalar& out, Span<const uint8_t> bytes, BLSCurve) { return BLSDecode(out, bytes, BLSNoScheme{}); }
+inline void BLSEncode(uint8_t* out, const CBLSSecretScalar& in, BLSCurve) { BLSEncode(out, in, BLSNoScheme{}); }
+
 class CBLSSignature;
 class CBLSPublicKey;
 
+//! The argument that selects an encoding: a scheme for public keys and signatures, a curve for
+//! secret keys, nothing for ids.
+template <typename Impl>
+struct BLSSchemeArg {
+    using type = BLSScheme;
+};
+template <>
+struct BLSSchemeArg<CBLSSecretScalar> {
+    using type = BLSCurve;
+};
+template <>
+struct BLSSchemeArg<uint256> {
+    using type = BLSNoScheme;
+};
+
+/**
+ * A BLS object of one role: an id, a secret key, a public key or a signature.
+ *
+ * An object is on BLS12-381 unless it was decoded under BLSScheme::Bls24 (BLSCurve::Bls24_509 for
+ * a secret key) or computed from objects that were. SerSize is the size on BLS12-381. An object
+ * that is not set has no curve and is written as zeros of the size of the scheme asked for.
+ */
 template <typename ImplType, size_t _SerSize, typename C>
 class CBLSWrapper
 {
@@ -75,16 +171,24 @@ class CBLSWrapper
     friend class CBLSSignature;
 
 protected:
+    using Bls24Type = typename BLS24Form<ImplType>::type;
+
     ImplType impl{};
+    //! Set iff the object is on BLS24-509, and then impl is not used
+    Bls24Type bls24{};
     bool fValid{false};
     mutable uint256 cachedHash;
 
 public:
     static constexpr size_t SerSize = _SerSize;
-    using SchemeArg = std::conditional_t<BLSHasScheme<ImplType>::value, BLSScheme, BLSNoScheme>;
-    //! BLSScheme::Basic for keys and signatures.
+    static constexpr size_t Bls24SerSize = BLS24Form<ImplType>::SIZE;
+    using SchemeArg = typename BLSSchemeArg<ImplType>::type;
+    //! BLSScheme::Basic for keys and signatures, BLS12-381 for secret keys.
     static constexpr SchemeArg DEFAULT_SCHEME{};
     static_assert(BLSScheme{} == BLSScheme::Basic);
+    static_assert(BLSCurve{} == BLSCurve::Bls12_381);
+
+    static constexpr size_t SizeFor(SchemeArg scheme) { return BLSIsBls24(scheme) ? Bls24SerSize : SerSize; }
 
     explicit CBLSWrapper() = default;
 
@@ -93,12 +197,14 @@ public:
     CBLSWrapper(CBLSWrapper&& ref) noexcept
     {
         std::swap(impl, ref.impl);
+        std::swap(bls24, ref.bls24);
         std::swap(fValid, ref.fValid);
         std::swap(cachedHash, ref.cachedHash);
     }
     CBLSWrapper& operator=(CBLSWrapper&& ref) noexcept
     {
         std::swap(impl, ref.impl);
+        std::swap(bls24, ref.bls24);
         std::swap(fValid, ref.fValid);
         std::swap(cachedHash, ref.cachedHash);
         return *this;
@@ -108,7 +214,8 @@ public:
 
     bool operator==(const C& r) const
     {
-        return fValid == r.fValid && impl == r.impl;
+        if (fValid != r.fValid || IsBls24() != r.IsBls24()) return false;
+        return IsBls24() ? BLS24Equal(bls24, r.bls24) : impl == r.impl;
     }
     bool operator!=(const C& r) const
     {
@@ -124,6 +231,12 @@ public:
         return fValid;
     }
 
+    //! Whether the object is on BLS24-509. An object that is not set is on no curve.
+    bool IsBls24() const { return BLS24IsSet(bls24); }
+
+    //! The scheme or curve the object is encoded under where none is named
+    SchemeArg NativeScheme() const { return BLSNativeArg(SchemeArg{}, IsBls24()); }
+
     void Reset()
     {
         *(static_cast<C*>(this)) = C();
@@ -131,13 +244,21 @@ public:
 
     void SetBytes(Span<const uint8_t> vecBytes, SchemeArg scheme = DEFAULT_SCHEME)
     {
-        if (vecBytes.size() != SerSize) {
-            Reset();
-            return;
+        bool ok{false};
+        if (vecBytes.size() == SizeFor(scheme) && !std::ranges::all_of(vecBytes, [](uint8_t c) { return c == 0; })) {
+            if (BLSIsBls24(scheme)) {
+                Bls24Type decoded{};
+                if (BLS24Decode(decoded, vecBytes)) {
+                    Reset();
+                    bls24 = std::move(decoded);
+                    ok = true;
+                }
+            } else {
+                bls24 = Bls24Type{};
+                ok = BLSDecode(impl, vecBytes, scheme) && !(impl == ImplType());
+            }
         }
-
-        if (!std::ranges::all_of(vecBytes, [](uint8_t c) { return c == 0; }) && BLSDecode(impl, vecBytes, scheme) &&
-            !(impl == ImplType())) {
+        if (ok) {
             fValid = true;
         } else {
             Reset();
@@ -145,17 +266,28 @@ public:
         cachedHash.SetNull();
     }
 
-    std::vector<uint8_t> ToByteVector(SchemeArg scheme = DEFAULT_SCHEME) const
+    //! The encoding under the scheme: of its size, and zeros for an object that is not set or is
+    //! on the other curve.
+    std::vector<uint8_t> ToByteVector(SchemeArg scheme) const
     {
-        std::vector<uint8_t> ret(SerSize, 0);
-        if (fValid) BLSEncode(ret.data(), impl, scheme);
+        std::vector<uint8_t> ret(SizeFor(scheme), 0);
+        if (fValid && IsBls24() == BLSIsBls24(scheme)) {
+            if (IsBls24()) {
+                BLS24Encode(ret.data(), bls24);
+            } else {
+                BLSEncode(ret.data(), impl, scheme);
+            }
+        }
         return ret;
     }
+    std::vector<uint8_t> ToByteVector() const { return ToByteVector(NativeScheme()); }
 
+    //! The encoding of an object on BLS12-381. Zeros for one on BLS24-509, whose encoding has
+    //! another size: ToByteVector() gives it.
     std::array<uint8_t, SerSize> ToBytes(SchemeArg scheme = DEFAULT_SCHEME) const
     {
         std::array<uint8_t, SerSize> ret{};
-        if (fValid) BLSEncode(ret.data(), impl, scheme);
+        if (fValid && !IsBls24() && !BLSIsBls24(scheme)) BLSEncode(ret.data(), impl, scheme);
         return ret;
     }
 
@@ -174,7 +306,7 @@ public:
             return false;
         }
         auto b = ParseHex(str);
-        if (b.size() != SerSize) {
+        if (b.size() != SizeFor(scheme)) {
             Reset();
             return false;
         }
@@ -182,52 +314,68 @@ public:
         return IsValid();
     }
 
-    // cppcheck-suppress functionStatic
     inline void Serialize(SizeComputer& s) const
     {
-        s.seek(SerSize);
+        s.seek(SizeFor(NativeScheme()));
     }
 
     template <typename Stream>
-    inline void Serialize(Stream& s, SchemeArg scheme = DEFAULT_SCHEME) const
+    inline void Serialize(Stream& s, SchemeArg scheme) const
     {
-        const auto bytes{ToBytes(scheme)};
-        s.write(AsBytes(Span{bytes.data(), SerSize}));
+        if (BLSIsBls24(scheme)) {
+            const auto bytes{ToByteVector(scheme)};
+            s.write(AsBytes(Span{bytes}));
+        } else {
+            const auto bytes{ToBytes(scheme)};
+            s.write(AsBytes(Span{bytes.data(), SerSize}));
+        }
+    }
+
+    //! Under the scheme of the object's own curve. One that is not set is written as on BLS12-381.
+    template <typename Stream>
+    inline void Serialize(Stream& s) const
+    {
+        Serialize(s, NativeScheme());
     }
 
     template <typename Stream>
     inline void Unserialize(Stream& s, SchemeArg scheme = DEFAULT_SCHEME)
     {
-        std::array<uint8_t, SerSize> vecBytes{};
-        s.read(AsWritableBytes(Span{vecBytes.data(), SerSize}));
+        std::array<uint8_t, std::max(SerSize, Bls24SerSize)> buffer{};
+        const Span<uint8_t> vecBytes{buffer.data(), SizeFor(scheme)};
+        s.read(AsWritableBytes(vecBytes));
         SetBytes(vecBytes, scheme);
         if (CheckMalleable(vecBytes, scheme)) return;
         if constexpr (BLSHasScheme<ImplType>::value) {
-            // The bytes may be a valid encoding under the other scheme. Such an object is not kept:
-            // it reads as invalid instead of failing the whole deserialization.
-            const BLSScheme opposite{scheme == BLSScheme::Legacy ? BLSScheme::Basic : BLSScheme::Legacy};
-            SetBytes(vecBytes, opposite);
-            if (CheckMalleable(vecBytes, opposite)) {
-                Reset();
-                return;
+            if (!BLSIsBls24(scheme)) {
+                // The bytes may be a valid encoding under the other scheme. Such an object is not kept:
+                // it reads as invalid instead of failing the whole deserialization.
+                const BLSScheme opposite{scheme == BLSScheme::Legacy ? BLSScheme::Basic : BLSScheme::Legacy};
+                SetBytes(vecBytes, opposite);
+                if (CheckMalleable(vecBytes, opposite)) {
+                    Reset();
+                    return;
+                }
             }
         }
+        Reset();
         throw std::ios_base::failure("malleable BLS object");
     }
 
-    inline bool CheckMalleable(Span<uint8_t> vecBytes, const SchemeArg scheme) const
+    inline bool CheckMalleable(Span<const uint8_t> vecBytes, const SchemeArg scheme) const
     {
-        const auto bytes{ToBytes(scheme)};
-        if (memcmp(vecBytes.data(), bytes.data(), SerSize)) {
-            // TODO not sure if this is actually possible with the BLS libs. I'm assuming here that somewhere deep inside
-            // these libs masking might happen, so that 2 different binary representations could result in the same object
-            // representation
-            return false;
+        // Whether the bytes are what the object is encoded as: any other bytes that decode to the
+        // same object would make it malleable.
+        if (BLSIsBls24(scheme)) {
+            const auto bytes{ToByteVector(scheme)};
+            return vecBytes.size() == bytes.size() && memcmp(vecBytes.data(), bytes.data(), bytes.size()) == 0;
         }
-        return true;
+        const auto bytes{ToBytes(scheme)};
+        return vecBytes.size() == SerSize && memcmp(vecBytes.data(), bytes.data(), SerSize) == 0;
     }
 
-    inline std::string ToString(SchemeArg scheme = DEFAULT_SCHEME) const { return HexStr(ToBytes(scheme)); }
+    inline std::string ToString(SchemeArg scheme) const { return HexStr(ToByteVector(scheme)); }
+    inline std::string ToString() const { return ToString(NativeScheme()); }
 };
 
 class CBLSId : public CBLSWrapper<uint256, BLS_CURVE_ID_SIZE, CBLSId>
@@ -263,7 +411,10 @@ public:
     using CBLSWrapper::CBLSWrapper;
 
     CBLSSecretKey() = default;
-    explicit CBLSSecretKey(Span<const unsigned char> vecBytes) { SetBytes(vecBytes); }
+    explicit CBLSSecretKey(Span<const unsigned char> vecBytes, BLSCurve curve = BLSCurve::Bls12_381)
+    {
+        SetBytes(vecBytes, curve);
+    }
     CBLSSecretKey(const CBLSSecretKey&) = default;
     CBLSSecretKey(CBLSSecretKey&&) noexcept = default;
     //! Assigning releases the memory of the key held before, which wipes it.
@@ -275,7 +426,7 @@ public:
 
 #ifndef BUILD_BITCOIN_INTERNAL
     //! MakeNewKey() is invariant to BLS scheme
-    void MakeNewKey();
+    void MakeNewKey(BLSCurve curve = BLSCurve::Bls12_381);
 #endif
     //! SecretKeyShare() is invariant to BLS scheme
     bool SecretKeyShare(Span<CBLSSecretKey> msk, const CBLSId& id);
@@ -283,6 +434,11 @@ public:
     //! GetPublicKey() is invariant to BLS scheme
     [[nodiscard]] CBLSPublicKey GetPublicKey() const;
     [[nodiscard]] CBLSSignature Sign(const uint256& hash) const;
+
+    [[nodiscard]] BLSCurve GetCurve() const { return NativeScheme(); }
+    //! A signature of the key's own public key, in a domain apart from that of messages. Only
+    //! for a key on BLS24-509.
+    [[nodiscard]] CBLSSignature ProvePossession() const;
 };
 
 static_assert(!BLSSetBytesTakesScheme<CBLSSecretKey>);
@@ -308,6 +464,7 @@ public:
     bool PublicKeyShare(Span<CBLSPublicKey> mpk, const CBLSId& id);
     bool DHKeyExchange(const CBLSSecretKey& sk, const CBLSPublicKey& pk);
 
+    [[nodiscard]] BLSCurve GetCurve() const { return BLSCurveOf(NativeScheme()); }
 };
 
 //! A BLS object together with the encoding it has in the structure that owns it.
@@ -368,6 +525,10 @@ public:
                                               BLSScheme scheme = BLSScheme::Basic) const;
 
     bool Recover(Span<CBLSSignature> sigs, Span<CBLSId> ids);
+
+    [[nodiscard]] BLSCurve GetCurve() const { return BLSCurveOf(NativeScheme()); }
+    //! Whether this is what CBLSSecretKey::ProvePossession() of the key's secret returns
+    [[nodiscard]] bool VerifyPossession(const CBLSPublicKey& pubKey) const;
 };
 
 /**
@@ -383,8 +544,10 @@ class CBLSLazyWrapper
 private:
     mutable std::mutex mutex;
 
-    // The encoding of the object under bufScheme, meaningful when bufValid is set
-    mutable std::array<uint8_t, BLSObject::SerSize> vecBytes{};
+    // The encoding of the object under bufScheme, meaningful when bufValid is set. It is of the
+    // size of that scheme, and kept in place for a size of BLS12-381.
+    using Buffer = prevector<BLSObject::SerSize, uint8_t>;
+    mutable Buffer vecBytes;
     mutable bool bufValid{false};
     mutable BLSScheme bufScheme{BLSScheme::Basic};
 
@@ -411,12 +574,13 @@ private:
         return obj;
     }
 
-    std::array<uint8_t, BLSObject::SerSize> EncodeLocked(const BLSScheme scheme) const
+    Buffer EncodeLocked(const BLSScheme scheme) const
     {
         if (bufValid && bufScheme == scheme) {
             return vecBytes;
         }
-        const auto bytes{DecodeLocked().ToBytes(scheme)};
+        const auto encoded{DecodeLocked().ToByteVector(scheme)};
+        const Buffer bytes(encoded.begin(), encoded.end());
         if (objInitialized && !bufValid) {
             vecBytes = bytes;
             bufValid = true;
@@ -438,7 +602,8 @@ protected:
     void UnserializeAs(Stream& s, const BLSScheme scheme)
     {
         std::unique_lock<std::mutex> l(mutex);
-        s.read(AsWritableBytes(Span{vecBytes.data(), BLSObject::SerSize}));
+        vecBytes.resize(BLSObject::SizeFor(scheme));
+        s.read(AsWritableBytes(Span{vecBytes.data(), vecBytes.size()}));
         bufValid = std::any_of(vecBytes.begin(), vecBytes.end(), [](uint8_t c) { return c != 0; });
         bufScheme = scheme;
         objInitialized = false;
@@ -479,7 +644,7 @@ public:
         if (r.bufValid) {
             vecBytes = r.vecBytes;
         } else {
-            std::fill(vecBytes.begin(), vecBytes.end(), 0);
+            vecBytes.clear();
         }
         objInitialized = r.objInitialized;
         if (r.objInitialized) {
@@ -491,10 +656,12 @@ public:
         return *this;
     }
 
-    // cppcheck-suppress functionStatic
-    inline void Serialize(SizeComputer& s) const
+    //! The scheme the object is written under where none is named: that of its curve
+    BLSScheme NativeScheme() const
     {
-        s.seek(BLSObject::SerSize);
+        std::unique_lock<std::mutex> l(mutex);
+        if (bufValid) return BLSSchemeOf(BLSCurveOf(bufScheme));
+        return objInitialized ? obj.NativeScheme() : BLSScheme::Basic;
     }
 
     void Set(const BLSObject& _obj)
@@ -541,16 +708,21 @@ public:
     }
 };
 
-//! Signatures only travel in messages and payloads that are always basic.
+//! A signature is written under the scheme of its curve where none is named, and read as one of
+//! BLS12-381. A structure that may hold a signature of BLS24-509 names the scheme when it reads.
 class CBLSLazySignature : public CBLSLazyWrapper<CBLSSignature>
 {
 public:
-    using CBLSLazyWrapper::Serialize;
-
     template <typename Stream>
     void Serialize(Stream& s) const
     {
-        CBLSLazyWrapper::SerializeAs(s, BLSScheme::Basic);
+        CBLSLazyWrapper::SerializeAs(s, NativeScheme());
+    }
+
+    template <typename Stream>
+    void Serialize(Stream& s, const BLSScheme scheme) const
+    {
+        CBLSLazyWrapper::SerializeAs(s, scheme);
     }
 
     template <typename Stream>
@@ -559,7 +731,13 @@ public:
         CBLSLazyWrapper::UnserializeAs(s, BLSScheme::Basic);
     }
 
-    uint256 GetHash() const { return CBLSLazyWrapper::GetHashAs(BLSScheme::Basic); }
+    template <typename Stream>
+    void Unserialize(Stream& s, const BLSScheme scheme)
+    {
+        CBLSLazyWrapper::UnserializeAs(s, scheme);
+    }
+
+    uint256 GetHash() const { return CBLSLazyWrapper::GetHashAs(NativeScheme()); }
 
     std::string ToString() const { return CBLSLazyWrapper::Get().ToString(); }
 };
@@ -568,8 +746,6 @@ public:
 class CBLSLazyPublicKey : public CBLSLazyWrapper<CBLSPublicKey>
 {
 public:
-    using CBLSLazyWrapper::Serialize;
-
     template <typename Stream>
     void Serialize(Stream& s, const BLSScheme scheme) const
     {
