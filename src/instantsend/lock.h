@@ -63,22 +63,24 @@ struct InstantSendLock {
         return Consensus::IsBls24LLMQ(type) ? BLS24_VERSION : CURRENT_VERSION;
     }
 
-    /** Blocks past the switch to BLS24-509 during which a lock of the quorums of BLS12-381 is
-     *  still taken: one signed just below the switch reaches nodes whose tip is already past it.
-     *  No longer than that: from the switch on such a lock is one a forger of BLS12-381 can make. */
-    static constexpr int SWITCH_GRACE_BLOCKS{8};
-
-    /** Whether a lock of this version is taken on a chain that has decided the switch at
-     *  switch_height (0: not decided, or InstantSend has no quorums on BLS24-509). The quorums on
-     *  BLS24-509 sign from the switch height and formed in cycles below it, so the cycle a lock
-     *  names says nothing here. Their locks are taken from the block that decides the switch, a
-     *  window of blocks ahead of it, and those of BLS12-381 until the grace has passed: a node
-     *  whose tip is a few blocks ahead of the signers' or behind them takes the same locks. */
+    /** Whether a lock of this version is taken by a node at this tip, on a chain that has decided
+     *  the switch at switch_height (0: not decided, or InstantSend has no quorums on BLS24-509).
+     *
+     *  The quorums of BLS12-381 sign while their tip is below switch_height - 1, when the next
+     *  block is still theirs, and a node takes a lock of theirs under the same condition. A lock
+     *  signed at the last such tip that reaches a node a block later is lost; its transaction is
+     *  mined as any other. No block of grace is given: a lock of BLS12-381 that is taken after
+     *  the switch is one a forger of that curve can make for any transaction.
+     *
+     *  The quorums on BLS24-509 sign from that tip on and formed in cycles below the switch, so
+     *  the cycle a lock names says nothing here. Their locks are taken from the block that
+     *  decides the switch, a window of blocks ahead of it: a node whose tip trails the signers'
+     *  by a few blocks takes them. */
     [[nodiscard]] static bool VersionInForce(uint8_t version, int switch_height, int tip_height)
     {
         if (version == BLS24_VERSION) return switch_height != 0;
         if (version != CURRENT_VERSION) return false;
-        return switch_height == 0 || tip_height < switch_height + SWITCH_GRACE_BLOCKS;
+        return switch_height == 0 || tip_height + 1 < switch_height;
     }
 
     uint256 GetRequestId() const;

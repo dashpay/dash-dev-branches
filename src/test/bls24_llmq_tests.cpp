@@ -604,21 +604,20 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
     // No switch decided: the first version only
     BOOST_CHECK(Lock::VersionInForce(1, 0, 990));
     BOOST_CHECK(!Lock::VersionInForce(2, 0, 990));
-    // Decided: both for a node whose tip is below the switch, at it or a few blocks past it. The
-    // quorum that signs at the switch formed in a cycle that ended at it or below it, so no cycle
-    // is asked for
-    for (const int tip : {976, 997, 998, 999, 1000, 1001, switch_height + Lock::SWITCH_GRACE_BLOCKS - 1}) {
+    // Decided, and the next block is one of the quorums of BLS12-381: both. The quorum on
+    // BLS24-509 that signs at the switch formed in a cycle below it, so no cycle is asked for
+    for (const int tip : {976, 997, 998}) {
         BOOST_CHECK(Lock::VersionInForce(1, switch_height, tip));
         BOOST_CHECK(Lock::VersionInForce(2, switch_height, tip));
     }
-    // Once the grace has passed: the second version only
-    for (const int tip : {switch_height + Lock::SWITCH_GRACE_BLOCKS, 1100}) {
+    // From the tip at which the signers pass to BLS24-509: the second version only, at once
+    for (const int tip : {999, 1000, 1001, 1008, 1100}) {
         BOOST_CHECK(!Lock::VersionInForce(1, switch_height, tip));
         BOOST_CHECK(Lock::VersionInForce(2, switch_height, tip));
     }
     // No other version
-    BOOST_CHECK(!Lock::VersionInForce(0, switch_height, 999));
-    BOOST_CHECK(!Lock::VersionInForce(3, switch_height, 999));
+    BOOST_CHECK(!Lock::VersionInForce(0, switch_height, 990));
+    BOOST_CHECK(!Lock::VersionInForce(3, switch_height, 990));
 
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(BLS24_ROTATED_TYPE), 2);
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024), 1);

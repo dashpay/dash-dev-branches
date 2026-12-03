@@ -3944,9 +3944,10 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
     // a quorum of BLS12-381 could be forged to ban every masternode that holds a key on BLS24-509
     // and so keep them out of the quorums on that curve. If Platform was left with BLS12-381, no
     // ban has authority from then on. The bans taken before the switch are dropped at the switch
-    // (ResetAllPlatformBans).
+    // (ResetAllPlatformBans). "Once they sign" is as for every other signer: from the tip below
+    // the switch height, when the next block is theirs.
     const int switch_height{m_chainman.Bls24SwitchHeight(tip)};
-    const bool bls24_signing{switch_height != 0 && tipHeight >= switch_height};
+    const bool bls24_signing{switch_height != 0 && tipHeight + 1 >= switch_height};
     Consensus::LLMQType llmq_type = m_chainparams.GetConsensus().PlatformType(bls24_signing);
     const auto llmq_params{m_chainparams.GetLLMQ(llmq_type)};
     if (!llmq_params || llmq_params->bls24 != bls24_signing) {
