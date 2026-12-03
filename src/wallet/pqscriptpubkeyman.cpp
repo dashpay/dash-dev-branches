@@ -420,6 +420,7 @@ std::vector<WalletDestination> PQScriptPubKeyMan::MarkUnusedAddresses(WalletBatc
     // An address beyond those handed out received coins: this wallet was restored from its seed,
     // or another copy of it is in use.
     LogPrintf("PQScriptPubKeyMan: %s address %u is in use, marking the addresses up to it as used\n", FormatPQAddressType(type), index);
+    DistrustStates();
     for (uint32_t i = next; i <= index; ++i) {
         const auto entry_it = m_entries.find({type, i});
         if (entry_it == m_entries.end()) continue;
@@ -597,22 +598,32 @@ void PQScriptPubKeyMan::ObserveSpend(WalletBatch& batch, const CScript& spent_sc
     const auto state_it = m_states.find(id);
     if (state_it == m_states.end()) return;
 
+    bool foreign_signer{false};
     for (const auto& element : PushedElements(script_sig)) {
         if (element.size() < shrincs::STATEFUL_SIG_SIZE_MIN + 1) continue;
         const auto used = shrincs::StateCounterFromSignature(Span{element}.first(element.size() - 1), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
         if (!used || *used < state_it->second.next) continue;
-        // A state this wallet has no record of using: another copy of the wallet signed, or
-        // this one was restored from an older file.
-        PQKeyState updated;
-        updated.next = *used + 1;
-        LogPrintf("PQScriptPubKeyMan: a spend of %s address %u used SHRINCS state %u, unknown to this wallet: continuing after it\n",
+        // Every state this wallet signs with is recorded before the signature is made, so a
+        // state it has no record of was used by another copy of the wallet, or this file is
+        // older than the wallet it belongs to.
+        LogPrintf("PQScriptPubKeyMan: a spend of %s address %u used SHRINCS state %u, unknown to this wallet\n",
                   FormatPQAddressType(id.first), id.second, *used);
-        if (batch.WritePQState(static_cast<uint8_t>(id.first), id.second, updated)) {
-            state_it->second = updated;
-        } else {
-            // Without a durable record the stateful path of this key is not safe in this session.
-            state_it->second.next = shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
-        }
+        foreign_signer = true;
+    }
+    if (foreign_signer) DistrustStates();
+}
+
+void PQScriptPubKeyMan::DistrustStates()
+{
+    LOCK(m_wallet_mutex);
+    if (!IsStatefulAllowed()) return;
+    LogPrintf("PQScriptPubKeyMan: another copy of this wallet is in use, or this file is out of date: SHRINCS keys sign on the stateless path from now on\n");
+    if (!SetStatefulAllowed(false)) {
+        // Without a durable record, at least this session must not sign statefully.
+        const uint64_t capacity{shrincs::StatefulCapacity(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)};
+        for (auto& [state_id, state] : m_states) state.next = capacity;
+        m_stateful_default = false;
+        if (m_meta) m_meta->stateful_allowed = false;
     }
 }
 

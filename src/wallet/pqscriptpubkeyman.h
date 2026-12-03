@@ -135,8 +135,9 @@ public:
 
     /**
      * Learn from a spend of one of our outputs that was seen in the mempool or
-     * in a block: a SHRINCS signature in it shows a state that is used up,
-     * whichever copy of this wallet made it.
+     * in a block. A SHRINCS signature in it that used a state this wallet has
+     * no record of was made by another copy of the wallet, so no state in
+     * here can be trusted and the stateful path is given up for good.
      */
     void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CScript& script_sig);
 
@@ -191,6 +192,9 @@ private:
     bool BuildEntry(Entry& entry, PQAddressType type) const;
     void IndexEntry(const KeyId& id, const Entry& entry);
     uint32_t ReadyCount(PQAddressType type) const;
+
+    /** Stop signing statefully: something shows that this wallet's record of used states is incomplete. */
+    void DistrustStates();
 
     /** The leaves a spend may use now, the preferred one first. */
     std::vector<pqsig::LeafSpend> SpendableLeaves(const KeyId& id) const;
