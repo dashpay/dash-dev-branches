@@ -7,6 +7,7 @@
 
 #include <bls/scheme.h>
 #include <bls24/enabled.h>
+#include <util/check.h>
 #include <hash.h>
 #include <serialize.h>
 #include <span.h>
@@ -283,12 +284,17 @@ public:
         cachedHash.SetNull();
     }
 
-    //! The encoding under the scheme: of its size, and zeros for an object that is not set or is
-    //! on the other curve.
+    //! Whether the object can be written under the scheme: one that is set has an encoding on its
+    //! own curve only. To ask for the other is a mistake of the caller, which would otherwise
+    //! write an object that is set as one that is not.
+    [[nodiscard]] bool EncodesAs(SchemeArg scheme) const { return !fValid || IsBls24() == BLSIsBls24(scheme); }
+
+    //! The encoding under the scheme: of its size, and zeros for an object that is not set. One
+    //! on the other curve has no encoding under the scheme: see EncodesAs().
     std::vector<uint8_t> ToByteVector(SchemeArg scheme) const
     {
         std::vector<uint8_t> ret(SizeFor(scheme), 0);
-        if (fValid && IsBls24() == BLSIsBls24(scheme)) {
+        if (Assume(EncodesAs(scheme)) && fValid) {
             if (IsBls24()) {
                 BLS24Encode(ret.data(), bls24);
             } else {
@@ -299,12 +305,13 @@ public:
     }
     std::vector<uint8_t> ToByteVector() const { return ToByteVector(NativeScheme()); }
 
-    //! The encoding of an object on BLS12-381. Zeros for one on BLS24-509, whose encoding has
-    //! another size: ToByteVector() gives it.
+    //! The encoding of an object on BLS12-381, of the size of that curve. An object on BLS24-509
+    //! has none of that size: ToByteVector() gives its own, and to ask for this one is a mistake
+    //! of the caller.
     std::array<uint8_t, SerSize> ToBytes(SchemeArg scheme = DEFAULT_SCHEME) const
     {
         std::array<uint8_t, SerSize> ret{};
-        if (fValid && !IsBls24() && !BLSIsBls24(scheme)) BLSEncode(ret.data(), impl, scheme);
+        if (Assume(!BLSIsBls24(scheme) && EncodesAs(scheme)) && fValid) BLSEncode(ret.data(), impl, scheme);
         return ret;
     }
 

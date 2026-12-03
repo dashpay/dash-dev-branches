@@ -157,6 +157,71 @@ bool CDKGSession::Init(const uint256& _myProTxHash, int _quorumIndex)
 }
 
 // only performs cheap verifications, but not the signature of the message. this is checked with batched verification
+uint256 CDKGSession::ContributionSignHash(Span<const std::byte> raw, size_t sig_size)
+{
+    // CDKGContribution::GetSignHash() without the message: its bytes with the signature blanked
+    HashWriter hw{};
+    hw.write(raw.first(raw.size() - sig_size));
+    const std::vector<std::byte> no_signature(sig_size);
+    hw.write(no_signature);
+    return hw.GetHash();
+}
+
+bool CDKGSession::PreAuthenticateContribution(Span<const std::byte> raw, bool& retBan) const
+{
+    CDKGLogger logger(*this, __func__, __LINE__);
+    retBan = false;
+
+    const size_t key_size{CBLSPublicKey::SizeFor(BLSScheme::Bls24)};
+    const size_t sig_size{CBLSSignature::SizeFor(BLSScheme::Bls24)};
+    const auto threshold{static_cast<size_t>(params.threshold)};
+    // type, quorum, member, then the count of the verification vector
+    const size_t header{1 + 32 + 32};
+    const size_t count_size{GetSizeOfCompactSize(threshold)};
+    if (raw.size() < header + count_size + threshold * key_size + sig_size) {
+        logger.Batch("contribution too short for this quorum");
+        retBan = true;
+        return false;
+    }
+    SpanReader reader{UCharSpanCast(raw)};
+    uint8_t type;
+    uint256 quorum_hash, pro_tx_hash;
+    reader >> type >> quorum_hash >> pro_tx_hash;
+    if (type != std23::to_underlying(params.type)) {
+        retBan = true;
+        return false;
+    }
+    if (quorum_hash != m_quorum_base_block_index->GetBlockHash()) {
+        logger.Batch("contribution for wrong quorum, rejecting");
+        return false;
+    }
+    const auto* member{GetMember(pro_tx_hash)};
+    if (member == nullptr) {
+        logger.Batch("contributor not a member of this quorum, rejecting contribution");
+        retBan = true;
+        return false;
+    }
+    if (ReadCompactSize(reader) != threshold) {
+        logger.Batch("invalid verification vector length");
+        retBan = true;
+        return false;
+    }
+    if (member->contributions.size() >= 2) {
+        logger.Batch("dropping contribution from %s as we already got %d contributions", member->dmn->proTxHash.ToString(),
+                     member->contributions.size());
+        return false;
+    }
+    CBLSSignature sig;
+    sig.SetBytes(UCharSpanCast(raw.last(sig_size)), BLSScheme::Bls24);
+    if (!sig.IsValid() ||
+        !sig.VerifyInsecure(member->dmn->pdmnState->QuorumOperatorKey(/*bls24=*/true), ContributionSignHash(raw, sig_size))) {
+        logger.Batch("contribution without the signature of the member it names");
+        retBan = true;
+        return false;
+    }
+    return true;
+}
+
 bool CDKGSession::PreVerifyMessage(const CDKGContribution& qc, bool& retBan) const
 {
     CDKGLogger logger(*this, __func__, __LINE__);

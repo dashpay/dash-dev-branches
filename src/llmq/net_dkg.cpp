@@ -430,6 +430,16 @@ bool ProcessPendingMessageBatch(const CConnman& connman, CDKGSession& session, c
 
     for (const auto& p : msgs) {
         const NodeId& nodeId = p.first;
+        if constexpr (std::is_same_v<Message, CDKGContribution>) {
+            // A verification vector on BLS24-509 is by far the most expensive thing to decode:
+            // not before the bytes are known to come from a member
+            if (bool pre_ban{false};
+                params.bls24 && !session.PreAuthenticateContribution(MakeByteSpan(*p.second), pre_ban)) {
+                LogPrint(BCLog::LLMQ_DKG, "%s -- contribution failed authentication before decoding, peer=%d\n", __func__, nodeId);
+                if (pre_ban) peerman.PeerMisbehaving(nodeId, 100);
+                continue;
+            }
+        }
         auto msg = DeserializeCheckedDKGMessage<Message>(*p.second, params, nodeId);
         if (!msg) {
             peerman.PeerMisbehaving(nodeId, 100);

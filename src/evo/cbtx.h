@@ -77,7 +77,12 @@ public:
                 READWRITE(COMPACTSIZE(obj.bestCLHeightDiff));
                 // The 96 bytes of a signature of BLS12-381. A ChainLock of another scheme leaves
                 // them zero, as no ChainLock does, and is in the proof below.
-                READWRITE(BLSEncoded(const_cast<CBLSLazySignature&>(obj.bestCLSignature), BLSScheme::Basic));
+                if (ser_action.ForRead() || obj.bestCLSignature.NativeScheme() != BLSScheme::Bls24) {
+                    READWRITE(BLSEncoded(const_cast<CBLSLazySignature&>(obj.bestCLSignature), BLSScheme::Basic));
+                } else {
+                    std::array<uint8_t, CBLSSignature::SerSize> no_signature{};
+                    READWRITE(no_signature);
+                }
                 READWRITE(obj.creditPoolBalance);
                 if (obj.nVersion >= Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     READWRITE(obj.merkleRootAssetUnlocks);

@@ -213,6 +213,94 @@ std::vector<bn_st> Numbers(Span<const Scalar> factors)
     return numbers;
 }
 
+/**
+ * The sum of more than a handful of points of G2, each times its factor, in variable time.
+ *
+ * This is the method of RELIC's ep4_mul_sim_lot for many points, step for step: every factor is
+ * split along the endomorphism into eight short ones, every point goes with its seven images,
+ * and the short factors are summed by the bucket method, most significant digit first. RELIC
+ * takes the digits and the images from the stack, about ten kilobytes per point, which the stack
+ * of a worker thread does not have for the verification vector of a large quorum. Here they are
+ * on the heap, so the whole vector is summed at once: split into small groups, as it would have
+ * to be for the stack, the same sum costs more than twice the additions.
+ */
+G2 BucketSum(Span<const G2* const> points, const std::vector<bn_st>& factors)
+{
+    constexpr int SUBSCALARS{8};
+    const size_t n{points.size()};
+    const size_t len{RLC_FP_BITS + 1};
+    // The digits of bn_rec_naf fit in int8_t only up to a width of 8
+    const int width{std::clamp(static_cast<int>(util_bits_dig(n)) - 2, 2, 8)};
+    std::vector<int8_t> digits(SUBSCALARS * n * len);
+    std::vector<ep4_st> images(SUBSCALARS * n);
+    std::vector<ep4_st> buckets(size_t{1} << (width - 2));
+
+    Number order, base;
+    Order(order.get());
+    ep_curve_frbase(base.get());
+    bn_t parts[SUBSCALARS];
+    for (auto& part : parts) {
+        bn_null(part);
+        bn_new(part);
+    }
+    size_t longest{0};
+    for (size_t i{0}; i < n; i++) {
+        ep4_st* image{&images[SUBSCALARS * i]};
+        ep4_norm(image, P(*points[i]));
+        for (int j{1}; j < SUBSCALARS; j++) {
+            ep4_psi(image + j, image + j - 1);
+        }
+        bn_mod(parts[0], &factors[i], order.get());
+        bn_rec_frb(parts, SUBSCALARS, parts[0], base.get(), order.get(), ep_curve_get_rec(), ep_curve_is_pairf() == EP_BN);
+        for (int j{0}; j < SUBSCALARS; j++) {
+            int8_t* naf{&digits[(SUBSCALARS * i + j) * len]};
+            size_t length{len};
+            bn_rec_naf(naf, &length, parts[j], width);
+            if (bn_sign(parts[j]) == RLC_NEG) {
+                for (size_t digit{0}; digit < length; digit++) {
+                    naf[digit] = -naf[digit];
+                }
+            }
+            longest = std::max(longest, length);
+        }
+    }
+    // The endomorphism may return projective points
+    ep4_norm_sim(reinterpret_cast<ep4_t*>(images.data()), reinterpret_cast<const ep4_t*>(images.data()),
+                 static_cast<int>(images.size()));
+
+    ep4_st sum, term, running, total;
+    ep4_set_infty(&sum);
+    for (ep4_st& bucket : buckets) {
+        ep4_set_infty(&bucket);
+    }
+    for (size_t bit{longest}; bit-- > 0;) {
+        for (size_t i{0}; i < images.size(); i++) {
+            int8_t digit{digits[i * len + bit]};
+            if (digit == 0) continue;
+            ep4_copy(&term, &images[i]);
+            if (digit < 0) {
+                digit = -digit;
+                ep4_neg(&term, &term);
+            }
+            ep4_add(&buckets[digit / 2], &buckets[digit / 2], &term);
+        }
+        // Bucket d holds what goes times 2d + 1
+        ep4_set_infty(&running);
+        ep4_set_infty(&total);
+        for (size_t d{buckets.size()}; d-- > 0;) {
+            ep4_add(&running, &running, &buckets[d]);
+            if (d == 0) ep4_dbl(&total, &total);
+            ep4_add(&total, &total, &running);
+            ep4_set_infty(&buckets[d]);
+        }
+        ep4_dbl(&sum, &sum);
+        ep4_add(&sum, &sum, &total);
+    }
+    G2 result;
+    ep4_norm(P(result), &sum);
+    return result;
+}
+
 Scalar ToScalar(const Number& number)
 {
     Scalar scalar;
@@ -380,7 +468,8 @@ void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b)
 bool SecretKeyShare(uint8_t* out, Span<const uint8_t* const> coefficients, const uint256& id)
 {
     Enter();
-    if (coefficients.empty()) return false;
+    // The share of id zero is the secret itself
+    if (coefficients.empty() || id.IsNull()) return false;
     const Number x{id};
     Number order, y;
     Order(order.get());
@@ -496,6 +585,8 @@ G2 WeightedSum(Span<const G2* const> points, Span<const Scalar> factors)
     Enter();
     assert(points.size() == factors.size());
     std::vector<bn_st> numbers{Numbers(factors)};
+    // RELIC changes its method at this number of points, to the one that BucketSum is
+    if (points.size() > 10) return BucketSum(points, numbers);
     G2 sum;
     for (size_t done{0}; done < points.size(); done += SIM_CHUNK) {
         const size_t count{std::min(SIM_CHUNK, points.size() - done)};
@@ -514,7 +605,8 @@ G2 WeightedSum(Span<const G2* const> points, Span<const Scalar> factors)
 bool PublicKeyShare(G2& out, Span<const G2* const> coefficients, const uint256& id)
 {
     Enter();
-    if (coefficients.empty()) return false;
+    // No member has id zero: its share would be the quorum key
+    if (coefficients.empty() || id.IsNull()) return false;
     // Every coefficient times a power of the id
     const Number x{id};
     Number order, power;

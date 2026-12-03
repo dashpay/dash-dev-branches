@@ -204,6 +204,14 @@ public:
     virtual std::optional<CDKGContribution> Contribute() { return std::nullopt; }
     virtual std::optional<CDKGContribution> SendContributions() { return std::nullopt; }
     bool PreVerifyMessage(const CDKGContribution& qc, bool& retBan) const;
+    /** For a quorum on BLS24-509, on the bytes of a contribution as they arrived: whether they
+     *  name this session and a member of it, have the shape of a contribution to it and end in
+     *  that member's signature over what precedes it. Decoding the verification vector of a
+     *  large quorum costs far more than this, so this comes first, and only a member's key and
+     *  one signature are decoded for a message that fails it. */
+    [[nodiscard]] bool PreAuthenticateContribution(Span<const std::byte> raw, bool& retBan) const;
+    //! What the signature of a contribution is over, from the bytes of the message
+    [[nodiscard]] static uint256 ContributionSignHash(Span<const std::byte> raw, size_t sig_size);
     std::optional<CInv> ReceiveMessage(const CDKGContribution& qc) EXCLUSIVE_LOCKS_REQUIRED(!invCs, !cs_pending);
     virtual void VerifyPendingContributions() EXCLUSIVE_LOCKS_REQUIRED(cs_pending) {}
 

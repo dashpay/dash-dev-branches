@@ -12,7 +12,10 @@ every constant from the curve seed and reproduces
     SHA-384 and the Shallue-van de Woestijne map),
   - signing (the mapped point times the secret key),
   - public keys (the generator of G2 times the secret key),
-  - the 64-byte and 256-byte encodings.
+  - the 64-byte and 256-byte encodings,
+  - what Dash Core derives around them: the number a member id is, a secret share and its
+    public key, the weights of a secure aggregate, the key that encrypts a DKG share and the
+    proof of possession of an operator key for a masternode on a chain.
 
 Run it to print the vectors that src/test/bls24_tests.cpp checks. It does not
 implement the pairing.
@@ -285,8 +288,43 @@ def sign(secret, message_hash):
     return E1.mul(hash_to_g1(message_hash, SIG_DST), secret)
 
 
-def prove_possession(secret):
-    return E1.mul(hash_to_g1(encode(public_key(secret), 256), POP_DST), secret)
+def prove_possession(secret, context=b""):
+    """The key's own encoding, then what the key is registered for, signed under POP_DST"""
+    return E1.mul(hash_to_g1(encode(public_key(secret), 256) + context, POP_DST), secret)
+
+
+def id_scalar(member_id):
+    """A member id is 32 bytes, a hash as it is serialised. The number it stands for is those
+    bytes read big-endian. It is below 2^256 and so below the group order: nothing is reduced."""
+    assert len(member_id) == 32
+    return int.from_bytes(member_id, "big")
+
+
+def secret_share(coefficients, member_id):
+    """The polynomial with these coefficients, lowest first, at the id, modulo the group order"""
+    x = id_scalar(member_id)
+    return sum(c * pow(x, k, R) for k, c in enumerate(coefficients)) % R
+
+
+def aggregation_weights(public_keys):
+    """The weight of each key in a secure aggregate, in the order the keys are given: the keys
+    are sorted by their encodings, c is the SHA-256 of the sorted encodings one after the other,
+    and the key at position i of the sorted order has the weight SHA-256(i as 4 bytes big-endian
+    then c), a number of 256 bits that is not reduced."""
+    encodings = [encode(key, 256) for key in public_keys]
+    order = sorted(range(len(encodings)), key=lambda i: encodings[i])
+    c = hashlib.sha256(b"".join(encodings[i] for i in order)).digest()
+    weights = [None] * len(encodings)
+    for position, i in enumerate(order):
+        weights[i] = int.from_bytes(hashlib.sha256(position.to_bytes(4, "big") + c).digest(), "big")
+    return weights
+
+
+def share_encryption_key(secret, public):
+    """The AES-256 key of the point two parties share: one SHA-256 over the byte 9, the nine
+    bytes of "BLS24-IES" and the 256-byte encoding of the point"""
+    shared = E2.mul(public, secret)
+    return hashlib.sha256(b"\x09BLS24-IES" + encode(shared, 256)).digest()
 
 
 def main():
@@ -311,6 +349,39 @@ def main():
         print(encode(sign(secret, message_hash), 64).hex())
         print(encode(prove_possession(secret), 64).hex())
         print()
+    secrets = [1, 2, R - 1, int.from_bytes(hashlib.sha512(b"dash bls24 test secret").digest(), "big") % R]
+    print("# member id (32 bytes as serialised), the number it is (52 bytes)")
+    ids = [bytes(range(32)), bytes([0xff] * 32), hashlib.sha256(b"dash bls24 test id").digest()]
+    for member_id in ids:
+        print(member_id.hex(), id_scalar(member_id).to_bytes(52, "big").hex())
+    print()
+    print("# shares: coefficients (lowest first), then per id: id, secret share, public key share")
+    coefficients = secrets[1:]
+    print(" ".join(c.to_bytes(52, "big").hex() for c in coefficients))
+    for member_id in ids:
+        share = secret_share(coefficients, member_id)
+        print(member_id.hex())
+        print(share.to_bytes(52, "big").hex())
+        print(encode(public_key(share), 256).hex())
+    print()
+    print("# secure aggregation: the public keys of the secrets above in the order 4th, 1st, 3rd, 2nd; their weights (52 bytes each)")
+    keys = [public_key(secrets[i]) for i in (3, 0, 2, 1)]
+    for weight in aggregation_weights(keys):
+        print(weight.to_bytes(52, "big").hex())
+    print()
+    print("# share encryption: secret, public key of the other party, AES-256 key")
+    for mine, theirs in ((secrets[1], secrets[3]), (secrets[3], secrets[2])):
+        print(mine.to_bytes(52, "big").hex())
+        print(encode(public_key(theirs), 256).hex())
+        print(share_encryption_key(mine, public_key(theirs)).hex())
+    print()
+    print("# proof of possession for a registration: secret, context (masternode then chain, 64 bytes), proof")
+    context = bytes(range(0x40, 0x60)) + bytes(range(0x80, 0xa0))
+    for secret in (secrets[1], secrets[3]):
+        print(secret.to_bytes(52, "big").hex())
+        print(context.hex())
+        print(encode(prove_possession(secret, context), 64).hex())
+    print()
 
 
 if __name__ == "__main__":

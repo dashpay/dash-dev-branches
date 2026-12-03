@@ -19,6 +19,7 @@
 #include <instantsend/lock.h>
 #include <llmq/commitment.h>
 #include <llmq/dkgmessages.h>
+#include <llmq/dkgsession.h>
 #include <llmq/params.h>
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
@@ -215,6 +216,17 @@ BOOST_AUTO_TEST_CASE(dkg_messages)
         RoundTrip(contribution, prefix + 1 + threshold * PK + PK + 32 + 1 + members * blob + SIG)};
     const auto read_contribution{Read<llmq::CDKGContribution>(contribution_bytes)};
     BOOST_CHECK(read_contribution.sig.VerifyInsecure(operator_key.GetPublicKey(), read_contribution.GetSignHash()));
+    // What is signed can be had from the bytes of the message, without decoding a key of it: a
+    // session authenticates the sender on that before it decodes the verification vector
+    BOOST_CHECK(llmq::CDKGSession::ContributionSignHash(MakeByteSpan(contribution_bytes), SIG) == contribution.GetSignHash());
+    {
+        std::vector<uint8_t> other_vvec{contribution_bytes};
+        other_vvec[prefix + 1 + 5] ^= 1;
+        BOOST_CHECK(llmq::CDKGSession::ContributionSignHash(MakeByteSpan(other_vvec), SIG) != contribution.GetSignHash());
+        std::vector<uint8_t> other_sig{contribution_bytes};
+        other_sig.back() ^= 1;
+        BOOST_CHECK(llmq::CDKGSession::ContributionSignHash(MakeByteSpan(other_sig), SIG) == contribution.GetSignHash());
+    }
     for (size_t i{0}; i < members; i++) {
         CBLSSecretKey share;
         BOOST_REQUIRE(read_contribution.contributions->Decrypt(i, recipients[i], share));

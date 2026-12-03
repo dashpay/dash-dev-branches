@@ -642,6 +642,277 @@ BOOST_AUTO_TEST_CASE(threshold_recovery_at_dash_quorum_shapes)
     CheckQuorumShape(400, 240, 1);
 }
 
+BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
+{
+    // What is derived around keys and signatures, against contrib/bls24/reference.py, which shares
+    // no code with what is tested here: the number a member id is, shares, the weights of a secure
+    // aggregate, the key a DKG share is encrypted with and a proof of possession with its context.
+    const auto id_of = [](const char* hex) {
+        // The 32 bytes as they are serialised
+        const auto bytes{ParseHex(hex)};
+        uint256 id;
+        std::copy(bytes.begin(), bytes.end(), id.begin());
+        return id;
+    };
+    const auto secret_of = [](const char* hex) {
+        Secret secret;
+        const auto bytes{ParseHex(hex)};
+        BOOST_REQUIRE_EQUAL(bytes.size(), secret.size());
+        std::copy(bytes.begin(), bytes.end(), secret.begin());
+        return secret;
+    };
+
+    // A member id is read as a number big-endian and is not reduced
+    const std::pair<const char*, const char*> ids[]{
+        {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+         "0000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b"
+         "1c1d1e1f"},
+        {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "0000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+         "ffffffff"},
+        {"2df7baffd5a27c3109e22f3d5bbb1a180ee7de72044fff47bc7776e1ee6de59c",
+         "00000000000000000000000000000000000000002df7baffd5a27c3109e22f3d5bbb1a180ee7de72044fff47bc7776e1"
+         "ee6de59c"},
+    };
+    for (const auto& [id, number] : ids) {
+        BOOST_CHECK_EQUAL(HexStr(bls24::ScalarFromId(id_of(id))), number);
+    }
+
+    // Shares of the polynomial with these coefficients, lowest first
+    const std::vector<Secret> coefficients{
+        secret_of("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+                  "00000002"),
+        secret_of("0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998"
+                  "457fe000"),
+        secret_of("00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328"
+                  "f7a9e613"),
+    };
+    std::vector<const uint8_t*> coefficient_pointers;
+    std::vector<bls24::G2> verification_vector;
+    for (const Secret& coefficient : coefficients) {
+        coefficient_pointers.push_back(coefficient.data());
+        verification_vector.push_back(bls24::PublicKeyOf(coefficient.data()));
+    }
+    std::vector<const bls24::G2*> vvec_pointers;
+    for (const bls24::G2& coefficient : verification_vector) vvec_pointers.push_back(&coefficient);
+    struct ShareVector {
+        const char* id;
+        const char* secret_share;
+        const char* public_key_share;
+    };
+    const ShareVector share_vectors[]{
+        {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+         "0025950bcce786cab9b853428f22e236f2342fac796d6b612ee7060e4cd395d9b616c210512e555a99813dc8d01d4e38"
+         "c95391f9",
+         "ad2fa3c7df411f28141bd7fcd29b6dca010913c41f6e405f5697b10184e2dbc3d4087858e0cd4386d8214af380d3094f"
+         "9b5a0246e0d07a6b55b256c149ed475b102a17664159986f7afcfa40e4bd15cefb88e49397ecd25023270b235bb302c0"
+         "403f01efdfcb02b27c9adb5bee56ca50cea4ee048592069aa30cdba66d1ac46a0169d67fa6246af33a354462dbbd6667"
+         "eb61f6c8fa6dd68cbb88273e0feb5d0e4a8c257d33278b9e64a45c4f6a5394cd89f8baf6aae1bd8140cf24fc41a7f595"
+         "0ae823f65864002c166a0e6b10247945b6db8bb2e871c69f1169eb5ea49ae4620a355b5eb699e496f76d7e7ba20467c3"
+         "b54fb7f90e1714b23608943336813014"},
+        {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+         "0097161c903b3b017200b19b104030d0f983c49a6ca39e50926d657d788ce87832736d8105f257a4cc86c0ff991fa8a1"
+         "410ec786",
+         "8c8a4bd60443c4cd5f8f6ae47e000ac67fc2a171826db74eccc43708210e7468d8845629f211c0d1ce1e9558db2df358"
+         "78252f1eb386aa5c98d018e78d6b39b70098220c4ecbdaf858319efa53fcc8339151bd2915b0d05fab2cf4fa4f18ec38"
+         "a9847fbf271878f90a6302acf8577f2dc66277f90bb5d3be8b220ccbf7f8729610cd9a37d6819d02a9156d382c0be5e5"
+         "e4b5827cdda890a47040c02be6a3840b39d0b9dff58935b86333f984b50da7384d16884816d33994cfd67cf215705e03"
+         "1139c4750485fd68c57512420bedbaf384ea5cfc68ecf3467f232b6ebfdcd4b594b0f61862e898b8c26ac612a2e5ea16"
+         "4681945e0749115404b793b7e8c01f83"},
+        {"2df7baffd5a27c3109e22f3d5bbb1a180ee7de72044fff47bc7776e1ee6de59c",
+         "0086540b27279541b70aa86ed8f93afdab03d89662a134c013b86a099c16f9a19a2f8ba76c3602ac39aca84e4dea5267"
+         "507c586d",
+         "b3483fd0e72fffe944d2c313c4a41b9e84ff5247501486c85a257702dbf9d81cc32e68a590cdc8b13e3f59f06c84fd87"
+         "7f6c87aa7a21feccf32ea0a730aebd710944354bc81870c5eb41978f9143976b2c1735c13a9f3c3b4eb35b0e8b62dd0e"
+         "ea8f62f995a4669370d2f5a19a975dc76d6006a8ae7a5076d1964a18c78b8f8b14c227a1505d18805434f84b010dc25d"
+         "a16b17ed92084b76790ba6931448c47d04bac83c1a734c4cbf7eaf9ac653f4ef095de627713a3fc8f1f5642b14210374"
+         "0d6d60184d343c143f1300d03120860ba8edeea84c473876258915820657c24f3f96a9a843fc663fc65b5b8397fd8e4c"
+         "3e786b06581ae882beda483599ce16e5"},
+    };
+    for (const ShareVector& vector : share_vectors) {
+        Secret share;
+        BOOST_REQUIRE(bls24::SecretKeyShare(share.data(), coefficient_pointers, id_of(vector.id)));
+        BOOST_CHECK_EQUAL(HexStr(share), vector.secret_share);
+        bls24::G2 public_key_share;
+        BOOST_REQUIRE(bls24::PublicKeyShare(public_key_share, vvec_pointers, id_of(vector.id)));
+        BOOST_CHECK_EQUAL(HexStr(Encoded(public_key_share)), vector.public_key_share);
+    }
+
+    // The weights of a secure aggregate of the keys of the fourth, first, third and second secret
+    // of the vectors above, in that order
+    std::vector<bls24::G2> keys;
+    for (const size_t index : {3U, 0U, 2U, 1U}) {
+        keys.push_back(bls24::PublicKeyOf(secret_of(KEY_VECTORS[index].secret).data()));
+    }
+    std::vector<const bls24::G2*> key_pointers;
+    for (const bls24::G2& key : keys) key_pointers.push_back(&key);
+    const char* const weights[]{
+        "0000000000000000000000000000000000000000bab759d439e6bc56a1d2153d59b8501e792625c2be2b987c62cef277"
+        "b8d11d4b",
+        "0000000000000000000000000000000000000000cb1136b4bd7842d81f9122d8c22c3cf1b21b22d6711b2328181d9395"
+        "f044f3a0",
+        "0000000000000000000000000000000000000000bf37f04c54391aef069eac03031b0f8a3f1a6d3b4a3cb5e17dcd4596"
+        "e78ae5ce",
+        "0000000000000000000000000000000000000000a65a344a608cb6b71af2ae91cfcb4d9ce2c57d3003081a29bbcd2182"
+        "da974ae3",
+    };
+    const std::vector<bls24::Scalar> factors{bls24::SecureAggregationFactors(key_pointers)};
+    BOOST_REQUIRE_EQUAL(factors.size(), std::size(weights));
+    for (size_t i{0}; i < factors.size(); i++) {
+        BOOST_CHECK_EQUAL(HexStr(factors[i]), weights[i]);
+        // 256 bits: the leading bytes of the 52 are zero
+        BOOST_CHECK(std::all_of(factors[i].begin(), factors[i].begin() + 20, [](uint8_t b) { return b == 0; }));
+    }
+
+    // The key that encrypts a DKG share: secret, public key of the other party, AES-256 key
+    struct EncryptionVector {
+        const char* secret;
+        const char* public_key;
+        const char* key;
+    };
+    const EncryptionVector encryption_vectors[]{
+        {"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+         "00000002",
+         "b294b105be9bc19c2cfefc76552a1b6edde50a0ce111f0aa70a1608516a8a63933e4e6aca988bde5ff93c14a88bbb1a0"
+         "08231ddc1077fdf85e89e7b0115e1d8413b767779b46a874a0c01c64d4762575dbdb0c2e8b8149cb8d3b0b1b8605d1f2"
+         "645271a75a130b565cd5ef05c51807702b3f07a2042a149c61add5fc6c3ebe3f06ed184b5af9057ae4d09911ad07e60b"
+         "6a0af8db046643e2698cb9c4ac15662e12540f40d25f1872b94632684649f4c938eddaad3ac341fded8b61637de3a6c5"
+         "0d6702972dbb60a941fda39b9e22b26da648c748501e8ac6860ace5bc6ceb97bd8eb8a1f898eb87cc638e62d92d8af40"
+         "f37f05724c2d2d8d0b21f70d07cb35ef",
+         "287a5c581d586afa4f28578da81b63bb061467fd670fcd71d90753a9b357c949"},
+        {"00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328"
+         "f7a9e613",
+         "8927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
+         "854ef3dc869fc9d41939ff7a1a3b90bb11382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea0627"
+         "7c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f122dbc587bbf831b166c137a1d87a5b3"
+         "236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e75"
+         "0eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
+         "e4744d30aa22dd5c826606f4770590b2",
+         "f6af52f925e21e5e5e9ab232108083758c61d7314cf4f0dd8755c5488ca62608"},
+    };
+    for (const EncryptionVector& vector : encryption_vectors) {
+        CBLSSecretKey secret;
+        BOOST_REQUIRE(secret.SetHexStr(vector.secret, BLSCurve::Bls24_509));
+        CBLSPublicKey other;
+        BOOST_REQUIRE(other.SetHexStr(vector.public_key, BLSScheme::Bls24));
+        // The key is not exposed: a blob encrypted to the other party's key with this secret as
+        // the ephemeral one opens with the key of the reference
+        CBLSPublicKey shared;
+        BOOST_REQUIRE(shared.DHKeyExchange(secret, other));
+        const auto encoding{shared.ToByteVector()};
+        BOOST_REQUIRE_EQUAL(encoding.size(), bls24::G2_SIZE);
+        std::vector<uint8_t> preimage{0x09, 'B', 'L', 'S', '2', '4', '-', 'I', 'E', 'S'};
+        preimage.insert(preimage.end(), encoding.begin(), encoding.end());
+        uint256 key;
+        CSHA256().Write(preimage.data(), preimage.size()).Finalize(key.begin());
+        BOOST_CHECK_EQUAL(HexStr(key), vector.key);
+        BOOST_CHECK(key == (HashWriter{} << std::string{"BLS24-IES"} << Span{encoding}).GetSHA256());
+    }
+
+    // The proof of possession of an operator key: secret, context (masternode, then chain), proof
+    struct PossessionVector {
+        const char* secret;
+        const char* context;
+        const char* proof;
+    };
+    const PossessionVector possession_vectors[]{
+        {"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+         "00000002",
+         "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f"
+         "909192939495969798999a9b9c9d9e9f",
+         "805dae842bbb864570c68a6088aa24cedc1d6a10f08f18907cf90fa2b72b002c4ae2806eac44a1153e62b7fb5d256eb3"
+         "eca832a2dc66ca70b94fdd53d64be006"},
+        {"00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328"
+         "f7a9e613",
+         "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f"
+         "909192939495969798999a9b9c9d9e9f",
+         "a1fa2c9e30b71c284b5ad453477cee4d44d0794d20272b81d2c6dceab56df88488bf29f83f2a3faa4f5a43a5bf5056e0"
+         "6fa80da1fa8c25c472f70221e97e662e"},
+    };
+    for (const PossessionVector& vector : possession_vectors) {
+        const Secret secret{secret_of(vector.secret)};
+        const auto context{ParseHex(vector.context)};
+        const bls24::G1 proof{bls24::ProvePossession(secret.data(), context)};
+        BOOST_CHECK_EQUAL(HexStr(Encoded(proof)), vector.proof);
+        BOOST_CHECK(bls24::VerifyPossession(bls24::PublicKeyOf(secret.data()), proof, context));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(no_share_for_id_zero)
+{
+    // The polynomial at zero is the secret of the quorum: no member is given that share, and no
+    // public key share is computed for it, which Recover() refuses too
+    FastRandomContext rng{uint256{32}};
+    Quorum quorum{rng, 3, 2};
+    std::vector<const uint8_t*> coefficients;
+    for (const Secret& coefficient : quorum.coefficients) coefficients.push_back(coefficient.data());
+    std::vector<const bls24::G2*> vvec;
+    for (const bls24::G2& coefficient : quorum.verification_vector) vvec.push_back(&coefficient);
+
+    Secret share;
+    bls24::G2 pk_share;
+    BOOST_CHECK(!bls24::SecretKeyShare(share.data(), coefficients, uint256{}));
+    BOOST_CHECK(!bls24::PublicKeyShare(pk_share, vvec, uint256{}));
+    BOOST_CHECK(bls24::SecretKeyShare(share.data(), coefficients, uint256{1}));
+    BOOST_CHECK(bls24::PublicKeyShare(pk_share, vvec, uint256{1}));
+    BOOST_CHECK(pk_share == bls24::PublicKeyOf(share.data()));
+
+    CBLSSecretKey wrapped_share;
+    std::vector<CBLSSecretKey> wrapped_coefficients(2);
+    for (auto& coefficient : wrapped_coefficients) coefficient.MakeNewKey(BLSCurve::Bls24_509);
+    BOOST_CHECK(!wrapped_share.SecretKeyShare(wrapped_coefficients, CBLSId{uint256{}}));
+    BOOST_CHECK(!wrapped_share.IsValid());
+    CBLSPublicKey wrapped_pk_share;
+    std::vector<CBLSPublicKey> wrapped_vvec{wrapped_coefficients[0].GetPublicKey(), wrapped_coefficients[1].GetPublicKey()};
+    BOOST_CHECK(!wrapped_pk_share.PublicKeyShare(wrapped_vvec, CBLSId{uint256{}}));
+    BOOST_CHECK(!wrapped_pk_share.IsValid());
+}
+
+BOOST_AUTO_TEST_CASE(weighted_sum_of_many_points)
+{
+    // Up to ten points of G2 are summed by RELIC's interleaving, more by the bucket method over
+    // the images of the points under the endomorphism. Both against the sum of the single
+    // multiples, with the factors that are special: zero, one, the order less one, the order,
+    // more than the order, and with a point at infinity among the points.
+    FastRandomContext rng{uint256{31}};
+    const bls24::Scalar order{bls24::GroupOrder()};
+    for (const size_t count : {1U, 2U, 9U, 10U, 11U, 12U, 16U, 33U, 67U, 150U}) {
+        std::vector<bls24::G2> points;
+        std::vector<bls24::Scalar> factors;
+        for (size_t i{0}; i < count; i++) {
+            points.push_back(bls24::PublicKeyOf(RandomSecret(rng).data()));
+            factors.push_back(RandomSecret(rng));
+        }
+        const auto set = [&](size_t index, const bls24::Scalar& factor) {
+            if (index < count) factors[index] = factor;
+        };
+        bls24::Scalar zero{}, one{}, order_less_one{order}, above_order{order};
+        one.back() = 1;
+        order_less_one.back() -= 1;
+        above_order.back() += 5;
+        set(0, order_less_one);
+        set(3, zero);
+        set(4, one);
+        set(5, order);
+        set(6, above_order);
+        if (count > 7) points[7] = bls24::G2{};
+        // 409 bits is not all a factor can have: every bit of its 52 bytes set
+        if (count > 8) factors[8].fill(0xff);
+
+        bls24::G2 expected;
+        for (size_t i{0}; i < count; i++) {
+            bls24::G2 multiple{points[i]};
+            multiple.Mul(factors[i].data());
+            expected.Add(multiple);
+        }
+        std::vector<const bls24::G2*> pointers;
+        for (const bls24::G2& point : points) pointers.push_back(&point);
+        const bls24::G2 sum{bls24::WeightedSum(Span<const bls24::G2* const>{pointers}, factors)};
+        BOOST_CHECK_MESSAGE(sum == expected, "sum of " << count << " points");
+        BOOST_CHECK_EQUAL(HexStr(Encoded(sum)), HexStr(Encoded(expected)));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(recovery_rejects_bad_shares)
 {
     FastRandomContext rng{uint256{7}};

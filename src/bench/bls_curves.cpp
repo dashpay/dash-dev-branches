@@ -150,6 +150,49 @@ void DkgVerifyContribution(benchmark::Bench& bench, BLSCurve curve, size_t size,
     });
 }
 
+//! Reading the verification vector of one received contribution off the wire: a public key per
+//! coefficient, each decompressed and checked to be in the subgroup. A member does this for every
+//! contribution it receives, before it can check anything in it.
+void DkgDecodeContribution(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    Quorum quorum{curve, 0, threshold};
+    const BLSScheme scheme{BLSSchemeOf(curve)};
+    std::vector<std::vector<uint8_t>> encoded;
+    for (const CBLSPublicKey& coefficient : quorum.verification_vector) {
+        encoded.push_back(coefficient.ToByteVector(scheme));
+    }
+    bench.minEpochIterations(1).run([&] {
+        for (const auto& bytes : encoded) {
+            CBLSPublicKey coefficient;
+            coefficient.SetBytes(bytes, scheme);
+            assert(coefficient.IsValid());
+        }
+    });
+}
+
+//! What tells a contribution of a member from bytes of anyone before any of that is decoded: the
+//! hash of the message, one signature decoded and one verification
+void DkgAuthenticateContribution(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    CBLSSecretKey sk;
+    sk.MakeNewKey(curve);
+    const CBLSPublicKey pk{sk.GetPublicKey()};
+    const BLSScheme scheme{BLSSchemeOf(curve)};
+    // type, quorum, member, the vector, an ephemeral key, a seed and a share for every member
+    const size_t share_size{CBLSSecretKey::SizeFor(curve) + 12};
+    std::vector<uint8_t> message(1 + 32 + 32 + 3 + threshold * CBLSPublicKey::SizeFor(scheme) + CBLSPublicKey::SizeFor(scheme) +
+                                 32 + 3 + size * (1 + share_size));
+    FastRandomContext().fillrand(MakeWritableByteSpan(message));
+    const auto sign_hash = [&] { return (HashWriter{} << message).GetHash(); };
+    const auto sig_bytes{sk.Sign(sign_hash()).ToByteVector(scheme)};
+    bench.minEpochIterations(1).run([&] {
+        CBLSSignature sig;
+        sig.SetBytes(sig_bytes, scheme);
+        const bool ok{sig.VerifyInsecure(pk, sign_hash())};
+        assert(ok);
+    });
+}
+
 //! Adding up the verification vectors of all members into the quorum's
 void DkgAggregateVerificationVectors(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
 {
@@ -224,3 +267,5 @@ BLS_QUORUM_SHAPES(Recover, Recover)
 BLS_QUORUM_SHAPES(DkgContribute, DkgContribute)
 BLS_QUORUM_SHAPES(DkgVerifyContribution, DkgVerifyContribution)
 BLS_QUORUM_SHAPES(DkgAggregateVerificationVectors, DkgAggregateVerificationVectors)
+BLS_QUORUM_SHAPES(DkgDecodeContribution, DkgDecodeContribution)
+BLS_QUORUM_SHAPES(DkgAuthenticateContribution, DkgAuthenticateContribution)
