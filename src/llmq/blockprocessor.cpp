@@ -156,6 +156,14 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
         if (!DeploymentActiveAfter(pQuorumBaseBlockIndex, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_V19)) {
             return ret;
         }
+        // No block takes a commitment of a type that is not enabled, so none is worth its verification: that of a
+        // type on BLS24-509 costs a sum over every member's key. Without a score, as for a quorum that is too old
+        if (m_chainman.GetConsensus().HasBls24Quorums() &&
+            !m_chainman.IsQuorumTypeEnabled(type, active_chainstate.m_chain.Tip())) {
+            LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment of type %d, which is not enabled, peer=%d\n",
+                     __func__, std23::to_underlying(type), peer.GetId());
+            return ret;
+        }
         if (HasMinedCommitment(type, qc.quorumHash)) {
             LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment for quorum hash[%s], type[%d], quorumIndex[%d] is already mined, peer=%d\n",
                      __func__, qc.quorumHash.ToString(), std23::to_underlying(type), qc.quorumIndex, peer.GetId());

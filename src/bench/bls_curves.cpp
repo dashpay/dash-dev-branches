@@ -227,6 +227,30 @@ void KeyExchange(benchmark::Bench& bench, BLSCurve curve)
         assert(ok);
     });
 }
+
+//! The signatures of a final commitment from a peer, one that names every member as a signer: the quorum's own, which
+//! the sender can make for a key of its own, then the members', for which the keys of all signers are summed
+void CommitmentSignatures(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t /*threshold*/)
+{
+    std::vector<CBLSPublicKey> members;
+    for (size_t i{0}; i < size; i++) {
+        CBLSSecretKey member;
+        member.MakeNewKey(curve);
+        members.push_back(member.GetPublicKey());
+    }
+    CBLSSecretKey sender;
+    sender.MakeNewKey(curve);
+    const CBLSPublicKey quorum_key{sender.GetPublicKey()};
+    const uint256 hash{GetRandHash()};
+    const CBLSSignature sig{sender.Sign(hash)};
+    const BLSScheme scheme{BLSSchemeOf(curve)};
+    bench.minEpochIterations(1).run([&] {
+        const bool quorum_ok{sig.VerifyInsecure(quorum_key, hash, scheme)};
+        assert(quorum_ok);
+        const bool members_ok{sig.VerifySecureAggregated(members, hash, scheme)};
+        assert(!members_ok);
+    });
+}
 } // namespace
 
 #define BLS_CURVE_BENCH(name, ...)                                                                               \
@@ -269,3 +293,4 @@ BLS_QUORUM_SHAPES(DkgVerifyContribution, DkgVerifyContribution)
 BLS_QUORUM_SHAPES(DkgAggregateVerificationVectors, DkgAggregateVerificationVectors)
 BLS_QUORUM_SHAPES(DkgDecodeContribution, DkgDecodeContribution)
 BLS_QUORUM_SHAPES(DkgAuthenticateContribution, DkgAuthenticateContribution)
+BLS_QUORUM_SHAPES(CommitmentSignatures, CommitmentSignatures)

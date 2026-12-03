@@ -13,10 +13,13 @@ signed on BLS12-381 for those heights is refused.
 """
 
 from decimal import Decimal
+import importlib.util
 from io import BytesIO
+import os
 import shutil
 
 from test_framework.messages import (
+    CFinalCommitment,
     CFinalCommitmentPayload,
     CInv,
     COIN,
@@ -24,9 +27,12 @@ from test_framework.messages import (
     hash256,
     msg_clsig,
     msg_clsigbls24,
+    msg_generic,
     msg_inv,
+    ser_dyn_bitset,
     msg_isdlock,
     ser_string,
+    ser_uint256,
     tx_from_hex,
     uint256_from_str,
 )
@@ -64,6 +70,7 @@ PUBKEY_SIZE_BLS24_509 = 256
 SECRET_SIZE_BLS24_509 = 52
 
 
+MSG_QUORUM_FINAL_COMMITMENT = 21
 MSG_CLSIG = 29
 
 
@@ -85,6 +92,24 @@ class ChainLockPeer(P2PInterface):
         for inv in message.inv:
             if inv.hash in self.clsigs:
                 self.send_message(self.clsigs.pop(inv.hash))
+
+
+class CommitmentPeer(P2PInterface):
+    """Announces a final commitment and sends it when the node asks for it"""
+    def __init__(self):
+        super().__init__()
+        self.commitments = {}
+
+    def announce(self, commitment):
+        inv_hash = uint256_from_str(hash256(commitment))
+        self.commitments[inv_hash] = commitment
+        self.send_message(msg_inv([CInv(MSG_QUORUM_FINAL_COMMITMENT, inv_hash)]))
+        self.wait_until(lambda: inv_hash not in self.commitments)
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash in self.commitments:
+                self.send_message(msg_generic(b"qfcommit", self.commitments.pop(inv.hash)))
 
 
 class Bls24QuorumsTest(DashTestFramework):
@@ -172,6 +197,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_switch(quorum_hash)
         # The types whose roles have passed to the quorums on BLS24-509 have no commitment in a block any more
         self.mine_null_commitment(LLMQ_TEST, version=3, refused="bad-qc-type-not-enabled")
+        self.test_commitment_from_a_peer()
         self.test_invalid_chainlocks()
         self.test_instantsend_after_switch()
         self.test_invalid_instantsend_locks()
@@ -488,6 +514,55 @@ class Bls24QuorumsTest(DashTestFramework):
             assert_equal(apart.getislocks([lock["txid"]]), ["None"])
             assert not apart.getrawtransaction(lock["txid"], True)["instantlock"]
         apart.disconnect_p2ps()
+
+    def test_commitment_from_a_peer(self):
+        node = self.nodes[0]
+        self.log.info("A commitment from a peer that is not a masternode: what is cheap is checked first")
+        path = os.path.join(self.config["environment"]["SRCDIR"], "contrib", "bls24", "reference.py")
+        spec = importlib.util.spec_from_file_location("bls24_reference", path)
+        reference = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reference)
+
+        # The first block of a DKG interval is tip: the quorum that starts there has no commitment yet
+        self.generate(node, DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL, sync_fun=self.sync_blocks)
+        quorum_hash = node.getbestblockhash()
+
+        def commitment(llmq_type, quorum_secret, signing_secret):
+            """One that names every member as a signer, with a quorum key of the sender's own"""
+            qc = CFinalCommitment()
+            qc.nVersion = 5
+            qc.llmqType = llmq_type
+            qc.quorumHash = int(quorum_hash, 16)
+            qc.signers = qc.validMembers = [True] * 3
+            qc.quorumPublicKey = reference.encode(reference.public_key(quorum_secret), PUBKEY_SIZE_BLS24_509)
+            qc.quorumVvecHash = 1
+            signed = hash256(bytes([llmq_type]) + ser_uint256(qc.quorumHash) + ser_dyn_bitset(qc.validMembers, False) + qc.quorumPublicKey +
+                             ser_uint256(qc.quorumVvecHash))
+            qc.quorumSig = reference.encode(reference.sign(signing_secret, signed), SIG_SIZE_BLS24_509)
+            # A signature, of no member
+            qc.membersSig = reference.encode(reference.sign(signing_secret, signed), SIG_SIZE_BLS24_509)
+            return qc.serialize()
+
+        # The quorum's signature is one verification. The members' needs the sum of every signer's key, and is only
+        # looked at for a commitment whose own signature holds. Either way the peer has sent its last message
+        own_key_wrong_signature = commitment(LLMQ_TEST_BLS24, 0x1234, 0x4321)
+        own_key = commitment(LLMQ_TEST_BLS24, 0x1234, 0x1234)
+        for message, expected, unexpected in (
+                (own_key_wrong_signature, "invalid quorum signature", "invalid aggregated members signature"),
+                (own_key, "invalid aggregated members signature", "invalid quorum signature")):
+            peer = node.add_p2p_connection(CommitmentPeer())
+            with node.assert_debug_log([expected, "is not valid"], unexpected_msgs=[unexpected]):
+                peer.announce(message)
+                peer.wait_for_disconnect()
+
+        # No block takes a commitment of a type that runs no DKG: nothing of it is verified, and the peer may be one
+        # that is behind
+        peer = node.add_p2p_connection(CommitmentPeer())
+        with node.assert_debug_log([f"commitment of type {LLMQ_TEST_PLATFORM_BLS24}, which is not enabled"],
+                                   unexpected_msgs=["is not valid"]):
+            peer.announce(commitment(LLMQ_TEST_PLATFORM_BLS24, 0x1234, 0x1234))
+            peer.sync_with_ping()
+        node.disconnect_p2ps()
 
     def test_invalid_chainlocks(self):
         node = self.nodes[0]

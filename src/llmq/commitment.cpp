@@ -68,6 +68,20 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
         LogPrint(BCLog::LLMQ, "CFinalCommitment::%s members[%s] quorumPublicKey[%s] commitmentHash[%s]\n", __func__,
                  ss3.str(), quorumPublicKey.ToString(), commitmentHash.ToString());
     }
+    std::string qsig_id_string{strprintf("CFinalCommitment -- q[%s] invalid quorum signature", quorumHash.ToString())};
+    if (queue_control) {
+        std::vector<utils::BlsCheck> vChecks;
+        std::vector<CBLSPublicKey> public_keys;
+        public_keys.push_back(quorumPublicKey);
+        vChecks.emplace_back(quorumSig, public_keys, commitmentHash, qsig_id_string, scheme);
+        queue_control->Add(std::move(vChecks));
+    } else {
+        // One verification, before the sum over the keys of every signer that the members' signature needs
+        if (!quorumSig.VerifyInsecure(quorumPublicKey, commitmentHash, scheme)) {
+            LogPrint(BCLog::LLMQ, "%s\n", qsig_id_string);
+            return false;
+        }
+    }
     if (llmq_params.is_single_member()) {
         LogPrintf("pubkey operator: %s\n", members[0]->pdmnState->OperatorKey().ToString());
         if (!membersSig.VerifyInsecure(members[0]->pdmnState->QuorumOperatorKey(llmq_params.bls24), commitmentHash, scheme)) {
@@ -93,19 +107,6 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
                 LogPrint(BCLog::LLMQ, "%s\n", members_id_string);
                 return false;
             }
-        }
-    }
-    std::string qsig_id_string{strprintf("CFinalCommitment -- q[%s] invalid quorum signature", quorumHash.ToString())};
-    if (queue_control) {
-        std::vector<utils::BlsCheck> vChecks;
-        std::vector<CBLSPublicKey> public_keys;
-        public_keys.push_back(quorumPublicKey);
-        vChecks.emplace_back(quorumSig, public_keys, commitmentHash, qsig_id_string, scheme);
-        queue_control->Add(std::move(vChecks));
-    } else {
-        if (!quorumSig.VerifyInsecure(quorumPublicKey, commitmentHash, scheme)) {
-            LogPrint(BCLog::LLMQ, "%s\n", qsig_id_string);
-            return false;
         }
     }
     return true;
