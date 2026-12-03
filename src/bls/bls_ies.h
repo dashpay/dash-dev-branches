@@ -24,7 +24,9 @@ inline void BLSIESReadObject(DataStream& ds, CBLSSecretKey& obj, BLSCurve curve)
 {
     obj.Unserialize(ds, curve);
     // The cipher works on whole blocks of 16 bytes without padding of its own. A secret key of
-    // BLS12-381 is two blocks. One of BLS24-509 is 52 bytes and is followed by zeros up to four.
+    // BLS12-381 is two blocks, and what follows one is left alone as it always was. One of
+    // BLS24-509 is 52 bytes and is followed by zeros up to four blocks.
+    if (curve != BLSCurve::Bls24_509) return;
     for (const std::byte padding : ds) {
         if (padding != std::byte{0}) throw std::ios_base::failure("non-zero padding of an encrypted BLS object");
     }
