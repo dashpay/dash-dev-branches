@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -1001,6 +1002,66 @@ BOOST_AUTO_TEST_CASE(wrapper_operator_key_operations)
     BOOST_CHECK(!proof.VerifyPossession(pks[1]));
     BOOST_CHECK(!sigs[0].VerifyPossession(pks[0]));
     BOOST_CHECK(!sk381.ProvePossession().IsValid());
+}
+
+BOOST_AUTO_TEST_CASE(batch_verifier_keeps_the_curves_apart)
+{
+    // A peer relays signatures of quorums on both curves, and they are verified in one batch. A
+    // source is bad for a signature that does not verify and for nothing else.
+    struct Signed {
+        uint256 hash;
+        CBLSSignature sig;
+        CBLSPublicKey pk;
+    };
+    const auto sign = [](BLSCurve curve, bool valid) {
+        CBLSSecretKey sk;
+        sk.MakeNewKey(curve);
+        Signed out{InsecureRand256(), {}, sk.GetPublicKey()};
+        out.sig = sk.Sign(valid ? out.hash : InsecureRand256());
+        return out;
+    };
+    for (const bool secure : {false, true}) {
+        for (const bool per_message : {false, true}) {
+            CBLSBatchVerifier<int, int> all_valid(secure, per_message);
+            int id{0};
+            for (const int source : {1, 2}) {
+                for (const BLSCurve curve : {BLSCurve::Bls12_381, BLSCurve::Bls24_509, BLSCurve::Bls12_381}) {
+                    const Signed msg{sign(curve, /*valid=*/true)};
+                    all_valid.PushMessage(source, id++, msg.hash, msg.sig, msg.pk);
+                }
+            }
+            all_valid.Verify();
+            BOOST_CHECK(all_valid.badSources.empty());
+            BOOST_CHECK(all_valid.badMessages.empty());
+
+            // One source with signatures of both curves and nothing wrong, and a batch of one source
+            CBLSBatchVerifier<int, int> one_source(secure, per_message);
+            for (const BLSCurve curve : {BLSCurve::Bls12_381, BLSCurve::Bls24_509}) {
+                const Signed msg{sign(curve, /*valid=*/true)};
+                one_source.PushMessage(7, id++, msg.hash, msg.sig, msg.pk);
+            }
+            one_source.Verify();
+            BOOST_CHECK(one_source.badSources.empty());
+
+            // A bad signature on one curve does not taint what the same batch holds of the other
+            for (const BLSCurve bad_curve : {BLSCurve::Bls12_381, BLSCurve::Bls24_509}) {
+                CBLSBatchVerifier<int, int> one_bad(secure, per_message);
+                std::set<int> expected_bad;
+                id = 0;
+                for (const int source : {1, 2, 3}) {
+                    for (const BLSCurve curve : {BLSCurve::Bls12_381, BLSCurve::Bls24_509}) {
+                        const bool valid{!(source == 2 && curve == bad_curve)};
+                        if (!valid) expected_bad.insert(id);
+                        const Signed msg{sign(curve, valid)};
+                        one_bad.PushMessage(source, id++, msg.hash, msg.sig, msg.pk);
+                    }
+                }
+                one_bad.Verify();
+                BOOST_CHECK(one_bad.badSources == std::set<int>{2});
+                if (per_message) BOOST_CHECK(one_bad.badMessages == expected_bad);
+            }
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
