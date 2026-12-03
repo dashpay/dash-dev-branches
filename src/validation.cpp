@@ -497,6 +497,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
+    // The transactions of the disconnected blocks are back in the mempool or gone, so every
+    // input of a mempool transaction can be found again.
+    if (m_pq_rules_changed) RecheckMempoolForPQRules();
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -3522,9 +3525,7 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     m_chain.SetTip(*pindexDelete->pprev);
 
     UpdateTip(pindexDelete->pprev);
-    if (m_mempool && PQRulesAfter(pindexDelete, m_chainman) != PQRulesAfter(pindexDelete->pprev, m_chainman)) {
-        RecheckMempoolForPQRules();
-    }
+    if (PQRulesAfter(pindexDelete, m_chainman) != PQRulesAfter(pindexDelete->pprev, m_chainman)) m_pq_rules_changed = true;
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     if (this == &m_chainman.ActiveChainstate()) {
@@ -3595,6 +3596,11 @@ void Chainstate::RecheckMempoolForPQRules()
     // post-quantum outputs activate, ECDSA is retired, or a reorganisation undoes one of the
     // two. Every transaction is checked again. Signatures are in the signature cache, which
     // makes this mostly hashing, and it happens a few times in the life of a chain.
+    //
+    // This runs once the mempool is consistent with the tip again. While blocks are being
+    // disconnected, a mempool transaction can spend an output of a transaction that is in
+    // neither the mempool nor the coins.
+    m_pq_rules_changed = false;
     const unsigned int flags{GetNextBlockScriptFlags(m_chain.Tip(), m_chainman)};
     CCoinsViewMemPool view_mempool{&CoinsTip(), *m_mempool};
     CCoinsViewCache view{&view_mempool};
@@ -3604,7 +3610,9 @@ void Chainstate::RecheckMempoolForPQRules()
         const CTransaction& tx{entry.GetTx()};
         PrecomputedTransactionData txdata;
         TxValidationState tx_state;
-        if (!CheckInputScripts(tx, tx_state, view, flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/false, txdata)) {
+        const bool inputs_found{std::all_of(tx.vin.begin(), tx.vin.end(), [&view](const CTxIn& txin) { return view.HaveCoin(txin.prevout); })};
+        if (!Assume(inputs_found) ||
+            !CheckInputScripts(tx, tx_state, view, flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/false, txdata)) {
             rejected.push_back(entry.GetSharedTx());
         } else if (IsProviderTx(tx) &&
                    !m_special_tx.CheckSpecialTx(tx, m_chain.Tip(), GetSpecialTxRules(m_chain.Tip(), m_chainman), CoinsTip(),
@@ -3712,9 +3720,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
     UpdateTip(pindexNew);
-    if (m_mempool && PQRulesAfter(pindexNew->pprev, m_chainman) != PQRulesAfter(pindexNew, m_chainman)) {
-        RecheckMempoolForPQRules();
-    }
+    if (PQRulesAfter(pindexNew->pprev, m_chainman) != PQRulesAfter(pindexNew, m_chainman)) m_pq_rules_changed = true;
     if (this == &m_chainman.ActiveChainstate()) {
         m_special_tx.ResetPlatformBans(blockConnecting, *pindexNew);
     }
@@ -3919,6 +3925,8 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.
         MaybeUpdateMempoolForReorg(disconnectpool, true);
+    } else if (m_mempool && m_pq_rules_changed) {
+        RecheckMempoolForPQRules();
     }
     if (m_mempool) m_mempool->check(this->CoinsTip(), this->m_chain.Height() + 1);
 

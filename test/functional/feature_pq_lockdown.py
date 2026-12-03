@@ -93,8 +93,24 @@ class PQLockdownTest(BitcoinTestFramework):
         assert "pqPayoutAddress" not in info["state"]
 
         self.log.info("From that height they can, and the address fields other software reads keep their meaning")
+        reorg_funds = self.funded_address(1001)
         self.generate(node, MN_PAYOUT_HEIGHT - 1 - node.getblockcount())
         assert_equal(node.getpqinfo()["masternode_payouts"], True)
+        # A registration that is waiting when a reorganisation takes the chain back below that
+        # height cannot be in the next block any more, and leaves the mempool
+        self.disconnect_nodes(0, 1)
+        waiting, _ = self.register(node.pqgetnewaddress(), pq_payout, reorg_funds, port=20009)
+        assert waiting in node.getrawmempool()
+        gate_block = node.getbestblockhash()
+        node.invalidateblock(gate_block)
+        assert_equal(node.getpqinfo()["masternode_payouts"], False)
+        assert waiting not in node.getrawmempool()
+        self.generateblock(node, node.getnewaddress(), [], sync_fun=self.no_op)
+        node.invalidateblock(node.getbestblockhash())
+        node.reconsiderblock(gate_block)
+        assert_equal(node.getbestblockhash(), gate_block)
+        assert_equal(node.getpqinfo()["masternode_payouts"], True)
+        self.connect_nodes(0, 1)
         pq_collateral = node.pqgetnewaddress()
         pq_mn, pq_mn_bls = self.register(pq_collateral, pq_payout, self.funded_address(1001), port=20002)
         self.generate(node, 1)

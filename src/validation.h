@@ -784,6 +784,8 @@ private:
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     /** Drop mempool transactions that the next block rejects, after the post-quantum rules changed. */
     void RecheckMempoolForPQRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    //! The post-quantum rules of the next block changed since the mempool was last checked against them.
+    bool m_pq_rules_changed GUARDED_BY(::cs_main){false};
 
     void InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);

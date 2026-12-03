@@ -36,7 +36,7 @@ class PQRetirementTest(BitcoinTestFramework):
         self.add_wallet_options(parser, legacy=False)
 
     def set_test_params(self):
-        self.num_nodes = 4
+        self.num_nodes = 5
         self.tripwire_key = ECKey()
         self.tripwire_key.generate()
         self.pq_args = [
@@ -44,13 +44,14 @@ class PQRetirementTest(BitcoinTestFramework):
             f"-pqretirementgrace={GRACE}",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
         ]
-        self.extra_args = [self.pq_args] * 4
+        self.extra_args = [self.pq_args] * 5
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
     def setup_network(self):
-        # Node 3 stays apart until the end, to sync the finished chain from the others
+        # Node 3 stays apart until the end, to sync the finished chain from the others.
+        # Node 4 stays apart to build a competing chain.
         self.setup_nodes()
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
@@ -113,7 +114,8 @@ class PQRetirementTest(BitcoinTestFramework):
             assert_equal(n.getdeploymentinfo()["pq_retirement"], self.nodes[0].getdeploymentinfo()["pq_retirement"])
 
     def run_test(self):
-        node, legacy_node, third, fresh = self.nodes
+        node, legacy_node, third, fresh, rival = self.nodes
+        joined = self.nodes[:4]
         key = self.tripwire_key
         p2pk = key_to_p2pk_script(key.get_pubkey().get_bytes())
         p2pkh = key_to_p2pkh_script(key.get_pubkey().get_bytes())
@@ -275,13 +277,36 @@ class PQRetirementTest(BitcoinTestFramework):
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
         self.connect_nodes(3, 0)
-        self.sync_blocks()
+        self.sync_blocks(joined)
         assert_equal(fresh.getbestblockhash(), tip)
-        self.assert_same_state(self.nodes)
+        self.assert_same_state(joined)
         assert_equal(fresh.getpqinfo()["tripwire_height"], tripwire_height)
         assert_equal(fresh.testmempoolaccept([last_legacy])[0]["reject-reason"], RETIRED)
         # The chain goes on with every node on it
-        self.generatetoaddress(third, 2, addresses["shrincs"])
+        self.generatetoaddress(third, 2, addresses["shrincs"], sync_fun=lambda: self.sync_all(joined))
+        self.assert_same_state(joined)
+
+        self.log.info("A longer chain without the proof takes over, and the rules go back with it")
+        # A post-quantum spend waits in the mempools, its parent in the block at the tip
+        txid, vout = self.fund(node, addresses["shrincs"], 1)
+        self.generatetoaddress(node, 1, addresses["shrincs"], sync_fun=lambda: self.sync_all(joined))
+        node.sendrawtransaction(self.spend(node, txid, vout, Decimal(1), addresses["slhdsa"]))
+        self.sync_mempools(joined)
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        self.generate(rival, node.getblockcount() - rival.getblockcount() + 5, sync_fun=self.no_op)
+        rival_info = rival.getpqinfo()
+        assert_equal(rival_info["active"], True)
+        assert "tripwire_height" not in rival_info
+        self.connect_nodes(4, 0)
+        self.sync_blocks()
+        for n in self.nodes:
+            assert_equal(n.getbestblockhash(), rival_info["hash"])
+        self.assert_same_state(self.nodes)
+        assert_equal(node.getpqinfo() | {"lockdown_signal": False}, rival_info)
+        assert_equal(node.getpqinfo()["ecdsa_retired"], False)
+        # Whatever came back into the mempools is valid on this chain: blocks can be made from it
+        for miner in (node, legacy_node, fresh):
+            self.generate(miner, 1, sync_fun=self.sync_blocks)
         self.assert_same_state(self.nodes)
 
 
