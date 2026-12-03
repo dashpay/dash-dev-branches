@@ -12,6 +12,7 @@
 
 #include <arith_uint256.h>
 #include <bls/bls.h>
+#include <bls24/enabled.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <checkqueue.h>
@@ -378,6 +379,35 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
+void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_mempool->cs);
+    static const std::set<uint16_t> TYPES{TRANSACTION_PROVIDER_UPDATE_SERVICE,
+                                          TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
+                                          TRANSACTION_PROVIDER_UPDATE_REVOKE,
+                                          TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR,
+                                          TRANSACTION_PROVIDER_UPDATE_BLS24_KEY,
+                                          TRANSACTION_MNHF_SIGNAL};
+    const SpecialTxRules rules{GetSpecialTxRules(&tip, m_chainman)};
+    m_mempool->removeStaleSpecialTxs(TYPES, [&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        TxValidationState state;
+        if (tx.nType == TRANSACTION_MNHF_SIGNAL) {
+            // A signal is of the version of the quorums that sign. Whatever else may keep it
+            // waiting is not a matter of this deployment.
+            const auto payload{GetTxPayload<MNHFTxPayload>(tx)};
+            if (!payload || (payload->GetBLSScheme() == BLSScheme::Bls24) == rules.bls24_signing) return false;
+            state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-mnhf-version");
+        } else if (m_special_tx.CheckSpecialTx(tx, &tip, rules, CoinsTip(), /*check_sigs=*/true, state)) {
+            // With signatures: the key an operator signed with may be the one that changed
+            return false;
+        }
+        LogPrint(BCLog::MEMPOOL, "removing %s from the mempool: no longer valid after block %d (%s)\n",
+                 tx.GetHash().ToString(), tip.nHeight, state.ToString());
+        return true;
+    });
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -485,6 +515,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
+    if (bls24::Enabled() && m_chain.Tip()) RemoveStaleBls24Txs(*m_chain.Tip());
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -3603,6 +3634,15 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew->pprev);
         m_mempool->removeExpiredAssetUnlock(pindexNew->nHeight);
         disconnectpool.removeForBlock(blockConnecting.vtx);
+        // What the block changed for the transactions that wait: the quorums on BLS24-509 sign
+        // from the next block, or a masternode has another key on that curve
+        if (bls24::Enabled() &&
+            (m_chainman.Bls24SwitchHeight(pindexNew) == pindexNew->nHeight + 1 ||
+             std::any_of(blockConnecting.vtx.begin(), blockConnecting.vtx.end(), [](const CTransactionRef& tx) {
+                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+             }))) {
+            RemoveStaleBls24Txs(*pindexNew);
+        }
     }
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);

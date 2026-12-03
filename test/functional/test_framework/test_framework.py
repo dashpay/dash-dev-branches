@@ -1672,17 +1672,18 @@ class DashTestFramework(BitcoinTestFramework):
         self.v20_height = height
         self.mn_rr_height = height
 
-    def mine_bls24_key_changes(self, changed, miner=None):
+    def mine_bls24_key_changes(self, changed, miner=None, nodes=None):
         """Mines the mempool, in which the given masternodes set, replace or lose their operator
         key on BLS24-509. A node drops a masternode whose key changed, for it to authenticate
-        with the key it has now: here that cuts it off the controller, which this undoes."""
+        with the key it has now: here that cuts it off the controller, which this undoes.
+        `nodes` are the nodes that take part, all of them if not given."""
         controller = self.nodes[0]
         miner = miner or controller
         # Those the controller knows as masternodes: one that does not hold the secret of its
         # registered key is none to its peers
         verified = {peer.get("verified_proregtx_hash") for peer in controller.getpeerinfo()}
         dropped = [mn for mn in changed if mn.proTxHash in verified]
-        self.sync_mempools()
+        self.sync_mempools(nodes)
         self.bump_mocktime(10 * 60 + 1)
         with controller.assert_debug_log([f"Disconnecting MN {mn.proTxHash}" for mn in dropped], timeout=30):
             block_hash = self.generate(miner, 1, sync_fun=self.no_op)[0]
@@ -1692,7 +1693,7 @@ class DashTestFramework(BitcoinTestFramework):
             self.wait_until(lambda: not any(peer.get("verified_proregtx_hash") == mn.proTxHash for peer in controller.getpeerinfo()))
             self.wait_until(lambda: not any(peer["addr"] == address for peer in mn.get_node(self).getpeerinfo()))
             self.connect_nodes(mn.nodeIdx, 0)
-        self.sync_blocks()
+        self.sync_blocks(nodes)
         return block_hash
 
     def decide_bls24_switch(self, node=None):

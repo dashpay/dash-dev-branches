@@ -63,9 +63,9 @@ class Bls24AuthorityTest(Bls24RolesTest):
         node_wallet.lockunspent(False, [{"txid": format(txin.prevout.hash, '064x'), "vout": txin.prevout.n} for txin in tx.vin])
         return tx
 
-    def mine(self, node, changed=()):
+    def mine(self, node, changed=(), nodes=None):
         """The mempool, with the masternodes whose key on BLS24-509 it sets, replaces or clears"""
-        return self.mine_bls24_key_changes(changed, miner=node)
+        return self.mine_bls24_key_changes(changed, miner=node, nodes=nodes)
 
     def refused(self, node, tx, reason):
         """In the mempool and in a block"""
@@ -111,7 +111,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
 
         self.log.info("Signed while the keys of BLS12-381 still have the say, and held back")
-        fees = self.fund(node_wallet, node, 20)
+        fees = self.fund(node_wallet, node, 24)
         held = {}
         # By the operator key of BLS12-381 of a masternode that is about to register a key on BLS24-509
         held["revoke_a"] = self.hold(node_wallet, node_wallet.protx("revoke", evo_a.proTxHash, evo_a.keyOperator, 1, fees[0], False))
@@ -131,11 +131,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
 
         self.log.info("The two evo masternodes register operator keys on BLS24-509")
         self.bls24_keys = {}
-        for mn, fee in zip((evo_a, evo_b), fees[5:7]):
-            key = node_wallet.bls24("generate")
-            self.bls24_keys[mn.proTxHash] = key
-            node_wallet.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, fee)
-        self.mine(node, [evo_a, evo_b])
+        self.test_one_masternode_per_key(node_wallet, node, evo_a, evo_b, outsider, fees)
         for mn in (evo_a, evo_b):
             assert_equal(self.state(node, mn)["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
         assert "pubKeyOperatorBls24" not in self.state(node, outsider)
@@ -147,7 +143,9 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.switch_height = self.decide_bls24_switch(node)
         # The Platform quorum of BLS12-381 signs until the switch: a ban for a height after it
         early_ban = self.platform_ban(evo_b, LLMQ_TEST_PLATFORM, old_platform_quorum, self.switch_height + 2)
+        waiting = self.send_what_the_switch_refuses(node_wallet, evo_a, evo_b, held, fees)
         self.test_platform_ban_before_switch(node, evo_a, evo_b, old_platform_quorum)
+        self.test_mempool_at_the_switch(node, waiting)
         self.mine_to(node, self.switch_height)
         self.sync_blocks()
         # A ban that rests on BLS12-381 does not outlast it
@@ -159,6 +157,91 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.test_platform_ban_after_switch(node, evo_a, evo_b, early_ban, new_platform_quorum)
         self.test_mnauth(node, evo_b)
         self.test_operator_steps_down(node_wallet, node, evo_a, fees)
+
+    def test_one_masternode_per_key(self, node_wallet, node, evo_a, evo_b, outsider, fees):
+        self.log.info("Two masternodes ask for the same key: one of them in a mempool, one of them in the chain")
+        key = node_wallet.bls24("generate")
+        for_a = node_wallet.protx("update_bls24_key", evo_a.proTxHash, key["secret"], evo_a.keyOperator, fees[5], False)
+        for_b = node_wallet.protx("update_bls24_key", evo_b.proTxHash, key["secret"], evo_b.keyOperator, fees[18], False)
+        # A node that has heard of neither takes whichever comes first, and not the other
+        apart = outsider.get_node(self)
+        connected = [n for n in self.nodes if n is not apart]
+        self.isolate_node(outsider.nodeIdx)
+        txid_b = apart.sendrawtransaction(for_b)
+        assert_raises_rpc_error(-26, "protx-dup", apart.sendrawtransaction, for_a)
+        txid_a = node_wallet.sendrawtransaction(for_a)
+        self.sync_mempools(connected)
+        for n in connected:
+            assert_raises_rpc_error(-26, "protx-dup", n.sendrawtransaction, for_b)
+        assert_equal(node.testmempoolaccept([for_b])[0]["reject-reason"], "protx-dup")
+
+        # The chain gives the key to one. The other's transaction does not stay behind where it
+        # waited, to keep its masternode from asking for another key
+        self.bls24_keys[evo_a.proTxHash] = key
+        block = self.mine(node, [evo_a], nodes=connected)
+        assert txid_a in node.getblock(block)["tx"]
+        assert_equal(apart.getrawmempool(), [txid_b])
+        self.reconnect_isolated_node(outsider.nodeIdx, 0)
+        self.sync_blocks()
+        assert_equal(apart.getrawmempool(), [])
+        assert_raises_rpc_error(-26, "bad-protx-dup-bls24-key", apart.sendrawtransaction, for_b)
+
+        # A reorganisation takes the key out of the chain again: its transaction is back in the
+        # mempool and the key is as taken as before
+        self.isolate_node(outsider.nodeIdx)
+        apart.invalidateblock(block)
+        assert_equal(apart.getrawmempool(), [txid_a])
+        assert_raises_rpc_error(-26, "protx-dup", apart.sendrawtransaction, for_b)
+        apart.reconsiderblock(block)
+        assert_equal(apart.getbestblockhash(), block)
+        assert_equal(apart.getrawmempool(), [])
+        self.reconnect_isolated_node(outsider.nodeIdx, 0)
+
+        other = node_wallet.bls24("generate")
+        self.bls24_keys[evo_b.proTxHash] = other
+        apart.sendrawtransaction(node_wallet.protx("update_bls24_key", evo_b.proTxHash, other["secret"], evo_b.keyOperator, fees[6], False))
+        self.mine(node, [evo_b])
+
+    def send_what_the_switch_refuses(self, node_wallet, evo_a, evo_b, held, fees):
+        """Valid until the switch, and left out of the blocks until then. By the operator key of
+        BLS12-381 of the masternode without a key on BLS24-509: a service update and a first key.
+        By the owner: another key for a masternode that has one, and another operator for a
+        masternode with a key."""
+        waiting = [held["service_outsider"].serialize().hex(), held["key_outsider_by_bls12"].serialize().hex(),
+                   node_wallet.protx("update_bls24_key", evo_a.proTxHash, node_wallet.bls24("generate")["secret"], "", fees[19], False),
+                   node_wallet.protx("update_registrar", evo_b.proTxHash, node_wallet.bls("generate")["public"], "", "", fees[20], False)]
+        txids = [node_wallet.sendrawtransaction(raw) for raw in waiting]
+        self.sync_mempools()
+        for n in self.nodes:
+            for txid in txids:
+                n.prioritisetransaction(txid, -COIN)
+        return waiting
+
+    def test_mempool_at_the_switch(self, node, waiting):
+        self.log.info("What the switch refuses does not wait in the mempools past it")
+        txids = sorted(tx_from_hex(raw).rehash() for raw in waiting)
+        assert_equal(node.getblockcount(), self.switch_height - 2)
+        for n in self.nodes:
+            assert_equal(sorted(n.getrawmempool()), txids)
+        # The block below the switch height: the next one is under the new rules
+        below_switch = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        for n in self.nodes:
+            assert_equal(n.getrawmempool(), [])
+            for txid in txids:
+                # No longer held back: from here they are refused for what they are
+                n.prioritisetransaction(txid, COIN)
+
+        # A reorganisation back below the switch puts the old rules in force, and what they admit
+        # is admitted again; forward across the switch it goes as before
+        self.isolate_node(1)
+        node.invalidateblock(below_switch)
+        assert_equal(node.getblockcount(), self.switch_height - 2)
+        back = node.sendrawtransaction(waiting[0])
+        assert_equal(node.getrawmempool(), [back])
+        node.reconsiderblock(below_switch)
+        assert_equal(node.getbestblockhash(), below_switch)
+        assert_equal(node.getrawmempool(), [])
+        self.reconnect_isolated_node(1, 0)
 
     def restart_with_keys(self):
         """Every masternode gets the secret of the key it registered, if it registered one"""

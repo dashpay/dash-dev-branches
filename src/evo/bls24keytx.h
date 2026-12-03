@@ -88,6 +88,9 @@ public:
 
     std::string ToString() const;
 
+    //! What tells the key apart from every other: the hash of its encoding
+    [[nodiscard]] uint256 KeyHash() const { return ::SerializeHash(BLSEncoded(pubKeyOperatorBls24, BLSScheme::Bls24)); }
+
     [[nodiscard]] static RPCResult GetJsonHelp(const std::string& key, bool optional);
     [[nodiscard]] UniValue ToJson() const;
 

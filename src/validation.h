@@ -811,6 +811,13 @@ private:
         DisconnectedBlockTransactions& disconnectpool,
         bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
+    /** Removes from the mempool the transactions of an operator, about its keys or signed by a
+     *  quorum that a rule of the bls24 deployment no longer admits for the block after `tip`.
+     *  Those rules change with the chain (the switch, a masternode's key, a reorganisation), not
+     *  with another transaction, so no conflict between transactions removes what they make
+     *  invalid; left alone it is never mined and keeps its masternode's place in the mempool. */
+    void RemoveStaleBls24Txs(const CBlockIndex& tip) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+
     /** Check warning conditions and do some notifications on new chain tip set. */
     void UpdateTip(const CBlockIndex* pindexNew)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

@@ -698,6 +698,7 @@ void CTxMemPool::addUncheckedProTx(indexed_transaction_set::iterator& newit, con
         // It changes a key of the operator, and what authorises it may be the key another such
         // transaction replaces: it counts as the one key change that may wait for a masternode.
         newit->isKeyChangeProTx = true;
+        mapProTxBls24PubKeyHashes.emplace(proTx.KeyHash(), tx_hash);
     } else if (tx.nType == TRANSACTION_ASSET_UNLOCK) {
         const auto assetUnlockTx = *Assert(GetTxPayload<CAssetUnlockPayload>(tx));
         m_asset_unlock_indexes.emplace(assetUnlockTx.getIndex(), tx_hash);
@@ -838,6 +839,10 @@ void CTxMemPool::removeUncheckedProTx(const CTransaction& tx)
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) {
         auto proTx = *Assert(GetTxPayload<CProUpBls24Tx>(tx));
         eraseProTxRef(proTx.proTxHash, tx_hash);
+        if (const auto it = mapProTxBls24PubKeyHashes.find(proTx.KeyHash());
+            it != mapProTxBls24PubKeyHashes.end() && it->second == tx_hash) {
+            mapProTxBls24PubKeyHashes.erase(it);
+        }
     } else if (tx.nType == TRANSACTION_ASSET_UNLOCK) {
         const auto assetUnlockTx = *Assert(GetTxPayload<CAssetUnlockPayload>(tx));
         auto [begin, end] = m_asset_unlock_indexes.equal_range(assetUnlockTx.getIndex());
@@ -1124,6 +1129,20 @@ void CTxMemPool::removeProTxSpentCollateralConflicts(const CTransaction &tx, con
     }
 }
 
+void CTxMemPool::removeStaleSpecialTxs(const std::set<uint16_t>& types, const std::function<bool(const CTransaction&)>& stale)
+{
+    AssertLockHeld(cs);
+    std::vector<CTransactionRef> to_remove;
+    for (const auto& entry : mapTx) {
+        const CTransaction& tx{entry.GetTx()};
+        if (tx.IsSpecialTxVersion() && types.count(tx.nType) && stale(tx)) to_remove.push_back(entry.GetSharedTx());
+    }
+    for (const CTransactionRef& tx : to_remove) {
+        // One removed with its ancestor is gone already
+        if (mapTx.count(tx->GetHash())) removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+    }
+}
+
 void CTxMemPool::removeProTxKeyChangedConflicts(const CTransaction &tx, const uint256& proTxHash, const uint256& newKeyHash)
 {
     std::set<uint256> conflictingTxs;
@@ -1356,6 +1375,12 @@ void CTxMemPool::removeProTxConflicts(const CTransaction& tx, const CDeterminist
                 ref_type == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
                 conflicting.emplace(its.first->second);
             }
+        }
+        // The key is this masternode's now: another masternode's transaction that asks for the
+        // same one can never be mined
+        if (const auto it = mapProTxBls24PubKeyHashes.find(opt_proTx->KeyHash());
+            it != mapProTxBls24PubKeyHashes.end() && it->second != tx_hash) {
+            conflicting.emplace(it->second);
         }
         for (const uint256& hash : conflicting) {
             if (const auto txit = mapTx.find(hash); txit != mapTx.end()) {
@@ -1899,7 +1924,10 @@ bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {
             return true; // i.e. failed to find validated ProTx == conflict
         }
         // only allow one change of the operator's keys in the mempool
-        return hasKeyChangeInMempool(opt_proTx->proTxHash);
+        if (hasKeyChangeInMempool(opt_proTx->proTxHash)) return true;
+        // and one masternode on the way to a key
+        const auto it = mapProTxBls24PubKeyHashes.find(opt_proTx->KeyHash());
+        return it != mapProTxBls24PubKeyHashes.end() && it->second != tx_hash;
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
         const auto opt_proTx = GetTxPayload<CProUpRevTx>(tx);
         if (!opt_proTx) {
