@@ -215,9 +215,11 @@ struct CreatedTransactionResult
     CAmount fee;
     FeeCalculation fee_calc;
     int change_pos;
+    //! The size the fee was worked out for: what the transaction may have once it is signed.
+    size_t estimated_size{0};
 
-    CreatedTransactionResult(CTransactionRef _tx, CAmount _fee, int _change_pos, const FeeCalculation& _fee_calc)
-        : tx(_tx), fee(_fee), fee_calc(_fee_calc), change_pos(_change_pos) {}
+    CreatedTransactionResult(CTransactionRef _tx, CAmount _fee, int _change_pos, const FeeCalculation& _fee_calc, size_t _estimated_size = 0)
+        : tx(_tx), fee(_fee), fee_calc(_fee_calc), change_pos(_change_pos), estimated_size(_estimated_size) {}
 };
 
 /**

@@ -259,7 +259,15 @@ bool CachedTxIsTrusted(const CWallet& wallet, const CWalletTx& wtx, std::set<uin
     AssertLockHeld(wallet.cs_wallet);
     if (wtx.isConfirmed()) return true;
     if (wtx.isBlockConflicted()) return false;
-    if (wallet.IsTxLockedByInstantSend(wtx)) return true;
+    if (wallet.IsTxLockedByInstantSend(wtx)) {
+        // An InstantSend lock stands for a transaction that will be mined. Close to the
+        // retirement of ECDSA that cannot be taken on trust for a transaction the retirement
+        // makes invalid, or for one that is not in the mempool and may be such a one: once the
+        // retirement is here, no block can hold it any more.
+        const PQChainState& pq_state{wallet.GetPQChainState()};
+        if (!pq_state.instantsend_cutoff && !pq_state.ecdsa_retired) return true;
+        if (wtx.InMempool() && !wallet.chain().restsOnEcdsaAlone(wtx.GetHash())) return true;
+    }
     // using wtx's cached debit
     if (!wallet.m_spend_zero_conf_change || !CachedTxIsFromMe(wallet, wtx, ISMINE_ALL)) return false;
 

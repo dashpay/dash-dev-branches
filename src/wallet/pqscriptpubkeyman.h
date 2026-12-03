@@ -97,8 +97,12 @@ struct PQStatefulPermit {
     uint256 token;
     //! The seed the permission was given for. Keys of any other seed sign stateless.
     uint256 seed_id;
+    //! The sum of PQKeyState::next over every key when the permit was last written. A file whose
+    //! state records give another sum was copied while it was being written, and its states are
+    //! not the ones this token belongs to.
+    uint64_t states_taken{0};
 
-    SERIALIZE_METHODS(PQStatefulPermit, obj) { READWRITE(obj.id, obj.token, obj.seed_id); }
+    SERIALIZE_METHODS(PQStatefulPermit, obj) { READWRITE(obj.id, obj.token, obj.seed_id, obj.states_taken); }
 };
 
 /** Why a wallet no longer signs statefully. It never does again. */
@@ -130,6 +134,8 @@ struct PQChainState {
     bool retirement_scheduled{false};
     //! The next block rejects spends that rest on ECDSA alone.
     bool ecdsa_retired{false};
+    //! That is so close that an InstantSend lock no longer stands for a spend that rests on ECDSA alone.
+    bool instantsend_cutoff{false};
 };
 
 /**
@@ -161,22 +167,30 @@ public:
     void LoadStatefulEnded(const PQStatefulEnded& ended);
     /**
      * Hand the loaded scripts to the wallet. A file that is a copy, or that holds no permission,
-     * gives up every state it has left. Returns false if that could not be recorded; the
-     * session is stateless all the same.
+     * gives up every state it has left, in memory: nothing is written until the load is known
+     * to go through, which is when CommitLoad() is called.
      */
-    bool FinishLoad(bool is_copy);
+    void FinishLoad(bool is_copy);
+    /**
+     * The wallet is loaded and will be used. Record what FinishLoad() decided, then compare the
+     * permission with its counterpart outside the wallet file, and replace both. A node does
+     * this once for each wallet it loads, after everything that can still refuse the wallet.
+     * Until it is done nothing is signed statefully, and a tool that only reads the file never
+     * does it. Returns false if something could not be recorded; the session is stateless then.
+     */
+    bool CommitLoad();
+    /**
+     * Whether the wallet has seen everything the chain holds, asked each time a stateful
+     * signature is considered. A wallet that is behind may not have seen its own later
+     * signatures, which is the state a restored snapshot of the machine is in.
+     */
+    void SetCaughtUpCheck(std::function<bool()> caught_up);
     /**
      * The seed of this wallet was generated in this session, by this wallet, which is the only
      * time it is known not to exist anywhere else. Not recorded: a wallet loaded from a file
      * cannot be given the permission to sign statefully.
      */
     void SetSeedGeneratedHere(const uint256& seed_id);
-    /**
-     * Compare the permission with its counterpart outside the wallet file, and replace both.
-     * A node does this once for each wallet it loads. Until it is done nothing is signed
-     * statefully, and a tool that only reads the file never does it.
-     */
-    void VerifyPermit();
     /** Identifies the seed the keys derive from now, or nullopt without the seed. */
     std::optional<uint256> SeedId() const;
     static std::optional<uint256> ComputeSeedId(const DeriveFn& derive, uint32_t coin_type);
@@ -210,9 +224,20 @@ public:
      * which another signature is known, the key is marked as reused.
      */
     void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CScript& script_sig);
+    /**
+     * The same for a spend that no node validated: a transaction that was refused because it
+     * conflicts with another spend of the same output, which is what the transaction of a
+     * second signer looks like when ours came first. Nothing is taken from it but a SHRINCS
+     * signature that this wallet verifies itself, against the message the transaction commits
+     * to. txdata must hold every output the transaction spends.
+     */
+    void ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
+                                 const PrecomputedTransactionData& txdata);
 
     /** Whether the next SHRINCS signature of a key that has states left would be stateful. */
     bool IsStatefulAllowed() const;
+    /** Whether stateful signing is allowed and only waits for the wallet to catch up with the chain. */
+    bool IsStatefulWaiting() const;
     bool HasStatefulPermit() const;
     std::optional<PQStatefulEnded> GetStatefulEnded() const;
     /** Give the permission to sign statefully. promise must be PQ_STATEFUL_PROMISE. */
@@ -234,8 +259,13 @@ public:
      * the size of one transaction while coins are still being chosen for it. The coins that
      * are looked at then are at least as many as the ones chosen, so what was allowed for
      * each of them is never less than what the transaction needs.
+     *
+     * exact: the transaction is signed before the wallet's lock is released, so no other
+     * signature can take a state in between and each input is sized at the state it will use.
+     * Otherwise each is allowed PQ_SIGNATURE_SIZE_STATE_HEADROOM states more. The outermost
+     * estimate decides.
      */
-    void BeginSizeEstimate();
+    void BeginSizeEstimate(bool exact = false);
     void EndSizeEstimate();
 
     //! Remembers why moving the coins of a reused key failed. False if it failed for this reason before.
@@ -292,7 +322,12 @@ private:
     mutable std::vector<std::string> m_alerts;
     //! Inputs counted per key in each size estimate that is going on, the innermost last.
     mutable std::vector<std::map<KeyId, uint64_t>> m_size_estimates;
+    bool m_size_estimate_exact{false};
     PQChainState m_chain_state;
+    std::function<bool()> m_caught_up;
+    //! What FinishLoad() decided and CommitLoad() has yet to record.
+    bool m_load_is_copy{false};
+    bool m_load_committed{false};
 
     /** The 64 bytes all keys of one address derive from for the given role, or nullopt without the seed. */
     std::optional<std::array<unsigned char, 64>> DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id = nullptr) const;
@@ -308,6 +343,12 @@ private:
      */
     bool EndStateful(const std::string& reason, bool another_signer) const;
     void MarkReused(WalletBatch& batch, const KeyId& id, uint64_t state);
+    /** A stateful signature of one of our keys that is known to be valid, at the state it names. */
+    void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature);
+    /** The sum the permit is bound to. */
+    uint64_t StatesTaken() const;
+    void VerifyPermit();
+    bool CaughtUp() const;
     /** The state to sign message with, recorded as used for it, or nullopt for the stateless path. */
     std::optional<uint64_t> TakeState(const KeyId& id, const uint256& message, bool& failed) const;
 
@@ -327,9 +368,9 @@ class PQSizeEstimate
     PQScriptPubKeyMan* const m_man;
 
 public:
-    explicit PQSizeEstimate(PQScriptPubKeyMan* man) : m_man{man}
+    explicit PQSizeEstimate(PQScriptPubKeyMan* man, bool exact = false) : m_man{man}
     {
-        if (m_man) m_man->BeginSizeEstimate();
+        if (m_man) m_man->BeginSizeEstimate(exact);
     }
     ~PQSizeEstimate()
     {

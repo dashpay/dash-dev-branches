@@ -259,14 +259,17 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
             bool found = false;
             switch (nCoinType) {
+                // CoinJoin mixes pay-to-pubkey-hash coins and nothing else. It also signs a
+                // collateral for every session and hardly ever sends it, which a coin whose
+                // key signs with one-time states must not be used for.
                 case CoinType::ONLY_FULLY_MIXED: {
                     found = CoinJoin::IsDenominatedAmount(output.nValue) &&
-                            wallet.IsFullyMixed(outpoint);
+                            wallet.IsFullyMixed(outpoint) && !output.scriptPubKey.IsPayToMerkleRoot();
                     break;
                 }
                 case CoinType::ONLY_READY_TO_MIX: {
                     found = CoinJoin::IsDenominatedAmount(output.nValue) &&
-                            !wallet.IsFullyMixed(outpoint);
+                            !wallet.IsFullyMixed(outpoint) && !output.scriptPubKey.IsPayToMerkleRoot();
                     break;
                 }
                 case CoinType::ONLY_NONDENOMINATED: {
@@ -280,7 +283,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
                     break;
                 }
                 case CoinType::ONLY_COINJOIN_COLLATERAL: {
-                    found = CoinJoin::IsCollateralAmount(output.nValue);
+                    found = CoinJoin::IsCollateralAmount(output.nValue) && !output.scriptPubKey.IsPayToMerkleRoot();
                     break;
                 }
                 case CoinType::ALL_COINS: {
@@ -876,10 +879,12 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         const std::vector<CRecipient>& vecSend_in,
         int change_pos,
         const CCoinControl& coin_control,
-        bool sign,
         int nExtraPayloadSize) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
+
+    // The transaction is built unsigned. A caller that wants it signed signs the one it is
+    // going to use: a candidate that is thrown away must not cost a one-time signature.
 
     // Every coin that is looked at from here on is allowed a signature of its own size: of
     // the coins of one SHRINCS key, each later one signs with a later state.
@@ -1244,22 +1249,11 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         SetTxPayload(txNew, *opt_assetLockPayload);
     }
 
-    if (sign && !wallet.SignTransaction(txNew)) {
-        return util::Error{_("Signing transaction failed")};
-    }
-
     // Return the constructed transaction data.
     CTransactionRef tx = MakeTransactionRef(std::move(txNew));
 
-    // A SHRINCS signature can come out larger than it was estimated: the wallet learns while
-    // signing that it may no longer sign statefully. The fee was worked out for the estimate.
-    if (sign && wallet.GetPQChainState().active && ::GetSerializeSize(*tx) > static_cast<size_t>(nBytes)) {
-        return util::Error{_("The signed transaction is larger than the size its fee was worked out for. Nothing was sent; try again.")};
-    }
-
     // Limit size
-    if ((sign && ::GetSerializeSize(*tx) > MAX_STANDARD_TX_SIZE) ||
-        (!sign && static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE)) {
+    if (static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE) {
         return util::Error{_("Transaction too large")};
     }
 
@@ -1306,7 +1300,34 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
               feeCalc.est.fail.start, feeCalc.est.fail.end,
               (feeCalc.est.fail.totalConfirmed + feeCalc.est.fail.inMempool + feeCalc.est.fail.leftMempool) > 0.0 ? 100 * feeCalc.est.fail.withinTarget / (feeCalc.est.fail.totalConfirmed + feeCalc.est.fail.inMempool + feeCalc.est.fail.leftMempool) : 0.0,
               feeCalc.est.fail.withinTarget, feeCalc.est.fail.totalConfirmed, feeCalc.est.fail.inMempool, feeCalc.est.fail.leftMempool);
-    return CreatedTransactionResult(tx, current_fee, nChangePosInOut, feeCalc);
+    return CreatedTransactionResult(tx, current_fee, nChangePosInOut, feeCalc, static_cast<size_t>(nBytes));
+}
+
+/** Sign a transaction that CreateTransactionInternal() built and that is going to be used. */
+static util::Result<CreatedTransactionResult> SignCreatedTransaction(CWallet& wallet, CreatedTransactionResult created)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    CMutableTransaction signed_tx{*created.tx};
+    if (!wallet.SignTransaction(signed_tx)) {
+        return util::Error{_("Signing transaction failed")};
+    }
+    created.tx = MakeTransactionRef(std::move(signed_tx));
+    const size_t size{::GetSerializeSize(*created.tx)};
+    // A SHRINCS signature can come out larger than it was estimated: the wallet learns while
+    // signing that it may no longer sign statefully. The fee was worked out for the estimate.
+    if (wallet.GetPQChainState().active && size > created.estimated_size) {
+        return util::Error{_("The signed transaction is larger than the size its fee was worked out for. Nothing was sent; try again.")};
+    }
+    if (size > MAX_STANDARD_TX_SIZE) {
+        return util::Error{_("Transaction too large")};
+    }
+    if (gArgs.GetBoolArg("-walletrejectlongchains", DEFAULT_WALLET_REJECT_LONG_CHAINS)) {
+        if (auto result{wallet.chain().checkChainLimits(created.tx)}; !result) {
+            return util::Error{util::ErrorString(result)};
+        }
+    }
+    return created;
 }
 
 util::Result<CreatedTransactionResult> CreateTransaction(
@@ -1327,7 +1348,12 @@ util::Result<CreatedTransactionResult> CreateTransaction(
 
     LOCK(wallet.cs_wallet);
 
-    auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign, nExtraPayloadSize);
+    // A transaction that is signed here is signed before the wallet's lock is released, so the
+    // state each of its stateful SHRINCS signatures will use is known while its fee is worked
+    // out. One that is only funded is signed later, after who knows what else.
+    const PQSizeEstimate size_estimate{wallet.PeekPQScriptPubKeyMan(), /*exact=*/sign};
+
+    auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, nExtraPayloadSize);
     TRACE4(coin_selection, normal_create_tx_internal,
            wallet.GetName().c_str(),
            bool(res),
@@ -1347,7 +1373,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
             ExtractDestination(txr_ungrouped.tx->vout[ungrouped_change_pos].scriptPubKey, tmp_cc.destChange);
         }
 
-        auto txr_grouped = CreateTransactionInternal(wallet, vecSend, change_pos, tmp_cc, sign, nExtraPayloadSize);
+        auto txr_grouped = CreateTransactionInternal(wallet, vecSend, change_pos, tmp_cc, nExtraPayloadSize);
         // if fee of this alternative one is within the range of the max fee, we use this one
         const bool use_aps{txr_grouped.has_value() ? (txr_grouped->fee <= txr_ungrouped.fee + wallet.m_max_aps_fee) : false};
         TRACE5(coin_selection, aps_create_tx_internal,
@@ -1359,10 +1385,15 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         if (txr_grouped) {
             wallet.WalletLogPrintf("Fee non-grouped = %lld, grouped = %lld, using %s\n",
                 txr_ungrouped.fee, txr_grouped->fee, use_aps ? "grouped" : "non-grouped");
-            if (use_aps) return txr_grouped;
+            if (use_aps) {
+                if (!sign) return txr_grouped;
+                // Only the transaction that is used is signed. If this one cannot be, the other is.
+                if (auto signed_grouped{SignCreatedTransaction(wallet, *txr_grouped)}) return signed_grouped;
+            }
         }
     }
-    return res;
+    if (!sign) return res;
+    return SignCreatedTransaction(wallet, *res);
 }
 
 bool FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl)

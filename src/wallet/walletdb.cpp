@@ -1374,18 +1374,10 @@ static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_
     PQStatefulPermit permit;
     if (batch.Read(DBKeys::PQ_STATEFUL_PERMIT, permit)) man->LoadStatefulPermit(permit);
 
-    const bool is_backup_copy{batch.Exists(DBKeys::PQ_BACKUP_MARKER)};
-    // Without the permission nothing in here signs statefully again, whatever its states say:
-    // a file that lost the record on its way here must not gain anything by it.
-    if (!man->FinishLoad(is_backup_copy)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
-    if (is_backup_copy) {
-        // This file is a copy made by backupwallet, or the wallet stopped while making one. The
-        // original may have signed since, or may sign with keys this copy has not made yet. The
-        // marker goes last: if a write failed, this session is stateless all the same, and the
-        // next load finds the marker and tries again.
-        pwallet->WalletLogPrintf("This wallet file is a backup copy: its SHRINCS keys sign on the stateless path from now on\n");
-        if (!batch.Erase(DBKeys::PQ_BACKUP_MARKER)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
-    }
+    // Nothing is written here: this load may still be refused, and a refused load must leave
+    // the file and the permit outside it as they were. What follows from the mark of a
+    // backupwallet copy, or from the absence of a permit, is recorded by CommitLoad().
+    man->FinishLoad(/*is_copy=*/batch.Exists(DBKeys::PQ_BACKUP_MARKER));
     return result;
 }
 

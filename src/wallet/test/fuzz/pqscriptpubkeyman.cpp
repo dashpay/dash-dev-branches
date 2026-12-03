@@ -70,8 +70,8 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
                 if (const auto ended{ConsumeDeserializable<PQStatefulEnded>(provider)}) man.LoadStatefulEnded(*ended);
             });
     }
-    (void)man.FinishLoad(provider.ConsumeBool());
-    if (provider.ConsumeBool()) man.VerifyPermit();
+    man.FinishLoad(provider.ConsumeBool());
+    if (provider.ConsumeBool()) (void)man.CommitLoad();
     if (provider.ConsumeBool()) man.SetSeedGeneratedHere(ConsumeUInt256(provider));
 
     const CScript script_sig{ConsumeScript(provider)};

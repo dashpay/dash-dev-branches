@@ -1627,6 +1627,53 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcce
     }
 }
 
+void CWallet::pqSpendRefused(const CTransactionRef& tx)
+{
+    // The transaction of a second signer with this wallet's keys looks like this when ours
+    // came first: it spends an output of ours, was refused, perhaps before anything in it was
+    // checked, and will never be in the mempool or in a block where the wallet would see its
+    // signature. Anyone can make a transaction that is refused, so nothing here is evidence
+    // but a signature that the wallet verifies itself.
+    LOCK(cs_wallet);
+    if (!m_pq_spk_man) return;
+    std::vector<unsigned int> ours;
+    std::map<COutPoint, Coin> coins;
+    for (unsigned int i = 0; i < tx->vin.size(); ++i) {
+        const COutPoint& prevout{tx->vin[i].prevout};
+        const auto prev_it = mapWallet.find(prevout.hash);
+        if (prev_it != mapWallet.end() && prevout.n < prev_it->second.tx->vout.size()) {
+            const CTxOut& txout{prev_it->second.tx->vout[prevout.n]};
+            // Known from the wallet's own records, also when the chain has spent it since
+            coins[prevout] = Coin{txout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false};
+            if (m_pq_spk_man->IsMine(txout.scriptPubKey) == ISMINE_SPENDABLE) ours.push_back(i);
+        } else {
+            coins[prevout];
+        }
+    }
+    if (ours.empty() || mapWallet.count(tx->GetHash())) return;
+
+    // The message a post-quantum signature signs commits to every output the transaction
+    // spends. Without one of them there is nothing to verify the signature against.
+    std::map<COutPoint, Coin> unknown;
+    for (const auto& [outpoint, coin] : coins) {
+        if (coin.IsSpent()) unknown[outpoint];
+    }
+    if (!unknown.empty()) chain().findCoins(unknown);
+    std::vector<CTxOut> spent_outputs;
+    for (const CTxIn& txin : tx->vin) {
+        const Coin& known{coins.at(txin.prevout)};
+        const Coin& coin{known.IsSpent() ? unknown.at(txin.prevout) : known};
+        if (coin.IsSpent()) return;
+        spent_outputs.push_back(coin.out);
+    }
+    PrecomputedTransactionData txdata;
+    txdata.Init(*tx, std::move(spent_outputs), /*force=*/true);
+    WalletBatch batch(GetDatabase());
+    for (const unsigned int i : ours) {
+        m_pq_spk_man->ObserveUnvalidatedSpend(batch, coins.at(tx->vin[i].prevout).out.scriptPubKey, *tx, i, txdata);
+    }
+}
+
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {
     if (reason != MemPoolRemovalReason::CONFLICT) {
         LOCK(cs_wallet);
@@ -1638,6 +1685,21 @@ void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRe
             // handing out the old answer until some unrelated event cleared it.
             fAnonymizableTallyCached = false;
             fAnonymizableTallyCachedNonDenom = false;
+        }
+    }
+    if (reason == MemPoolRemovalReason::PQ_RULES) {
+        // With ECDSA retired, a transaction that left the mempool for it can never be in a
+        // block. Whatever was promised for it, an InstantSend lock included, it is not money
+        // received and its inputs are not spent: it is put aside as an abandoned one is.
+        LOCK(cs_wallet);
+        RefreshPQChainState();
+        if (m_pq_chain_state.ecdsa_retired && mapWallet.count(tx->GetHash())) {
+            RecursiveUpdateTxState(tx->GetHash(), [](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+                if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || wtx.isAbandoned()) return TxUpdate::UNCHANGED;
+                wtx.fIsInstantSendLocked = false;
+                wtx.m_state = TxStateInactive{/*abandoned=*/true};
+                return TxUpdate::NOTIFY_CHANGED;
+            });
         }
     }
     // Handle transactions that were removed from the mempool because they
@@ -3863,10 +3925,6 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
     assert(!walletInstance->m_chain || walletInstance->m_chain == &chain);
     walletInstance->m_chain = &chain;
     walletInstance->RefreshPQChainState();
-    if (walletInstance->m_pq_spk_man) {
-        walletInstance->m_pq_spk_man->VerifyPermit();
-        for (const std::string& warning : walletInstance->m_pq_spk_man->Warnings()) warnings.push_back(Untranslated(warning));
-    }
 
     // Unless allowed, ensure wallet files are not reused across chains:
     if (!gArgs.GetBoolArg("-walletcrosschain", DEFAULT_WALLETCROSSCHAIN)) {
@@ -3977,6 +4035,16 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
             walletInstance->SetLastBlockProcessed(*scan_res.last_scanned_height, scan_res.last_scanned_block);
         }
         walletInstance->GetDatabase().IncrementUpdateCounter();
+    }
+
+    // Nothing can refuse this wallet any more, and it has seen the chain up to where it was
+    // left: only now is the permit to sign statefully compared with the one outside the file
+    // and replaced. A load that was refused above has changed neither.
+    if (walletInstance->m_pq_spk_man) {
+        if (!walletInstance->m_pq_spk_man->CommitLoad()) {
+            warnings.push_back(Untranslated("The wallet could not record the state of its post-quantum keys. Its SHRINCS keys sign on the stateless path in this session."));
+        }
+        for (const std::string& warning : walletInstance->m_pq_spk_man->Warnings()) warnings.push_back(Untranslated(warning));
     }
 
     return true;
@@ -5030,6 +5098,14 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
     const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
     m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, derive, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
+    // A stateful signature needs the wallet to have seen everything the chain holds: a wallet
+    // that is behind, as one restored from a snapshot of the machine is, has not yet seen the
+    // signatures its keys made after the snapshot.
+    m_pq_spk_man->SetCaughtUpCheck([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+        if (!HaveChain()) return false;
+        const interfaces::Chain::PQState state{chain().pqState()};
+        return state.synced && m_last_block_processed_height >= state.height;
+    });
     return m_pq_spk_man.get();
 }
 
@@ -5041,6 +5117,7 @@ PQScriptPubKeyMan* CWallet::GetPQScriptPubKeyMan()
     PQScriptPubKeyMan* man{SetupPQScriptPubKeyMan()};
     if (!man) return nullptr;
     man->FinishLoad(/*is_copy=*/false);
+    man->CommitLoad();
     if (m_pq_seed_generated_here) man->SetSeedGeneratedHere(*m_pq_seed_generated_here);
     RefreshPQChainState();
     return man;
@@ -5051,7 +5128,8 @@ void CWallet::RefreshPQChainState()
     AssertLockHeld(cs_wallet);
     if (!HaveChain()) return;
     const interfaces::Chain::PQState state{chain().pqState()};
-    m_pq_chain_state = {.active = state.active, .retirement_scheduled = state.retirement_scheduled, .ecdsa_retired = state.ecdsa_retired};
+    m_pq_chain_state = {.active = state.active, .retirement_scheduled = state.retirement_scheduled, .ecdsa_retired = state.ecdsa_retired,
+                        .instantsend_cutoff = state.instantsend_cutoff};
     if (m_pq_spk_man) m_pq_spk_man->SetChainState(m_pq_chain_state);
 }
 

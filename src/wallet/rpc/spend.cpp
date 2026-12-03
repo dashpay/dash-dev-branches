@@ -1068,6 +1068,10 @@ RPCHelpMan send()
             // be overridden by options.add_inputs.
             coin_control.m_allow_other_inputs = rawTx.vin.size() == 0;
             SetOptionsInputWeights(options["inputs"], options);
+            // The transaction is signed before anything else can sign with this wallet, so the
+            // state each stateful post-quantum signature will use is known while fees are worked out
+            LOCK(pwallet->cs_wallet);
+            const PQSizeEstimate size_estimate{pwallet->PeekPQScriptPubKeyMan(), /*exact=*/true};
             FundTransaction(*pwallet, rawTx, fee, change_position, options, coin_control, /* override_min_fee */ false);
 
             return FinishTransaction(pwallet, options, rawTx);
@@ -1224,6 +1228,7 @@ RPCHelpMan sendall()
 
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"])};
             LOCK(pwallet->cs_wallet);
+            const PQSizeEstimate size_estimate{pwallet->PeekPQScriptPubKeyMan(), /*exact=*/true};
 
             CAmount total_input_value(0);
             bool send_max{options.exists("send_max") ? options["send_max"].get_bool() : false};
