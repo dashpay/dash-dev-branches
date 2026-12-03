@@ -291,6 +291,10 @@ static RPCHelpMan generatetoaddress()
     if (!IsValidDestination(destination)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address");
     }
+    // Before activation such an output can be spent by anyone
+    if (std::holds_alternative<PQMerkleRoot>(destination) && !pqsig::AreOutputsActiveAtTip()) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Post-quantum outputs are not active on this chain");
+    }
 
     const NodeContext& node = EnsureAnyNodeContext(request.context);
     Mining& miner = EnsureMining(node);
@@ -339,6 +343,9 @@ static RPCHelpMan generateblock()
         const auto destination = DecodeDestination(address_or_descriptor);
         if (!IsValidDestination(destination)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address or descriptor");
+        }
+        if (std::holds_alternative<PQMerkleRoot>(destination) && !pqsig::AreOutputsActiveAtTip()) {
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Error: Post-quantum outputs are not active on this chain");
         }
 
         coinbase_script = GetScriptForDestination(destination);
@@ -859,7 +866,9 @@ static RPCHelpMan getblocktemplate()
     static CBlockIndex* pindexPrev;
     static int64_t time_start;
     static std::unique_ptr<CBlockTemplate> pblocktemplate;
-    if (!pindexPrev || pindexPrev->GetBlockHash() != tip ||
+    // The template's version carries the lockdown bit only for a miner who asked
+    static bool lockdown_signal;
+    if (!pindexPrev || pindexPrev->GetBlockHash() != tip || lockdown_signal != pqsig::GetLockdownSignal() ||
         (miner.getTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - time_start > 5))
     {
         // Clear pindexPrev so future calls make a new block, despite any failures from here on
@@ -880,6 +889,7 @@ static RPCHelpMan getblocktemplate()
 
         // Need to update only after we know createNewBlock succeeded
         pindexPrev = pindexPrevNew;
+        lockdown_signal = pqsig::GetLockdownSignal();
     }
     CHECK_NONFATAL(pindexPrev);
     CBlock* pblock = &pblocktemplate->block; // pointer for convenience

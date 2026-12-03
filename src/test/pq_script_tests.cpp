@@ -20,6 +20,7 @@
 #include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
+#include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -1005,6 +1006,53 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
     SpendContext not_ctx{{CTxOut{COIN, CScript{} << ToByteVector(pubkey) << OP_CHECKSIG << OP_NOT}}};
     not_ctx.tx.vin[0].scriptSig = CScript{} << OP_0;
     BOOST_CHECK(not_ctx.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_ECDSA_RETIRED) == SCRIPT_ERR_OK);
+}
+
+BOOST_AUTO_TEST_CASE(mempool_follows_recorded_facts)
+{
+    // What leaves the mempool when the rules change is decided from what was recorded of each
+    // transaction when it was accepted
+    CMutableTransaction plain;
+    plain.vin.resize(1);
+    plain.vout.resize(1);
+    CMutableTransaction unlock{plain};
+    unlock.vin.clear();
+    unlock.nVersion = 3;
+    unlock.nType = TRANSACTION_ASSET_UNLOCK;
+
+    pqsig::RetirementState inactive, active, retired;
+    active.pq_active = true;
+    retired.pq_active = true;
+    retired.ecdsa_retired = true;
+
+    const PQFacts none{};
+    const PQFacts spends{.spends_pq = true};
+    const PQFacts creates{.creates_pq = true};
+    const PQFacts ecdsa_alone{.rests_on_ecdsa_alone = true};
+    const PQFacts ecdsa_alone_to_pq{.creates_pq = true, .rests_on_ecdsa_alone = true};
+
+    // Before the activation, and after a reorganisation to before it: nothing that spends or
+    // makes a post-quantum output, as either would be anyone's
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{plain}, none, inactive));
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{plain}, ecdsa_alone, inactive));
+    BOOST_CHECK(PQRulesRefuse(CTransaction{plain}, spends, inactive));
+    BOOST_CHECK(PQRulesRefuse(CTransaction{plain}, creates, inactive));
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{unlock}, none, inactive));
+
+    // With the outputs active everything stays
+    for (const PQFacts& facts : {none, spends, creates, ecdsa_alone, ecdsa_alone_to_pq}) {
+        BOOST_CHECK(!PQRulesRefuse(CTransaction{plain}, facts, active));
+    }
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{unlock}, none, active));
+
+    // With ECDSA retired: an input that rests on ECDSA alone, wherever it pays, and an asset
+    // unlock, which nothing but a quorum's BLS signature authorises
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{plain}, none, retired));
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{plain}, spends, retired));
+    BOOST_CHECK(!PQRulesRefuse(CTransaction{plain}, creates, retired));
+    BOOST_CHECK(PQRulesRefuse(CTransaction{plain}, ecdsa_alone, retired));
+    BOOST_CHECK(PQRulesRefuse(CTransaction{plain}, ecdsa_alone_to_pq, retired));
+    BOOST_CHECK(PQRulesRefuse(CTransaction{unlock}, none, retired));
 }
 
 BOOST_AUTO_TEST_CASE(signing_through_providers)

@@ -1361,6 +1361,13 @@ public:
     ~ChainstateManager();
 };
 
+/**
+ * Whether a transaction that is in the mempool cannot be in a block under the post-quantum rules
+ * of `state`, going by what was recorded of it when it was accepted. No script is run. Provider
+ * transactions are judged by their own checks in addition.
+ */
+bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::RetirementState& state);
+
 /** Deployment* info via ChainstateManager */
 /** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)

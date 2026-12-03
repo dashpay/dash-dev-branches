@@ -9,6 +9,7 @@
 #include <governance/governance.h>
 #include <governance/superblock.h>
 #include <masternode/sync.h>
+#include <pqsig/retirement.h>
 
 #include <chainparams.h>
 #include <logging.h>
@@ -66,6 +67,8 @@ std::optional<const CSuperblock> GovernanceSigner::CreateSuperblockCandidate(int
 
         CTxDestination dest = DecodeDestination(jproposal["payment_address"].getValStr());
         if (!IsPayableAddressDestination(dest)) continue;
+        // An output of this kind can be spent by anyone until post-quantum outputs are active
+        if (std::holds_alternative<PQMerkleRoot>(dest) && !pqsig::AreOutputsActiveAtTip()) continue;
 
         CAmount nAmount{};
         try {

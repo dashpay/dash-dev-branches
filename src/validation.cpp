@@ -2210,7 +2210,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     hasher.Write(UCharCast(tx.GetHash().begin()), 32).Write((unsigned char*)&flags, sizeof(flags)).Finalize(hashCacheEntry.begin());
     AssertLockHeld(cs_main); //TODO: Remove this requirement by making CuckooCache not require external locks
     // A caller that wants to know how the inputs are authorised needs the scripts run.
-    assert(!rests_on_ecdsa_alone || !pvChecks);
+    if (!Assume(!rests_on_ecdsa_alone || !pvChecks)) return false;
     if (rests_on_ecdsa_alone) *rests_on_ecdsa_alone = false;
     if (!rests_on_ecdsa_alone && g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
         return true;
@@ -3614,6 +3614,12 @@ public:
     }
 };
 
+bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::RetirementState& state)
+{
+    if (state.ecdsa_retired && (facts.rests_on_ecdsa_alone || tx.IsPlatformTransfer())) return true;
+    return !state.pq_active && (facts.spends_pq || facts.creates_pq);
+}
+
 void Chainstate::UpdateMempoolForPQRules()
 {
     AssertLockHeld(::cs_main);
@@ -3640,9 +3646,7 @@ void Chainstate::UpdateMempoolForPQRules()
     std::vector<CTransactionRef> rejected;
     for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
         const CTransaction& tx{entry.GetTx()};
-        const PQFacts& facts{entry.GetPQFacts()};
-        bool reject{(pq_state.ecdsa_retired && (facts.rests_on_ecdsa_alone || tx.IsPlatformTransfer())) ||
-                    (!pq_state.pq_active && (facts.spends_pq || facts.creates_pq))};
+        bool reject{PQRulesRefuse(tx, entry.GetPQFacts(), pq_state)};
         if (!reject && IsProviderTx(tx)) {
             // The signatures were checked when the transaction was accepted, and a reorganisation
             // has checked them again by now. Only the rules are new.

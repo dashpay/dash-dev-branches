@@ -14,6 +14,8 @@ may end the node, which the address index RPCs once did.
 """
 
 import json
+import subprocess
+import sys
 import time
 from decimal import Decimal
 
@@ -153,6 +155,8 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(active.validateaddress(PQ_ADDRESS)["isvalid"], True)
         assert_equal(active.decodescript(PQ_SCRIPT)["type"], "pqmerkleroot")
         assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", active.sendtoaddress, PQ_ADDRESS, 1)
+        assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generatetoaddress, 1, PQ_ADDRESS, invalid_call=False)
+        assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generateblock, PQ_ADDRESS, [], invalid_call=False)
 
         self.log.info("With the outputs active, every RPC that takes an address takes this one or says why not")
         while not active.getpqinfo()["active"]:
@@ -194,6 +198,16 @@ class PQAddressRPCTest(BitcoinTestFramework):
         scan = indexed.scantxoutset("start", [descriptor])
         assert scan["total_amount"] > Decimal(3)
         assert all(u["scriptPubKey"] == PQ_SCRIPT for u in scan["unspents"])
+
+        self.log.info("The scan of a UTXO snapshot that a chain needs before it schedules the outputs finds the same")
+        snapshot = indexed.datadir_path / "utxo.dat"
+        indexed.dumptxoutset(str(snapshot))
+        scanner = self.config["environment"]["SRCDIR"] + "/contrib/pqsig/scan_utxo_snapshot.py"
+        lines = subprocess.run([sys.executable, scanner, str(snapshot)], check=True, capture_output=True, text=True).stdout.splitlines()
+        assert_equal(len(lines), len(scan["unspents"]) + 1)
+        assert_equal({line.split()[0] for line in lines[:-1]}, {f"{u['txid']}:{u['vout']}" for u in scan["unspents"]})
+        assert_equal(sum(Decimal(line.split()[3]) for line in lines[:-1]), scan["total_amount"])
+        assert lines[-1].startswith(f"{len(scan['unspents'])} outputs with an OP_2 <32 bytes> script")
 
 
 if __name__ == '__main__':

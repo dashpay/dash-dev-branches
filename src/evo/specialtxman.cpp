@@ -820,7 +820,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
                                                                    pQuorumBaseBlockIndex});
             // With ECDSA retired a commitment no longer counts against a masternode: its
             // signatures are BLS, and a forged one could ban every masternode but the forger's.
-            if (!GetPQRetirementState(pindexPrev, m_chainman).ecdsa_retired) {
+            if (!WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, m_chainman).ecdsa_retired)) {
                 HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
             }
         }

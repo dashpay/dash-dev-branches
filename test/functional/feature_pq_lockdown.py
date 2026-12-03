@@ -196,7 +196,17 @@ class PQLockdownTest(BitcoinTestFramework):
         external_collateral = node.getnewaddress()
         collateral_txid = node.sendtoaddress(external_collateral, 1000)
         collateral_vout = next(o["n"] for o in node.gettransaction(collateral_txid, True, True)["decoded"]["vout"] if o["value"] == 1000)
-        self.generate(node, lockdown_height + GRACE - 1 - node.getblockcount())
+        operator_fees = node.pqgetnewaddress()
+        node.sendtoaddress(operator_fees, 10)
+        self.generate(node, lockdown_height + GRACE - 2 - node.getblockcount())
+
+        self.log.info("An operator's update that is waiting in the mempool when ECDSA is retired leaves it")
+        waiting = node.protx("update_service", pq_mn, ["127.0.0.1:20005"], pq_mn_bls["secret"], "", operator_fees)
+        self.sync_mempools()
+        assert_equal(node.getpqinfo()["ecdsa_retired"], False)
+        self.generateblock(node, node.getnewaddress(), [])
+        for n in self.nodes:
+            assert waiting not in n.getrawmempool()
 
         self.log.info("After the retirement, provider transactions that rest on an ECDSA key are refused")
         assert_equal(node.getpqinfo()["ecdsa_retired"], True)
