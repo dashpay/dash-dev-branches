@@ -1409,6 +1409,16 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                 }
             }
 
+            // A spend of a post-quantum output of ours shows which SHRINCS state it used up,
+            // whether this wallet file signed it or another copy of the wallet did.
+            if (m_pq_spk_man) {
+                for (const CTxIn& txin : tx.vin) {
+                    const auto prev_it = mapWallet.find(txin.prevout.hash);
+                    if (prev_it == mapWallet.end() || txin.prevout.n >= prev_it->second.tx->vout.size()) continue;
+                    m_pq_spk_man->ObserveSpend(batch, prev_it->second.tx->vout[txin.prevout.n].scriptPubKey, txin.scriptSig);
+                }
+            }
+
             // Block disconnection override an abandoned tx as unconfirmed
             // which means user may have to call abandontransaction again
             TxState tx_state = std::visit([](auto&& s) -> TxState { return s; }, state);
@@ -1687,6 +1697,7 @@ void CWallet::blockConnected(const interfaces::BlockInfo& block)
     // Update the best block in memory first. This will set the best block's height, which is
     // needed by MarkConflicted.
     SetLastBlockProcessedInMem(block.height, block.hash);
+    RefreshPQChainState();
 
     // No need to scan block if it was created before the wallet birthday.
     // Uses chain max time and twice the grace period to adjust time for block time variability.
@@ -1720,6 +1731,7 @@ void CWallet::blockDisconnected(const interfaces::BlockInfo& block)
 {
     assert(block.data);
     LOCK(cs_wallet);
+    RefreshPQChainState();
 
     // At block disconnection, this will change an abandoned transaction to
     // be unconfirmed, whether or not the transaction is added back to the mempool.
@@ -2521,6 +2533,11 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         }
     }
 
+    // The post-quantum addresses, whose manager is not among those above
+    if (m_pq_spk_man && m_pq_spk_man->SignTransaction(tx, coins, sighash, input_errors)) {
+        return true;
+    }
+
     // At this point, one input was not fully signed otherwise we would have exited already
     return false;
 }
@@ -2571,6 +2588,12 @@ TransactionError CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bool& comp
         if (n_signed) {
             (*n_signed) += n_signed_this_spkm;
         }
+    }
+    if (m_pq_spk_man) {
+        int n_signed_pq = 0;
+        const TransactionError res = m_pq_spk_man->FillPSBT(psbtx, txdata, sighash_type, sign, bip32derivs, &n_signed_pq, finalize);
+        if (res != TransactionError::OK) return res;
+        if (n_signed) (*n_signed) += n_signed_pq;
     }
 
     RemoveUnnecessaryTransactions(psbtx, sighash_type);
@@ -2964,6 +2987,9 @@ bool CWallet::TopUpKeyPool(unsigned int kpSize)
     for (auto spk_man : GetActiveScriptPubKeyMans()) {
         res &= spk_man->TopUp(kpSize);
     }
+    // Best effort: these addresses are derived one by one from the seed, which a locked
+    // wallet does not have.
+    if (m_pq_spk_man) m_pq_spk_man->TopUp();
     return res;
 }
 
@@ -3827,6 +3853,7 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
     // allow setting the chain if it hasn't been set already but prevent changing it
     assert(!walletInstance->m_chain || walletInstance->m_chain == &chain);
     walletInstance->m_chain = &chain;
+    WITH_LOCK(walletInstance->cs_wallet, walletInstance->RefreshPQChainState());
 
     // Unless allowed, ensure wallet files are not reused across chains:
     if (!gArgs.GetBoolArg("-walletcrosschain", DEFAULT_WALLETCROSSCHAIN)) {
@@ -4073,7 +4100,14 @@ bool CWallet::BackupWallet(const std::string& strDest) const
 {
     // TODO: bitcoin#30678 added a best block write here that bitcoin#30221 then replaced with this call; drop its hunk when backporting it
     WITH_LOCK(cs_wallet, WriteBestBlock());
-    return GetDatabase().Backup(strDest);
+    // The copy carries the SHRINCS states as they are now, while this wallet goes on signing.
+    // A marker tells whoever loads the copy not to trust them. It is only in the file during
+    // the copy; if the wallet stops before removing it, it too falls back to stateless signing.
+    const bool mark{WITH_LOCK(cs_wallet, return m_pq_spk_man && m_pq_spk_man->IsInUse())};
+    if (mark && !WalletBatch(GetDatabase()).WritePQBackupMarker()) return false;
+    const bool ok{GetDatabase().Backup(strDest)};
+    if (mark && !WalletBatch(GetDatabase()).ErasePQBackupMarker()) return false;
+    return ok;
 }
 
 // This should be called carefully:
@@ -4964,6 +4998,51 @@ bool CWallet::HasEncryptionKeys() const
     return !mapMasterKeys.empty();
 }
 
+PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
+{
+    AssertLockHeld(cs_wallet);
+    if (m_pq_spk_man) return m_pq_spk_man.get();
+    if (!IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) || IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
+        return nullptr;
+    }
+    const auto derive = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
+        LOCK(cs_wallet);
+        return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
+    };
+    const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
+    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, derive, static_cast<uint32_t>(Params().ExtCoinType()),
+                                                       static_cast<unsigned int>(keypool));
+    return m_pq_spk_man.get();
+}
+
+PQScriptPubKeyMan* CWallet::GetPQScriptPubKeyMan()
+{
+    AssertLockHeld(cs_wallet);
+    if (m_pq_spk_man) return m_pq_spk_man.get();
+    // A wallet created in this session had no flags yet when its records were loaded.
+    PQScriptPubKeyMan* man{SetupPQScriptPubKeyMan()};
+    if (!man) return nullptr;
+    man->FinishLoad(/*stateful_default=*/WalletBatch(GetDatabase()).ReadPQFreshSeed());
+    RefreshPQChainState();
+    return man;
+}
+
+void CWallet::RefreshPQChainState()
+{
+    AssertLockHeld(cs_wallet);
+    if (!HaveChain()) return;
+    const interfaces::Chain::PQState state{chain().pqState()};
+    m_pq_chain_state = {.active = state.active, .retirement_scheduled = state.retirement_scheduled, .ecdsa_retired = state.ecdsa_retired};
+    if (m_pq_spk_man) m_pq_spk_man->SetChainState(m_pq_chain_state);
+}
+
+bool CWallet::WantsPQChange() const
+{
+    AssertLockHeld(cs_wallet);
+    return m_pq_chain_state.active && (m_pq_chain_state.retirement_scheduled || gArgs.GetBoolArg("-pqchange", false));
+}
+
 void CWallet::ConnectScriptPubKeyManNotifiers()
 {
     for (const auto& spk_man : GetActiveScriptPubKeyMans()) {
@@ -5055,6 +5134,9 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const SecureString& mnemonic_arg, 
     if (!IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
         if (!RunWithinTxn(GetDatabase(), /*process_desc=*/"setup descriptors", [&](WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet){
             SetupOwnDescriptorScriptPubKeyMans(batch, mnemonic_arg, mnemonic_passphrase);
+            // A seed generated here has never signed anywhere else, which is what lets the
+            // SHRINCS keys derived from it keep state. A seed that was given to us may have.
+            if (mnemonic_arg.empty() && !batch.WritePQFreshSeed()) return false;
             return true;
         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
     } else {

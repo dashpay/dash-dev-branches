@@ -211,6 +211,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
                            const CoinFilterParams& params)
 {
     AssertLockHeld(wallet.cs_wallet);
+    const bool ecdsa_retired{wallet.GetPQChainState().ecdsa_retired};
 
     CoinType nCoinType = coinControl ? coinControl->nCoinType : CoinType::ALL_COINS;
 
@@ -303,6 +304,11 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             isminetype mine = wallet.IsMine(output);
 
             if (mine == ISMINE_NO) {
+                continue;
+            }
+
+            // With ECDSA retired, an output that is not a post-quantum one cannot be spent.
+            if (params.only_spendable && ecdsa_retired && !output.scriptPubKey.IsPayToMerkleRoot()) {
                 continue;
             }
 
@@ -950,6 +956,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // Create change script that will be used if we need change
     CScript scriptChange;
     bilingual_str error; // possible error str
+    PQScriptPubKeyMan* pq_change_man{nullptr};
 
     // coin control: send change to custom address
     if (!std::get_if<CNoDestination>(&coin_control.destChange)) {
@@ -965,7 +972,9 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         // Reserve a new key pair from key pool. If it fails, provide a dummy
         // destination in case we don't need change.
         CTxDestination dest;
-        auto op_dest = reservedest.GetReservedDestination(true);
+        pq_change_man = wallet.WantsPQChange() ? wallet.GetPQScriptPubKeyMan() : nullptr;
+        auto op_dest = pq_change_man ? pq_change_man->PeekPQDestination(PQAddressType::SHRINCS)
+                                     : reservedest.GetReservedDestination(true);
         if (!op_dest) {
             error = _("Transaction needs a change address, but we can't generate it.") + Untranslated(" ") + util::ErrorString(op_dest);
         } else {
@@ -1265,6 +1274,11 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // Before we return success, we assume any change key will be used to prevent
     // accidental reuse.
     reservedest.KeepDestination();
+    if (pq_change_man && nChangePosInOut != -1) {
+        if (CTxDestination change_dest; ExtractDestination(scriptChange, change_dest)) {
+            pq_change_man->KeepPQDestination(PQAddressType::SHRINCS, change_dest);
+        }
+    }
 
     wallet.WalletLogPrintf("Coin Selection: Algorithm:%s, Waste Metric Score:%d\n", GetAlgorithmName(result.GetAlgo()), result.GetWaste());
     wallet.WalletLogPrintf("Fee Calculation: Fee:%d Bytes:%u Tgt:%d (requested %d) Reason:\"%s\" Decay %.5f: Estimation: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out) Fail: (%g - %g) %.2f%% %.1f/(%.1f %d mem %.1f out)\n",

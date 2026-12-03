@@ -37,6 +37,7 @@
 #include <wallet/db.h>
 #include <wallet/coinselection.h>
 #include <external_signer.h>
+#include <wallet/pqscriptpubkeyman.h>
 #include <wallet/scriptpubkeyman.h>
 #include <wallet/transaction.h>
 #include <wallet/types.h>
@@ -543,6 +544,12 @@ private:
     // Indexed by a unique identifier produced by each ScriptPubKeyMan using
     // ScriptPubKeyMan::GetID. In many cases it will be the hash of an internal structure
     std::map<uint256, std::unique_ptr<ScriptPubKeyMan>> m_spk_managers;
+
+    // The keys of the post-quantum addresses. Kept apart from m_spk_managers, whose members
+    // are all descriptors in a descriptor wallet, and reached through m_cached_spks like them.
+    std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
+    // What the chain last said about post-quantum outputs and the retirement of ECDSA.
+    PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
 
     // Appends spk managers into the main 'm_spk_managers'.
     // Must be the only method adding data to it.
@@ -1264,6 +1271,19 @@ public:
 
     /** Upgrade the wallet */
     bool UpgradeWallet(int version, bilingual_str& error);
+
+    //! Create the manager of the post-quantum addresses if this wallet can have one: a descriptor
+    //! wallet with private keys. Returns it, or nullptr. Used while loading.
+    PQScriptPubKeyMan* SetupPQScriptPubKeyMan() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! The manager of the post-quantum addresses, set up on first use in a wallet that could
+    //! not have one when it was loaded, or nullptr.
+    PQScriptPubKeyMan* GetPQScriptPubKeyMan() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Ask the chain about post-quantum outputs and the retirement of ECDSA, and remember it.
+    void RefreshPQChainState() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    PQChainState GetPQChainState() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { return m_pq_chain_state; }
+    //! Whether change should go to a post-quantum address: always once the retirement of ECDSA
+    //! is scheduled, as change to an ECDSA address could be frozen by the time it confirms.
+    bool WantsPQChange() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Returns all unique ScriptPubKeyMans in m_internal_spk_managers and m_external_spk_managers
     std::set<ScriptPubKeyMan*> GetActiveScriptPubKeyMans() const;

@@ -28,6 +28,7 @@
 #include <wallet/sqlite.h>
 #endif
 #include <wallet/hdchain.h>
+#include <wallet/pqscriptpubkeyman.h>
 #include <wallet/wallet.h>
 #include <validation.h>
 
@@ -62,6 +63,12 @@ const std::string NAME{"name"};
 const std::string OLD_KEY{"wkey"};
 const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string PLATFORM_DATA{"platform_data"};
+const std::string PQ_BACKUP_MARKER{"pqbackup"};
+const std::string PQ_FRESH_SEED{"pqfreshseed"};
+const std::string PQ_KEY{"pqkey"};
+const std::string PQ_META{"pqmeta"};
+const std::string PQ_NEXT_INDEX{"pqnext"};
+const std::string PQ_STATE{"pqstate"};
 const std::string POOL{"pool"};
 const std::string PURPOSE{"purpose"};
 const std::string PRIVATESEND_SALT{"ps_salt"};
@@ -262,6 +269,47 @@ bool WalletBatch::WritePlatformData(const std::string& key, const std::vector<un
 bool WalletBatch::ErasePlatformData(const std::string& key)
 {
     return EraseIC(std::make_pair(DBKeys::PLATFORM_DATA, key));
+}
+
+bool WalletBatch::WritePQKey(uint8_t type, uint32_t index, const PQKeyRecord& record)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_KEY, std::make_pair(type, index)), record, true);
+}
+
+bool WalletBatch::WritePQState(uint8_t type, uint32_t index, const PQKeyState& state)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_STATE, std::make_pair(type, index)), state, true);
+}
+
+bool WalletBatch::WritePQNextIndex(uint8_t type, uint32_t next)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_NEXT_INDEX, type), next, true);
+}
+
+bool WalletBatch::WritePQMeta(const PQMeta& meta)
+{
+    return WriteIC(DBKeys::PQ_META, meta, true);
+}
+
+bool WalletBatch::WritePQFreshSeed()
+{
+    return WriteIC(DBKeys::PQ_FRESH_SEED, uint8_t{1}, true);
+}
+
+bool WalletBatch::ReadPQFreshSeed()
+{
+    uint8_t flag{0};
+    return m_batch->Read(DBKeys::PQ_FRESH_SEED, flag) && flag == 1;
+}
+
+bool WalletBatch::WritePQBackupMarker()
+{
+    return WriteIC(DBKeys::PQ_BACKUP_MARKER, uint8_t{1}, true);
+}
+
+bool WalletBatch::ErasePQBackupMarker()
+{
+    return EraseIC(DBKeys::PQ_BACKUP_MARKER);
 }
 
 bool WalletBatch::WriteActiveScriptPubKeyMan(const uint256& id, bool internal)
@@ -1231,6 +1279,80 @@ static DBErrors LoadDashRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIV
     return result;
 }
 
+static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
+{
+    AssertLockHeld(pwallet->cs_wallet);
+    DBErrors result = DBErrors::LOAD_OK;
+    PQScriptPubKeyMan* man{pwallet->SetupPQScriptPubKeyMan()};
+    if (!man) return result;
+
+    LoadResult key_res = LoadRecords(pwallet, batch, DBKeys::PQ_KEY,
+        [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+        uint8_t type;
+        uint32_t index;
+        PQKeyRecord record;
+        try {
+            key >> type >> index;
+            value >> record;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return DBErrors::CORRUPT;
+        }
+        man->LoadKey(static_cast<PQAddressType>(type), index, record);
+        return DBErrors::LOAD_OK;
+    });
+    result = std::max(result, key_res.m_result);
+
+    // A state record that cannot be read must not be mistaken for a key that never signed.
+    LoadResult state_res = LoadRecords(pwallet, batch, DBKeys::PQ_STATE,
+        [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+        uint8_t type;
+        uint32_t index;
+        PQKeyState state;
+        try {
+            key >> type >> index;
+            value >> state;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return DBErrors::CORRUPT;
+        }
+        man->LoadState(static_cast<PQAddressType>(type), index, state);
+        return DBErrors::LOAD_OK;
+    });
+    result = std::max(result, state_res.m_result);
+
+    LoadResult next_res = LoadRecords(pwallet, batch, DBKeys::PQ_NEXT_INDEX,
+        [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+        uint8_t type;
+        uint32_t next;
+        try {
+            key >> type;
+            value >> next;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return DBErrors::CORRUPT;
+        }
+        man->LoadNextIndex(static_cast<PQAddressType>(type), next);
+        return DBErrors::LOAD_OK;
+    });
+    result = std::max(result, next_res.m_result);
+
+    PQMeta meta;
+    if (batch.Read(DBKeys::PQ_META, meta)) man->LoadMeta(meta);
+
+    uint8_t flag{0};
+    const bool fresh_seed{batch.Read(DBKeys::PQ_FRESH_SEED, flag) && flag == 1};
+    const bool is_backup_copy{batch.Exists(DBKeys::PQ_BACKUP_MARKER)};
+    man->FinishLoad(/*stateful_default=*/fresh_seed && !is_backup_copy);
+    if (is_backup_copy) {
+        // This file is a copy made by backupwallet, or the wallet stopped while making one. The
+        // original may have signed since, so no SHRINCS state in here can be trusted.
+        pwallet->WalletLogPrintf("This wallet file is a backup copy: its SHRINCS keys sign on the stateless path from now on\n");
+        if (!man->SetStatefulAllowed(false) || !batch.Erase(DBKeys::PQ_BACKUP_MARKER)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
+    }
+    return result;
+}
+
 DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 {
     DBErrors result = DBErrors::LOAD_OK;
@@ -1282,6 +1404,9 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 
         // Load Dash-specific records
         result = std::max(LoadDashRecords(pwallet, *m_batch), result);
+
+        // Load the post-quantum address records
+        result = std::max(LoadPQRecords(pwallet, *m_batch), result);
 
         // Validate HD chain encryption consistency now that all data is loaded
         if (auto spk_man = pwallet->GetLegacyScriptPubKeyMan()) {

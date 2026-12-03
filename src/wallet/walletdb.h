@@ -90,6 +90,12 @@ extern const std::string NAME;
 extern const std::string OLD_KEY;
 extern const std::string ORDERPOSNEXT;
 extern const std::string PLATFORM_DATA;
+extern const std::string PQ_BACKUP_MARKER;
+extern const std::string PQ_FRESH_SEED;
+extern const std::string PQ_KEY;
+extern const std::string PQ_META;
+extern const std::string PQ_NEXT_INDEX;
+extern const std::string PQ_STATE;
 extern const std::string POOL;
 extern const std::string PURPOSE;
 extern const std::string PRIVATESEND_SALT;
@@ -105,6 +111,10 @@ extern const std::string WATCHS;
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
 } // namespace DBKeys
+
+struct PQKeyRecord;
+struct PQKeyState;
+struct PQMeta;
 
 class CKeyMetadata
 {
@@ -242,6 +252,18 @@ public:
     //! integration (flow state, identity metadata). Opaque to the wallet.
     bool WritePlatformData(const std::string& key, const std::vector<unsigned char>& value);
     bool ErasePlatformData(const std::string& key);
+
+    //! Records of the post-quantum addresses (see PQScriptPubKeyMan)
+    bool WritePQKey(uint8_t type, uint32_t index, const PQKeyRecord& record);
+    bool WritePQState(uint8_t type, uint32_t index, const PQKeyState& state);
+    bool WritePQNextIndex(uint8_t type, uint32_t next);
+    bool WritePQMeta(const PQMeta& meta);
+    //! Marks a wallet whose seed was generated in this file and has never been anywhere else
+    bool WritePQFreshSeed();
+    bool ReadPQFreshSeed();
+    //! Present in a copy made by backupwallet, and in a wallet that crashed while making one
+    bool WritePQBackupMarker();
+    bool ErasePQBackupMarker();
 
     bool WriteDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const CPrivKey& privkey, const SecureString& mnemonic, const SecureString& mnemonic_passphrase);
     bool WriteCryptedDescriptorKey(const uint256& desc_id, const CPubKey& pubkey, const std::vector<unsigned char>& secret, const std::vector<unsigned char>& crypted_mnemonic, const std::vector<unsigned char>& crypted_mnemonic_passphrase);
