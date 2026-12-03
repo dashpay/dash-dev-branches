@@ -10,20 +10,24 @@ and a superblock pays it.
 A retirement takes ECDSA as broken, and the BLS keys of masternodes and
 quorums are no better. From then on nothing that only such a key authorises
 moves value or changes the registered set: no superblock is paid, a quorum
-commitment no longer counts against a masternode, and an asset unlock is
-refused. feature_pq_lockdown.py covers the provider transactions.
+commitment no longer counts against a masternode, and an asset unlock and a
+masternode signal for a hard fork are refused. So that owners can move their
+payouts before that, masternodes may be paid at post-quantum addresses from
+the block that locks the retirement in, whatever height was set for it.
+feature_pq_lockdown.py covers the provider transactions.
 """
 
 from test_framework.governance import have_trigger_for_height, prepare_object
 from test_framework.masternodes import check_punished
-from test_framework.messages import CAssetUnlockTx, CBlock, COIN, CTransaction, CTxOut, from_hex, uint256_to_string
+from test_framework.messages import CAssetUnlockTx, CBlock, CMnEhf, COIN, CTransaction, CTxOut, from_hex, uint256_to_string
 from test_framework.test_framework import DashTestFramework
-from test_framework.util import assert_equal, satoshi_round
+from test_framework.util import assert_equal, assert_raises_rpc_error, satoshi_round
 
 WINDOW = 10
 GRACE = 12
 SB_CYCLE = 20
 RETIRED = "bad-assetunlocktx-retired"
+MNHF_RETIRED = "bad-mnhf-retired"
 
 
 class PQMasternodesTest(DashTestFramework):
@@ -71,6 +75,15 @@ class PQMasternodesTest(DashTestFramework):
         tx.vout = [CTxOut(COIN, bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"]))]
         tx.vExtraPayload = CAssetUnlockTx(version=1, index=1, fee=70000, requestedHeight=node.getblockcount(),
                                           quorumHash=int(node.getbestblockhash(), 16), quorumSig=b"\x00" * 96).serialize()
+        return node.testmempoolaccept([tx.serialize().hex()])[0]["reject-reason"]
+
+    def mnhf_reject_reason(self):
+        """Why the node refuses a signal for a hard fork that no quorum signed."""
+        node = self.nodes[0]
+        tx = CTransaction()
+        tx.nVersion = 3
+        tx.nType = 7
+        tx.vExtraPayload = CMnEhf(version=1, versionBit=9, quorumHash=int(node.getbestblockhash(), 16), quorumSig=b"\x00" * 96).serialize()
         return node.testmempoolaccept([tx.serialize().hex()])[0]["reject-reason"]
 
     def clone_contributions(self, cloners):
@@ -128,16 +141,43 @@ class PQMasternodesTest(DashTestFramework):
         self.log.info(f"  refused for: {before}")
         assert before != RETIRED
 
-        self.log.info("Miners lock in the retirement of ECDSA")
+        self.log.info("So is a masternode signal for a hard fork")
+        before = self.mnhf_reject_reason()
+        self.log.info(f"  refused for: {before}")
+        assert before != MNHF_RETIRED
+
+        self.log.info("No height was set from which masternodes may be paid at post-quantum addresses")
+        mover = self.mninfo[4]
+        pq_payout = node.pqgetnewaddress()
+        fee_source = node.getnewaddress()
+        node.sendtoaddress(fee_source, 1)
+        self.mine()
+        assert_equal(node.getpqinfo()["masternode_payouts"], False)
+        assert_raises_rpc_error(-1, "bad-protx-payee", node.protx, "update_registrar", mover.proTxHash, "", "", pq_payout, fee_source)
+
+        self.log.info("Once miners have locked in the retirement of ECDSA they may, so that owners can move in time")
         node.setpqlockdownsignal(True)
+        while node.getdeploymentinfo()["deployments"]["pq_lockdown"]["bip9"]["status_next"] != "locked_in":
+            self.mine()
+        info = node.getpqinfo()
+        assert "retirement_height" not in info
+        assert_equal(info["masternode_payouts"], True)
+        node.protx("update_registrar", mover.proTxHash, "", "", pq_payout, fee_source)
+        self.mine()
+        assert_equal(node.protx("info", mover.proTxHash)["state"]["pqPayoutAddress"], pq_payout)
+        for n in self.nodes:
+            assert_equal(n.getpqinfo(), node.getpqinfo() | {"lockdown_signal": n.getpqinfo()["lockdown_signal"]})
+
+        self.log.info("Miners lock in the retirement of ECDSA")
         while not node.getpqinfo()["ecdsa_retired"]:
             self.mine()
         node.setpqlockdownsignal(False)
         for n in self.nodes:
             assert_equal(n.getpqinfo()["ecdsa_retired"], True)
 
-        self.log.info("An asset unlock is refused whatever signs it")
+        self.log.info("An asset unlock is refused whatever signs it, and so is a signal for a hard fork")
         assert_equal(self.asset_unlock_reject_reason(), RETIRED)
+        assert_equal(self.mnhf_reject_reason(), MNHF_RETIRED)
 
         self.log.info("A quorum commitment no longer counts against a masternode")
         late_cloners = self.mninfo[2:4]

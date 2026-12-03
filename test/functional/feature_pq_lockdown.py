@@ -106,21 +106,54 @@ class PQLockdownTest(BitcoinTestFramework):
 
         self.log.info("From that height they can, and the address fields other software reads keep their meaning")
         reorg_funds = self.funded_address(1001)
-        self.generate(node, MN_PAYOUT_HEIGHT - 1 - node.getblockcount())
+        fee_source = self.funded_address(1)
+        fee_coin = [{"txid": u["txid"], "vout": u["vout"]} for u in node.listunspent(1, 9999999, [fee_source, reorg_funds])]
+        self.generate(node, MN_PAYOUT_HEIGHT - 4 - node.getblockcount())
+        # A registration that is as valid under the rules of the next block as it was under
+        # those before stays in the mempool when they change. Its collateral is in a block: the
+        # mempool takes no registration whose collateral is still waiting in it.
+        node.lockunspent(False, fee_coin)
+        early_collateral = node.sendtoaddress(node.getnewaddress(), 1000)
+        early_vout = next(o["n"] for o in node.gettransaction(early_collateral, True, True)["decoded"]["vout"] if o["value"] == 1000)
+        node.lockunspent(True, fee_coin)
+        collateral_block = self.generate(node, 1)[0]
+        bls = node.bls("generate")
+        owner = node.getnewaddress()
+        prepared = node.protx("register_prepare", early_collateral, early_vout, ["127.0.0.1:20008"], owner, bls["public"], owner, 0,
+                              node.getnewaddress(), fee_source)
+        signature = node.signmessage(prepared["collateralAddress"], prepared["signMessage"])
+        for n in self.nodes:
+            n.invalidateblock(collateral_block)
+        assert early_collateral in node.getrawmempool()
+        assert_raises_rpc_error(-1, "bad-protx-collateral", node.protx, "register_submit", prepared["tx"], signature)
+        for n in self.nodes:
+            n.reconsiderblock(collateral_block)
+            assert_equal(n.getbestblockhash(), collateral_block)
+        early_mn = node.protx("register_submit", prepared["tx"], signature)
+        self.sync_mempools()
+        self.generateblock(node, node.getnewaddress(), [])
+        assert_equal(node.getpqinfo()["masternode_payouts"], False)
+        self.generateblock(node, node.getnewaddress(), [])
+        assert_equal(node.getblockcount(), MN_PAYOUT_HEIGHT - 1)
         assert_equal(node.getpqinfo()["masternode_payouts"], True)
+        for n in self.nodes:
+            assert_equal(n.getrawmempool(), [early_mn])
+        self.generate(node, 1)
+        assert_equal(node.protx("info", early_mn)["collateralHash"], early_collateral)
         # A registration that is waiting when a reorganisation takes the chain back below that
         # height cannot be in the next block any more, and leaves the mempool
         self.disconnect_nodes(0, 1)
         waiting, _ = self.register(node.pqgetnewaddress(), pq_payout, reorg_funds, port=20009)
         assert waiting in node.getrawmempool()
-        gate_block = node.getbestblockhash()
+        tip = node.getbestblockhash()
+        gate_block = node.getblockhash(MN_PAYOUT_HEIGHT - 1)
         node.invalidateblock(gate_block)
         assert_equal(node.getpqinfo()["masternode_payouts"], False)
         assert waiting not in node.getrawmempool()
         self.generateblock(node, node.getnewaddress(), [], sync_fun=self.no_op)
         node.invalidateblock(node.getbestblockhash())
         node.reconsiderblock(gate_block)
-        assert_equal(node.getbestblockhash(), gate_block)
+        assert_equal(node.getbestblockhash(), tip)
         assert_equal(node.getpqinfo()["masternode_payouts"], True)
         self.connect_nodes(0, 1)
         pq_collateral = node.pqgetnewaddress()
@@ -231,7 +264,7 @@ class PQLockdownTest(BitcoinTestFramework):
         late_mn, _ = self.register(node.pqgetnewaddress(), node.pqgetnewaddress(), new_funds, port=20004)
         self.generate(node, 1)
         assert_equal(node.protx("info", late_mn)["state"]["addresses"]["core_p2p"], ["127.0.0.1:20004"])
-        assert_equal(len(node.protx("list", "registered")), 3)
+        assert_equal(len(node.protx("list", "registered")), 4)
         # Spending the post-quantum collateral removes the masternode: the one change of the
         # registered set that an owner can still make to a masternode that exists
         collateral = node.protx("info", pq_mn)
@@ -240,7 +273,7 @@ class PQLockdownTest(BitcoinTestFramework):
                                         {node.pqgetnewaddress(): Decimal("999.9")})
         node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
         self.generate(node, 1)
-        assert_equal(len(node.protx("list", "registered")), 2)
+        assert_equal(len(node.protx("list", "registered")), 3)
         # A wallet that holds legacy coins alone has nothing left to spend
         assert_raises_rpc_error(-6, "Insufficient funds", signalling_node.sendtoaddress, pq_payout, Decimal("0.1"))
 

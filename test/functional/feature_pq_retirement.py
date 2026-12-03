@@ -19,7 +19,6 @@ from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
 from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
 from test_framework.script_util import key_to_p2pk_script, key_to_p2pkh_script
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
@@ -149,6 +148,8 @@ class PQRetirementTest(BitcoinTestFramework):
         self.mine()
 
         self.log.info("A block that spends an output of the tripwire key starts the grace period")
+        # No height was set from which masternodes may be paid at post-quantum addresses
+        assert_equal(node.getpqinfo()["masternode_payouts"], False)
         proof = self.claim(*bounties[1], 2, p2pkh, sink, p2pk=False)
         proof_txid = node.sendrawtransaction(proof)
         self.sync_mempools(self.net())
@@ -159,6 +160,9 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(info["retirement_height"], tripwire_height + GRACE)
         assert_equal(info["ecdsa_retired"], False)
         assert "lockdown_height" not in info
+        # From here they may, so that owners can move their payouts during the grace period
+        # (feature_pq_instantsend.py has a masternode do it)
+        assert_equal(info["masternode_payouts"], True)
         self.assert_same_state(self.net())
         # The state before the proof can still be asked for
         assert "tripwire_height" not in node.getpqinfo(node.getblockhash(tripwire_height - 1))
@@ -167,6 +171,7 @@ class PQRetirementTest(BitcoinTestFramework):
         for n in self.net():
             n.invalidateblock(tripwire_block)
         assert "tripwire_height" not in node.getpqinfo()
+        assert_equal(node.getpqinfo()["masternode_payouts"], False)
         assert proof_txid in node.getrawmempool()
         self.mine_empty()
         assert "tripwire_height" not in node.getpqinfo()
@@ -296,24 +301,25 @@ class PQRetirementTest(BitcoinTestFramework):
         other_key.generate()
         other_args = self.pq_args[:2] + [f"-pqtesttripwirekey={other_key.get_pubkey().get_bytes().hex()}"]
         height = node.getblockcount()
-        remedy = "Restart with -reindex-chainstate"
-        self.stop_node(2)
-        third.assert_start_raises_init_error(other_args, remedy, match=ErrorMatch.PARTIAL_REGEX)
-        # With the chain state built again under the other key, this chain holds no proof
-        self.start_node(2, other_args + ["-reindex-chainstate"])
-        self.wait_until(lambda: third.getblockcount() == height)
+        # Under another key every block is looked at again when the node starts: this chain
+        # holds no proof for that key
+        with third.assert_debug_log(expected_msgs=["RestorePQTripwireMarks: looked at"]):
+            self.restart_node(2, other_args)
         other_info = third.getpqinfo()
         assert_equal(other_info["hash"], node.getbestblockhash())
         assert_equal(other_info["tripwire"]["pubkey"], other_key.get_pubkey().get_bytes().hex())
         assert "tripwire_height" not in other_info
         assert_equal(other_info["ecdsa_retired"], False)
-        # Which is what a node says that never knew another key
+        # Which is what a node says that never knew another key, and what it says the next time
+        with third.assert_debug_log(expected_msgs=[], unexpected_msgs=["RestorePQTripwireMarks: looked at"]):
+            self.restart_node(2, other_args)
+        assert "tripwire_height" not in third.getpqinfo()
+        # And back: the proof is found again, with or without building the chain state again
+        self.restart_node(2, self.pq_args)
+        assert_equal(third.getpqinfo()["tripwire_height"], tripwire_height)
         self.restart_node(2, other_args)
         assert "tripwire_height" not in third.getpqinfo()
-        # And back: the same remedy finds the proof again
-        self.stop_node(2)
-        third.assert_start_raises_init_error(self.pq_args, remedy, match=ErrorMatch.PARTIAL_REGEX)
-        self.start_node(2, self.pq_args + ["-reindex-chainstate"])
+        self.restart_node(2, self.pq_args + ["-reindex-chainstate"])
         self.wait_until(lambda: third.getblockcount() == height)
         assert_equal(third.getpqinfo()["tripwire_height"], tripwire_height)
         self.connect_nodes(1, 2)
