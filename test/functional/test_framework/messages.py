@@ -2495,6 +2495,35 @@ class msg_clsig:
         return "msg_clsig(height=%d, blockHash=%064x)" % (self.height, self.blockHash)
 
 
+class msg_clsigbls24:
+    """A ChainLock that names its scheme: 1 is BLS24-509, with a 64-byte signature as its proof."""
+    __slots__ = ("height", "blockHash", "scheme", "sig",)
+    msgtype = b"clsigbls24"
+
+    def __init__(self, height=0, blockHash=0, sig=b'\x00' * 64, scheme=1):
+        self.height = height
+        self.blockHash = blockHash
+        self.scheme = scheme
+        self.sig = sig
+
+    def deserialize(self, f):
+        self.height = int.from_bytes(f.read(4), "little", signed=True)
+        self.blockHash = deser_uint256(f)
+        self.scheme = int.from_bytes(f.read(1), "little")
+        self.sig = deser_string(f)
+
+    def serialize(self):
+        r = b""
+        r += self.height.to_bytes(4, "little", signed=True)
+        r += ser_uint256(self.blockHash)
+        r += self.scheme.to_bytes(1, "little")
+        r += ser_string(self.sig)
+        return r
+
+    def __repr__(self):
+        return "msg_clsigbls24(height=%d, blockHash=%064x, scheme=%d)" % (self.height, self.blockHash, self.scheme)
+
+
 class msg_isdlock:
     __slots__ = ("nVersion", "inputs", "txid", "cycleHash", "sig")
     msgtype = b"isdlock"

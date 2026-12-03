@@ -45,6 +45,7 @@ from test_framework.messages import (
     msg_cfheaders,
     msg_cfilter,
     msg_clsig,
+    msg_clsigbls24,
     msg_cmpctblock,
     msg_filteradd,
     msg_filterclear,
@@ -156,6 +157,7 @@ MESSAGEMAP = {
     b"version": msg_version,
     # Dash Specific
     b"clsig": msg_clsig,
+    b"clsigbls24": msg_clsigbls24,
     b"dsa": None,
     b"dsc": None,
     b"dsf": None,

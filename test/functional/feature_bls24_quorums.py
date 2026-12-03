@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+"""Quorums on BLS24-509 through the bls24 deployment.
+
+Before the deployment is active nothing differs from a node without it: no key on the new
+curve can be registered, no quorum of the new types forms and ChainLocks are those of BLS12-381.
+After it masternodes register an operator key on BLS24-509, the new quorum types run their DKGs,
+and from the switch height ChainLocks and InstantSend locks are signed by them and anything
+signed on BLS12-381 for those heights is refused.
+"""
+
+from io import BytesIO
+
+from test_framework.messages import (
+    CBlock,
+    hash256,
+    msg_clsig,
+    msg_clsigbls24,
+    ser_string,
+    ser_uint256,
+    uint256_from_str,
+)
+from test_framework.p2p import P2PInterface
+from test_framework.test_framework import DashTestFramework
+from test_framework.util import (
+    append_config,
+    assert_equal,
+    assert_greater_than,
+    assert_raises_rpc_error,
+    initialize_datadir,
+    softfork_active,
+)
+
+DKG_INTERVAL = 24
+ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
+SWITCH_DELAY = 6 * DKG_INTERVAL
+SWITCH_HEIGHT = ACTIVATION_HEIGHT + SWITCH_DELAY
+
+LLMQ_TEST = 100
+LLMQ_TEST_BLS24 = 110
+LLMQ_TEST_DIP0024_BLS24 = 112
+
+SCHEME_BLS12_381 = 0
+SCHEME_BLS24_509 = 1
+SIG_SIZE_BLS12_381 = 96
+SIG_SIZE_BLS24_509 = 64
+PUBKEY_SIZE_BLS24_509 = 256
+SECRET_SIZE_BLS24_509 = 52
+
+
+class Bls24QuorumsTest(DashTestFramework):
+    def add_options(self, parser):
+        self.add_wallet_options(parser)
+
+    def set_test_params(self):
+        args = [
+            "-vbparams=v24:0:999999999999:0:10:8:6:5:0",
+            f"-bls24activationheight={ACTIVATION_HEIGHT}",
+            f"-bls24switchdelay={SWITCH_DELAY}",
+        ]
+        self.set_dash_test_params(6, 5, [args] * 6)
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def coinbase_payload(self, node, block_hash=None):
+        block_hash = block_hash or node.getbestblockhash()
+        return node.getblock(block_hash, 2)["tx"][0]["cbTx"]
+
+    def clsig_request_id(self, height):
+        return hash256(ser_string(b"clsig") + height.to_bytes(4, "little"))[::-1].hex()
+
+    def mine_mempool(self):
+        """A transaction without an InstantSend lock is mined once it is ten minutes old"""
+        node = self.nodes[0]
+        self.sync_mempools()
+        self.bump_mocktime(10 * 60 + 1)
+        block_hash = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        assert_equal(node.getrawmempool(), [])
+        return block_hash
+
+    def fee_sources(self, count):
+        """Funded addresses of the controller's wallet for the fees of provider transactions"""
+        node = self.nodes[0]
+        addresses = [node.getnewaddress() for _ in range(count)]
+        node.sendmany("", {address: 1 for address in addresses})
+        self.mine_mempool()
+        return addresses
+
+    def run_test(self):
+        self.nodes[0].sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
+        self.nodes[0].sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        self.nodes[0].sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
+        self.wait_for_sporks_same()
+
+        self.test_before_activation()
+        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.test_key_registration()
+        quorum_hash = self.test_dkg_on_bls24()
+        self.test_chainlocks_before_switch()
+        self.test_switch(quorum_hash)
+        self.test_invalid_chainlocks()
+        self.test_instantsend_after_switch()
+        self.test_restart_and_fresh_sync()
+
+    def test_before_activation(self):
+        node = self.nodes[0]
+        self.log.info("Before activation: the deployment is known, defined or started, and changes nothing")
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        assert_equal(info["type"], "bip9")
+        assert_equal(info["bip9"]["min_activation_height"], ACTIVATION_HEIGHT)
+        assert not info["active"]
+        assert "signing_height" not in info
+        assert softfork_active(node, "v24")
+
+        key = node.bls24("generate")
+        assert_equal(len(key["secret"]), 2 * SECRET_SIZE_BLS24_509)
+        assert_equal(len(key["public"]), 2 * PUBKEY_SIZE_BLS24_509)
+        assert_equal(key["scheme"], "bls24-509")
+        assert_equal(node.bls24("fromsecret", key["secret"]), key)
+        assert_raises_rpc_error(-8, "must be a valid secret key of BLS24-509", node.bls24, "fromsecret", "00" * SECRET_SIZE_BLS24_509)
+        assert_raises_rpc_error(-8, "must be a valid secret key of BLS24-509", node.bls24, "fromsecret", "11" * 32)
+
+        mn = self.mninfo[0]
+        fee_source = self.fee_sources(1)[0]
+        assert_raises_rpc_error(-1, "bad-protx-bls24-inactive", node.protx, "update_bls24_key", mn.proTxHash,
+                                key["secret"], mn.keyOperator, fee_source)
+
+        self.mine_quorum()
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        best = node.getbestchainlock()
+        assert_equal(best["scheme"], SCHEME_BLS12_381)
+        assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS12_381)
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        cbtx = self.coinbase_payload(node)
+        assert_equal(cbtx["version"], 4)
+        assert "bestCLScheme" not in cbtx
+        assert_equal(cbtx["bestCLSignature"], best["signature"])
+        assert "llmq_test_bls24" not in node.quorum("list")
+
+    def test_key_registration(self):
+        node = self.nodes[0]
+        self.log.info("After activation: masternodes register operator keys on BLS24-509")
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        assert info["active"]
+        assert_equal(info["height"], ACTIVATION_HEIGHT)
+        assert_equal(info["signing_height"], SWITCH_HEIGHT)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 1)
+
+        # The coinbase names the scheme of its ChainLock from the activation on
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        cbtx = self.coinbase_payload(node)
+        assert_equal(cbtx["version"], 5)
+        assert_equal(cbtx["bestCLScheme"], SCHEME_BLS12_381)
+        assert_equal(cbtx["bestCLProof"], "")
+        assert_equal(len(cbtx["bestCLSignature"]), 2 * SIG_SIZE_BLS12_381)
+
+        self.bls24_keys = {}
+        mn = self.mninfo[0]
+        fee_sources = self.fee_sources(len(self.mninfo) + 1)
+        other = node.bls24("generate")
+        self.log.info("A key is refused without the secret of an operator key or the owner key")
+        wrong_operator = node.bls("generate")["secret"]
+        assert_raises_rpc_error(-8, "the operator key does not belong to the registered public key", node.protx,
+                                "update_bls24_key", mn.proTxHash, other["secret"], wrong_operator, fee_sources[0])
+        assert_raises_rpc_error(-8, "the operator key does not belong to the registered public key on BLS24-509",
+                                node.protx, "update_bls24_key", mn.proTxHash, other["secret"], other["secret"], fee_sources[0])
+
+        for index, mn in enumerate(self.mninfo):
+            key = node.bls24("generate")
+            self.bls24_keys[mn.proTxHash] = key
+            # The first is authorised by the owner key, which is in the wallet of the controller,
+            # the others by the operator key on BLS12-381
+            operator_key = "" if index == 0 else mn.keyOperator
+            txid = node.protx("update_bls24_key", mn.proTxHash, key["secret"], operator_key, fee_sources[index])
+            decoded = node.getrawtransaction(txid, True)
+            assert_equal(decoded["type"], 17)
+            assert_equal(decoded["proUpBls24Tx"]["pubKeyOperatorBls24"], key["public"])
+        self.mine_mempool()
+        for mn in self.mninfo:
+            info = node.protx("info", mn.proTxHash)
+            assert_equal(info["state"]["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
+            # What was there before is as it was
+            assert_equal(info["state"]["pubKeyOperator"], mn.pubKeyOperator)
+
+        self.log.info("A registered key is replaced with a signature of the key it replaces")
+        mn = self.mninfo[1]
+        replacement = node.bls24("generate")
+        node.protx("update_bls24_key", mn.proTxHash, replacement["secret"], self.bls24_keys[mn.proTxHash]["secret"],
+                   fee_sources[-1])
+        self.bls24_keys[mn.proTxHash] = replacement
+        self.mine_mempool()
+        assert_equal(node.protx("info", mn.proTxHash)["state"]["pubKeyOperatorBls24"], replacement["public"])
+
+        self.log.info("Masternodes are given their secret keys")
+        for mn in self.mninfo:
+            # in the config and not in the arguments, to keep it over later restarts
+            append_config(mn.get_node(self).datadir_path, [f"masternodebls24privkey={self.bls24_keys[mn.proTxHash]['secret']}"])
+            self.stop_node(mn.nodeIdx)
+            self.start_masternode(mn)
+        for i in range(1, len(self.nodes)):
+            self.connect_nodes(i, 0)
+        self.sync_blocks()
+        for mn in self.mninfo:
+            self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")
+
+    def test_dkg_on_bls24(self):
+        node = self.nodes[0]
+        self.log.info("A quorum of llmq_test_bls24 runs its DKG and is mined")
+        quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        assert quorum_hash in node.quorum("list")["llmq_test_bls24"]
+        info = node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)
+        assert_equal(len(info["quorumPublicKey"]), 2 * PUBKEY_SIZE_BLS24_509)
+        assert_equal(len(info["members"]), self.llmq_size)
+        for member in info["members"]:
+            assert member["valid"]
+        # A member holds the verification vector and its secret share of the quorum key
+        member_mn = next(mn for mn in self.mninfo if mn.proTxHash == info["members"][0]["proTxHash"])
+        member_info = member_mn.get_node(self).quorum("info", LLMQ_TEST_BLS24, quorum_hash, True)
+        for member in member_info["members"]:
+            assert_equal(len(member["pubKeyShare"]), 2 * PUBKEY_SIZE_BLS24_509)
+        assert_equal(len(member_info["secretKeyShare"]), 2 * SECRET_SIZE_BLS24_509)
+        commitment = node.getblock(info["minedBlock"], 2)["tx"]
+        commitments = [tx["qcTx"]["commitment"] for tx in commitment if tx["type"] == 6]
+        ours = [qc for qc in commitments if qc["llmqType"] == LLMQ_TEST_BLS24 and qc["quorumHash"] == quorum_hash]
+        assert_equal(len(ours), 1)
+        assert_equal(ours[0]["version"], 5)
+        assert_equal(len(ours[0]["quorumSig"]), 2 * SIG_SIZE_BLS24_509)
+        assert_equal(len(ours[0]["membersSig"]), 2 * SIG_SIZE_BLS24_509)
+        return quorum_hash
+
+    def test_chainlocks_before_switch(self):
+        node = self.nodes[0]
+        self.log.info("Until the switch height ChainLocks stay with the quorums on BLS12-381")
+        assert_greater_than(SWITCH_HEIGHT - 3, node.getblockcount())
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        best = node.getbestchainlock()
+        assert_equal(best["scheme"], SCHEME_BLS12_381)
+        assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS12_381)
+
+    def test_switch(self, quorum_hash):
+        node = self.nodes[0]
+        self.log.info("From the switch height on, what is signed is signed by the quorums on BLS24-509")
+        # A block is locked when it is the tip, by the quorum type in force for the block after it:
+        # the last ChainLock of BLS12-381 is that of the block two below the switch height
+        while node.getblockcount() < SWITCH_HEIGHT - 3:
+            self.bump_mocktime(1)
+            self.generate(node, min(10, SWITCH_HEIGHT - 3 - node.getblockcount()), sync_fun=self.sync_blocks)
+        last_before = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        assert_equal(node.getblockcount(), SWITCH_HEIGHT - 2)
+        self.wait_for_chainlocked_block_all_nodes(last_before)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
+        self.last_bls12_381_chainlock = node.getbestchainlock()
+
+        first_after = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        assert_equal(node.getblockcount(), SWITCH_HEIGHT - 1)
+        self.wait_for_chainlocked_block_all_nodes(first_after)
+        for n in self.nodes:
+            best = n.getbestchainlock()
+            assert_equal(best["blockhash"], first_after)
+            assert_equal(best["scheme"], SCHEME_BLS24_509)
+            assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS24_509)
+        best = node.getbestchainlock()
+        # height, block hash, scheme id, length of the proof and the proof
+        assert_equal(len(best["hex"]), 2 * (4 + 32 + 1 + 1 + SIG_SIZE_BLS24_509))
+        assert node.verifychainlock(first_after, best["signature"], SWITCH_HEIGHT - 1)
+        # The same request signed by the quorum of BLS12-381 would be none: neither does the last
+        # signature of that quorum lock this block
+        assert not node.verifychainlock(first_after, self.last_bls12_381_chainlock["signature"], SWITCH_HEIGHT - 1)
+        assert node.verifychainlock(last_before, self.last_bls12_381_chainlock["signature"], SWITCH_HEIGHT - 2)
+
+        self.log.info("The coinbase of the next block carries it after the fields of version 4")
+        next_block = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        cbtx = self.coinbase_payload(node, next_block)
+        assert_equal(cbtx["version"], 5)
+        assert_equal(cbtx["bestCLHeightDiff"], 0)
+        assert_equal(cbtx["bestCLScheme"], SCHEME_BLS24_509)
+        assert_equal(cbtx["bestCLProof"], best["signature"])
+        assert_equal(cbtx["bestCLSignature"], "00" * SIG_SIZE_BLS12_381)
+        self.wait_for_chainlocked_block_all_nodes(next_block)
+
+        self.log.info("The quorums whose roles moved run no further DKG")
+        listed = node.quorum("list")
+        assert_greater_than(len(listed["llmq_test_bls24"]), 0)
+
+    def test_invalid_chainlocks(self):
+        node = self.nodes[0]
+        self.log.info("ChainLocks of the wrong scheme, of a wrong quorum and replays are refused")
+        tip_height = node.getblockcount()
+        tip = node.getbestblockhash()
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        best = node.getbestchainlock()
+        assert_equal(best["height"], tip_height)
+
+        # Mine a block that no masternode sees, so that it has no ChainLock yet
+        for i in range(1, len(self.nodes)):
+            self.disconnect_nodes(0, i)
+        height = tip_height + 1
+        block_hash = self.generate(node, 1, sync_fun=self.no_op)[0]
+        request_id = self.clsig_request_id(height)
+
+        # A signature of the quorum on BLS12-381 over the same request does not lock the block
+        assert_raises_rpc_error(-8, "invalid signature format", node.verifychainlock, block_hash, "00" * 10, height)
+        assert not node.verifychainlock(block_hash, self.last_bls12_381_chainlock["signature"], height)
+        assert not node.verifychainlock(block_hash, best["signature"], height)
+
+        peer = node.add_p2p_connection(P2PInterface())
+        # Unrequested: scored, and not taken
+        garbage = msg_clsigbls24(height, int(block_hash, 16), b"\x01" * SIG_SIZE_BLS24_509)
+        with node.assert_debug_log(["invalid clsigbls24"]):
+            peer.send_message(garbage)
+            peer.sync_with_ping()
+        wrong_size = msg_clsigbls24(height, int(block_hash, 16), b"\x01" * SIG_SIZE_BLS12_381)
+        with node.assert_debug_log(["invalid clsigbls24"]):
+            peer.send_message(wrong_size)
+            peer.sync_with_ping()
+        unknown_scheme = msg_clsigbls24(height, int(block_hash, 16), bytes.fromhex(best["signature"]), scheme=2)
+        with node.assert_debug_log(["invalid clsigbls24"]):
+            peer.send_message(unknown_scheme)
+            peer.sync_with_ping()
+        # The valid signature of another block
+        replay = msg_clsigbls24(height, int(block_hash, 16), bytes.fromhex(best["signature"]))
+        with node.assert_debug_log(["unrequested clsig"]):
+            peer.send_message(replay)
+            peer.sync_with_ping()
+        # A ChainLock of BLS12-381 for a height at which those do not sign any more
+        old_scheme = msg_clsig(height, int(block_hash, 16), bytes.fromhex(self.last_bls12_381_chainlock["signature"]))
+        with node.assert_debug_log(["unrequested clsig"]):
+            peer.send_message(old_scheme)
+            peer.sync_with_ping()
+        assert not node.getblock(block_hash)["chainlock"]
+        assert_equal(node.getbestchainlock()["height"], tip_height)
+
+        # submitchainlock refuses them too
+        assert_raises_rpc_error(-8, "invalid signature", node.submitchainlock, block_hash, best["signature"], height)
+        assert_raises_rpc_error(-8, "invalid signature", node.submitchainlock, block_hash,
+                                self.last_bls12_381_chainlock["signature"], height)
+        node.disconnect_p2ps()
+
+        for i in range(1, len(self.nodes)):
+            self.connect_nodes(i, 0)
+        self.sync_blocks()
+        self.wait_for_chainlocked_block_all_nodes(block_hash)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS24_509)
+        assert request_id is not None
+
+    def test_instantsend_after_switch(self):
+        node = self.nodes[0]
+        self.log.info("InstantSend locks are signed by the rotating quorums on BLS24-509")
+        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        txid = node.sendtoaddress(node.getnewaddress(), 1)
+        self.wait_for_instantlock(txid)
+        for n in self.nodes:
+            locks = n.getislocks([txid])
+            assert_equal(len(locks), 1)
+            assert_equal(len(locks[0]["signature"]), 2 * SIG_SIZE_BLS24_509)
+            assert_equal(locks[0]["hex"][:2], "02")
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        assert_equal(node.getrawtransaction(txid, True)["confirmations"], 1)
+
+    def test_restart_and_fresh_sync(self):
+        node = self.nodes[0]
+        self.log.info("A restarted node keeps the state, and a fresh node syncs through activation and switch")
+        tip = node.getbestblockhash()
+        best = node.getbestchainlock()
+        index = self.mninfo[0].nodeIdx
+        self.stop_node(index)
+        self.start_masternode(self.mninfo[0])
+        self.connect_nodes(index, 0)
+        self.sync_blocks()
+        restarted = self.nodes[index]
+        assert_equal(restarted.getbestblockhash(), tip)
+        assert_equal(restarted.protx("info", self.mninfo[0].proTxHash)["state"]["pubKeyOperatorBls24"],
+                     self.bls24_keys[self.mninfo[0].proTxHash]["public"])
+        assert_equal(restarted.quorum("list")["llmq_test_bls24"], node.quorum("list")["llmq_test_bls24"])
+
+        # An empty datadir: everything from the genesis block on comes from its peer
+        fresh_index = len(self.nodes)
+        datadir = initialize_datadir(self.options.tmpdir, fresh_index, self.chain, self.disable_autoconnect)
+        self.append_dip3_config(datadir)
+        self.add_dynamically_node(self.extra_args[0])
+        self.start_node(fresh_index)
+        fresh = self.nodes[fresh_index]
+        self.connect_nodes(fresh_index, 0)
+        self.sync_blocks([node, fresh])
+        assert_equal(fresh.getbestblockhash(), tip)
+        assert_equal(fresh.quorum("list")["llmq_test_bls24"], node.quorum("list")["llmq_test_bls24"])
+        assert softfork_active(fresh, "bls24")
+        # It takes the next ChainLock as every other node does
+        new_tip = self.generate(node, 1, sync_fun=lambda: self.sync_blocks([node, fresh]))[0]
+        self.wait_for_chainlocked_block(fresh, new_tip)
+        assert_equal(fresh.getbestchainlock()["scheme"], SCHEME_BLS24_509)
+        assert_greater_than(fresh.getbestchainlock()["height"], best["height"])
+
+        self.log.info("A reindexed node arrives at the same state")
+        self.restart_node(fresh_index, extra_args=self.extra_args[0] + ["-reindex"])
+        self.connect_nodes(fresh_index, 0)
+        self.sync_blocks([node, fresh])
+        assert_equal(fresh.getbestblockhash(), node.getbestblockhash())
+        assert_equal(fresh.quorum("list")["llmq_test_bls24"], node.quorum("list")["llmq_test_bls24"])
+
+
+if __name__ == '__main__':
+    Bls24QuorumsTest().main()

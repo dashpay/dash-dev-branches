@@ -1666,6 +1666,7 @@ class DashTestFramework(BitcoinTestFramework):
 
         # used by helper mine_cycle_quorum
         self.cycle_quorum_is_ready = False
+        self.cycle_quorums_ready = set()
 
     def delay_v20_and_mn_rr(self, height=None):
         self.v20_height = height
@@ -2427,8 +2428,9 @@ class DashTestFramework(BitcoinTestFramework):
 
     def node_quorum_commitment_types(self, node, quorum_hash):
         s = node.quorum("dkgstatus")
+        # A null commitment has a key of zeros, whose size is that of the curve of its quorum type
         return {c["llmqType"] for c in s.get("minableCommitments", [])
-                if c["quorumHash"] == quorum_hash and c["quorumPublicKey"] != '0' * 96}
+                if c["quorumHash"] == quorum_hash and c["quorumPublicKey"].strip('0') != ''}
 
     def node_has_quorum_commitment(self, node, quorum_hash, llmq_type):
         return llmq_type in self.node_quorum_commitment_types(node, quorum_hash)
@@ -2663,12 +2665,10 @@ class DashTestFramework(BitcoinTestFramework):
 
         return (set(new_quorums_list) - set(quorums)).pop()
 
-    def mine_cycle_quorum(self):
+    def mine_cycle_quorum(self, llmq_type_name="llmq_test_dip0024", llmq_type=103):
         spork21_active = self.nodes[0].spork('show')['SPORK_21_QUORUM_ALL_CONNECTED'] <= 1
         spork23_active = self.nodes[0].spork('show')['SPORK_23_QUORUM_POSE'] <= 1
 
-        llmq_type_name="llmq_test_dip0024"
-        llmq_type=103
         llmq_cycle_len = 24
         expected_connections = (self.llmq_size_dip0024 - 1) if spork21_active else 2
         expected_members = self.llmq_size_dip0024
@@ -2686,7 +2686,9 @@ class DashTestFramework(BitcoinTestFramework):
 
         skip_count = llmq_cycle_len - (cur_block % llmq_cycle_len)
         # move forward to next 3 DKG rounds for the first quorum
-        extra_blocks = 0 if self.cycle_quorum_is_ready else llmq_cycle_len * 3
+        # a rotating type other than llmq_test_dip0024 is tracked apart from it
+        is_ready = self.cycle_quorum_is_ready if llmq_type == 103 else llmq_type in self.cycle_quorums_ready
+        extra_blocks = 0 if is_ready else llmq_cycle_len * 3
         # a tip already within the work-diff window of the cycle base means both quorums of
         # the cycle are predictable via 'quorum dkginfo'; capture and verify once they form
         predictions = None
@@ -2696,7 +2698,10 @@ class DashTestFramework(BitcoinTestFramework):
         self.move_blocks(nodes, extra_blocks + skip_count)
         self.log.info('Moved from block %d to %d' % (cur_block, self.nodes[0].getblockcount()))
 
-        self.cycle_quorum_is_ready = True
+        if llmq_type == 103:
+            self.cycle_quorum_is_ready = True
+        else:
+            self.cycle_quorums_ready.add(llmq_type)
 
         q_0 = self.nodes[0].getbestblockhash()
         self.log.info("Expected quorum_0 at:" + str(self.nodes[0].getblockcount()))
