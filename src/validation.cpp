@@ -345,7 +345,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
 }
 
 // Returns the script flags which should be checked for a given block
-static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman);
+static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 static void LimitMempoolSize(CTxMemPool& pool, CCoinsViewCache& coins_cache)

@@ -2534,7 +2534,12 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
     }
 
     // The post-quantum addresses, whose manager is not among those above
-    if (m_pq_spk_man && m_pq_spk_man->SignTransaction(tx, coins, sighash, input_errors)) {
+    const PQScriptPubKeyMan* pq_man;
+    {
+        LOCK(cs_wallet);
+        pq_man = m_pq_spk_man.get();
+    }
+    if (pq_man && pq_man->SignTransaction(tx, coins, sighash, input_errors)) {
         return true;
     }
 
@@ -3853,7 +3858,7 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
     // allow setting the chain if it hasn't been set already but prevent changing it
     assert(!walletInstance->m_chain || walletInstance->m_chain == &chain);
     walletInstance->m_chain = &chain;
-    WITH_LOCK(walletInstance->cs_wallet, walletInstance->RefreshPQChainState());
+    walletInstance->RefreshPQChainState();
 
     // Unless allowed, ensure wallet files are not reused across chains:
     if (!gArgs.GetBoolArg("-walletcrosschain", DEFAULT_WALLETCROSSCHAIN)) {

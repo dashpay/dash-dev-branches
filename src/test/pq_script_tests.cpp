@@ -216,6 +216,49 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
     }
 }
 
+BOOST_AUTO_TEST_CASE(dip_test_vectors)
+{
+    // The fixed values the DIP lists under "Test vectors"
+    const CPubKey& tripwire{pqsig::TripwirePubKey()};
+    BOOST_CHECK_EQUAL(HexStr(tripwire.GetID()), "529a6642dae95ae305e71872372c106f0a1175ec");
+    BOOST_CHECK_EQUAL(EncodeDestination(PKHash(tripwire)), "XiDcCr21QL3cpqkoxEhwHKVaFzYSa5ogY2");
+
+    valtype counting(32);
+    for (size_t i = 0; i < counting.size(); ++i) counting[i] = static_cast<unsigned char>(i);
+    const uint256 counting_root{counting};
+    BOOST_CHECK_EQUAL(HexStr(pqsig::ScriptForMerkleRoot(counting_root)), "5220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{counting_root}), "Xq2RrfSBvQJw4eQ6vSrQHQs7jPSvyc5fbr4iSNdjV99N7LVahLSd");
+
+    pqsig::TypedPubKey slhdsa_key{pqsig::KEY_TYPE_SLHDSA_SHA2_128S};
+    for (unsigned char i = 1; i <= 32; ++i) slhdsa_key.push_back(i);
+    pqsig::TypedPubKey shrincs_key{pqsig::KEY_TYPE_SHRINCS};
+    for (unsigned char i = 1; i <= 48; ++i) shrincs_key.push_back(i);
+    const CScript leaf_a{pqsig::AllOfLeafScript({slhdsa_key})};
+    const CScript leaf_b{pqsig::AllOfLeafScript({shrincs_key})};
+    BOOST_CHECK_EQUAL(HexStr(leaf_a), "21100102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20ac");
+    const uint256 hash_a{ComputePQLeafHash(PQ_LEAF_VERSION, leaf_a)};
+    const uint256 hash_b{ComputePQLeafHash(PQ_LEAF_VERSION, leaf_b)};
+    BOOST_CHECK_EQUAL(HexStr(hash_a), "b765785dfe5f926f1895c60ea215c85cf7b8d1749071b6a680c2e9c2c4542c64");
+    BOOST_CHECK_EQUAL(HexStr(hash_b), "421c3542aa2246be965e89f2f0abe1a923d400bcb653af99c22b6ee834796ef5");
+
+    const pqsig::ScriptTree one_leaf{SingleLeaf(leaf_a)};
+    BOOST_CHECK(one_leaf.root == hash_a);
+    BOOST_CHECK_EQUAL(HexStr(one_leaf.leaves[0].control), "d1");
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{one_leaf.root}), "Xq3pdBDdvTGbTZgTDq2KLNj2wJspcFW67iYiqSbS8bRoFqYDokGK");
+
+    const auto two_leaves{pqsig::BuildScriptTree({leaf_a, leaf_b})};
+    BOOST_REQUIRE(two_leaves);
+    BOOST_CHECK_EQUAL(HexStr(two_leaves->root), "84616feebc73535fd956f47ed178841ea270e9836c0ef02f439035c13eed6065");
+    BOOST_CHECK_EQUAL(HexStr(two_leaves->leaves[0].control), "d1" + HexStr(hash_b));
+    BOOST_CHECK_EQUAL(HexStr(two_leaves->leaves[1].control), "d1" + HexStr(hash_a));
+
+    SelectParams(ChainType::TESTNET);
+    BOOST_CHECK_EQUAL(EncodeDestination(PKHash(tripwire)), "yTrDDo6SqshhAagMX62LKLuvYH2p45VYSm");
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{counting_root}), "Tq12EN9xqstnGC1yERpToDnNVamYYA1maGDR9RdcNHb5EyHrR88U");
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{one_leaf.root}), "Tq2QzswQqvrSf7JKXozNrBeHhWCSAoSC68hRYVbK1jsWPUG9YgrZ");
+    SelectParams(ChainType::MAIN);
+}
+
 BOOST_AUTO_TEST_CASE(output_type_and_address)
 {
     const ShrincsKey key = MakeShrincsKey(1);
