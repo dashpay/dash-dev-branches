@@ -29,7 +29,7 @@ from feature_bls24_roles import (
     TESTDUMMY_NEVER,
     V24_HEIGHT,
 )
-from test_framework.messages import hash256, msg_platformban, ser_string, ser_uint256, tx_from_hex
+from test_framework.messages import COIN, hash256, msg_platformban, ser_string, ser_uint256, tx_from_hex
 from test_framework.p2p import P2PInterface
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
@@ -147,8 +147,12 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.switch_height = self.decide_bls24_switch(node)
         # The Platform quorum of BLS12-381 signs until the switch: a ban for a height after it
         early_ban = self.platform_ban(evo_b, LLMQ_TEST_PLATFORM, old_platform_quorum, self.switch_height + 2)
+        self.test_platform_ban_before_switch(node, evo_a, evo_b, old_platform_quorum)
         self.mine_to(node, self.switch_height)
         self.sync_blocks()
+        # A ban that rests on BLS12-381 does not outlast it
+        for n in self.nodes:
+            assert not n.protx("info", evo_b.proTxHash)["metaInfo"]["is_platform_banned"]
 
         self.test_operator_keys_after_switch(node_wallet, node, evo_a, outsider, held, fees)
         self.test_owner_keys_after_switch(node_wallet, node, evo_a, outsider, fees)
@@ -237,6 +241,20 @@ class Bls24AuthorityTest(Bls24RolesTest):
                                 other["secret"], "", fees[11])
         self.sync_blocks()
 
+    def test_platform_ban_before_switch(self, node, evo_a, evo_b, old_platform_quorum):
+        self.log.info("Until the switch the Platform quorum of BLS12-381 bans as it always did")
+        # In the last blocks before the switch, when the DKGs of this cycle are over
+        self.mine_to(node, self.switch_height - 2)
+        self.sync_blocks()
+        ban = self.platform_ban(evo_b, LLMQ_TEST_PLATFORM, old_platform_quorum, node.getblockcount())
+        assert_equal(len(ban.sig), SIG_SIZE_BLS12_381)
+        receiver = evo_a.get_node(self)
+        peer = receiver.add_p2p_connection(P2PInterface())
+        with receiver.assert_debug_log(["forward message to other nodes"]):
+            peer.send_and_ping(ban)
+        self.wait_until(lambda: all(n.protx("info", evo_b.proTxHash)["metaInfo"]["is_platform_banned"] for n in self.nodes))
+        receiver.disconnect_p2ps()
+
     def test_platform_ban_after_switch(self, node, evo_a, evo_b, early_ban, new_platform_quorum):
         self.log.info("A Platform ban signed by the quorum of BLS12-381 bans no one from the switch on")
         self.mine_to(node, early_ban.requested_height)
@@ -279,9 +297,22 @@ class Bls24AuthorityTest(Bls24RolesTest):
     def test_operator_steps_down(self, node_wallet, node, evo_a, fees):
         self.log.info("The operator hands over or steps down with its key on BLS24-509")
         handed_over = node_wallet.bls24("generate")
+        # A transaction of the operator, signed with the key that is about to be replaced, waits in
+        # the mempools, and the miner of the next block leaves it out
+        port = evo_a.nodePort
+        stale = node_wallet.sendrawtransaction(node_wallet.protx(
+            "update_service_evo", evo_a.proTxHash, [f"127.0.0.4:{port}"], self.bls24_keys[evo_a.proTxHash]["secret"],
+            "%040x" % (port + 1), [f"127.0.0.4:{port + 3000}"], [f"127.0.0.4:{port + 4000}"], "", fees[17], False))
+        self.sync_mempools()
+        node.prioritisetransaction(stale, -COIN)
         node_wallet.protx("update_bls24_key", evo_a.proTxHash, handed_over["secret"], self.bls24_keys[evo_a.proTxHash]["secret"], fees[13])
         self.mine(node, [evo_a])
         assert_equal(self.state(node, evo_a)["pubKeyOperatorBls24"], handed_over["public"])
+        # Its key is gone and its signature with it: every node still builds blocks, and none keeps it
+        self.generate(node_wallet, 1, sync_fun=self.sync_blocks)
+        for n in self.nodes:
+            assert stale not in n.getrawmempool()
+        assert_equal(self.state(node, evo_a)["addresses"]["core_p2p"][0], f"127.0.0.1:{port}")
         # The key it replaced is no key of the masternode any more
         assert_raises_rpc_error(-8, "the masternode has an operator key on BLS24-509", node_wallet.protx, "revoke",
                                 evo_a.proTxHash, self.bls24_keys[evo_a.proTxHash]["secret"], 1, fees[14])

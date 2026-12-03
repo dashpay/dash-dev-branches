@@ -1234,6 +1234,10 @@ void CGovernanceManager::RemoveInvalidVotes()
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperator) && pdmnState.state.pubKeyOperator != oldDmn->pdmnState->pubKeyOperator) {
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
+        } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperatorBls24) &&
+                   pdmnState.state.pubKeyOperatorBls24 != oldDmn->pdmnState->pubKeyOperatorBls24) {
+            // What the operator signs is checked with its key on BLS24-509 once it has one
+            changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         }
     }
     for (const auto& id : diff.removedMns) {

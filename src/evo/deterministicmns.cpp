@@ -906,6 +906,8 @@ bool CDeterministicMNManager::ProcessBlock(gsl::not_null<const CBlockIndex*> pin
     return true;
 }
 
+void CDeterministicMNManager::ResetAllPlatformBans(int height) { m_mn_metaman.ResetAllPlatformBans(height); }
+
 void CDeterministicMNManager::ResetPlatformBans(const CBlock& block, const CBlockIndex& index)
 {
     AssertLockHeld(::cs_main);

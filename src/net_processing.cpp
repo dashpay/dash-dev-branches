@@ -3926,7 +3926,8 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
         return ret;
     }
     static constexpr int PLATFORM_BAN_WINDOW_BLOCKS = 576;
-    int tipHeight = WITH_LOCK(cs_main, return m_chainman.ActiveChainstate().m_chain.Height());
+    const CBlockIndex* tip{WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip())};
+    const int tipHeight{tip ? tip->nHeight : -1};
     if (tipHeight < ban_msg.m_requested_height || tipHeight - PLATFORM_BAN_WINDOW_BLOCKS > ban_msg.m_requested_height) {
         // m_requested_height is inside the range [TipHeight - PLATFORM_BAN_WINDOW_BLOCKS - 5, TipHeight + 5]
         LogPrintf("PLATFORMBAN -- hash: %s protx_hash: %s unexpected height: %d tip: %d\n", hash.ToString(), ban_msg.m_protx_hash.ToString(), ban_msg.m_requested_height, tipHeight);
@@ -3939,12 +3940,13 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
         return ret;
     }
 
-    // Once the quorums on BLS24-509 sign, a ban is one of theirs whatever height it names: a
-    // quorum of BLS12-381 could be forged to ban every masternode that holds a key on BLS24-509
+    // Once the quorums on BLS24-509 sign, a ban is one of theirs for a height from the switch on:
+    // a quorum of BLS12-381 could be forged to ban every masternode that holds a key on BLS24-509
     // and so keep them out of the quorums on that curve. If Platform was left with BLS12-381, no
-    // ban has authority from then on.
-    const CBlockIndex* tip{WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip())};
-    const bool bls24_signing{m_chainman.IsBls24SigningActive(tip)};
+    // ban has authority from then on. The bans taken before the switch are dropped at the switch
+    // (ResetAllPlatformBans).
+    const int switch_height{m_chainman.Bls24SwitchHeight(tip)};
+    const bool bls24_signing{switch_height != 0 && tipHeight >= switch_height};
     Consensus::LLMQType llmq_type = m_chainparams.GetConsensus().PlatformType(bls24_signing);
     const auto llmq_params{m_chainparams.GetLLMQ(llmq_type)};
     if (!llmq_params || llmq_params->bls24 != bls24_signing) {
@@ -3952,16 +3954,20 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
                   ban_msg.m_protx_hash.ToString());
         return ret;
     }
-    if (ban_msg.m_signature.IsValid() && ban_msg.m_signature.IsBls24() != llmq_params->bls24) {
-        ret.m_error = MisbehavingError{100};
+    if ((ban_msg.m_signature.IsValid() && ban_msg.m_signature.IsBls24() != llmq_params->bls24) ||
+        (bls24_signing && ban_msg.m_requested_height < switch_height)) {
+        // A ban of the other side of the switch, which an honest peer a block behind or ahead
+        // relays: without authority here, and no fault of the peer
+        LogPrintf("PLATFORMBAN -- hash: %s protx_hash: %s ignored: of the other side of the switch to BLS24-509\n",
+                  hash.ToString(), ban_msg.m_protx_hash.ToString());
         return ret;
     }
     llmq::CQuorumCPtr quorum;
     if (bls24_signing) {
-        // Only a quorum that signs at the height the ban names
+        // Only a quorum that Platform may sign with at the height the ban names
         if (const CBlockIndex* at_height{tip->GetAncestor(ban_msg.m_requested_height)}) {
-            for (const auto& candidate :
-                 m_chainman.ActiveEvo().qman->ScanQuorums(llmq_type, at_height, llmq_params->signingActiveQuorumCount)) {
+            for (const auto& candidate : m_chainman.ActiveEvo().qman->ScanQuorums(
+                     llmq_type, at_height, static_cast<size_t>(llmq::PlatformEligibleQuorumCount(*llmq_params)))) {
                 if (candidate->qc->quorumHash == ban_msg.m_quorum_hash) quorum = candidate;
             }
         }

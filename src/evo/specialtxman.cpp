@@ -1055,6 +1055,11 @@ void CSpecialTxProcessor::ResetPlatformBans(const CBlock& block, const CBlockInd
 {
     AssertLockHeld(::cs_main);
     m_dmnman.ResetPlatformBans(block, index);
+    // From the switch a ban is one a quorum on BLS24-509 signed. Those taken before it rest on
+    // BLS12-381 and would keep their masternodes out of the DKGs on BLS24-509.
+    if (bls24::Enabled() && llmq::GetBls24SwitchHeight(m_chainman, &index) == index.nHeight) {
+        m_dmnman.ResetAllPlatformBans(index.nHeight);
+    }
 }
 
 void CSpecialTxProcessor::DiscardDeterministicMNBlock(const uint256& block_hash) { m_dmnman.DiscardBlock(block_hash); }

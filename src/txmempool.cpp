@@ -1344,12 +1344,16 @@ void CTxMemPool::removeProTxConflicts(const CTransaction& tx, const CDeterminist
             return;
         }
 
-        // Another one for the same masternode may be authorised by the key this one replaced
+        // What the operator signed, it signed with a key this one replaced or put out of use:
+        // another such transaction, a service update, a revocation. None of them is valid any
+        // more, and a miner that does not check signatures again would build a block with one.
         std::set<uint256> conflicting;
         for (auto its = mapProTxRefs.equal_range(opt_proTx->proTxHash); its.first != its.second; ++its.first) {
             const auto txit = mapTx.find(its.first->second);
-            if (txit != mapTx.end() && its.first->second != tx_hash &&
-                txit->GetTx().nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) {
+            if (txit == mapTx.end() || its.first->second == tx_hash) continue;
+            const uint16_t ref_type{txit->GetTx().nType};
+            if (ref_type == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY || ref_type == TRANSACTION_PROVIDER_UPDATE_SERVICE ||
+                ref_type == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
                 conflicting.emplace(its.first->second);
             }
         }

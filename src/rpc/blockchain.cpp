@@ -1456,6 +1456,32 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, UniValue& softfo
     softforks.pushKV(DeploymentName(dep), rv);
 }
 
+//! What the switch to the quorums on BLS24-509 waits for
+static UniValue Bls24SwitchToJson(const CSpecialTxProcessor::Bls24SwitchStatus& status)
+{
+    UniValue sw(UniValue::VOBJ);
+    if (status.switch_height == 0) sw.pushKV("next_decision_height", status.next_decision_height);
+    sw.pushKV("masternodes_valid", status.valid);
+    sw.pushKV("masternodes_registered", status.registered);
+    sw.pushKV("masternodes_required", status.required);
+    if (status.required_evo != 0) {
+        sw.pushKV("evonodes_valid", status.valid_evo);
+        sw.pushKV("evonodes_registered", status.registered_evo);
+        sw.pushKV("evonodes_required", status.required_evo);
+    }
+    UniValue quorums(UniValue::VOBJ);
+    for (const auto& q : status.quorums) {
+        UniValue entry(UniValue::VOBJ);
+        entry.pushKV("mined", q.mined);
+        entry.pushKV("needed", q.needed);
+        quorums.pushKV(std::string{CHECK_NONFATAL(Params().GetLLMQ(q.type))->name}, entry);
+    }
+    sw.pushKV("quorums", quorums);
+    if (status.required_evo != 0) sw.pushKV("v24_active", status.withdrawals_ready);
+    sw.pushKV("ready", status.Ready());
+    return sw;
+}
+
 static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEHFManager::Signals& signals, UniValue& softforks, const ChainstateManager& chainman, Consensus::DeploymentPos id)
 {
     // For BIP9 deployments.
@@ -1531,29 +1557,15 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
     }
     rv.pushKV("active", ThresholdState::ACTIVE == next_state);
     if (id == Consensus::DEPLOYMENT_BLS24 && ThresholdState::ACTIVE == next_state) {
-        const auto status{chainman.ActiveChainstate().m_special_tx.GetBls24SwitchStatus(blockindex)};
-        UniValue sw(UniValue::VOBJ);
-        if (status.switch_height == 0) sw.pushKV("next_decision_height", status.next_decision_height);
-        sw.pushKV("masternodes_valid", status.valid);
-        sw.pushKV("masternodes_registered", status.registered);
-        sw.pushKV("masternodes_required", status.required);
-        if (status.required_evo != 0) {
-            sw.pushKV("evonodes_valid", status.valid_evo);
-            sw.pushKV("evonodes_registered", status.registered_evo);
-            sw.pushKV("evonodes_required", status.required_evo);
+        if (const int switch_height{chainman.Bls24SwitchHeight(blockindex)}; switch_height != 0) {
+            rv.pushKV("signing_height", switch_height);
         }
-        UniValue quorums(UniValue::VOBJ);
-        for (const auto& q : status.quorums) {
-            UniValue entry(UniValue::VOBJ);
-            entry.pushKV("mined", q.mined);
-            entry.pushKV("needed", q.needed);
-            quorums.pushKV(std::string{Assert(Params().GetLLMQ(q.type))->name}, entry);
+        try {
+            rv.pushKV("bls24_switch",
+                      Bls24SwitchToJson(chainman.ActiveChainstate().m_special_tx.GetBls24SwitchStatus(blockindex)));
+        } catch (const evo::LocalStateError&) {
+            // Below the base of a snapshot there is no masternode list to count from
         }
-        sw.pushKV("quorums", quorums);
-        if (status.required_evo != 0) sw.pushKV("v24_active", status.withdrawals_ready);
-        sw.pushKV("ready", status.Ready());
-        if (status.switch_height != 0) rv.pushKV("signing_height", status.switch_height);
-        rv.pushKV("bls24_switch", sw);
     }
     rv.pushKV("bip9", bip9);
 

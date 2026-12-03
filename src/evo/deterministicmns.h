@@ -883,6 +883,9 @@ public:
 
     /** Apply local metadata updates only after successful active-chain connection. */
     void ResetPlatformBans(const CBlock& block, const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! Lifts every Platform ban older than the height: at the switch to the quorums on BLS24-509,
+    //! those that a quorum of BLS12-381 signed
+    void ResetAllPlatformBans(int height);
     /** Drop candidate state whose EvoDB transaction was rolled back. */
     void DiscardBlock(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
