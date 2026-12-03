@@ -88,11 +88,13 @@ public:
     bool VerifyNull() const;
     bool VerifySizes(const Consensus::LLMQParams& params) const;
 
-    //! Whether the version is one of the two of BLS24-509, on a network that has the curve. On
-    //! one that has not, those versions are read like any other that is not known.
+    //! Whether the commitment has the form of BLS24-509: of a quorum type on that curve, at one of
+    //! its two versions, on a network that has the curve. A commitment of any other type is read
+    //! at those versions like at any other that is not known, as it was before the curve existed:
+    //! a block may carry a null commitment of any version.
     [[nodiscard]] bool IsBls24Version() const
     {
-        return bls24::Enabled() &&
+        return bls24::Enabled() && Consensus::IsBls24LLMQ(llmqType) &&
                (nVersion == BLS24_NON_INDEXED_QUORUM_VERSION || nVersion == BLS24_INDEXED_QUORUM_VERSION);
     }
 

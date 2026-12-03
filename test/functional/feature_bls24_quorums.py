@@ -17,8 +17,10 @@ from io import BytesIO
 import shutil
 
 from test_framework.messages import (
+    CFinalCommitmentPayload,
     CInv,
     COIN,
+    CTransaction,
     hash256,
     msg_clsig,
     msg_clsigbls24,
@@ -47,6 +49,8 @@ ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
 SWITCH_DELAY = 6 * DKG_INTERVAL
 
 LLMQ_TEST = 100
+LLMQ_TEST_V17 = 102
+LLMQ_TEST_INSTANTSEND = 104
 LLMQ_TEST_BLS24 = 110
 LLMQ_TEST_DIP0024_BLS24 = 112
 
@@ -54,6 +58,7 @@ SCHEME_BLS12_381 = 0
 SCHEME_BLS24_509 = 1
 SIG_SIZE_BLS12_381 = 96
 SIG_SIZE_BLS24_509 = 64
+PUBKEY_SIZE_BLS12_381 = 48
 PUBKEY_SIZE_BLS24_509 = 256
 SECRET_SIZE_BLS24_509 = 52
 
@@ -116,6 +121,33 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(node.getrawmempool(), [])
         return block_hash
 
+    def mine_null_commitment(self, llmq_type, version, bls24_form=False, refused=None):
+        """A block with a null commitment of a quorum type of three members: mined, or refused for a reason"""
+        node = self.nodes[0]
+        height = node.getblockcount() + 1
+        payload = CFinalCommitmentPayload()
+        payload.nVersion = 1
+        payload.nHeight = height
+        qc = payload.commitment
+        qc.nVersion = version
+        qc.llmqType = llmq_type
+        qc.quorumHash = int(node.getblockhash(height - 1 - (height - 1) % DKG_INTERVAL), 16)
+        qc.signers = qc.validMembers = [False] * 3
+        key_size, sig_size = (PUBKEY_SIZE_BLS24_509, SIG_SIZE_BLS24_509) if bls24_form else (PUBKEY_SIZE_BLS12_381, SIG_SIZE_BLS12_381)
+        qc.quorumPublicKey = bytes(key_size)
+        qc.quorumSig = qc.membersSig = bytes(sig_size)
+        tx = CTransaction()
+        tx.nVersion = 3
+        tx.nType = 6
+        tx.vExtraPayload = payload.serialize()
+        args = (self.nodes[0].getnewaddress(), [tx.serialize().hex()])
+        if refused is None:
+            self.generateblock(node, *args, sync_fun=self.sync_blocks)
+            assert_equal(node.getblockcount(), height)
+        else:
+            assert_raises_rpc_error(None, refused, self.generateblock, node, *args, sync_fun=self.no_op)
+            assert_equal(node.getblockcount(), height - 1)
+
     def fee_sources(self, count):
         """Funded addresses of the controller's wallet for the fees of provider transactions"""
         node = self.nodes[0]
@@ -137,6 +169,8 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_chainlocks_before_switch()
         self.test_switch_decision()
         self.test_switch(quorum_hash)
+        # The types whose roles have passed to the quorums on BLS24-509 have no commitment in a block any more
+        self.mine_null_commitment(LLMQ_TEST, version=3, refused="bad-qc-type-not-enabled")
         self.test_invalid_chainlocks()
         self.test_instantsend_after_switch()
         self.test_invalid_instantsend_locks()
@@ -174,7 +208,11 @@ class Bls24QuorumsTest(DashTestFramework):
         # There is one scheme, and none is named, until the deployment is active
         assert "scheme" not in best
         assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS12_381)
-        self.generate(node, 1, sync_fun=self.sync_blocks)
+        # A block takes what it took before the deployment was known: a null commitment of a type
+        # that is not enabled, of any version. It takes none of a type on BLS24-509
+        self.mine_null_commitment(LLMQ_TEST_V17, version=5)
+        self.mine_null_commitment(LLMQ_TEST_BLS24, version=5, bls24_form=True, refused="bad-qc-type-not-enabled")
+        self.mine_null_commitment(LLMQ_TEST_BLS24, version=3, refused="bad-qc-type-not-enabled")
         cbtx = self.coinbase_payload(node)
         assert_equal(cbtx["version"], 4 if softfork_active(node, "v24") else 3)
         assert "bestCLScheme" not in cbtx
@@ -200,6 +238,9 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(info["bls24_switch"]["masternodes_required"], 4)  # 80% of 5
         assert_equal(info["bls24_switch"]["ready"], False)
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 1)
+        # From the activation a block has no commitment of a type that is not enabled, null or not
+        assert "llmq_test_instantsend" not in node.quorum("list")
+        self.mine_null_commitment(LLMQ_TEST_INSTANTSEND, version=3, refused="bad-qc-type-not-enabled")
 
         # The coinbase names the scheme of its ChainLock from the activation on
         self.generate(node, 1, sync_fun=self.sync_blocks)
