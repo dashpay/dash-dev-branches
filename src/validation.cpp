@@ -39,6 +39,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <pow.h>
+#include <pqsig/pqscript.h>
 #include <pqsig/retirement.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -1752,6 +1753,14 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
     if (result.m_result_type != MempoolAcceptResult::ResultType::VALID || test_accept) {
         if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
             LogPrint(BCLog::MEMPOOL, "%s: %s %s (%s)\n", __func__, tx->GetHash().ToString(), result.m_state.GetRejectReason(), result.m_state.GetDebugMessage());
+            // A refused transaction that is shaped like a spend of a post-quantum output is
+            // shown to wallets, whatever it was refused for and also when it was only being
+            // tried: it may carry a signature by one of their keys that they did not make. That
+            // is how a wallet learns of a second signer whose transaction lost against its own,
+            // which is in no mempool and no block the wallet is ever shown.
+            if (pqsig::AreOutputsActiveAtTip() && pqsig::HasPQSpendShape(*tx)) {
+                GetMainSignals().PQSpendRefused(tx);
+            }
         }
 
         // Remove coins that were not present in the coins cache before calling;
@@ -3131,18 +3140,15 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // block holds one depends only on the block and its ancestors, so the mark is kept on the
     // block index entry and survives the block leaving the active chain.
     // The mark is set or cleared each time the block is connected, so that it follows from the
-    // chain and the parameters in force and from nothing else.
-    if (pq_tripwire_spent != ((pindex->nStatus & BLOCK_PQ_TRIPWIRE) != 0)) {
-        if (pq_tripwire_spent) {
+    // chain and the parameters in force and from nothing else, and the block is recorded as
+    // looked at. A block of the active chain that lacks that record was connected by a version
+    // that does not track the tripwire; it is looked at when this version next starts.
+    if (pqsig::TracksTripwire()) {
+        if (pq_tripwire_spent && !(pindex->nStatus & BLOCK_PQ_TRIPWIRE)) {
             LogPrintf("%s: block %s at height %d spends a post-quantum tripwire output: ECDSA-only spends are invalid from height %d on this chain unless an earlier trigger applies\n",
                       __func__, pindex->GetBlockHash().ToString(), pindex->nHeight, pindex->nHeight + params.GetConsensus().nPQRetirementGrace);
-            pindex->nStatus |= BLOCK_PQ_TRIPWIRE;
-            m_blockman.m_pq_tripwire_blocks.insert(pindex);
-        } else {
-            pindex->nStatus &= ~BLOCK_PQ_TRIPWIRE;
-            m_blockman.m_pq_tripwire_blocks.erase(pindex);
         }
-        m_blockman.m_dirty_blockindex.insert(pindex);
+        m_blockman.SetPQTripwireMark(*pindex, pq_tripwire_spent);
     }
 
     const auto time_8{SteadyClock::now()};
@@ -3437,7 +3443,7 @@ void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
     if (m_mempool) {
         m_mempool->AddTransactionsUpdated(1);
     }
-    pqsig::SetOutputsActiveAtTip(GetPQRetirementState(pindexNew, m_chainman).pq_active);
+    pqsig::SetStateAtTip(GetPQRetirementState(pindexNew, m_chainman), pindexNew->nHeight + 1, m_chainman.GetConsensus());
 
     {
         LOCK(g_best_block_mutex);
@@ -3614,9 +3620,70 @@ public:
     }
 };
 
+bool ChainstateManager::RestorePQTripwireMarks(bilingual_str& error)
+{
+    AssertLockHeld(::cs_main);
+    if (!pqsig::TracksTripwire()) return true;
+
+    // Whether a block spends a tripwire output is kept on its block index entry. The entry of a
+    // block says so only if a version that tracks the tripwire looked at the block under the
+    // parameters in force. That is a fact about every single block, recorded with it, so that
+    // no order of versions, parameters, reorganisations or crashes can leave a block of the
+    // active chain unlooked at without it showing: here every such block is looked at before
+    // anything asks for the state of the retirement.
+    static const std::string DB_PQ_MARK_PARAMS{"pqtripwiremarkparams"};
+    const Consensus::Params& consensus{GetConsensus()};
+    const uint256 mark_params{pqsig::TripwireMarkParamsHash(consensus)};
+    uint256 stored_mark_params;
+    const bool params_current{m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params) && stored_mark_params == mark_params};
+    if (!params_current) m_blockman.ClearPQTripwireMarks();
+
+    const CPubKey tripwire_key{pqsig::TripwirePubKeyFor(consensus)};
+    int looked_at{0};
+    for (Chainstate* chainstate : GetAll()) {
+        const CBlockIndex* const tip{chainstate->m_chain.Tip()};
+        if (tip == nullptr || !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_PQ)) continue;
+        const int pq_height{VersionBitsCacheFor(tip).StateSinceHeight(tip, consensus, Consensus::DEPLOYMENT_PQ)};
+        for (int height = std::max(pq_height, 1); height <= tip->nHeight; ++height) {
+            CBlockIndex* const pindex{chainstate->m_chain[height]};
+            if (pindex->nStatus & BLOCK_PQ_CHECKED) continue;
+            // What the block spent is in its undo data, in every version
+            CBlockUndo undo;
+            if (!(pindex->nStatus & BLOCK_HAVE_UNDO) || !m_blockman.UndoReadFromDisk(undo, *pindex)) {
+                error = strprintf(_("Post-quantum outputs are active on this chain, and block %s at height %d was connected by a version that does not track the post-quantum tripwire, or under another tripwire key or deployment schedule. What that block spent is no longer on disk. Restart with %s."),
+                                  pindex->GetBlockHash().ToString(), height,
+                                  m_blockman.IsPruneMode() ? "-reindex (-reindex-chainstate cannot be used on a pruned node)" : "-reindex-chainstate");
+                return false;
+            }
+            bool spent{false};
+            for (const CTxUndo& tx_undo : undo.vtxundo) {
+                for (const Coin& coin : tx_undo.vprevout) {
+                    spent = spent || pqsig::IsTripwireScript(coin.out.scriptPubKey, tripwire_key);
+                }
+            }
+            if (spent) {
+                LogPrintf("%s: block %s at height %d spends a post-quantum tripwire output, and was connected by a version that did not record it\n",
+                          __func__, pindex->GetBlockHash().ToString(), height);
+            }
+            m_blockman.SetPQTripwireMark(*pindex, spent);
+            ++looked_at;
+        }
+    }
+    if (looked_at > 0) LogPrintf("%s: looked at %d blocks that no version tracking the post-quantum tripwire had connected\n", __func__, looked_at);
+    if (looked_at > 0 || !params_current) {
+        if (!m_blockman.WriteBlockIndexDB() || !m_blockman.m_block_tree_db->Write(DB_PQ_MARK_PARAMS, mark_params)) {
+            error = _("Failed to write to the block index database");
+            return false;
+        }
+    }
+    return true;
+}
+
 bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::RetirementState& state)
 {
-    if (state.ecdsa_retired && (facts.rests_on_ecdsa_alone || tx.IsPlatformTransfer())) return true;
+    // What only a quorum's BLS signature authorises goes with what only ECDSA authorises
+    const bool quorum_authorised{tx.IsPlatformTransfer() || (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_MNHF_SIGNAL)};
+    if (state.ecdsa_retired && (facts.rests_on_ecdsa_alone || quorum_authorised)) return true;
     return !state.pq_active && (facts.spends_pq || facts.creates_pq);
 }
 
@@ -3649,14 +3716,16 @@ void Chainstate::UpdateMempoolForPQRules()
         bool reject{PQRulesRefuse(tx, entry.GetPQFacts(), pq_state)};
         if (!reject && IsProviderTx(tx)) {
             // The signatures were checked when the transaction was accepted, and a reorganisation
-            // has checked them again by now. Only the rules are new.
+            // has checked them again by now. Only the rules are new. The coins are those of the
+            // chain, as they are when a provider transaction is accepted: a collateral that is
+            // still in the mempool does not count there either.
             TxValidationState tx_state;
             reject = !m_special_tx.CheckSpecialTx(tx, tip, special_tx_rules, CoinsTip(), /*check_sigs=*/false, tx_state);
         }
         if (reject) rejected.push_back(entry.GetSharedTx());
     }
     for (const CTransactionRef& tx : rejected) {
-        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::REORG);
+        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::PQ_RULES);
     }
     if (!rejected.empty()) {
         LogPrintf("Removed %u transactions from the mempool that the post-quantum rules of height %d do not allow\n",
@@ -7217,14 +7286,18 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
 
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
+    const pqsig::RetirementState pq_state{WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, chainman))};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
-        .pq_mn_payouts = pindexPrev != nullptr && pindexPrev->nHeight + 1 >= chainman.GetConsensus().PQMasternodePayoutHeight &&
-                         DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQ),
-        .ecdsa_retired = WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, chainman).ecdsa_retired),
+        // From their own height, and whatever that height is from the moment a retirement is
+        // foreseen: the grace period is when owners must move their payouts to scripts that
+        // will not be frozen, and it must be possible on every network.
+        .pq_mn_payouts = pq_state.pq_active && (pindexPrev->nHeight + 1 >= chainman.GetConsensus().PQMasternodePayoutHeight ||
+                                                pq_state.retirement_foreseen),
+        .ecdsa_retired = pq_state.ecdsa_retired,
     };
 }
 

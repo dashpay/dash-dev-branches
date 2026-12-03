@@ -245,6 +245,9 @@ public:
     //! Check if transaction is in mempool.
     virtual bool isInMempool(const uint256& txid) = 0;
 
+    //! Whether the transaction is in the mempool and is one that the retirement of ECDSA makes invalid.
+    virtual bool restsOnEcdsaAlone(const uint256& txid) = 0;
+
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;
 
@@ -312,6 +315,12 @@ public:
         bool retirement_scheduled{false};
         //! Spends that rest on ECDSA signatures alone are invalid.
         bool ecdsa_retired{false};
+        //! Height of the tip, -1 without one.
+        int height{-1};
+        //! The node is not in initial block download and knows of no header beyond its tip.
+        bool synced{false};
+        //! The retirement is so close that masternodes no longer lock transactions it makes invalid.
+        bool instantsend_cutoff{false};
     };
     virtual PQState pqState() = 0;
 
@@ -337,6 +346,9 @@ public:
         virtual ~Notifications() {}
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
+        //! The mempool refused a transaction shaped like a spend of a post-quantum output,
+        //! for whatever reason. Nothing in it can be taken as validated.
+        virtual void pqSpendRefused(const CTransactionRef& tx) {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}
         virtual void updatedBlockTip() {}

@@ -60,6 +60,8 @@ struct RetirementState {
     std::optional<int> retirement_height;
     //! Whether an ECDSA-only spend is invalid in the next block.
     bool ecdsa_retired{false};
+    //! A retirement is scheduled, or the miner lockdown is locked in and will schedule one.
+    bool retirement_foreseen{false};
 };
 
 /**
@@ -91,6 +93,21 @@ unsigned int PQScriptFlagsMask();
  */
 bool AreOutputsActiveAtTip();
 void SetOutputsActiveAtTip(bool active);
+
+/**
+ * Whether the next block is so close to the retirement of ECDSA-only spending, or past it, that
+ * a transaction the retirement makes invalid gets no InstantSend lock any more. Follows the tip.
+ */
+bool IsInstantSendCutoffAtTip();
+/** Record what the two questions above answer for the block that follows the one state is for. */
+void SetStateAtTip(const RetirementState& state, int next_height, const Consensus::Params& params);
+
+/**
+ * Whether this node records which blocks hold a tripwire proof, which it always does. A test
+ * switches it off to stand in for a version that does not have this code.
+ */
+bool TracksTripwire();
+void SetTracksTripwire(bool tracks);
 
 /** Whether blocks this node creates signal for the miner lockdown. Off unless the miner asks. */
 bool GetLockdownSignal();

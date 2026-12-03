@@ -163,6 +163,15 @@ protected:
      */
     virtual void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) {}
     /**
+     * Notifies listeners of a transaction that is shaped like a spend of a post-quantum output
+     * and that the mempool refused, for whatever reason: another spend of one of its inputs is
+     * known, in the mempool, by an InstantSend lock or in the chain, or it breaks a rule.
+     * Nothing in the transaction can be taken as validated.
+     *
+     * Called on a background thread.
+     */
+    virtual void PQSpendRefused(const CTransactionRef& tx) {}
+    /**
      * Notifies listeners of a block being connected.
      * Provides a vector of transactions evicted from the mempool as a result.
      *
@@ -243,6 +252,7 @@ public:
     void SynchronousUpdatedBlockTip(const CBlockIndex *, const CBlockIndex *, bool fInitialDownload);
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence);
     void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t mempool_sequence);
+    void PQSpendRefused(const CTransactionRef&);
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &, const CBlockIndex* pindex);
     void NotifyTransactionLock(const CTransactionRef &tx, const std::shared_ptr<const instantsend::InstantSendLock>& islock);

@@ -156,6 +156,14 @@ static void ReadPQArgs(const ArgsManager& args, CChainParams::PQOptions& options
         options.retirement_grace = static_cast<int>(grace);
         LogPrintf("Setting pqretirementgrace=%d\n", grace);
     }
+    if (args.IsArgSet("-pqislockcutoff")) {
+        const int64_t cutoff{args.GetIntArg("-pqislockcutoff", 0)};
+        if (cutoff < 0 || cutoff > 1'000'000) {
+            throw std::runtime_error(strprintf("Invalid -pqislockcutoff (%d), expecting 0 to 1000000 blocks", cutoff));
+        }
+        options.instantsend_cutoff = static_cast<int>(cutoff);
+        LogPrintf("Setting pqislockcutoff=%d\n", cutoff);
+    }
     if (args.IsArgSet("-pqmnpayoutheight")) {
         const int64_t height{args.GetIntArg("-pqmnpayoutheight", 0)};
         if (height < 0 || height >= std::numeric_limits<int>::max()) {
@@ -403,6 +411,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-llmqdevnetparams=<size>:<threshold>", "Override the default LLMQ size for the LLMQ_DEVNET quorum (devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqinstantsenddip0024=<quorum name>", "Override the default LLMQ type used for InstantSendDIP0024. (default: llmq_devnet_dip0024, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqvbparams=<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>", "Set the version bits parameters of a post-quantum deployment, pq or pq_lockdown, which is otherwise never active. Activation is by miner signalling alone. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqislockcutoff=<n>", "Blocks before the retirement of ECDSA-only spending in which masternodes no longer sign InstantSend locks for transactions that the retirement makes invalid (default: 24 on devnet, 4 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqretirementgrace=<n>", "Blocks between a tripwire proof or miner lockdown and ECDSA-only spends becoming invalid (default: 576 on devnet, 100 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqtesttripwirekey=<hex>", "Replace the post-quantum tripwire key, whose private key nobody has, with the given compressed secp256k1 public key, to rehearse a break of ECDSA (devnet and regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqmnpayoutheight=<n>", "Height from which masternode payout scripts may be post-quantum outputs (default: never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

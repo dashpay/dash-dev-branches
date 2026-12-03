@@ -1358,6 +1358,15 @@ public:
 
     CCheckQueue<CScriptCheck>& GetCheckQueue() { return m_script_check_queue; }
 
+    /**
+     * Make the record of which blocks hold a tripwire proof complete: every block of an active
+     * chain for which post-quantum outputs are active, and that no version tracking the
+     * tripwire has looked at under the parameters in force, is looked at now, from its undo
+     * data. Called once at start, before anything asks for the state of the retirement.
+     * False, with the reason, if that is not possible.
+     */
+    bool RestorePQTripwireMarks(bilingual_str& error) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     ~ChainstateManager();
 };
 

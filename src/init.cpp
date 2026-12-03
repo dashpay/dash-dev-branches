@@ -872,6 +872,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     argsman.AddArg("-blockmaxsize=<n>", strprintf("Set maximum block size in bytes (default: %d)", DEFAULT_BLOCK_MAX_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockmintxfee=<amt>", strprintf("Set lowest fee rate (in %s/kB) for transactions to be included in block creation. (default: %s)", CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
+    argsman.AddArg("-pqtestuntracked", "Do not record which blocks hold a post-quantum tripwire proof, as a version without that code does not (regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-pqlockdownsignal", "Signal for the miner lockdown, which retires ECDSA-only spending, in blocks this node creates (default: 0). See setpqlockdownsignal.", ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
 
@@ -1562,6 +1563,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     ValidationCacheSizes validation_cache_sizes{};
     ApplyArgsManOptions(args, validation_cache_sizes);
     pqsig::SetLockdownSignal(args.GetBoolArg("-pqlockdownsignal", false));
+    if (args.GetBoolArg("-pqtestuntracked", false)) {
+        if (chainparams.GetChainType() != ChainType::REGTEST) {
+            return InitError(Untranslated("-pqtestuntracked is for regtest only"));
+        }
+        pqsig::SetTracksTripwire(false);
+    }
 
     if (!InitSignatureCache(validation_cache_sizes.signature_cache_bytes)
         || !InitScriptExecutionCache(validation_cache_sizes.script_execution_cache_bytes))
@@ -2312,32 +2319,18 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }
 
     {
-        // A block that holds a post-quantum tripwire proof is marked in the block index when it
-        // is connected. The marks are only as good as the version and the parameters the blocks
-        // were connected under: a version that does not know the tripwire leaves none, and
-        // another tripwire key or deployment schedule leaves the wrong ones. The block index
-        // records what the marks were made under. If that is not what is in force now, they
-        // are dropped, and where post-quantum outputs are already active the chain state has
-        // to be built again, which makes them anew.
+        // Which blocks hold a tripwire proof is recorded block by block, by versions that track
+        // the tripwire. Blocks of the active chain that another version connected, or that
+        // were looked at under another tripwire key or deployment schedule, are looked at now.
         LOCK(::cs_main);
-        static const std::string DB_PQ_MARK_PARAMS{"pqtripwiremarkparams"};
         if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {
             pqsig::SetOutputsActiveAtTip(GetPQRetirementState(tip, chainman).pq_active);
         }
-        const uint256 mark_params{pqsig::TripwireMarkParamsHash(chainparams.GetConsensus())};
-        uint256 stored_mark_params;
-        const bool marks_current{chainman.m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params) &&
-                                 stored_mark_params == mark_params};
-        if (!marks_current || fReindexChainState) {
-            const CBlockIndex* tip{chainman.ActiveChain().Tip()};
-            if (tip && !fReindex && !fReindexChainState && GetPQRetirementState(tip, chainman).pq_active) {
-                return InitError(_("Post-quantum outputs are active on this chain, and its blocks were connected by a version that does not track the post-quantum tripwire, or under another tripwire key or deployment schedule. Restart with -reindex-chainstate."));
-            }
-            chainman.m_blockman.ClearPQTripwireMarks();
-            if (!chainman.m_blockman.WriteBlockIndexDB() ||
-                !chainman.m_blockman.m_block_tree_db->Write(DB_PQ_MARK_PARAMS, mark_params)) {
-                return InitError(_("Failed to write to the block index database"));
-            }
+        if (bilingual_str error; !chainman.RestorePQTripwireMarks(error)) {
+            return InitError(error);
+        }
+        if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {
+            pqsig::SetStateAtTip(GetPQRetirementState(tip, chainman), tip->nHeight + 1, chainparams.GetConsensus());
         }
     }
 

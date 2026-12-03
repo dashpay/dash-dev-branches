@@ -779,12 +779,26 @@ bool BlockManager::LoadBlockIndex()
 void BlockManager::ClearPQTripwireMarks()
 {
     AssertLockHeld(::cs_main);
-    for (const CBlockIndex* marked : m_pq_tripwire_blocks) {
-        CBlockIndex* pindex{LookupBlockIndex(marked->GetBlockHash())};
-        pindex->nStatus &= ~BLOCK_PQ_TRIPWIRE;
-        m_dirty_blockindex.insert(pindex);
+    for (auto& [hash, block_index] : m_block_index) {
+        if (!(block_index.nStatus & (BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED))) continue;
+        block_index.nStatus &= ~(BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED);
+        m_dirty_blockindex.insert(&block_index);
     }
     m_pq_tripwire_blocks.clear();
+}
+
+void BlockManager::SetPQTripwireMark(CBlockIndex& block_index, bool spends_tripwire)
+{
+    AssertLockHeld(::cs_main);
+    const uint32_t wanted{(block_index.nStatus & ~uint32_t{BLOCK_PQ_TRIPWIRE}) | BLOCK_PQ_CHECKED | (spends_tripwire ? uint32_t{BLOCK_PQ_TRIPWIRE} : 0)};
+    if (wanted == block_index.nStatus) return;
+    block_index.nStatus = wanted;
+    if (spends_tripwire) {
+        m_pq_tripwire_blocks.insert(&block_index);
+    } else {
+        m_pq_tripwire_blocks.erase(&block_index);
+    }
+    m_dirty_blockindex.insert(&block_index);
 }
 
 bool BlockManager::WriteBlockIndexDB()

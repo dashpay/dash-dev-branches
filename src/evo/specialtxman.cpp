@@ -355,6 +355,13 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             return llmq::CheckLLMQCommitment({m_dmnman, m_qsnapman, m_chainman, pindexPrev}, *opt_qc, state);
         }
         case TRANSACTION_MNHF_SIGNAL:
+            // A quorum authorises the signal with a BLS signature and nothing else. With ECDSA
+            // retired that is taken as forgeable, and every upgraded miner signals for a
+            // deployment once its signal is mined: whoever forges one would choose when each
+            // such deployment activates. A fork meant for after a retirement uses version bits.
+            if (rules.ecdsa_retired) {
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-mnhf-retired");
+            }
             return chain ? CheckMNHFTx(m_blockman, m_qman, *chain, tx, pindexPrev, state) :
                            CheckMNHFTx(m_blockman, m_qman, tx, pindexPrev, state);
         case TRANSACTION_ASSET_LOCK:

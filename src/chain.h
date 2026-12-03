@@ -139,6 +139,17 @@ enum BlockStatus : uint32_t {
      * Set when the block is connected.
      */
     BLOCK_PQ_TRIPWIRE        =   512,
+
+    /**
+     * A version that tracks the post-quantum tripwire has looked at what this
+     * block spends, under the parameters the block index records, and
+     * BLOCK_PQ_TRIPWIRE says what it found. A version that does not track the
+     * tripwire never sets this, for a block it connects or otherwise, and
+     * keeps it as it finds it. Whether a block spends a tripwire output
+     * depends on the block and its ancestors alone, so the answer stays good
+     * however often the block leaves and rejoins the active chain.
+     */
+    BLOCK_PQ_CHECKED         =  1024,
 };
 
 /** The block chain is a tree shaped structure starting with the

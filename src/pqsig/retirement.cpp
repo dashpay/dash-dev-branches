@@ -86,6 +86,8 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
         const int since{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN)};
         state.lockdown_height = std::max(since, pq_height);
     }
+    state.retirement_foreseen = state.tripwire_height.has_value() || state.lockdown_height.has_value() ||
+                                versionbitscache.State(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN) == ThresholdState::LOCKED_IN;
 
     std::optional<int> start{state.tripwire_height};
     if (state.lockdown_height && (!start || *state.lockdown_height < *start)) start = state.lockdown_height;
@@ -121,8 +123,22 @@ unsigned int PQScriptFlagsMask()
 
 static std::atomic<bool> g_outputs_active_at_tip{false};
 
+static std::atomic<bool> g_instantsend_cutoff_at_tip{false};
+
 bool AreOutputsActiveAtTip() { return g_outputs_active_at_tip; }
 void SetOutputsActiveAtTip(bool active) { g_outputs_active_at_tip = active; }
+bool IsInstantSendCutoffAtTip() { return g_instantsend_cutoff_at_tip; }
+
+void SetStateAtTip(const RetirementState& state, int next_height, const Consensus::Params& params)
+{
+    g_outputs_active_at_tip = state.pq_active;
+    g_instantsend_cutoff_at_tip = state.retirement_height.has_value() && next_height >= *state.retirement_height - params.nPQInstantSendCutoff;
+}
+
+static std::atomic<bool> g_tracks_tripwire{true};
+
+bool TracksTripwire() { return g_tracks_tripwire; }
+void SetTracksTripwire(bool tracks) { g_tracks_tripwire = tracks; }
 
 static std::atomic<bool> g_lockdown_signal{false};
 

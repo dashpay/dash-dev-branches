@@ -1377,6 +1377,10 @@ public:
     {
         m_notifications->transactionRemovedFromMempool(tx, reason);
     }
+    void PQSpendRefused(const CTransactionRef& tx) override
+    {
+        m_notifications->pqSpendRefused(tx);
+    }
     void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* index) override
     {
         m_notifications->blockConnected(kernel::MakeBlockInfo(index, block.get()));
@@ -1632,6 +1636,13 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->exists(txid);
     }
+    bool restsOnEcdsaAlone(const uint256& txid) override
+    {
+        if (!m_node.mempool) return false;
+        LOCK(m_node.mempool->cs);
+        const auto it{m_node.mempool->GetIter(txid)};
+        return it.has_value() && ((*it)->GetPQFacts().rests_on_ecdsa_alone || (*it)->GetTx().IsPlatformTransfer());
+    }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;
@@ -1720,8 +1731,16 @@ public:
     PQState pqState() override
     {
         LOCK(::cs_main);
-        const pqsig::RetirementState state{GetPQRetirementState(chainman().ActiveChain().Tip(), chainman())};
-        return {.active = state.pq_active, .retirement_scheduled = state.retirement_height.has_value(), .ecdsa_retired = state.ecdsa_retired};
+        const CBlockIndex* const tip{chainman().ActiveChain().Tip()};
+        const pqsig::RetirementState state{GetPQRetirementState(tip, chainman())};
+        const CBlockIndex* const best_header{chainman().m_best_header};
+        return {.active = state.pq_active,
+                .retirement_scheduled = state.retirement_height.has_value(),
+                .ecdsa_retired = state.ecdsa_retired,
+                .height = tip ? tip->nHeight : -1,
+                .synced = tip != nullptr && !chainman().IsInitialBlockDownload() &&
+                          (best_header == nullptr || best_header->nChainWork <= tip->nChainWork),
+                .instantsend_cutoff = pqsig::IsInstantSendCutoffAtTip()};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }

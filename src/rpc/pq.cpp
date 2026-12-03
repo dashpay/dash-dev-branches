@@ -57,6 +57,7 @@ static RPCHelpMan getpqinfo()
                 {RPCResult::Type::NUM, "lockdown_height", /*optional=*/true, "Height from which the miner lockdown counts"},
                 {RPCResult::Type::NUM, "retirement_height", /*optional=*/true, "First height at which a spend resting on ECDSA alone is invalid"},
                 {RPCResult::Type::BOOL, "ecdsa_retired", "Whether a spend resting on ECDSA alone is invalid in the next block"},
+                {RPCResult::Type::NUM, "instantsend_cutoff_height", /*optional=*/true, "Masternodes sign no InstantSend lock for a transaction the retirement makes invalid once the next block has this height or a later one"},
                 {RPCResult::Type::BOOL, "masternode_payouts", "Whether masternode payout and collateral scripts may be post-quantum outputs in the next block"},
                 {RPCResult::Type::BOOL, "lockdown_signal", "Whether blocks this node creates signal for the miner lockdown"},
                 {RPCResult::Type::OBJ, "tripwire", "The key whose signature proves that ECDSA can be forged",
@@ -100,6 +101,9 @@ static RPCHelpMan getpqinfo()
     result.pushKV("hash", blockindex->GetBlockHash().ToString());
     result.pushKV("height", blockindex->nHeight);
     result.pushKVs(PQRetirementToJSON(blockindex, chainman));
+    if (const auto retirement_height{GetPQRetirementState(blockindex, chainman).retirement_height}) {
+        result.pushKV("instantsend_cutoff_height", *retirement_height - chainman.GetConsensus().nPQInstantSendCutoff);
+    }
     result.pushKV("masternode_payouts", GetSpecialTxRules(blockindex, chainman).pq_mn_payouts);
     result.pushKV("lockdown_signal", pqsig::GetLockdownSignal());
 

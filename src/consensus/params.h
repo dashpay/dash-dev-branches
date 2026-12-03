@@ -164,6 +164,11 @@ struct Params {
      *  DEPLOYMENT_PQ_LOCKDOWN becoming active) and the first block in which a spend that rests on
      *  ECDSA signatures alone is invalid. At least 1. */
     int nPQRetirementGrace{4032};
+    /** For this many blocks before the first block in which ECDSA-only spends are invalid,
+     *  masternodes sign no InstantSend lock for a transaction that would be invalid in that
+     *  block: one that is not mined by then never can be, whatever was promised for it. Not a
+     *  consensus rule. About an hour of blocks. */
+    int nPQInstantSendCutoff{24};
     /** Height from which a masternode's payout scripts may be post-quantum outputs. Separate from
      *  DEPLOYMENT_PQ because Dash Platform cannot parse such a masternode list entry until it is
      *  upgraded. std::numeric_limits<int>::max() while not scheduled. */
