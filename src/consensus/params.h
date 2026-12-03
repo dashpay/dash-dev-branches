@@ -9,6 +9,7 @@
 #include <uint256.h>
 #include <llmq/params.h>
 
+#include <algorithm>
 #include <chrono>
 #include <initializer_list>
 #include <limits>
@@ -276,6 +277,12 @@ struct Params {
     [[nodiscard]] bool IsInstantSendType(LLMQType type) const
     {
         return type != LLMQType::LLMQ_NONE && (type == llmqTypeDIP0024InstantSend || type == llmqTypeDIP0024InstantSendBls24);
+    }
+    //! Whether this network has quorum types on BLS24-509. It has them together with the bls24
+    //! deployment: a network with one and not the other is refused when its parameters are made.
+    [[nodiscard]] bool HasBls24Quorums() const
+    {
+        return std::ranges::any_of(llmqs, [](const LLMQParams& params) { return params.bls24; });
     }
     [[nodiscard]] bool IsChainLocksType(LLMQType type) const
     {

@@ -1208,6 +1208,10 @@ private:
         }
 
         for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
+            if (deployment_pos == Consensus::DEPLOYMENT_BLS24) {
+                throw std::runtime_error("The bls24 deployment takes no -vbparams: it is set with -bls24activationheight, "
+                                         "which gives the network its quorum types on BLS24-509.");
+            }
             consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
             consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
             consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
@@ -1306,22 +1310,36 @@ private:
     }
 };
 
+//! A network has the bls24 deployment and quorum types on BLS24-509 together or has neither: what is read as of the
+//! curve follows the types, and what the rules ask for follows the deployment.
+static std::unique_ptr<const CChainParams> WithBls24Checked(std::unique_ptr<const CChainParams> params)
+{
+    const auto& consensus{params->GetConsensus()};
+    const bool deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime !=
+                          Consensus::BIP9Deployment::NEVER_ACTIVE};
+    if (deployment != consensus.HasBls24Quorums()) {
+        throw std::runtime_error("The bls24 deployment and the quorum types on BLS24-509 are set together, with "
+                                 "-bls24activationheight.");
+    }
+    return params;
+}
+
 std::unique_ptr<const CChainParams> CChainParams::RegTest(const RegTestOptions& options)
 {
-    return std::make_unique<const CRegTestParams>(options);
+    return WithBls24Checked(std::make_unique<const CRegTestParams>(options));
 }
 
 std::unique_ptr<const CChainParams> CChainParams::DevNet(const DevNetOptions& options)
 {
-    return std::make_unique<const CDevNetParams>(options);
+    return WithBls24Checked(std::make_unique<const CDevNetParams>(options));
 }
 
 std::unique_ptr<const CChainParams> CChainParams::Main()
 {
-    return std::make_unique<const CMainParams>();
+    return WithBls24Checked(std::make_unique<const CMainParams>());
 }
 
 std::unique_ptr<const CChainParams> CChainParams::TestNet()
 {
-    return std::make_unique<const CTestNetParams>();
+    return WithBls24Checked(std::make_unique<const CTestNetParams>());
 }

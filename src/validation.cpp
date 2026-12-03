@@ -7205,6 +7205,8 @@ ChainstateManager::ChainstateManager(const util::SignalInterrupt& interrupt, Opt
       m_blockman{interrupt, std::move(blockman_options)}
 {
     AbstractEHFManager::SetInstance(&m_ehf_router);
+    // The chain this process validates decides how what it reads is read, whoever made its parameters
+    bls24::SetEnabled(GetConsensus().HasBls24Quorums());
 }
 
 ChainstateManager::~ChainstateManager()

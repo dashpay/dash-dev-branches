@@ -102,8 +102,10 @@ constexpr Consensus::LLMQType BASE_TYPE{Consensus::LLMQType::LLMQ_TEST};
 
 //! The curve is off on a network that has not configured it, as regtest has not by default
 struct Bls24TestingSetup : BasicTestingSetup {
+    //! What the parameters that BasicTestingSetup selected say
+    const bool m_was_enabled{bls24::Enabled()};
     Bls24TestingSetup() { bls24::SetEnabled(true); }
-    ~Bls24TestingSetup() { bls24::SetEnabled(false); }
+    ~Bls24TestingSetup() { bls24::SetEnabled(m_was_enabled); }
 };
 
 BOOST_FIXTURE_TEST_SUITE(bls24_llmq_tests, Bls24TestingSetup)
@@ -183,6 +185,22 @@ BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
     VersionBitsCache from_genesis;
     BOOST_CHECK(from_genesis.State(nullptr, params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::ACTIVE);
     BOOST_CHECK(from_genesis.State(&blocks[0], params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::ACTIVE);
+
+    // The height brings the quorum types on the curve, by which a payload is read as of the curve. There is no network
+    // with the deployment and without them: the deployment takes no signalling parameters
+    BOOST_CHECK(!defaults.HasBls24Quorums());
+    CChainParams::RegTestOptions with_height;
+    with_height.bls24.activation_height = 37;
+    const auto regtest{CChainParams::RegTest(with_height)};
+    BOOST_CHECK(regtest->GetConsensus().HasBls24Quorums());
+    BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight, 37);
+    for (const bool height : {false, true}) {
+        CChainParams::RegTestOptions signalled;
+        if (height) signalled.bls24.activation_height = 37;
+        signalled.version_bits_parameters[Consensus::DEPLOYMENT_BLS24] = {.start_time = 0, .timeout = 999999999999, .min_activation_height = 0};
+        BOOST_CHECK_EXCEPTION(CChainParams::RegTest(signalled), std::runtime_error,
+                              HasReason("The bls24 deployment takes no -vbparams"));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(dkg_messages)

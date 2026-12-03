@@ -358,8 +358,7 @@ void SelectParams(const ChainType chain)
 {
     SelectBaseParams(chain);
     globalChainParams = CreateChainParams(gArgs, chain);
-    bls24::SetEnabled(globalChainParams->GetConsensus().vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime !=
-                      Consensus::BIP9Deployment::NEVER_ACTIVE);
+    bls24::SetEnabled(globalChainParams->GetConsensus().HasBls24Quorums());
 }
 
 void SetupChainParamsOptions(ArgsManager& argsman)

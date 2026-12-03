@@ -333,8 +333,10 @@ const char* const G2_GENERATOR{
 
 //! The curve is off on a network that has not configured it, as regtest has not by default
 struct Bls24TestingSetup : BasicTestingSetup {
+    //! What the parameters that BasicTestingSetup selected say
+    const bool m_was_enabled{bls24::Enabled()};
     Bls24TestingSetup() { bls24::SetEnabled(true); }
-    ~Bls24TestingSetup() { bls24::SetEnabled(false); }
+    ~Bls24TestingSetup() { bls24::SetEnabled(m_was_enabled); }
 };
 
 BOOST_FIXTURE_TEST_SUITE(bls24_tests, Bls24TestingSetup)

@@ -12,6 +12,10 @@ namespace bls24 {
  * that no code of the curve runs on bytes from a peer, a block or a file. The parsers that tell a
  * payload of the curve by its version or its size ask the same question and read such a payload
  * as they did before the curve existed.
+ *
+ * The answer is that of the chain parameters: whether they have quorum types on the curve
+ * (Consensus::Params::HasBls24Quorums). It is set where parameters become those of the process,
+ * in SelectParams() and by a ChainstateManager for the parameters it is given.
  */
 [[nodiscard]] bool Enabled();
 void SetEnabled(bool enabled);
