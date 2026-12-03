@@ -211,11 +211,10 @@ struct TestWallet {
     std::optional<std::string> PermitFile()
     {
         if (!fs::exists(permit_dir)) return std::nullopt;
-        for (const auto& file : fs::directory_iterator(permit_dir)) {
-            std::ifstream in{file.path()};
-            return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
-        }
-        return std::nullopt;
+        const fs::directory_iterator first{permit_dir};
+        if (first == fs::directory_iterator{}) return std::nullopt;
+        std::ifstream in{first->path()};
+        return std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
     }
 };
 
