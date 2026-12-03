@@ -214,6 +214,8 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
             assert_equal(sorted(status["quorums"]), sorted(types))
             assert_equal(status["evonodes_registered"], 2)
             assert_equal(status["evonodes_required"], 2)
+            # Platform passes to a quorum on BLS24-509 here, so the switch also waits for v24
+            assert_equal(status["v24_active"], True)
             lacking = [name for name, count in status["quorums"].items() if count["mined"] < count["needed"]]
             if not lacking:
                 assert status["ready"]

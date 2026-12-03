@@ -15,6 +15,7 @@
 #include <evo/mnhftx.h>
 #include <evo/smldiff.h>
 #include <evo/specialtx.h>
+#include <evo/specialtxman.h>
 #include <hash.h>
 #include <instantsend/lock.h>
 #include <llmq/commitment.h>
@@ -922,6 +923,55 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
     ptx.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381;
     ptx.vchSig.assign(CProUpBls24Tx::MAX_SIG_SIZE + 1, 1);
     BOOST_CHECK(!Reads<CProUpBls24Tx>(Bytes(ptx)));
+}
+
+BOOST_AUTO_TEST_CASE(switch_waits_for_every_condition)
+{
+    // Decision heights: every window of blocks, and not before the delay after activation
+    Consensus::Params params;
+    params.nBls24SwitchWindow = 24;
+    params.nBls24SwitchDelay = 120;
+    BOOST_CHECK(params.IsBls24DecisionHeight(480, /*active_since=*/360));
+    BOOST_CHECK(params.IsBls24DecisionHeight(504, 360));
+    BOOST_CHECK(!params.IsBls24DecisionHeight(456, 360));
+    BOOST_CHECK(!params.IsBls24DecisionHeight(479, 360));
+    BOOST_CHECK(!params.IsBls24DecisionHeight(481, 360));
+    BOOST_CHECK(params.IsBls24DecisionHeight(480, 300));
+    BOOST_CHECK(!params.IsBls24DecisionHeight(480, 361));
+
+    // The share of the keys: four fifths, and a list without masternodes has none
+    BOOST_CHECK(params.HasBls24KeyShare(/*registered=*/4, /*valid=*/5));
+    BOOST_CHECK(!params.HasBls24KeyShare(3, 5));
+    BOOST_CHECK(params.HasBls24KeyShare(80, 100));
+    BOOST_CHECK(!params.HasBls24KeyShare(79, 100));
+    BOOST_CHECK(params.HasBls24KeyShare(13, 16));
+    BOOST_CHECK(!params.HasBls24KeyShare(12, 16));
+    BOOST_CHECK(!params.HasBls24KeyShare(0, 0));
+    params.nBls24MinKeyPercent = 100;
+    BOOST_CHECK(!params.HasBls24KeyShare(4, 5));
+    BOOST_CHECK(params.HasBls24KeyShare(5, 5));
+
+    // What a block at a decision height asks of its parent, one condition missing at a time
+    CSpecialTxProcessor::Bls24SwitchStatus ready;
+    ready.valid = 10;
+    ready.registered = ready.required = 8;
+    ready.valid_evo = 5;
+    ready.registered_evo = ready.required_evo = 4;
+    ready.quorums = {{Consensus::LLMQType::LLMQ_TEST_BLS24, 2, 2}, {Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24, 4, 4}};
+    BOOST_CHECK(ready.Ready());
+    auto status{ready};
+    status.registered = 7;
+    BOOST_CHECK(!status.Ready());
+    status = ready;
+    status.registered_evo = 3;
+    BOOST_CHECK(!status.Ready());
+    status = ready;
+    status.quorums[1].mined = 3;
+    BOOST_CHECK(!status.Ready());
+    status = ready;
+    // Platform is to pass to a quorum on BLS24-509 and v24, which its asset unlocks need, is not active
+    status.withdrawals_ready = false;
+    BOOST_CHECK(!status.Ready());
 }
 
 BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
