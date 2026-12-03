@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -695,6 +696,45 @@ BOOST_AUTO_TEST_CASE(every_thread_can_use_the_curve)
     }
     for (std::thread& thread : threads) thread.join();
     for (const bool result : ok) BOOST_CHECK(result);
+
+    // Whatever a thread does first sets the context up: making a point, asking whether one is
+    // the point at infinity, or reading a key or a signature off the wire as a node does with
+    // what a peer sent
+    CBLSSecretKey sk;
+    sk.SetBytes(secret, BLSCurve::Bls24_509);
+    const auto pk_bytes{sk.GetPublicKey().ToByteVector(BLSScheme::Bls24)};
+    const auto sig_bytes{sk.Sign(hash).ToByteVector(BLSScheme::Bls24)};
+    const bls24::G1 infinity_g1;
+    const bls24::G2 infinity_g2;
+    const std::vector<std::function<bool()>> first_uses{
+        [] { return bls24::G1{}.IsInfinity(); },
+        [] { return bls24::G2{}.IsInfinity(); },
+        [&] { return infinity_g1.IsInfinity() && infinity_g2.IsInfinity(); },
+        [&] { return !pk.IsInfinity(); },
+        [&] {
+            CBLSPublicKey read;
+            read.SetBytes(pk_bytes, BLSScheme::Bls24);
+            return read.IsValid() && read == sk.GetPublicKey();
+        },
+        [&] {
+            CBLSSignature read;
+            read.SetBytes(sig_bytes, BLSScheme::Bls24);
+            return read.IsValid() && read.VerifyInsecure(sk.GetPublicKey(), hash);
+        },
+        [&] {
+            CBLSSecretKey fresh;
+            fresh.MakeNewKey(BLSCurve::Bls24_509);
+            return fresh.IsValid() && fresh.ProvePossession().VerifyPossession(fresh.GetPublicKey());
+        },
+        [&] { return bls24::IsSecretScalar(secret.data()); },
+    };
+    std::vector<char> first_ok(first_uses.size(), 0);
+    threads.clear();
+    for (size_t i{0}; i < first_uses.size(); i++) {
+        threads.emplace_back([&, i] { first_ok[i] = first_uses[i]() ? 1 : 0; });
+    }
+    for (std::thread& thread : threads) thread.join();
+    for (size_t i{0}; i < first_ok.size(); i++) BOOST_CHECK_MESSAGE(first_ok[i] == 1, "first use " << i);
 }
 
 // From here on the curve is used the way the rest of the code uses it: through the CBLS objects.

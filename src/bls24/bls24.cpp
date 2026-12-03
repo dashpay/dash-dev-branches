@@ -210,11 +210,16 @@ Scalar ToScalar(const Number& number)
 
 G1::G1()
 {
+    Enter();
     m_data.fill(0);
     ep_set_infty(P(*this));
 }
 
-bool G1::IsInfinity() const { return ep_is_infty(P(*this)); }
+bool G1::IsInfinity() const
+{
+    Enter();
+    return ep_is_infty(P(*this));
+}
 
 bool G1::operator==(const G1& other) const
 {
@@ -270,11 +275,16 @@ void G1::Mul(const uint8_t* scalar)
 
 G2::G2()
 {
+    Enter();
     m_data.fill(0);
     ep4_set_infty(P(*this));
 }
 
-bool G2::IsInfinity() const { return ep4_is_infty(P(*this)); }
+bool G2::IsInfinity() const
+{
+    Enter();
+    return ep4_is_infty(P(*this));
+}
 
 bool G2::operator==(const G2& other) const
 {
