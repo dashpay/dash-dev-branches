@@ -212,6 +212,11 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
         BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].bit, 18);
         BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit, 19);
         BOOST_CHECK(params->GetConsensus().PQMasternodePayoutHeight == std::numeric_limits<int>::max());
+        // While the deployments are not scheduled, their bits are as unknown to the check of
+        // EHF signals as any bit that no deployment has
+        BOOST_CHECK(params->IsValidMNActivation(18, /*timePast=*/1700000000));
+        BOOST_CHECK(params->IsValidMNActivation(19, /*timePast=*/1700000000));
+        BOOST_CHECK(params->IsValidMNActivation(20, /*timePast=*/1700000000));
         BOOST_CHECK_GE(params->GetConsensus().nPQRetirementGrace, 1);
     }
 }
