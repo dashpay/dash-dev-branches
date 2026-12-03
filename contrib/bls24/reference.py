@@ -19,6 +19,11 @@ every constant from the curve seed and reproduces
 
 Run it to print the vectors that src/test/bls24_tests.cpp checks. It does not
 implement the pairing.
+
+  reference.py                 the vectors, as the tests have them
+  reference.py --markdown      the same with every input in full, as a section of a document
+  reference.py --update FILE   writes that section into FILE, between the two marker lines
+  reference.py --check FILE    fails if the section of FILE is not what --update would write
 """
 
 import hashlib
@@ -384,5 +389,140 @@ def main():
     print()
 
 
+TEST_SECRETS = (1, 2, R - 1, int.from_bytes(hashlib.sha512(b"dash bls24 test secret").digest(), "big") % R)
+MARKER_BEGIN = "<!-- vectors: written by contrib/bls24/reference.py --update, do not edit by hand -->"
+MARKER_END = "<!-- vectors: end -->"
+
+
+def block(*lines):
+    """A code block. A value of more than 64 bytes is broken over lines of 64 bytes."""
+    out = ["```"]
+    for line in lines:
+        label, _, value = line.rpartition(" ")
+        if len(value) > 128 and all(c in "0123456789abcdef" for c in value):
+            pad = " " * (len(label) + 1 if label else 0)
+            chunks = [value[i:i + 128] for i in range(0, len(value), 128)]
+            out.append((label + " " if label else "") + chunks[0])
+            out.extend(pad + chunk for chunk in chunks[1:])
+        else:
+            out.append(line)
+    out.append("```")
+    return out
+
+
+def markdown():
+    def fp(a):
+        return f"{a:0128x}"
+
+    def secret_hex(a):
+        return a.to_bytes(52, "big").hex()
+
+    def g1(point):
+        return encode(point, 64).hex()
+
+    def g2(point):
+        return encode(point, 256).hex()
+
+    out = [
+        "Produced by `contrib/bls24/reference.py --update`, which shares no code with RELIC, and checked by",
+        "`src/test/bls24_tests.cpp` (`reference_vectors`, `derived_values_reference_vectors`) and, on hosts of",
+        "32 bits and on a big-endian one, by `contrib/bls24/kat`. Every input is given in full. Numbers are",
+        "big-endian; a value of more than 64 bytes is broken over lines of 64 bytes.",
+        "",
+        "**Fields.** `F_p2 = F_p[u]/(u^2 + 1)` and `F_p4 = F_p2[v]/(v^2 - (1 + u))`. An element of F_p4 is",
+        "`(c0 + c1*u) + (c2 + c3*u)*v` with `c0, c1, c2, c3` in F_p, and is written `(c0, c1, c2, c3)`.",
+        "",
+        "**Twist.** `E': y^2 = x^3 + b'` over F_p4 with `b' = (b1 + b2*u)*v`, which is `(0, 0, b1, b2)`:",
+        "",
+        *block(f"b1 = {fp(TWIST_B[1][0])}", f"b2 = {fp(TWIST_B[1][1])}"),
+        "",
+        "**Generator of G1**, its coordinates and its encoding:",
+        "",
+        *block(f"x = {fp(G1_GENERATOR[0])}", f"y = {fp(G1_GENERATOR[1])}", f"encoded = {g1(G1_GENERATOR)}"),
+        "",
+        "**Generator of G2**, a point of `E'`: the coordinates `(c0, c1, c2, c3)` of x and of y, and its encoding,",
+        "which is the four coordinates of x with the flags in the first byte. It is the public key of the",
+        "secret key 1.",
+        "",
+        *block(*[f"x.c{i} = {fp(c)}" for i, c in enumerate(flatten(G2_GENERATOR[0]))],
+               *[f"y.c{i} = {fp(c)}" for i, c in enumerate(flatten(G2_GENERATOR[1]))],
+               f"encoded = {g2(G2_GENERATOR)}"),
+        "",
+        "**`hash_to_curve`**: the message as bytes in hex, then the encoded point.",
+    ]
+    messages = (b"", b"abc", bytes(range(32)), b"\xff" * 32, b"a" * 200)
+    for dst in (SIG_DST, POP_DST):
+        out += ["", f"With the DST `{dst.decode()}`:", ""]
+        lines = []
+        for msg in messages:
+            lines += [f"msg = {msg.hex() or '(empty)'}", f"  -> {g1(hash_to_g1(msg, dst))}"]
+        out += block(*lines)
+    out += [
+        "",
+        "**Keys and signatures.** The message of a signature is the 32 bytes of the sign hash as they are",
+        "serialised, which is the reverse of the hex string that RPC shows for a hash; `message` below is those",
+        "bytes. `possession` is the proof of possession for the empty context. The secrets are 1, 2, `r - 1`",
+        "and `SHA-512(\"dash bls24 test secret\") mod r`; the message of the secret at position `i` (from 0) is",
+        "`SHA-256(\"dash bls24 test message i\")`.",
+    ]
+    for i, secret in enumerate(TEST_SECRETS):
+        message_hash = hashlib.sha256(b"dash bls24 test message %d" % i).digest()
+        out += ["", *block(f"secret     = {secret_hex(secret)}", f"public key = {g2(public_key(secret))}",
+                           f"message    = {message_hash.hex()}", f"signature  = {g1(sign(secret, message_hash))}",
+                           f"possession = {g1(prove_possession(secret))}")]
+    ids = [bytes(range(32)), bytes([0xff] * 32), hashlib.sha256(b"dash bls24 test id").digest()]
+    out += ["", "**Member id**: the 32 bytes of a proTxHash as serialised, and the number they are (52 bytes).", ""]
+    lines = []
+    for member_id in ids:
+        lines += [f"id = {member_id.hex()}", f"  -> {secret_hex(id_scalar(member_id))}"]
+    out += block(*lines)
+    coefficients = TEST_SECRETS[1:]
+    out += ["", "**Shares** of the polynomial whose coefficients, lowest first, are the second, third and fourth secret",
+            "above, at the three ids above: the secret share and its public key, which is the public key share.", ""]
+    lines = []
+    for member_id in ids:
+        share = secret_share(coefficients, member_id)
+        lines += [f"id               = {member_id.hex()}", f"secret share     = {secret_hex(share)}",
+                  f"public key share = {g2(public_key(share))}"]
+    out += block(*lines)
+    out += ["", "**Secure aggregation**: the four public keys above given in the order fourth, first, third, second;",
+            "their weights in that order (52 bytes each).", ""]
+    out += block(*[secret_hex(weight) for weight in aggregation_weights([public_key(TEST_SECRETS[i]) for i in (3, 0, 2, 1)])])
+    out += ["", "**Share encryption key**: one party's secret, the other party's public key, the AES-256 key.", ""]
+    lines = []
+    for mine, theirs in ((TEST_SECRETS[1], TEST_SECRETS[3]), (TEST_SECRETS[3], TEST_SECRETS[2])):
+        lines += [f"secret     = {secret_hex(mine)}", f"public key = {g2(public_key(theirs))}",
+                  f"AES key    = {share_encryption_key(mine, public_key(theirs)).hex()}"]
+    out += block(*lines)
+    context = bytes(range(0x40, 0x60)) + bytes(range(0x80, 0xa0))
+    out += ["", "**Proof of possession for a registration**: the secret, the context (the proTxHash, 32 bytes, then the",
+            "hash of the genesis block, 32 bytes, each as serialised) and the proof.", ""]
+    lines = []
+    for secret in (TEST_SECRETS[1], TEST_SECRETS[3]):
+        lines += [f"secret  = {secret_hex(secret)}", f"context = {context.hex()}",
+                  f"proof   = {g1(prove_possession(secret, context))}"]
+    out += block(*lines)
+    return "\n".join(out) + "\n"
+
+
+def section_of(text):
+    begin = text.index(MARKER_BEGIN) + len(MARKER_BEGIN)
+    return begin, text.index(MARKER_END, begin)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    if len(sys.argv) == 1:
+        sys.exit(main())
+    if sys.argv[1:] == ["--markdown"]:
+        sys.stdout.write(markdown())
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--update", "--check"):
+        with open(sys.argv[2], encoding="utf8") as f:
+            document = f.read()
+        begin, end = section_of(document)
+        written = "\n\n" + markdown() + "\n"
+        if sys.argv[1] == "--check":
+            sys.exit(0 if document[begin:end] == written else f"{sys.argv[2]}: the vectors are not those of this script")
+        with open(sys.argv[2], "w", encoding="utf8") as f:
+            f.write(document[:begin] + written + document[end:])
+    else:
+        sys.exit(__doc__)
