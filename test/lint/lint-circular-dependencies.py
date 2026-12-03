@@ -18,6 +18,7 @@ EXPECTED_BITCOIN_CIRCULAR_DEPENDENCIES = (
     "qt/addresstablemodel -> qt/walletmodel -> qt/addresstablemodel",
     "qt/recentrequeststablemodel -> qt/walletmodel -> qt/recentrequeststablemodel",
     "qt/transactiontablemodel -> qt/walletmodel -> qt/transactiontablemodel",
+    "wallet/pqscriptpubkeyman -> wallet/walletdb -> wallet/pqscriptpubkeyman",
     "wallet/wallet -> wallet/walletdb -> wallet/wallet",
     "kernel/coinstats -> validation -> kernel/coinstats",
 

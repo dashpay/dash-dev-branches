@@ -7,18 +7,16 @@
 
 #include <pubkey.h>
 #include <script/script.h>
-#include <sync.h>
 
 #include <optional>
+#include <set>
 #include <string>
 
 class CBlockIndex;
-class ChainstateManager;
+class VersionBitsCache;
 namespace Consensus {
 struct Params;
 } // namespace Consensus
-
-extern RecursiveMutex cs_main;
 
 /**
  * The retirement of ECDSA-only spending.
@@ -63,15 +61,20 @@ struct RetirementState {
     bool ecdsa_retired{false};
 };
 
-/** The state that applies to the block built on pindexPrev. */
-RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
-    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/**
+ * The state that applies to the block built on pindexPrev.
+ *
+ * tripwire_blocks are the blocks known to hold a tripwire proof. A block is
+ * marked when it is connected, and a block is connected before any block
+ * built on it, so every marked ancestor of pindexPrev is among them.
+ */
+RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensus::Params& params,
+                                   VersionBitsCache& versionbitscache, const std::set<const CBlockIndex*>& tripwire_blocks);
 
-/** The script verification flags the state adds for the block built on pindexPrev. */
-unsigned int GetPQScriptFlags(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
-    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/** The script verification flags a state adds. */
+unsigned int ScriptFlagsFor(const RetirementState& state);
 
-/** Every flag GetPQScriptFlags can return. */
+/** Every flag ScriptFlagsFor can return. */
 unsigned int PQScriptFlagsMask();
 
 /** Whether blocks this node creates signal for the miner lockdown. Off unless the miner asks. */

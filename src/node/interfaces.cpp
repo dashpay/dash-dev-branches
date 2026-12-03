@@ -1720,7 +1720,7 @@ public:
     PQState pqState() override
     {
         LOCK(::cs_main);
-        const pqsig::RetirementState state{pqsig::GetRetirementState(chainman().ActiveChain().Tip(), chainman())};
+        const pqsig::RetirementState state{GetPQRetirementState(chainman().ActiveChain().Tip(), chainman())};
         return {.active = state.pq_active, .retirement_scheduled = state.retirement_height.has_value(), .ecdsa_retired = state.ecdsa_retired};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }

@@ -21,6 +21,7 @@
 #include <policy/feerate.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
+#include <pqsig/retirement.h>
 #include <script/script_error.h>
 #include <serialize.h>
 #include <sync.h>
@@ -1356,6 +1357,10 @@ public:
 };
 
 /** Deployment* info via ChainstateManager */
+/** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
+pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
 template<typename DEP>
 bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)
 {

@@ -27,7 +27,7 @@ using node::NodeContext;
 UniValue PQRetirementToJSON(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     AssertLockHeld(::cs_main);
-    const pqsig::RetirementState state{pqsig::GetRetirementState(pindexPrev, chainman)};
+    const pqsig::RetirementState state{GetPQRetirementState(pindexPrev, chainman)};
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("active", state.pq_active);
     obj.pushKV("grace", chainman.GetConsensus().nPQRetirementGrace);

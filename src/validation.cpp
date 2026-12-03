@@ -346,6 +346,14 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
 
 // Returns the script flags which should be checked for a given block
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    if (pindexPrev == nullptr) return {};
+    return pqsig::GetRetirementState(pindexPrev, chainman.GetConsensus(), chainman.VersionBitsCacheFor(pindexPrev),
+                                     chainman.m_blockman.m_pq_tripwire_blocks);
+}
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 static void LimitMempoolSize(CTxMemPool& pool, CCoinsViewCache& coins_cache)
@@ -840,7 +848,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
-    const bool pq_active{pqsig::GetRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman).pq_active};
+    const bool pq_active{GetPQRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman).pq_active};
     if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, pq_active)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
@@ -1160,7 +1168,7 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
 
     // The post-quantum flags are not soft forks of the standard flags, so they are only added
     // once the next block enforces them.
-    const unsigned int pq_flags{pqsig::GetPQScriptFlags(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    const unsigned int pq_flags{pqsig::ScriptFlagsFor(GetPQRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman))};
     unsigned int scriptVerifyFlags{STANDARD_SCRIPT_VERIFY_FLAGS | pq_flags};
     if (pq_flags & SCRIPT_VERIFY_PQ) scriptVerifyFlags |= SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ;
 
@@ -2460,7 +2468,7 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Chainst
     }
 
     // Post-quantum outputs, and the retirement of ECDSA-only spending
-    flags |= pqsig::GetPQScriptFlags(pindex->pprev, chainman);
+    flags |= pqsig::ScriptFlagsFor(GetPQRetirementState(pindex->pprev, chainman));
 
     return flags;
 }
@@ -2470,7 +2478,7 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Chainst
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
-    return (GetBlockScriptFlags(tip, chainman) & ~pqsig::PQScriptFlagsMask()) | pqsig::GetPQScriptFlags(tip, chainman);
+    return (GetBlockScriptFlags(tip, chainman) & ~pqsig::PQScriptFlagsMask()) | pqsig::ScriptFlagsFor(GetPQRetirementState(tip, chainman));
 }
 
 
@@ -3690,7 +3698,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     m_chain.SetTip(*pindexNew);
     UpdateTip(pindexNew);
     if (m_mempool && !(GetBlockScriptFlags(pindexNew, m_chainman) & SCRIPT_VERIFY_ECDSA_RETIRED) &&
-        (pqsig::GetPQScriptFlags(pindexNew, m_chainman) & SCRIPT_VERIFY_ECDSA_RETIRED)) {
+        (pqsig::ScriptFlagsFor(GetPQRetirementState(pindexNew, m_chainman)) & SCRIPT_VERIFY_ECDSA_RETIRED)) {
         RemoveRetiredEcdsaSpendsFromMempool();
     }
     if (this == &m_chainman.ActiveChainstate()) {
@@ -7148,7 +7156,7 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
         .pq_mn_payouts = pindexPrev != nullptr && pindexPrev->nHeight + 1 >= chainman.GetConsensus().PQMasternodePayoutHeight &&
                          DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQ),
-        .ecdsa_retired = WITH_LOCK(::cs_main, return pqsig::GetRetirementState(pindexPrev, chainman).ecdsa_retired),
+        .ecdsa_retired = WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, chainman).ecdsa_retired),
     };
 }
 

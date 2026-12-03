@@ -12,7 +12,6 @@
 #include <deploymentstatus.h>
 #include <script/interpreter.h>
 #include <script/solver.h>
-#include <validation.h>
 #include <versionbits.h>
 
 #include <algorithm>
@@ -65,26 +64,23 @@ bool IsTripwireScript(const CScript& script, const CPubKey& key)
     return script == TripwireP2PK(key) || script == TripwireP2PKH(key);
 }
 
-RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensus::Params& params,
+                                   VersionBitsCache& versionbitscache, const std::set<const CBlockIndex*>& tripwire_blocks)
 {
-    AssertLockHeld(::cs_main);
     RetirementState state;
     if (pindexPrev == nullptr) return state;
-    const Consensus::Params& params{chainman.GetConsensus()};
 
-    state.pq_active = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQ);
+    state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache);
     if (!state.pq_active) return state;
-    const int pq_height{chainman.m_versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ)};
+    const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ)};
 
-    // A block is marked when it is connected, and a block is connected before any block built on
-    // it, so every marked ancestor of pindexPrev is in the set.
-    for (const CBlockIndex* marked : chainman.m_blockman.m_pq_tripwire_blocks) {
+    for (const CBlockIndex* marked : tripwire_blocks) {
         if (marked->nHeight > pindexPrev->nHeight || pindexPrev->GetAncestor(marked->nHeight) != marked) continue;
         if (!state.tripwire_height || marked->nHeight < *state.tripwire_height) state.tripwire_height = marked->nHeight;
     }
 
-    if (DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQ_LOCKDOWN)) {
-        const int since{chainman.m_versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN)};
+    if (DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN, versionbitscache)) {
+        const int since{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN)};
         state.lockdown_height = std::max(since, pq_height);
     }
 
@@ -98,9 +94,8 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Chainsta
     return state;
 }
 
-unsigned int GetPQScriptFlags(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+unsigned int ScriptFlagsFor(const RetirementState& state)
 {
-    const RetirementState state{GetRetirementState(pindexPrev, chainman)};
     unsigned int flags{SCRIPT_VERIFY_NONE};
     if (state.pq_active) flags |= SCRIPT_VERIFY_PQ;
     if (state.ecdsa_retired) flags |= SCRIPT_VERIFY_ECDSA_RETIRED;
