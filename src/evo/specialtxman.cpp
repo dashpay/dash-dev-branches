@@ -101,7 +101,7 @@ bool CSpecialTxProcessor::SeedBaseCoinbase(const CBlockIndex* base, const CTrans
     m_evodb.Write(std::make_pair(DB_BASE_COINBASE, base->GetBlockHash()), CMutableTransaction{coinbase});
     // The block that decided the switch may be below the base, where this chainstate connects nothing
     if (const auto cbtx{DecodeCbTxPayload(coinbase)}; cbtx && cbtx->nVersion >= CCbTx::Version::CLSIG_SCHEME) {
-        llmq::RecordBls24Decision(m_chainman, *base, static_cast<int>(cbtx->bls24SwitchHeight));
+        return llmq::RecordBls24Decision(m_chainman, *base, static_cast<int>(cbtx->bls24SwitchHeight));
     }
     return true;
 }

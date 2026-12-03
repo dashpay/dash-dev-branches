@@ -3608,10 +3608,18 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                  Ticks<MillisecondsDouble>(time_3 - time_2),
                  Ticks<SecondsDouble>(m_chainman.time_connect_total),
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
+        // Before anything of the block is committed: a node that cannot keep the record of the
+        // switch stops here, with the block not connected
+        if (!m_chainman.RecordBls24Decision(*pindexNew, blockConnecting)) {
+            dbTx->Rollback();
+            m_special_tx.DiscardDeterministicMNBlock(pindexNew->GetBlockHash());
+            return FatalError(m_chainman.GetNotifications(), state,
+                              "Failed to write the record of the switch to BLS24-509 to the block index database",
+                              _("Failed to write the record of the switch to BLS24-509. Check the disk and its free space."));
+        }
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
-        m_chainman.RecordBls24Decision(*pindexNew, blockConnecting);
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;
@@ -5509,7 +5517,7 @@ bool ChainstateManager::LoadBlockIndex()
         if (!ret) return false;
 
         m_blockman.ScanAndUnlinkAlreadyPrunedFiles();
-        LoadBls24Decisions();
+        if (!LoadBls24Decisions()) return false;
 
         // Candidate admission below Asserts the snapshot base for the
         // background chainstate, so a base missing from the on-disk block
@@ -6530,6 +6538,14 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
 
     const AssumeutxoData& au_data = *maybe_au_data;
 
+    // A snapshot carries neither the decision of the switch to BLS24-509 nor what the blocks around it are judged by
+    if (DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+        WITH_LOCK(::cs_main, return DeploymentActiveAfter(snapshot_start_block, *this, Consensus::DEPLOYMENT_BLS24))) {
+        LogPrintf("[snapshot] the bls24 deployment is active at the base of the snapshot (%d) - refusing to load snapshot\n",
+                  base_height);
+        return false;
+    }
+
     COutPoint outpoint;
     Coin coin;
     const uint64_t coins_count = metadata.m_coins_count;
@@ -7029,50 +7045,89 @@ int ChainstateManager::Bls24SwitchHeight(const CBlockIndex* known) const
 
 static const std::string DB_BLS24_DECISION{"bls24_decision"};
 
-void ChainstateManager::RecordBls24Decision(const CBlockIndex& index, int switch_height) const
+bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, int switch_height) const
 {
     const int decided_at{switch_height - GetConsensus().nBls24SwitchWindow};
-    if (switch_height <= 0 || decided_at <= 0 || index.nHeight < decided_at) return;
+    if (switch_height <= 0 || decided_at <= 0 || index.nHeight < decided_at) return true;
     const CBlockIndex* decision{index.GetAncestor(decided_at)};
-    if (decision == nullptr) return;
-    if (!m_bls24_decisions.Add(decision, switch_height)) return;
-    LogPrintf("Block %s at height %d decided the switch to the quorums on BLS24-509 at height %d\n",
-              decision->GetBlockHash().ToString(), decision->nHeight, switch_height);
-    LOCK(::cs_main);
-    if (m_blockman.m_block_tree_db != nullptr) {
-        m_blockman.m_block_tree_db->Write(std::make_pair(DB_BLS24_DECISION, decision->GetBlockHash()), switch_height,
-                                          /*fSync=*/true);
+    if (decision == nullptr || m_bls24_decisions.Has(decision)) return true;
+    {
+        // On disk before it is an answer in memory: what cannot be kept is not acted on
+        LOCK(::cs_main);
+        if (m_blockman.m_block_tree_db != nullptr) {
+            bool written{false};
+            try {
+                written = m_options.bls24_test_fault != "write" &&
+                          m_blockman.m_block_tree_db->Write(std::make_pair(DB_BLS24_DECISION, decision->GetBlockHash()),
+                                                            switch_height, /*fSync=*/true);
+            } catch (const dbwrapper_error& e) {
+                LogError("%s: %s\n", __func__, e.what());
+            }
+            if (!written) return false;
+        }
     }
+    if (m_bls24_decisions.Add(decision, switch_height)) {
+        LogPrintf("Block %s at height %d decided the switch to the quorums on BLS24-509 at height %d\n",
+                  decision->GetBlockHash().ToString(), decision->nHeight, switch_height);
+    }
+    return true;
 }
 
-void ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const
+bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const
 {
     const auto& consensus{GetConsensus()};
     // Only the block that decides is looked at: it is at a decision height
     if (!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) || index.nHeight % consensus.nBls24SwitchWindow != 0 ||
         block.vtx.empty() || block.vtx[0]->nType != TRANSACTION_COINBASE) {
-        return;
+        return true;
     }
     const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
-    if (!cbtx || cbtx->nVersion < CCbTx::Version::CLSIG_SCHEME) return;
+    if (!cbtx || cbtx->nVersion < CCbTx::Version::CLSIG_SCHEME) return true;
     if (cbtx->bls24SwitchHeight == static_cast<uint32_t>(index.nHeight + consensus.nBls24SwitchWindow)) {
-        RecordBls24Decision(index, static_cast<int>(cbtx->bls24SwitchHeight));
+        return RecordBls24Decision(index, static_cast<int>(cbtx->bls24SwitchHeight));
     }
+    return true;
 }
 
-void ChainstateManager::LoadBls24Decisions()
+bool ChainstateManager::LoadBls24Decisions()
 {
     AssertLockHeld(::cs_main);
-    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || m_blockman.m_block_tree_db == nullptr) return;
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || m_blockman.m_block_tree_db == nullptr) return true;
     const std::unique_ptr<CDBIterator> it{m_blockman.m_block_tree_db->NewIterator()};
     for (it->Seek(std::make_pair(DB_BLS24_DECISION, uint256{})); it->Valid(); it->Next()) {
         std::pair<std::string, uint256> key;
         int switch_height{0};
         if (!it->GetKey(key) || key.first != DB_BLS24_DECISION) break;
+        if (m_options.bls24_test_fault == "lost") continue;
+        // A block that is not in the index is on no chain this node follows
         const CBlockIndex* decision{m_blockman.LookupBlockIndex(key.second)};
-        if (decision == nullptr || !it->GetValue(switch_height)) continue;
+        if (decision == nullptr) continue;
+        if (m_options.bls24_test_fault == "unreadable" || !it->GetValue(switch_height) ||
+            switch_height != decision->nHeight + GetConsensus().nBls24SwitchWindow) {
+            LogError("The record of the switch to BLS24-509 that block %s decided cannot be read\n", key.second.ToString());
+            return false;
+        }
         m_bls24_decisions.Add(decision, switch_height);
     }
+    return true;
+}
+
+bool ChainstateManager::CheckBls24Decisions(const Chainstate& chainstate, bilingual_str& error) const
+{
+    AssertLockHeld(::cs_main);
+    const CBlockIndex* tip{chainstate.m_chain.Tip()};
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || tip == nullptr) return true;
+    CBlock block;
+    // Without the block of the tip there is nothing to compare with
+    if (!(tip->nStatus & BLOCK_HAVE_DATA) || !m_blockman.ReadBlockFromDisk(block, *tip) || block.vtx.empty()) return true;
+    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    const int named{cbtx && cbtx->nVersion >= CCbTx::Version::CLSIG_SCHEME ? static_cast<int>(cbtx->bls24SwitchHeight) : 0};
+    const int recorded{Bls24SwitchHeight(tip)};
+    if (named == recorded) return true;
+    LogError("The coinbase of the tip %s at height %d names the switch to BLS24-509 at height %d, the records of this node %d\n",
+             tip->GetBlockHash().ToString(), tip->nHeight, named, recorded);
+    error = _("The record of the switch to BLS24-509 does not match the block chain. You need to rebuild the database using -reindex.");
+    return false;
 }
 
 void ChainstateManager::MaybeRebalanceCaches()

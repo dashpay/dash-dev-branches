@@ -696,9 +696,9 @@ int GetBls24SwitchHeight(const ChainstateManager& chainman, const CBlockIndex* k
     return chainman.Bls24SwitchHeight(known);
 }
 
-void RecordBls24Decision(const ChainstateManager& chainman, const CBlockIndex& index, int switch_height)
+bool RecordBls24Decision(const ChainstateManager& chainman, const CBlockIndex& index, int switch_height)
 {
-    chainman.RecordBls24Decision(index, switch_height);
+    return chainman.RecordBls24Decision(index, switch_height);
 }
 
 Consensus::LLMQType GetChainLockQuorumType(const ChainstateManager& chainman, const CBlockIndex* known, int height)

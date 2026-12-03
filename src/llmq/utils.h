@@ -71,7 +71,7 @@ int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pi
 bool CanSwitchPlatformToBls24(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 //! ChainstateManager::Bls24SwitchHeight and RecordBls24Decision, for code that does not see the class
 int GetBls24SwitchHeight(const ChainstateManager& chainman, const CBlockIndex* known);
-void RecordBls24Decision(const ChainstateManager& chainman, const CBlockIndex& index, int switch_height);
+[[nodiscard]] bool RecordBls24Decision(const ChainstateManager& chainman, const CBlockIndex& index, int switch_height);
 
 /** The quorum type whose ChainLock locks a block at the given height: the type that signs when
  *  that block is the tip, so the one on BLS24-509 from the block before the height from which

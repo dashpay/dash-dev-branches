@@ -1213,6 +1213,11 @@ public:
             }
             return 0;
         }
+        bool Has(const CBlockIndex* decision) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
+        {
+            LOCK(m_mutex);
+            return std::ranges::any_of(m_decisions, [&](const auto& known) { return known.first == decision; });
+        }
         //! False if the block was known as one already
         bool Add(const CBlockIndex* decision, int switch_height) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
         {
@@ -1223,7 +1228,9 @@ public:
         }
     };
     mutable Bls24Decisions m_bls24_decisions;
-    void LoadBls24Decisions() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! False if a record is there and cannot be read. That is a fault of this node's disk and
+    //! not an answer: read as "no switch", it would make the node refuse the chain.
+    [[nodiscard]] bool LoadBls24Decisions() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     VersionBitsCache& VersionBitsCacheFor(const CBlockIndex* pindexPrev) const
     {
@@ -1365,8 +1372,14 @@ public:
     int Bls24SwitchHeight(const CBlockIndex* known) const;
     //! Remembers that the coinbase of a block names a switch height, if the block is the one
     //! that decided it: every block built on it has that switch height.
-    void RecordBls24Decision(const CBlockIndex& index, int switch_height) const;
-    void RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const;
+    //! Both are false only if the record could not be written, which is a fault of this node
+    [[nodiscard]] bool RecordBls24Decision(const CBlockIndex& index, int switch_height) const;
+    [[nodiscard]] bool RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const;
+    /** Whether the switch height that the coinbase of the chainstate's tip names is the one the
+     *  records give for it. A node that has lost a record would take the chain for one that has
+     *  not decided and refuse its next block. False with what to tell the operator. */
+    [[nodiscard]] bool CheckBls24Decisions(const Chainstate& chainstate, bilingual_str& error) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     //! pindexPrev may be nullptr -- genesis has no parent, and a block index with no parent can
     //! never be a valid quorum base -- in which case no LLMQ type is enabled and this returns

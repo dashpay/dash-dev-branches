@@ -17,6 +17,7 @@ import struct
 
 from test_framework.messages import CBlock, from_hex
 from test_framework.test_framework import DashTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import (
     append_config,
     assert_equal,
@@ -257,6 +258,29 @@ class Bls24SwitchTest(DashTestFramework):
         self.sync_blocks([node, fresh])
         assert_equal(self.switch_info(fresh), self.switch_info(node))
         self.sync_blocks()
+
+        self.log.info("A node that cannot keep or read the record of the decision stops, and does not take the chain for one that has not decided")
+        self.stop_node(fresh_index)
+        # The record is lost: the coinbase of the tip names a switch that the node knows nothing of
+        fresh.assert_start_raises_init_error(
+            self.extra_args[0] + ["-bls24testfault=lost"],
+            "The record of the switch to BLS24-509 does not match the block chain. You need to rebuild the database using -reindex.",
+            match=ErrorMatch.PARTIAL_REGEX)
+        # The record is there and cannot be read
+        fresh.assert_start_raises_init_error(self.extra_args[0] + ["-bls24testfault=unreadable"],
+                                             "Error loading block database", match=ErrorMatch.PARTIAL_REGEX)
+        # The record cannot be written: the node stops at the block that decides, which it has
+        # not connected, and connects it when its disk takes the record
+        fresh.start(self.extra_args[0] + ["-reindex", "-bls24testfault=write"])
+        fresh.wait_until_stopped(expected_ret_code=1, expected_stderr=(
+            "Error: Failed to write the record of the switch to BLS24-509. Check the disk and its free space.\n"
+            "Error: A fatal internal error occurred, see debug.log for details"))
+        self.start_node(fresh_index)
+        self.wait_until(lambda: fresh.getblockcount() >= self.decision_height)
+        assert_equal(self.switch_info(fresh)["signing_height"], self.switch_height)
+        self.connect_nodes(fresh_index, 0)
+        self.sync_blocks()
+        assert_equal(self.switch_info(fresh), self.switch_info(node))
 
     def test_competing_branch(self):
         node = self.nodes[0]
