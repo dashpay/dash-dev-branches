@@ -8,8 +8,8 @@ Before activation an OP_2 <32 bytes> output is what it has always been: not
 relayed, and spendable by anyone in a block. After activation it is a
 post-quantum output that the wallet funds and spends with SHRINCS, with
 SLH-DSA, with a hybrid of ECDSA and SHRINCS, and with a two-leaf script.
-The SHRINCS state survives a restart, and a wallet that cannot trust its
-state signs on the stateless path.
+A wallet signs SHRINCS on the stateless path unless it is told otherwise;
+wallet_pq_stateful.py covers the stateful path.
 """
 
 from decimal import Decimal
@@ -26,7 +26,6 @@ PQ_ARGS = [
     "-acceptnonstdtxn=0",
 ]
 
-SHRINCS_FIRST_SIG = 548
 SHRINCS_STATELESS_SIG = 5777
 SLHDSA_SIG = 7856
 
@@ -153,8 +152,9 @@ class PQOutputsTest(BitcoinTestFramework):
         wallet_info = node.pqgetwalletinfo()
         assert_equal(wallet_info["supported"], True)
         assert_equal(wallet_info["active"], True)
-        # The test wallets are created from a seed generated in them
-        assert_equal(wallet_info["stateful_allowed"], True)
+        # No wallet signs statefully unless its user asked for it
+        assert_equal(wallet_info["stateful_allowed"], False)
+        assert_equal(wallet_info["warnings"], [])
         assert_equal(wallet_info["types"]["shrincs"]["handed_out"], 1)
         assert_equal(wallet_info["types"]["shrincs"]["ready"], 5)
 
@@ -169,9 +169,9 @@ class PQOutputsTest(BitcoinTestFramework):
         dest = node1.getnewaddress()
         expected_sigs = {
             # (number of stack elements before the script and control block, size of the largest)
-            "shrincs": (1, SHRINCS_FIRST_SIG + 1),
+            "shrincs": (1, SHRINCS_STATELESS_SIG + 1),
             "slhdsa": (1, SLHDSA_SIG + 1),
-            "hybrid": (2, SHRINCS_FIRST_SIG + 1),
+            "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
             "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
         }
         spends = {}
@@ -207,31 +207,21 @@ class PQOutputsTest(BitcoinTestFramework):
         bad.vin[0].scriptSig = CScript(bytes(script_sig))
         assert_raises_rpc_error(-26, "Invalid signature in a post-quantum leaf script", node.sendrawtransaction, bad.serialize().hex())
         self.assert_block_rejected(node, bad.serialize().hex())
-        # Signing again leaves a complete transaction alone: no second state is used
+        # Signing again leaves a complete transaction alone
         assert_equal(node.signrawtransactionwithwallet(good)["hex"], good)
         node.sendrawtransaction(good)
         self.generate(node, 1)
 
-        self.log.info("The second signature of a SHRINCS key is 16 bytes larger")
+        self.log.info("None of it used a state, and a restart changes nothing")
         state = {a["address"]: a for a in node.pqgetwalletinfo(True)["addresses"]}
-        assert_equal(state[addresses["shrincs"]]["shrincs_state"], 2)
-        assert_equal(state[addresses["shrincs"]]["shrincs_stateful_left"], 254)
-        assert_equal(state[addresses["hybrid"]]["shrincs_state"], 1)
-        assert_equal(state[addresses["fallback"]]["shrincs_state"], 0)
-        assert_equal(max(len(e) for e in pushed_elements(node.decoderawtransaction(good)["vin"][0]["scriptSig"]["hex"])), SHRINCS_FIRST_SIG + 16 + 1)
-
-        self.log.info("The state survives a restart")
-        txid, vout = self.fund(node, addresses["shrincs"], 5)
-        self.generate(node, 1)
+        for t in ("shrincs", "hybrid", "fallback"):
+            assert_equal(state[addresses[t]]["shrincs_stateful_left"], 0)
+        assert "shrincs_stateful_left" not in state[addresses["slhdsa"]]
         self.restart_node(0, self.extra_args[0])
         self.connect_nodes(0, 1)
         self.connect_nodes(0, 2)
-        state = {a["address"]: a for a in node.pqgetwalletinfo(True)["addresses"]}
-        assert_equal(state[addresses["shrincs"]]["shrincs_state"], 2)
-        third = self.spend_pq_utxo(node, txid, vout, Decimal(5), dest)
-        assert_equal(max(len(e) for e in pushed_elements(node.decoderawtransaction(third)["vin"][0]["scriptSig"]["hex"])), SHRINCS_FIRST_SIG + 32 + 1)
-        node.sendrawtransaction(third)
-        self.generate(node, 1)
+        assert_equal(node.pqgetwalletinfo()["stateful_allowed"], False)
+        assert_equal(node.getaddressinfo(addresses["shrincs"])["ismine"], True)
 
         self.log.info("A wallet with only post-quantum coins pays through the usual RPCs")
         node1.createwallet("pqonly")
@@ -253,7 +243,7 @@ class PQOutputsTest(BitcoinTestFramework):
         # The fee was estimated from the sizes of the real signatures
         entry = node1.getmempoolentry(txid)
         assert_equal(entry["vsize"], size)
-        assert_greater_than(size, 3 * (SHRINCS_FIRST_SIG + 40) + SLHDSA_SIG)
+        assert_greater_than(size, 3 * (SHRINCS_STATELESS_SIG + 40) + SLHDSA_SIG)
         assert fee * COIN >= size, "at least the minimum relay fee rate"
         assert fee * COIN <= size * 3, "and no gross overpayment"
         # Change went to an ECDSA address: ECDSA is not being retired and -pqchange is not set
@@ -276,56 +266,27 @@ class PQOutputsTest(BitcoinTestFramework):
         self.sync_mempools()
         self.generate(node, 1)
 
-        self.log.info("A copy made by backupwallet signs on the stateless path")
+        self.log.info("A wallet that never asked for stateful signing is copied like any other")
         txid, vout = self.fund(node, addresses["shrincs"], 5)
         self.generate(node, 1)
         backup_path = node.datadir_path / "pq-backup.dat"
         node.backupwallet(str(backup_path))
-        # The wallet that made the copy keeps its state
-        assert_equal(node.pqgetwalletinfo()["stateful_allowed"], True)
         node.restorewallet("restored", str(backup_path))
         restored = node.get_wallet_rpc("restored")
-        restored_info = restored.pqgetwalletinfo(True)
-        assert_equal(restored_info["stateful_allowed"], False)
-        restored_state = {a["address"]: a for a in restored_info["addresses"]}
-        assert_equal(restored_state[addresses["shrincs"]]["shrincs_stateful_left"], 0)
+        assert_equal(restored.pqgetwalletinfo()["stateful_allowed"], False)
+        assert "stateful_ended" not in restored.pqgetwalletinfo()
         raw = restored.createrawtransaction([{"txid": txid, "vout": vout}], {dest: Decimal("4.99")})
         stateless = restored.signrawtransactionwithwallet(raw)
         assert_equal(stateless["complete"], True)
         assert_equal(max(len(e) for e in pushed_elements(node.decoderawtransaction(stateless["hex"])["vin"][0]["scriptSig"]["hex"])), SHRINCS_STATELESS_SIG + 1)
-        assert_equal(node.testmempoolaccept([stateless["hex"]])[0]["allowed"], True)
-        # Allowing the stateful path again does not bring back the states of the keys it had
-        assert_equal(restored.pqsetstateful(True), True)
-        again = restored.signrawtransactionwithwallet(raw)
-        assert_equal(max(len(e) for e in pushed_elements(node.decoderawtransaction(again["hex"])["vin"][0]["scriptSig"]["hex"])), SHRINCS_STATELESS_SIG + 1)
         node.sendrawtransaction(stateless["hex"])
+        # A wallet that was loaded from a file cannot be told to sign statefully
+        assert_raises_rpc_error(-4, "only be turned on for a wallet in the session that created it", restored.pqsetstateful, True,
+                                "this is the only copy and it will never be restored from a copy")
         restored.unloadwallet()
         self.generate(node, 1)
 
-        self.log.info("A copy made before the wallet had any post-quantum address is no different")
-        node1.createwallet("early")
-        early = node1.get_wallet_rpc("early")
-        early_backup = node1.datadir_path / "pq-early-backup.dat"
-        early.backupwallet(str(early_backup))
-        node1.restorewallet("early_copy", str(early_backup))
-        early_copy = node1.get_wallet_rpc("early_copy")
-        # Both derive the same keys from the same seed; only the original may keep state
-        original_address = early.pqgetnewaddress()
-        assert_equal(early_copy.pqgetnewaddress(), original_address)
-        assert_equal(early.pqgetwalletinfo()["stateful_allowed"], True)
-        assert_equal(early_copy.pqgetwalletinfo()["stateful_allowed"], False)
-        copy_state = {a["address"]: a for a in early_copy.pqgetwalletinfo(True)["addresses"]}
-        assert_equal(copy_state[original_address]["shrincs_stateful_left"], 0)
-        # The copy does not forget what it is
-        early_copy.unloadwallet()
-        node1.loadwallet("early_copy")
-        assert_equal(early_copy.pqgetwalletinfo()["stateful_allowed"], False)
-        early_copy.pqkeypoolrefill("shrincs", 8)
-        assert all(a["shrincs_stateful_left"] == 0 for a in early_copy.pqgetwalletinfo(True)["addresses"])
-        early.unloadwallet()
-        early_copy.unloadwallet()
-
-        self.log.info("A locked wallet signs nothing and uses no state")
+        self.log.info("A locked wallet signs nothing")
         node1.createwallet("locked", passphrase="pass")
         locked = node1.get_wallet_rpc("locked")
         assert_raises_rpc_error(-12, "wallet must be unlocked", locked.pqgetnewaddress)
@@ -340,8 +301,6 @@ class PQOutputsTest(BitcoinTestFramework):
         raw = locked.createrawtransaction([{"txid": txid, "vout": vout}], {dest: Decimal("2.99")})
         assert_raises_rpc_error(-13, "Please enter the wallet passphrase", locked.signrawtransactionwithwallet, raw)
         locked.walletpassphrase("pass", 60)
-        state = {a["address"]: a for a in locked.pqgetwalletinfo(True)["addresses"]}
-        assert_equal(state[locked_address]["shrincs_state"], 0)
         signed = locked.signrawtransactionwithwallet(raw)
         assert_equal(signed["complete"], True)
         node1.sendrawtransaction(signed["hex"])
@@ -354,6 +313,8 @@ class PQOutputsTest(BitcoinTestFramework):
         self.generate(node, 1)
         tip = node.getbestblockhash()
         pq_waiting = node.sendrawtransaction(self.spend_pq_utxo(node, txid, vout, Decimal(2), dest))
+        # And so does a payment to a post-quantum address, from legacy coins
+        pq_paying = node.sendtoaddress(addresses["slhdsa"], 1)
         self.sync_mempools()
         # Activation was decided by the window of blocks that signalled, two windows before it
         signalled = node.getblockhash(activation_height - 2 * WINDOW + 1)
@@ -365,6 +326,8 @@ class PQOutputsTest(BitcoinTestFramework):
         for n in self.nodes:
             mempool = n.getrawmempool()
             assert pq_waiting not in mempool
+            # Nor one that creates an output anyone could spend there
+            assert pq_paying not in mempool
             assert_equal([txid for txid in mempool if any(
                 vin["scriptSig"]["hex"].endswith("01d1") for vin in n.getrawtransaction(txid, True)["vin"])], [])
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.pqgetnewaddress)

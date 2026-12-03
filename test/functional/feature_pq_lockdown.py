@@ -9,8 +9,10 @@ signals, ECDSA-only spending is retired a grace period after the lockdown
 activates, with no tripwire proof.
 
 Masternode payout and collateral scripts may be post-quantum outputs from a
-height of their own. After ECDSA is retired, a provider transaction that is
-authorised by an ECDSA key alone is refused.
+height of their own. After ECDSA is retired, the registered set changes only
+through transactions whose inputs authorise the change: a provider
+transaction that an owner's ECDSA key or an operator's BLS key authorises
+is refused.
 """
 
 from decimal import Decimal
@@ -74,8 +76,18 @@ class PQLockdownTest(BitcoinTestFramework):
         lockdown = node.getdeploymentinfo()["deployments"]["pq_lockdown"]
         assert_equal(lockdown["active"], False)
         assert_equal(lockdown["bip9"]["status"], "started")
-        assert_equal(node.getblocktemplate()["version"] & LOCKDOWN_BIT, 0)
-        assert signalling_node.getblocktemplate()["version"] & LOCKDOWN_BIT
+        # A miner that did not ask is not offered the bit either: software that sets every
+        # available bit must not signal that ECDSA is broken by accident
+        template = node.getblocktemplate()
+        assert_equal(template["version"] & LOCKDOWN_BIT, 0)
+        assert "pq_lockdown" not in template["vbavailable"]
+        template = signalling_node.getblocktemplate()
+        assert template["version"] & LOCKDOWN_BIT
+        assert_equal(template["vbavailable"]["pq_lockdown"], 19)
+        assert_equal(node.setpqlockdownsignal(True), True)
+        assert_equal(node.getblocktemplate()["vbavailable"]["pq_lockdown"], 19)
+        assert_equal(node.setpqlockdownsignal(False), False)
+        assert "pq_lockdown" not in node.getblocktemplate()["vbavailable"]
         assert "lockdown_height" not in node.getpqinfo()
 
         self.log.info("Before their own height, masternode scripts cannot be post-quantum outputs")
@@ -197,16 +209,28 @@ class PQLockdownTest(BitcoinTestFramework):
         assert_raises_rpc_error(-1, "bad-protx-ecdsa-retired", node.protx, "register", collateral_txid, collateral_vout, ["127.0.0.1:20003"],
                                 owner, bls["public"], owner, 0, pq_payout, fee_source)
 
-        self.log.info("A registration that brings its collateral, and the operator's own transactions, still work")
+        self.log.info("So are the operator's transactions, which rest on a BLS key")
+        assert_raises_rpc_error(-1, "bad-protx-bls-retired", node.protx, "update_service", pq_mn, ["127.0.0.1:20005"], pq_mn_bls["secret"], "", fee_source)
+        assert_raises_rpc_error(-1, "bad-protx-bls-retired", node.protx, "revoke", pq_mn, pq_mn_bls["secret"], 1, fee_source)
+        assert_equal(node.protx("info", pq_mn)["state"]["addresses"]["core_p2p"], ["127.0.0.1:20002"])
+
+        self.log.info("A registration that brings its collateral still works, and a collateral can be taken back")
         new_funds = node.pqgetnewaddress()
         node.sendtoaddress(new_funds, 1001)
         self.generate(node, 1)
         late_mn, _ = self.register(node.pqgetnewaddress(), node.pqgetnewaddress(), new_funds, port=20004)
-        node.protx("update_service", pq_mn, ["127.0.0.1:20005"], pq_mn_bls["secret"], "", fee_source)
         self.generate(node, 1)
         assert_equal(node.protx("info", late_mn)["state"]["addresses"]["core_p2p"], ["127.0.0.1:20004"])
-        assert_equal(node.protx("info", pq_mn)["state"]["addresses"]["core_p2p"], ["127.0.0.1:20005"])
         assert_equal(len(node.protx("list", "registered")), 3)
+        # Spending the post-quantum collateral removes the masternode: the one change of the
+        # registered set that an owner can still make to a masternode that exists
+        collateral = node.protx("info", pq_mn)
+        node.lockunspent(True, [{"txid": collateral["collateralHash"], "vout": collateral["collateralIndex"]}])
+        raw = node.createrawtransaction([{"txid": collateral["collateralHash"], "vout": collateral["collateralIndex"]}],
+                                        {node.pqgetnewaddress(): Decimal("999.9")})
+        node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
+        self.generate(node, 1)
+        assert_equal(len(node.protx("list", "registered")), 2)
         # A wallet that holds legacy coins alone has nothing left to spend
         assert_raises_rpc_error(-6, "Insufficient funds", signalling_node.sendtoaddress, pq_payout, Decimal("0.1"))
 

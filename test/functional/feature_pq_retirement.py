@@ -19,12 +19,13 @@ from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
 from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
 from test_framework.script_util import key_to_p2pk_script, key_to_p2pkh_script
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
 GRACE = 12
 RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone after ECDSA was retired)"
-SHRINCS_FIRST_SIG = 548
+SHRINCS_STATELESS_SIG = 5777
 
 
 def pushed_elements(script_sig_hex):
@@ -200,7 +201,7 @@ class PQRetirementTest(BitcoinTestFramework):
         # The two-leaf address is spent through its SHRINCS leaf from now on
         fallback_spend = self.spend(node, *utxos["fallback"].pop(), Decimal(5), addresses["shrincs"])
         elements = pushed_elements(node.decoderawtransaction(fallback_spend)["vin"][0]["scriptSig"]["hex"])
-        assert_equal(len(elements[0]), SHRINCS_FIRST_SIG + 1)
+        assert_equal(len(elements[0]), SHRINCS_STATELESS_SIG + 1)
         node.sendrawtransaction(fallback_spend)
         self.sync_mempools(self.net())
         legacy_spend = self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), legacy_address)
@@ -288,6 +289,35 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(fresh.testmempoolaccept([last_legacy])[0]["reject-reason"], RETIRED)
         # The chain goes on with every node on it
         self.generatetoaddress(third, 2, addresses["shrincs"], sync_fun=lambda: self.sync_all(joined))
+        self.assert_same_state(joined)
+
+        self.log.info("A mark of a proof belongs to the tripwire key and the schedule it was made under")
+        other_key = ECKey()
+        other_key.generate()
+        other_args = self.pq_args[:2] + [f"-pqtesttripwirekey={other_key.get_pubkey().get_bytes().hex()}"]
+        height = node.getblockcount()
+        remedy = "Restart with -reindex-chainstate"
+        self.stop_node(2)
+        third.assert_start_raises_init_error(other_args, remedy, match=ErrorMatch.PARTIAL_REGEX)
+        # With the chain state built again under the other key, this chain holds no proof
+        self.start_node(2, other_args + ["-reindex-chainstate"])
+        self.wait_until(lambda: third.getblockcount() == height)
+        other_info = third.getpqinfo()
+        assert_equal(other_info["hash"], node.getbestblockhash())
+        assert_equal(other_info["tripwire"]["pubkey"], other_key.get_pubkey().get_bytes().hex())
+        assert "tripwire_height" not in other_info
+        assert_equal(other_info["ecdsa_retired"], False)
+        # Which is what a node says that never knew another key
+        self.restart_node(2, other_args)
+        assert "tripwire_height" not in third.getpqinfo()
+        # And back: the same remedy finds the proof again
+        self.stop_node(2)
+        third.assert_start_raises_init_error(self.pq_args, remedy, match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(2, self.pq_args + ["-reindex-chainstate"])
+        self.wait_until(lambda: third.getblockcount() == height)
+        assert_equal(third.getpqinfo()["tripwire_height"], tripwire_height)
+        self.connect_nodes(1, 2)
+        self.sync_all(joined)
         self.assert_same_state(joined)
 
         self.log.info("A longer chain without the proof takes over, and the rules go back with it")
