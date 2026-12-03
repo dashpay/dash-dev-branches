@@ -113,6 +113,7 @@ add_executable(test_bitcoin
   policyestimator_tests.cpp
   pool_tests.cpp
   pow_tests.cpp
+  pq_script_tests.cpp
   pqsig_shrincs_tests.cpp
   pqsig_slhdsa_tests.cpp
   prevector_tests.cpp
