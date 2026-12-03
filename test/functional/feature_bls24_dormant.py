@@ -383,6 +383,11 @@ class Bls24DormantTest(DashTestFramework):
         node = self.nodes[0]
         mn = self.mninfo[0]
         mn_node = mn.get_node(self)
+        # What pays for the transactions made below: what the registration left at the address of
+        # the masternode's funds depends on the choices the framework draws at random
+        fee_source = node.getnewaddress()
+        node.sendtoaddress(fee_source, 1)
+        self.generate(node, 1, sync_fun=self.sync_blocks)
         node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
@@ -449,7 +454,7 @@ class Bls24DormantTest(DashTestFramework):
         observed["p2p"] = {name: self.p2p_probe(mn_node, msgtype, payload) for name, (msgtype, payload) in messages.items()}
 
         self.log.info("Transactions, in the mempool and in a block")
-        revoke = tx_from_hex(node.protx("revoke", mn.proTxHash, mn.keyOperator, 1, mn.fundsAddr, False))
+        revoke = tx_from_hex(node.protx("revoke", mn.proTxHash, mn.keyOperator, 1, fee_source, False))
         assert_equal(len(revoke.vExtraPayload), 2 + 32 + 2 + 32 + SIG_BLS12_381)
         revoke.vExtraPayload = revoke.vExtraPayload[:-SIG_BLS12_381] + sig24
         unlock_v3 = b"\x03" + struct.pack("<QII", 1, 1000, height) + quorum_bytes + b"\x01" + ser_compact_size(SIG_BLS24_509) + sig24
