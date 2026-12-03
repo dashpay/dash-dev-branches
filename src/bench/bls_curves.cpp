@@ -1,0 +1,221 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <bench/bench.h>
+
+#include <bls/bls.h>
+#include <random.h>
+#include <streams.h>
+
+#include <vector>
+
+// The operations of a quorum on both curves, each as one function run for BLS12-381 and for
+// BLS24-509, so that the two can be compared on the machine at hand.
+
+namespace {
+uint256 MemberId(size_t member) { return (HashWriter{} << uint64_t{member}).GetHash(); }
+
+struct Quorum {
+    std::vector<CBLSSecretKey> coefficients;
+    std::vector<CBLSPublicKey> verification_vector;
+    std::vector<CBLSId> ids;
+
+    Quorum(BLSCurve curve, size_t size, size_t threshold) : coefficients(threshold)
+    {
+        for (CBLSSecretKey& coefficient : coefficients) {
+            coefficient.MakeNewKey(curve);
+            verification_vector.push_back(coefficient.GetPublicKey());
+        }
+        for (size_t i{0}; i < size; i++) {
+            ids.emplace_back(MemberId(i));
+        }
+    }
+
+    CBLSSecretKey Share(size_t member)
+    {
+        CBLSSecretKey share;
+        const bool ok{share.SecretKeyShare(coefficients, ids[member])};
+        assert(ok);
+        return share;
+    }
+};
+
+void Sign(benchmark::Bench& bench, BLSCurve curve)
+{
+    CBLSSecretKey sk;
+    sk.MakeNewKey(curve);
+    const uint256 hash{GetRandHash()};
+    bench.minEpochIterations(bench.output() ? 100 : 1).run([&] {
+        const CBLSSignature sig{sk.Sign(hash)};
+        ankerl::nanobench::doNotOptimizeAway(sig);
+    });
+}
+
+void Verify(benchmark::Bench& bench, BLSCurve curve)
+{
+    CBLSSecretKey sk;
+    sk.MakeNewKey(curve);
+    const CBLSPublicKey pk{sk.GetPublicKey()};
+    const uint256 hash{GetRandHash()};
+    const CBLSSignature sig{sk.Sign(hash)};
+    bench.minEpochIterations(bench.output() ? 100 : 1).run([&] {
+        const bool ok{sig.VerifyInsecure(pk, hash)};
+        assert(ok);
+    });
+}
+
+void PublicKeyOf(benchmark::Bench& bench, BLSCurve curve)
+{
+    CBLSSecretKey sk;
+    sk.MakeNewKey(curve);
+    bench.minEpochIterations(bench.output() ? 100 : 1).run([&] {
+        const CBLSPublicKey pk{sk.GetPublicKey()};
+        ankerl::nanobench::doNotOptimizeAway(pk);
+    });
+}
+
+//! Reading a public key and a signature off the wire: decompression and the subgroup check
+void Decode(benchmark::Bench& bench, BLSCurve curve)
+{
+    CBLSSecretKey sk;
+    sk.MakeNewKey(curve);
+    const auto pk_bytes{sk.GetPublicKey().ToByteVector()};
+    const auto sig_bytes{sk.Sign(GetRandHash()).ToByteVector()};
+    const BLSScheme scheme{BLSSchemeOf(curve)};
+    bench.minEpochIterations(bench.output() ? 100 : 1).run([&] {
+        CBLSPublicKey pk;
+        CBLSSignature sig;
+        pk.SetBytes(pk_bytes, scheme);
+        sig.SetBytes(sig_bytes, scheme);
+        assert(pk.IsValid() && sig.IsValid());
+    });
+}
+
+//! The public key share of one member from the quorum's verification vector, which is what
+//! verifying that member's signature shares needs once per quorum
+void PublicKeyShare(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    Quorum quorum{curve, size, threshold};
+    size_t member{0};
+    bench.minEpochIterations(1).run([&] {
+        CBLSPublicKey share;
+        const bool ok{share.PublicKeyShare(quorum.verification_vector, quorum.ids[member++ % size])};
+        assert(ok);
+    });
+}
+
+//! One recovered signature from a threshold of verified shares
+void Recover(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    Quorum quorum{curve, size, threshold};
+    const uint256 hash{GetRandHash()};
+    std::vector<CBLSSignature> shares;
+    for (size_t i{0}; i < threshold; i++) {
+        shares.push_back(quorum.Share(i).Sign(hash));
+    }
+    const Span<CBLSId> ids{Span{quorum.ids}.first(threshold)};
+    bench.minEpochIterations(1).run([&] {
+        CBLSSignature recovered;
+        const bool ok{recovered.Recover(shares, ids)};
+        assert(ok);
+    });
+    CBLSSignature recovered;
+    assert(recovered.Recover(shares, ids) && recovered.VerifyInsecure(quorum.verification_vector[0], hash));
+}
+
+//! What one member does in the contribution phase of a DKG: a polynomial, its verification
+//! vector and a secret share for every member
+void DkgContribute(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    bench.minEpochIterations(1).run([&] {
+        Quorum quorum{curve, size, threshold};
+        for (size_t i{0}; i < size; i++) {
+            ankerl::nanobench::doNotOptimizeAway(quorum.Share(i));
+        }
+    });
+}
+
+//! What one member does with one received contribution when it is checked on its own: its share
+//! against the sender's verification vector. (The DKG checks contributions in batches first, so
+//! this is the cost per contribution only when a batch fails.)
+void DkgVerifyContribution(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    Quorum quorum{curve, size, threshold};
+    const CBLSSecretKey share{quorum.Share(0)};
+    bench.minEpochIterations(1).run([&] {
+        CBLSPublicKey expected;
+        const bool ok{expected.PublicKeyShare(quorum.verification_vector, quorum.ids[0]) && expected == share.GetPublicKey()};
+        assert(ok);
+    });
+}
+
+//! Adding up the verification vectors of all members into the quorum's
+void DkgAggregateVerificationVectors(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    // Every member's vector is a different one in a DKG. Adding points does not depend on
+    // which they are, so a handful of vectors stand in for all of them.
+    std::vector<Quorum> quorums;
+    for (size_t i{0}; i < 4; i++) {
+        quorums.emplace_back(curve, 0, threshold);
+    }
+    bench.minEpochIterations(1).run([&] {
+        std::vector<CBLSPublicKey> sum{quorums[0].verification_vector};
+        for (size_t member{1}; member < size; member++) {
+            const auto& vvec{quorums[member % quorums.size()].verification_vector};
+            for (size_t i{0}; i < threshold; i++) {
+                sum[i].AggregateInsecure(vvec[i]);
+            }
+        }
+        ankerl::nanobench::doNotOptimizeAway(sum);
+    });
+}
+
+//! The shared point of the encryption of one DKG share to one member
+void KeyExchange(benchmark::Bench& bench, BLSCurve curve)
+{
+    CBLSSecretKey ephemeral, recipient;
+    ephemeral.MakeNewKey(curve);
+    recipient.MakeNewKey(curve);
+    const CBLSPublicKey recipient_pk{recipient.GetPublicKey()};
+    bench.minEpochIterations(bench.output() ? 100 : 1).run([&] {
+        CBLSPublicKey shared;
+        const bool ok{shared.DHKeyExchange(ephemeral, recipient_pk)};
+        assert(ok);
+    });
+}
+} // namespace
+
+#define BLS_CURVE_BENCH(name, ...)                                                                               \
+    static void BLS12381_##name(benchmark::Bench& bench) { __VA_ARGS__(bench, BLSCurve::Bls12_381); }           \
+    static void BLS24509_##name(benchmark::Bench& bench) { __VA_ARGS__(bench, BLSCurve::Bls24_509); }           \
+    BENCHMARK(BLS12381_##name, benchmark::PriorityLevel::HIGH)                                                   \
+    BENCHMARK(BLS24509_##name, benchmark::PriorityLevel::HIGH)
+
+#define BLS_QUORUM_BENCH(name, function, size, threshold)                                                        \
+    static void BLS12381_##name##_##threshold##of##size(benchmark::Bench& bench)                                 \
+    {                                                                                                            \
+        function(bench, BLSCurve::Bls12_381, size, threshold);                                                   \
+    }                                                                                                            \
+    static void BLS24509_##name##_##threshold##of##size(benchmark::Bench& bench)                                 \
+    {                                                                                                            \
+        function(bench, BLSCurve::Bls24_509, size, threshold);                                                   \
+    }                                                                                                            \
+    BENCHMARK(BLS12381_##name##_##threshold##of##size, benchmark::PriorityLevel::HIGH)                           \
+    BENCHMARK(BLS24509_##name##_##threshold##of##size, benchmark::PriorityLevel::HIGH)
+
+#define BLS_QUORUM_SHAPES(name, function)                                                                        \
+    BLS_QUORUM_BENCH(name, function, 60, 45)                                                                     \
+    BLS_QUORUM_BENCH(name, function, 100, 67)                                                                    \
+    BLS_QUORUM_BENCH(name, function, 400, 240)
+
+BLS_CURVE_BENCH(Sign, Sign)
+BLS_CURVE_BENCH(Verify, Verify)
+BLS_CURVE_BENCH(PublicKeyOf, PublicKeyOf)
+BLS_CURVE_BENCH(Decode, Decode)
+BLS_CURVE_BENCH(KeyExchange, KeyExchange)
+BLS_QUORUM_SHAPES(PublicKeyShare, PublicKeyShare)
+BLS_QUORUM_SHAPES(Recover, Recover)
+BLS_QUORUM_SHAPES(DkgContribute, DkgContribute)
+BLS_QUORUM_SHAPES(DkgVerifyContribution, DkgVerifyContribution)
+BLS_QUORUM_SHAPES(DkgAggregateVerificationVectors, DkgAggregateVerificationVectors)
