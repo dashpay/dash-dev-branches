@@ -389,6 +389,9 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                 if (cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     cbTx.merkleRootAssetUnlocks = CalcCbTxMerkleRootAssetUnlocks(*pblock);
                 }
+                if (cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                    cbTx.bls24SwitchHeight = m_chainstate.m_special_tx.ExpectedBls24SwitchHeight(pindexPrev);
+                }
             }
         }
 

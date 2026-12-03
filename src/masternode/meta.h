@@ -178,7 +178,14 @@ public:
     {
         READWRITE(obj.m_protx_hash, obj.m_requested_height, obj.m_quorum_hash);
         if (!std::is_same_v<Stream, SigHashWriter>) {
-            READWRITE(obj.m_signature);
+            // The size of the signature says which curve the quorum is on
+            bool bls24_sig{obj.m_signature.IsBls24()};
+            SER_READ(obj, bls24_sig = BLSTailIsBls24(s));
+            if (bls24_sig) {
+                READWRITE(BLSEncoded(const_cast<CBLSSignature&>(obj.m_signature), BLSScheme::Bls24));
+            } else {
+                READWRITE(obj.m_signature);
+            }
         }
     }
 

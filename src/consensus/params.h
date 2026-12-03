@@ -214,21 +214,41 @@ struct Params {
     LLMQType llmqTypePlatform{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
 
-    /** The quorum types on BLS24-509 that take over the four roles above once DEPLOYMENT_BLS24 has
-     *  been active for nBls24SwitchDelay blocks. LLMQ_NONE leaves a role with its BLS12-381 type. */
+    /** The quorum types on BLS24-509 that take over the four roles above at the switch height the
+     *  chain decides once DEPLOYMENT_BLS24 is active. LLMQ_NONE leaves a role with its BLS12-381
+     *  type. */
     LLMQType llmqTypeChainLocksBls24{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeDIP0024InstantSendBls24{LLMQType::LLMQ_NONE};
     LLMQType llmqTypePlatformBls24{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhfBls24{LLMQType::LLMQ_NONE};
-    /** Blocks between the activation of DEPLOYMENT_BLS24, when the BLS24-509 quorums start their
-     *  DKGs, and the block from which they sign. It has to cover the time a full set of quorums of
-     *  every type takes to form. */
+    /** The least number of blocks between the activation of DEPLOYMENT_BLS24, when masternodes
+     *  may register keys on BLS24-509, and the first block that may decide the switch. The switch
+     *  itself waits for the keys and the quorums: see Bls24SwitchDecisionHeight. */
     int nBls24SwitchDelay{0};
-    /** The least delay there can be. The quorum that signs for a height is selected a few blocks
-     *  below it, and whether the BLS24-509 quorums sign for a height has to be the same seen from
-     *  there as from the height itself: with fewer blocks than this between activation and switch
-     *  it would not be. */
     static constexpr int MIN_BLS24_SWITCH_DELAY{24};
+    /** A block decides the switch only at a height that is a multiple of this, and the switch it
+     *  decides is this many blocks above it. The quorum that signs for a height is selected a few
+     *  blocks below it, and whether the BLS24-509 quorums sign for a height has to be the same
+     *  seen from there as from the height itself: the distance between the decision and the
+     *  switch covers that. */
+    int nBls24SwitchWindow{24};
+    /** The share of the valid masternodes, in percent, that must have registered an operator key
+     *  on BLS24-509 for the switch to be decided and, until it is, for a quorum on BLS24-509 to
+     *  take members at all. Members are drawn from the registered masternodes only, so with a
+     *  share q registered an adversary that holds a share a of all masternodes holds up to a/q of
+     *  those a quorum is drawn from. */
+    int nBls24MinKeyPercent{80};
+    //! Whether a block at this height may decide the switch, the deployment being active since
+    //! active_since
+    [[nodiscard]] bool IsBls24DecisionHeight(int height, int active_since) const
+    {
+        return nBls24SwitchWindow > 0 && height % nBls24SwitchWindow == 0 && height >= active_since + nBls24SwitchDelay;
+    }
+    //! Whether `registered` of `valid` masternodes are enough for the quorums on BLS24-509
+    [[nodiscard]] bool HasBls24KeyShare(size_t registered, size_t valid) const
+    {
+        return valid > 0 && registered * 100 >= valid * static_cast<size_t>(nBls24MinKeyPercent);
+    }
 
     //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
     [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
@@ -261,20 +281,20 @@ struct Params {
     {
         return type != LLMQType::LLMQ_NONE && (type == llmqTypeChainLocks || type == llmqTypeChainLocksBls24);
     }
-    //! Whether a BLS12-381 type has a role and loses every role it has when the quorums on
-    //! BLS24-509 take over, so that it has no further use
+    //! Whether a BLS12-381 type runs no further DKG once the quorums on BLS24-509 have taken
+    //! over: every one does, with or without a role, unless it keeps a role because that role
+    //! was given no type on BLS24-509. A quorum of BLS12-381 is then one an adversary of that
+    //! curve can forge: it is left to sign for the roles this network chose to leave with it and
+    //! is consulted for nothing else.
     [[nodiscard]] bool IsRetiredByBls24(LLMQType type) const
     {
-        bool has_role{false};
         for (const auto& [role, counterpart] : {std::pair{llmqTypeChainLocks, llmqTypeChainLocksBls24},
                                                 std::pair{llmqTypeDIP0024InstantSend, llmqTypeDIP0024InstantSendBls24},
                                                 std::pair{llmqTypePlatform, llmqTypePlatformBls24},
                                                 std::pair{llmqTypeMnhf, llmqTypeMnhfBls24}}) {
-            if (role != type) continue;
-            if (counterpart == LLMQType::LLMQ_NONE) return false;
-            has_role = true;
+            if (role == type && counterpart == LLMQType::LLMQ_NONE) return false;
         }
-        return has_role;
+        return true;
     }
 
     int DeploymentHeight(BuriedDeployment dep) const

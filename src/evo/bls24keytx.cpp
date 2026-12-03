@@ -4,8 +4,20 @@
 
 #include <evo/bls24keytx.h>
 
+#include <chainparams.h>
 #include <consensus/validation.h>
 #include <tinyformat.h>
+
+std::vector<uint8_t> CProUpBls24Tx::PossessionContext(const uint256& proTxHash)
+{
+    const auto& consensus{Params().GetConsensus()};
+    // A devnet is named by the block after the genesis block that all devnets share
+    const uint256& chain{consensus.hashDevnetGenesisBlock.IsNull() ? consensus.hashGenesisBlock
+                                                                   : consensus.hashDevnetGenesisBlock};
+    std::vector<uint8_t> context(proTxHash.begin(), proTxHash.end());
+    context.insert(context.end(), chain.begin(), chain.end());
+    return context;
+}
 
 std::string CProUpBls24Tx::ToString() const
 {
@@ -36,7 +48,7 @@ bool CProUpBls24Tx::IsTriviallyValid(TxValidationState& state, bool check_sigs) 
     if (!pubKeyOperatorBls24.IsValid() || !pubKeyOperatorBls24.IsBls24()) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-key");
     }
-    if (check_sigs && !possession.VerifyPossession(pubKeyOperatorBls24)) {
+    if (check_sigs && !possession.VerifyPossession(pubKeyOperatorBls24, PossessionContext(proTxHash))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-possession");
     }
     return true;

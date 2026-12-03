@@ -69,6 +69,14 @@ public:
     //! eligible for quorums on that curve and is the key it acts with in them.
     CBLSLazyPublicKey pubKeyOperatorBls24;
     [[nodiscard]] bool HasBls24OperatorKey() const { return pubKeyOperatorBls24 != CBLSLazyPublicKey(); }
+    [[nodiscard]] BLSEncoded<const CBLSLazyPublicKey> Bls24OperatorKey() const
+    {
+        return {pubKeyOperatorBls24, BLSScheme::Bls24};
+    }
+    //! The key the operator is known by wherever it signs as itself (a connection to a peer, a
+    //! governance object or vote, a CoinJoin queue): its key on BLS24-509 once it has registered
+    //! one, and then that key alone
+    [[nodiscard]] const CBLSPublicKey& OperatorAuthKey() const { return QuorumOperatorKey(HasBls24OperatorKey()); }
     //! The operator key of a quorum's curve
     [[nodiscard]] const CBLSPublicKey& QuorumOperatorKey(bool bls24) const
     {

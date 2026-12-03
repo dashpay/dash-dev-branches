@@ -3752,7 +3752,7 @@ static DSTXValidationResult ValidateDSTX(CDeterministicMNManager& dmnman, CDSTXM
         // we have no idea about (e.g we were offline)? How to handle them?
     }
 
-    if (!dstx.CheckSignature(dmn->pdmnState->pubKeyOperator.Get())) {
+    if (!dstx.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
         LogPrint(BCLog::COINJOIN, "DSTX -- CheckSignature() failed for %s\n", hashTx.ToString());
         return {DSTXValidationScore::INVALID, true};
     }
@@ -3939,8 +3939,35 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
         return ret;
     }
 
-    Consensus::LLMQType llmq_type = m_chainparams.GetConsensus().llmqTypePlatform;
-    auto quorum = m_chainman.ActiveEvo().qman->GetQuorum(llmq_type, ban_msg.m_quorum_hash);
+    // Once the quorums on BLS24-509 sign, a ban is one of theirs whatever height it names: a
+    // quorum of BLS12-381 could be forged to ban every masternode that holds a key on BLS24-509
+    // and so keep them out of the quorums on that curve. If Platform was left with BLS12-381, no
+    // ban has authority from then on.
+    const CBlockIndex* tip{WITH_LOCK(cs_main, return m_chainman.ActiveChain().Tip())};
+    const bool bls24_signing{m_chainman.IsBls24SigningActive(tip)};
+    Consensus::LLMQType llmq_type = m_chainparams.GetConsensus().PlatformType(bls24_signing);
+    const auto llmq_params{m_chainparams.GetLLMQ(llmq_type)};
+    if (!llmq_params || llmq_params->bls24 != bls24_signing) {
+        LogPrintf("PLATFORMBAN -- hash: %s protx_hash: %s ignored: Platform has no quorum on BLS24-509\n", hash.ToString(),
+                  ban_msg.m_protx_hash.ToString());
+        return ret;
+    }
+    if (ban_msg.m_signature.IsValid() && ban_msg.m_signature.IsBls24() != llmq_params->bls24) {
+        ret.m_error = MisbehavingError{100};
+        return ret;
+    }
+    llmq::CQuorumCPtr quorum;
+    if (bls24_signing) {
+        // Only a quorum that signs at the height the ban names
+        if (const CBlockIndex* at_height{tip->GetAncestor(ban_msg.m_requested_height)}) {
+            for (const auto& candidate :
+                 m_chainman.ActiveEvo().qman->ScanQuorums(llmq_type, at_height, llmq_params->signingActiveQuorumCount)) {
+                if (candidate->qc->quorumHash == ban_msg.m_quorum_hash) quorum = candidate;
+            }
+        }
+    } else {
+        quorum = m_chainman.ActiveEvo().qman->GetQuorum(llmq_type, ban_msg.m_quorum_hash);
+    }
     if (!quorum) {
         LogPrintf("PLATFORMBAN -- hash: %s protx_hash: %s missing quorum_hash: %s llmq_type: %d\n", hash.ToString(), ban_msg.m_protx_hash.ToString(), ban_msg.m_quorum_hash.ToString(), std23::to_underlying(llmq_type));
         ret.m_error = MisbehavingError{100};

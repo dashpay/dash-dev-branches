@@ -32,12 +32,17 @@ struct SpecialTxRules;
  * secret shares are encrypted to, and signs in the members' aggregate of their commitments.
  *
  * Who may set it:
- *   - the operator, with its key on BLS12-381, until the quorums on BLS24-509 have taken over
- *     signing. From then on BLS12-381 is not relied on, so that key authorises nothing;
+ *   - the operator, with its key on BLS12-381, if the masternode has no key on BLS24-509 yet and
+ *     the quorums on BLS24-509 have not taken over signing. From then on BLS12-381 is not relied
+ *     on, so that key authorises nothing; and it never replaces a key on BLS24-509;
  *   - the operator, with the key on BLS24-509 it replaces;
- *   - the owner, at any time, who also appoints the operator.
- * The transaction proves possession of the new secret key, so that no key can be registered
- * that was derived from the keys of others.
+ *   - the owner: a first key at any time, a replacement only until the quorums on BLS24-509
+ *     have taken over signing. The owner key is of secp256k1, as forgeable as BLS12-381 to the
+ *     adversary this curve is for: from the switch on a registered key is replaced or removed
+ *     by itself alone.
+ * The transaction proves possession of the new secret key, for this masternode on this chain,
+ * so that no key can be registered that was derived from the keys of others. No two masternodes
+ * have the same key.
  */
 class CProUpBls24Tx
 {
@@ -57,8 +62,11 @@ public:
     uint256 proTxHash;
     Auth auth{Auth::OPERATOR_BLS12_381};
     CBLSPublicKey pubKeyOperatorBls24;
-    //! CBLSSecretKey::ProvePossession() of the new key
+    //! CBLSSecretKey::ProvePossession() of the new key for this masternode on this chain
     CBLSSignature possession;
+    //! What the proof of possession signs after the key: the masternode and the chain, so that
+    //! the proof made for one registration is not one for another
+    [[nodiscard]] static std::vector<uint8_t> PossessionContext(const uint256& proTxHash);
     uint256 inputsHash; // replay protection
     //! The signature of whoever authorises the key over the fields above, in its own encoding
     std::vector<unsigned char> vchSig;

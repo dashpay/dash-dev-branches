@@ -208,8 +208,10 @@ public:
         //! Start signalling for the bls24 deployment from the first block, and activate it no
         //! earlier than this height
         std::optional<int> activation_height{};
-        //! Blocks between activation and the block from which the BLS24-509 quorums sign
+        //! Least number of blocks between activation and the first block that may decide the switch
         std::optional<int> switch_delay{};
+        //! Share of the valid masternodes, in percent, that must hold a key on BLS24-509
+        std::optional<int> min_key_percent{};
         //! Names of the BLS24-509 quorums that take over each role, or "none" to leave a role
         //! with its BLS12-381 quorum
         std::optional<std::string> llmq_chainlocks{};

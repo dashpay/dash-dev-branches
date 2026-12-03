@@ -71,6 +71,8 @@ public:
     void SetBls24OperatorKey(const CBLSSecretKey& sk) EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] bool HasBls24OperatorKey() const EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] CBLSPublicKey GetPubKey(bool bls24) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    //! As the operator, where the signature travels as bytes: with the key on BLS24-509 if it is
+    //! the one registered for this masternode, else with the key of BLS12-381 in the basic scheme
     [[nodiscard]] std::vector<uint8_t> SignBasic(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     [[nodiscard]] COutPoint GetOutPoint() const { READ_LOCK(cs); return m_outpoint; }

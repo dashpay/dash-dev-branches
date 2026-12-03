@@ -549,7 +549,7 @@ void CGovernanceObject::SetSignature(Span<const uint8_t> sig)
 bool CGovernanceObject::CheckSignature(const CBLSPublicKey& pubKey) const
 {
     CBLSSignature sig;
-    sig.SetBytes(m_obj.vchSig);
+    sig.SetBytes(m_obj.vchSig, pubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
     if (!sig.VerifyInsecure(pubKey, GetSignatureHash())) {
         LogPrintf("CGovernanceObject::CheckSignature -- VerifyInsecure() failed\n");
         return false;
@@ -745,7 +745,7 @@ bool CGovernanceObject::IsValidLocally(const CDeterministicMNList& tip_mn_list, 
         }
 
         // Check that we have a valid MN signature
-        if (!CheckSignature(dmn->pdmnState->pubKeyOperator.Get())) {
+        if (!CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
             strError = "Invalid masternode signature for: " + strOutpoint +
                        ", pubkey = " + dmn->pdmnState->OperatorKey().ToString();
             return false;

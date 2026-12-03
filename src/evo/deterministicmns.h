@@ -529,6 +529,15 @@ public:
      * Pass uint256() as `self` to exclude nothing. An invalid pubkey is never considered held:
      * it is rejected up front rather than relying on the map never containing a null entry.
      */
+    //! The masternode whose operator key on BLS24-509 this is, if any: no two have the same
+    [[nodiscard]] CDeterministicMNCPtr GetMNByBls24OperatorKey(const CBLSPublicKey& pubkey) const
+    {
+        if (!pubkey.IsValid() || !pubkey.IsBls24()) return nullptr;
+        CBLSLazyPublicKey wrapped;
+        wrapped.Set(pubkey);
+        return GetUniquePropertyMN(OperatorKeySlot{wrapped, BLSScheme::Bls24});
+    }
+
     [[nodiscard]] bool HasOperatorKeyUnderAnyScheme(const CBLSPublicKey& pubkey, const uint256& self) const
     {
         if (!pubkey.IsValid()) return false;

@@ -44,7 +44,8 @@ public:
         CLSIG_AND_BALANCE = 3,
         MERKLE_ROOT_ASSETUNLOCKS = 4,
         //! The best ChainLock may be of a scheme other than BLS12-381: a scheme id and the proof of
-        //! such a ChainLock follow the fields of version 4, which keep their places and sizes.
+        //! such a ChainLock follow the fields of version 4, which keep their places and sizes. The
+        //! height from which the quorums on BLS24-509 sign follows them.
         CLSIG_SCHEME = 5,
         UNKNOWN,
     };
@@ -61,6 +62,10 @@ public:
      *  (block order; null when there are none). Their txids exclude the quorum signing info, so
      *  the block's merkle root does not commit to it; this root restores that commitment. */
     uint256 merkleRootAssetUnlocks;
+    /** The height from which the quorums on BLS24-509 hold the roles they take over, 0 while the
+     *  chain has not decided it. The first block to name a height is a block at a decision height
+     *  whose parent meets the conditions of the switch; every block after it repeats the height. */
+    uint32_t bls24SwitchHeight{0};
 
     SERIALIZE_METHODS(CCbTx, obj)
     {
@@ -83,6 +88,7 @@ public:
                     SER_WRITE(obj, obj.GetChainLockProof(scheme, proof));
                     READWRITE(scheme, LIMITED_VECTOR(proof, MAX_CL_PROOF_SIZE));
                     SER_READ(obj, obj.SetChainLockProof(scheme, proof));
+                    READWRITE(obj.bls24SwitchHeight);
                 }
             }
         }

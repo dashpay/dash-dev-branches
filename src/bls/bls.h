@@ -6,6 +6,7 @@
 #define DASH_CRYPTO_BLS_H
 
 #include <bls/scheme.h>
+#include <bls24/enabled.h>
 #include <hash.h>
 #include <serialize.h>
 #include <span.h>
@@ -28,6 +29,22 @@ namespace bls24 {
 class G1;
 class G2;
 } // namespace bls24
+
+/**
+ * Whether what is left of a stream is a signature of BLS24-509. Where a signature is the last
+ * field of a message or payload, its size says which curve it is of: the 96 bytes of BLS12-381 or
+ * the 64 of BLS24-509. On a network without that curve the 64 bytes are never read as one, so that
+ * they fail to parse as they always did.
+ */
+template <typename Stream>
+bool BLSTailIsBls24(Stream& s)
+{
+    if constexpr (requires { s.size(); }) {
+        return bls24::Enabled() && s.size() == 64;
+    } else {
+        return false;
+    }
+}
 
 //! The number a secret key is, in locked memory that is wiped when it is released.
 //! A key that was never set, or was moved from, holds none.
@@ -438,7 +455,7 @@ public:
     [[nodiscard]] BLSCurve GetCurve() const { return NativeScheme(); }
     //! A signature of the key's own public key, in a domain apart from that of messages. Only
     //! for a key on BLS24-509.
-    [[nodiscard]] CBLSSignature ProvePossession() const;
+    [[nodiscard]] CBLSSignature ProvePossession(Span<const uint8_t> context) const;
 };
 
 static_assert(!BLSSetBytesTakesScheme<CBLSSecretKey>);
@@ -546,7 +563,7 @@ public:
 
     [[nodiscard]] BLSCurve GetCurve() const { return BLSCurveOf(NativeScheme()); }
     //! Whether this is what CBLSSecretKey::ProvePossession() of the key's secret returns
-    [[nodiscard]] bool VerifyPossession(const CBLSPublicKey& pubKey) const;
+    [[nodiscard]] bool VerifyPossession(const CBLSPublicKey& pubKey, Span<const uint8_t> context) const;
 };
 
 /**

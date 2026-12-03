@@ -1187,6 +1187,14 @@ public:
      *  blocks, which a snapshot chainstate takes from the record it carries:
      *  kept apart, background validation never reuses a state derived from it. */
     mutable VersionBitsCache m_background_versionbitscache;
+    //! Dash: the blocks that decided the switch to the quorums on BLS24-509 and the heights
+    //! they decided, one per chain this node has followed across its decision. Kept in the
+    //! block tree database as well. A block's coinbase is the authority; this is where it is
+    //! looked up without reading a block.
+    mutable Mutex m_bls24_decisions_mutex;
+    mutable std::vector<std::pair<const CBlockIndex*, int>> m_bls24_decisions GUARDED_BY(m_bls24_decisions_mutex);
+    void LoadBls24Decisions() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     VersionBitsCache& VersionBitsCacheFor(const CBlockIndex* pindexPrev) const
     {
         return m_ehf_router.BackgroundHolds(pindexPrev) ? m_background_versionbitscache : m_versionbitscache;
@@ -1313,13 +1321,22 @@ public:
     //! ResizeCoinsCaches() as needed.
     void MaybeRebalanceCaches() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
-    //! Whether the quorums on BLS24-509 sign in the block after pindexPrev: the bls24 deployment
-    //! has been active for the switch delay by then. Before that they exist but have no role.
+    //! Whether the quorums on BLS24-509 sign in the block after pindexPrev: the chain of
+    //! pindexPrev has decided the switch and the block is at or above the height it decided.
+    //! Before that they exist but have no role.
     bool IsBls24SigningActive(const CBlockIndex* pindexPrev) const;
     //! The same for a block at the given height on the chain of `known`, which may be an ancestor of
-    //! that block or a descendant. Ahead of `known` the answer is what holds if the deployment's
-    //! state does not change, which is the case once it is active.
+    //! that block or a descendant. A chain decides the switch nBls24SwitchWindow blocks ahead, so
+    //! the answer is exact for a height up to that many blocks above `known`.
     bool IsBls24SigningActiveAtHeight(const CBlockIndex* known, int height) const;
+    //! The switch height that the chain of `known` has decided at or below `known`, 0 if it has
+    //! not. Known for every chain whose deciding block this node has connected or holds a
+    //! snapshot above.
+    int Bls24SwitchHeight(const CBlockIndex* known) const;
+    //! Remembers that the coinbase of a block names a switch height, if the block is the one
+    //! that decided it: every block built on it has that switch height.
+    void RecordBls24Decision(const CBlockIndex& index, int switch_height) const;
+    void RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const;
 
     //! pindexPrev may be nullptr -- genesis has no parent, and a block index with no parent can
     //! never be a valid quorum base -- in which case no LLMQ type is enabled and this returns

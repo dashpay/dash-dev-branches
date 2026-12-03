@@ -361,7 +361,27 @@ template <typename Payload>
 void SignPayload(const CMutableTransaction& tx, Payload& payload, const CBLSSecretKey& key)
 {
     UpdateInputsHash(tx, payload);
-    payload.sig = key.Sign(::SerializeSigHash(payload));
+    if constexpr (requires { payload.SetOperatorSig(CBLSSignature{}); }) {
+        payload.SetOperatorSig(key.Sign(::SerializeSigHash(payload)));
+    } else {
+        payload.sig = key.Sign(::SerializeSigHash(payload));
+    }
+}
+
+//! A masternode with an operator key on BLS24-509 is operated with it: the fee is for a payload
+//! with a signature of that size.
+std::optional<ProviderTxError> CheckOperatorKey(const CBLSSecretKey& key, const CDeterministicMNState& mn_state)
+{
+    if (mn_state.HasBls24OperatorKey()) {
+        if (!key.IsBls24() || key.GetPublicKey() != mn_state.pubKeyOperatorBls24.Get()) {
+            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                         "the masternode has an operator key on BLS24-509: operatorKey must be its secret key");
+        }
+    } else if (key.IsBls24() || key.GetPublicKey() != mn_state.pubKeyOperator.Get()) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "the operator key does not belong to the registered public key");
+    }
+    return std::nullopt;
 }
 
 using MutableTxResult = std::variant<CMutableTransaction, ProviderTxError>;
@@ -958,12 +978,10 @@ ProviderTxResult<ProviderTxSubmission> UpdateService(node::NodeContext& node, Wa
                      strprintf("masternode with proTxHash %s is not a %s", request.pro_tx_hash.ToString(),
                                GetMnType(request.type).description));
     }
-    if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperator.Get()) {
-        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                     "the operator key does not belong to the registered public key");
-    }
+    if (auto error{CheckOperatorKey(request.operator_key, *dmn->pdmnState)}) return *error;
 
     CProUpServTx payload;
+    payload.fSigBls24 = request.operator_key.IsBls24();
     payload.proTxHash = request.pro_tx_hash;
     payload.nType = request.type;
     payload.nVersion = chain_snapshot.provider_tx_version;
@@ -1101,12 +1119,10 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
         return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                      strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
     }
-    if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperator.Get()) {
-        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                     "the operator key does not belong to the registered public key");
-    }
+    if (auto error{CheckOperatorKey(request.operator_key, *dmn->pdmnState)}) return *error;
 
     CProUpRevTx payload;
+    payload.fSigBls24 = request.operator_key.IsBls24();
     payload.proTxHash = request.pro_tx_hash;
     payload.nVersion = chain_snapshot.provider_tx_version;
     payload.nReason = request.reason;
@@ -1149,7 +1165,7 @@ ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, W
     CProUpBls24Tx payload;
     payload.proTxHash = request.pro_tx_hash;
     payload.pubKeyOperatorBls24 = request.bls24_key.GetPublicKey();
-    payload.possession = request.bls24_key.ProvePossession();
+    payload.possession = request.bls24_key.ProvePossession(CProUpBls24Tx::PossessionContext(payload.proTxHash));
     if (!request.operator_key.IsValid()) {
         payload.auth = CProUpBls24Tx::Auth::OWNER;
         if (dmn->pdmnState->IsShared()) {

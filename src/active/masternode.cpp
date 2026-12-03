@@ -329,6 +329,14 @@ CBLSPublicKey CActiveMasternodeManager::GetPubKey(bool bls24) const
 [[nodiscard]] std::vector<uint8_t> CActiveMasternodeManager::SignBasic(const uint256& hash) const
 {
     AssertLockNotHeld(cs);
+    // A masternode that has registered an operator key on BLS24-509 is known by that key
+    if (HasBls24OperatorKey()) {
+        const auto me{m_dmnman.GetListAtChainTip().GetMN(GetProTxHash())};
+        const CBLSPublicKey pubkey{GetPubKey(/*bls24=*/true)};
+        if (me && me->pdmnState->HasBls24OperatorKey() && me->pdmnState->pubKeyOperatorBls24.Get() == pubkey) {
+            return Sign(hash, /*bls24=*/true).ToByteVector(BLSScheme::Bls24);
+        }
+    }
     auto sig = Sign(hash);
     assert(sig.IsValid());
     return sig.ToByteVector();

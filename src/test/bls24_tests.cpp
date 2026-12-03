@@ -302,7 +302,13 @@ const char* const G2_GENERATOR{
     "e4744d30aa22dd5c826606f4770590b2"};
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(bls24_tests, BasicTestingSetup)
+//! The curve is off on a network that has not configured it, as regtest has not by default
+struct Bls24TestingSetup : BasicTestingSetup {
+    Bls24TestingSetup() { bls24::SetEnabled(true); }
+    ~Bls24TestingSetup() { bls24::SetEnabled(false); }
+};
+
+BOOST_FIXTURE_TEST_SUITE(bls24_tests, Bls24TestingSetup)
 
 BOOST_AUTO_TEST_CASE(group_order_and_sizes)
 {
@@ -325,7 +331,8 @@ BOOST_AUTO_TEST_CASE(reference_vectors)
 
         const bls24::G2 pk{bls24::PublicKeyOf(secret.data())};
         const bls24::G1 sig{bls24::Sign(secret.data(), hash)};
-        const bls24::G1 proof{bls24::ProvePossession(secret.data())};
+        // The reference signs the key alone: no context
+        const bls24::G1 proof{bls24::ProvePossession(secret.data(), {})};
         BOOST_CHECK_EQUAL(HexStr(Encoded(pk)), vector.public_key);
         BOOST_CHECK_EQUAL(HexStr(Encoded(sig)), vector.signature);
         BOOST_CHECK_EQUAL(HexStr(Encoded(proof)), vector.possession);
@@ -338,7 +345,7 @@ BOOST_AUTO_TEST_CASE(reference_vectors)
         BOOST_REQUIRE(decoded_proof.Decode(ParseHex(vector.possession)));
         BOOST_CHECK(decoded_pk == pk);
         BOOST_CHECK(bls24::Verify(decoded_pk, hash, decoded_sig));
-        BOOST_CHECK(bls24::VerifyPossession(decoded_pk, decoded_proof));
+        BOOST_CHECK(bls24::VerifyPossession(decoded_pk, decoded_proof, {}));
     }
 
     // The generators are the public key and, against the generator of G2, the key of secret one
@@ -665,11 +672,20 @@ BOOST_AUTO_TEST_CASE(proof_of_possession)
     FastRandomContext rng{uint256{8}};
     const Secret secret{RandomSecret(rng)}, other{RandomSecret(rng)};
     const bls24::G2 pk{bls24::PublicKeyOf(secret.data())};
-    const bls24::G1 proof{bls24::ProvePossession(secret.data())};
-    BOOST_CHECK(bls24::VerifyPossession(pk, proof));
-    BOOST_CHECK(!bls24::VerifyPossession(bls24::PublicKeyOf(other.data()), proof));
-    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::ProvePossession(other.data())));
-    BOOST_CHECK(!bls24::VerifyPossession(bls24::G2{}, bls24::G1{}));
+    const std::vector<uint8_t> context{rng.randbytes(64)};
+    const bls24::G1 proof{bls24::ProvePossession(secret.data(), context)};
+    BOOST_CHECK(bls24::VerifyPossession(pk, proof, context));
+    BOOST_CHECK(!bls24::VerifyPossession(bls24::PublicKeyOf(other.data()), proof, context));
+    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::ProvePossession(other.data(), context), context));
+    BOOST_CHECK(!bls24::VerifyPossession(bls24::G2{}, bls24::G1{}, context));
+
+    // A proof is for what it was made for: not for another context, a shorter one or none
+    std::vector<uint8_t> other_context{context};
+    other_context[40] ^= 1;
+    BOOST_CHECK(!bls24::VerifyPossession(pk, proof, other_context));
+    BOOST_CHECK(!bls24::VerifyPossession(pk, proof, Span{context}.first(32)));
+    BOOST_CHECK(!bls24::VerifyPossession(pk, proof, {}));
+    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::ProvePossession(secret.data(), {}), context));
 
     // A proof is no signature of the key's bytes as a message, and the other way round
     const uint256 hash{rng.rand256()};
@@ -725,7 +741,7 @@ BOOST_AUTO_TEST_CASE(every_thread_can_use_the_curve)
         [&] {
             CBLSSecretKey fresh;
             fresh.MakeNewKey(BLSCurve::Bls24_509);
-            return fresh.IsValid() && fresh.ProvePossession().VerifyPossession(fresh.GetPublicKey());
+            return fresh.IsValid() && fresh.ProvePossession({}).VerifyPossession(fresh.GetPublicKey(), {});
         },
         [&] { return bls24::IsSecretScalar(secret.data()); },
     };
@@ -997,11 +1013,13 @@ BOOST_AUTO_TEST_CASE(wrapper_operator_key_operations)
     BOOST_CHECK(!shared1.DHKeyExchange(sks[0], sk381.GetPublicKey()));
 
     // A proof of possession is for the key that made it, and is no signature of a message
-    const CBLSSignature proof{sks[0].ProvePossession()};
-    BOOST_CHECK(proof.VerifyPossession(pks[0]));
-    BOOST_CHECK(!proof.VerifyPossession(pks[1]));
-    BOOST_CHECK(!sigs[0].VerifyPossession(pks[0]));
-    BOOST_CHECK(!sk381.ProvePossession().IsValid());
+    const std::vector<uint8_t> context{1, 2, 3};
+    const CBLSSignature proof{sks[0].ProvePossession(context)};
+    BOOST_CHECK(proof.VerifyPossession(pks[0], context));
+    BOOST_CHECK(!proof.VerifyPossession(pks[0], {}));
+    BOOST_CHECK(!proof.VerifyPossession(pks[1], context));
+    BOOST_CHECK(!sigs[0].VerifyPossession(pks[0], context));
+    BOOST_CHECK(!sk381.ProvePossession(context).IsValid());
 }
 
 BOOST_AUTO_TEST_CASE(batch_verifier_keeps_the_curves_apart)

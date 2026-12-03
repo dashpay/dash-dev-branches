@@ -6,6 +6,8 @@
 
 #include <chainparams.h>
 
+#include <bls24/bls24.h>
+
 #include <llmq/params.h>
 #include <util/std23.h>
 
@@ -212,6 +214,9 @@ static void ReadBls24Args(const ArgsManager& args, CChainParams::Bls24Options& o
     if (args.IsArgSet("-bls24switchdelay")) {
         options.switch_delay = args.GetIntArg("-bls24switchdelay", 0);
     }
+    if (args.IsArgSet("-bls24minkeypercent")) {
+        options.min_key_percent = args.GetIntArg("-bls24minkeypercent", 0);
+    }
     if (args.IsArgSet("-llmqchainlocksbls24")) {
         options.llmq_chainlocks = args.GetArg("-llmqchainlocksbls24", "");
     }
@@ -353,6 +358,8 @@ void SelectParams(const ChainType chain)
 {
     SelectBaseParams(chain);
     globalChainParams = CreateChainParams(gArgs, chain);
+    bls24::SetEnabled(globalChainParams->GetConsensus().vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime !=
+                      Consensus::BIP9Deployment::NEVER_ACTIVE);
 }
 
 void SetupChainParamsOptions(ArgsManager& argsman)
@@ -360,7 +367,8 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     SetupChainParamsBaseOptions(argsman);
 
     argsman.AddArg("-bls24activationheight=<n>", "Activate the bls24 deployment, with which quorums on BLS24-509 start to form, at this height, without signalling. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-bls24switchdelay=<n>", "Blocks between the activation of the bls24 deployment and the block from which ChainLocks, InstantSend, EHF signals and asset unlocks are signed by the quorums on BLS24-509 (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24switchdelay=<n>", "Least number of blocks between the activation of the bls24 deployment and the first block that may decide the switch of ChainLocks, InstantSend, EHF signals and asset unlocks to the quorums on BLS24-509. The switch is decided at the first multiple of 24 blocks from there at which enough masternodes hold a key on BLS24-509 and every role has its quorums, and takes place 24 blocks later. (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24minkeypercent=<n>", "Share of the valid masternodes, in percent, that must have registered an operator key on BLS24-509 before a quorum on that curve forms and before the switch is decided (default: 80; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqchainlocksbls24=<quorum name>", "The quorum on BLS24-509 that takes over ChainLocks, or \"none\" to keep them on BLS12-381. (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqinstantsenddip0024bls24=<quorum name>", "The quorum on BLS24-509 that takes over InstantSend, or \"none\". (default: llmq_devnet_dip0024_bls24 on devnet, llmq_test_dip0024_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqmnhfbls24=<quorum name>", "The quorum on BLS24-509 that takes over EHF signals, or \"none\". (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

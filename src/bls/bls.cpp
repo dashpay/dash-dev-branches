@@ -525,13 +525,13 @@ CBLSSignature CBLSSecretKey::Sign(const uint256& hash) const
     return sigRet;
 }
 
-CBLSSignature CBLSSecretKey::ProvePossession() const
+CBLSSignature CBLSSecretKey::ProvePossession(Span<const uint8_t> context) const
 {
     if (!IsValid() || !IsBls24()) {
         return {};
     }
     CBLSSignature proof;
-    proof.bls24 = std::make_shared<const bls24::G1>(bls24::ProvePossession(bls24.data()));
+    proof.bls24 = std::make_shared<const bls24::G1>(bls24::ProvePossession(bls24.data(), context));
     proof.fValid = true;
     return proof;
 }
@@ -943,10 +943,10 @@ bool CBLSSignature::Recover(Span<CBLSSignature> sigs, Span<CBLSId> ids)
     return true;
 }
 
-bool CBLSSignature::VerifyPossession(const CBLSPublicKey& pubKey) const
+bool CBLSSignature::VerifyPossession(const CBLSPublicKey& pubKey, Span<const uint8_t> context) const
 {
     if (!IsValid() || !pubKey.IsValid() || !IsBls24() || !pubKey.IsBls24()) {
         return false;
     }
-    return bls24::VerifyPossession(*pubKey.bls24, *bls24);
+    return bls24::VerifyPossession(*pubKey.bls24, *bls24, context);
 }

@@ -98,7 +98,13 @@ constexpr Consensus::LLMQType BLS24_ROTATED_TYPE{Consensus::LLMQType::LLMQ_TEST_
 constexpr Consensus::LLMQType BASE_TYPE{Consensus::LLMQType::LLMQ_TEST};
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(bls24_llmq_tests, BasicTestingSetup)
+//! The curve is off on a network that has not configured it, as regtest has not by default
+struct Bls24TestingSetup : BasicTestingSetup {
+    Bls24TestingSetup() { bls24::SetEnabled(true); }
+    ~Bls24TestingSetup() { bls24::SetEnabled(false); }
+};
+
+BOOST_FIXTURE_TEST_SUITE(bls24_llmq_tests, Bls24TestingSetup)
 
 BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
 {
@@ -461,19 +467,24 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     v4.merkleRootAssetUnlocks = InsecureRand256();
     const auto v4_bytes{RoundTrip(v4, 2 + 4 + 32 + 32 + 1 + SIG_381 + 8 + 32)};
 
-    // Version 5 with a ChainLock of BLS12-381: the fields of version 4, then scheme 0 and no proof
+    // Version 5 with a ChainLock of BLS12-381: the fields of version 4, then scheme 0, no proof
+    // and the switch height
+    const size_t SWITCH{4};
     CCbTx v5{v4};
     v5.nVersion = CCbTx::Version::CLSIG_SCHEME;
-    const auto v5_bytes{RoundTrip(v5, v4_bytes.size() + 1 + 1)};
+    v5.bls24SwitchHeight = 0x01020304;
+    const auto v5_bytes{RoundTrip(v5, v4_bytes.size() + 1 + 1 + SWITCH)};
     BOOST_CHECK(std::equal(v4_bytes.begin() + 2, v4_bytes.end(), v5_bytes.begin() + 2));
     BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size()], CCbTx::CL_SCHEME_BLS12_381);
     BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size() + 1], 0);
+    BOOST_CHECK_EQUAL(HexStr(Span{v5_bytes}.last(SWITCH)), "04030201");
+    BOOST_CHECK_EQUAL(Read<CCbTx>(v5_bytes).bls24SwitchHeight, 0x01020304U);
 
     // With one of BLS24-509: the 96 bytes are zero and nothing before the new fields has moved
     const CBLSSignature sig{NewKey().Sign(block_hash)};
     CCbTx v5_bls24{v5};
     v5_bls24.bestCLSignature.Set(sig);
-    const auto v5_bls24_bytes{RoundTrip(v5_bls24, v4_bytes.size() + 1 + 1 + SIG)};
+    const auto v5_bls24_bytes{RoundTrip(v5_bls24, v4_bytes.size() + 1 + 1 + SIG + SWITCH)};
     const size_t sig_offset{2 + 4 + 32 + 32 + 1};
     BOOST_CHECK(std::all_of(v5_bls24_bytes.begin() + sig_offset, v5_bls24_bytes.begin() + sig_offset + SIG_381,
                             [](uint8_t b) { return b == 0; }));
@@ -492,7 +503,7 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     CCbTx v5_null{v5};
     v5_null.bestCLHeightDiff = 0;
     v5_null.bestCLSignature = CBLSLazySignature();
-    const auto v5_null_bytes{RoundTrip(v5_null, v4_bytes.size() + 2)};
+    const auto v5_null_bytes{RoundTrip(v5_null, v4_bytes.size() + 2 + SWITCH)};
     BOOST_CHECK(!Read<CCbTx>(v5_null_bytes).bestCLSignature.Get().IsValid());
 
     TxValidationState state;
@@ -510,21 +521,26 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     std::copy(v4_bytes.begin() + sig_offset, v4_bytes.begin() + sig_offset + SIG_381, bad.begin() + sig_offset);
     BOOST_CHECK(!Reads<CCbTx>(bad)); // two ChainLocks
     bad = v5_bls24_bytes;
-    std::fill(bad.end() - SIG, bad.end(), 0); // a proof of zeros
+    std::fill(bad.end() - SWITCH - SIG, bad.end() - SWITCH, 0); // a proof of zeros
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bls24_bytes;
     bad[v4_bytes.size() + 1] = SIG - 1; // a proof of the wrong size
-    bad.pop_back();
+    bad.erase(bad.end() - SWITCH - 1);
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bytes;
     bad[v4_bytes.size()] = CCbTx::CL_SCHEME_BLS24_509; // the scheme without its proof
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bytes;
-    bad.pop_back(); // version 5 without the new fields
+    bad.pop_back(); // a switch height that is cut short
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bytes;
+    bad.resize(v4_bytes.size() + 2); // version 5 without the switch height
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad.resize(v4_bytes.size()); // and without any of the new fields
     BOOST_CHECK(!Reads<CCbTx>(bad));
     // A proof that is no point of the group is read, as the 96 bytes are, and fails the check
     bad = v5_bls24_bytes;
-    bad.back() ^= 1;
+    bad[bad.size() - SWITCH - 1] ^= 1;
     BOOST_REQUIRE(Reads<CCbTx>(bad));
     TxValidationState bad_state;
     BOOST_CHECK(!CheckCbTx(Read<CCbTx>(bad), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, bad_state));
@@ -776,7 +792,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
     CProUpBls24Tx ptx;
     ptx.proTxHash = InsecureRand256();
     ptx.pubKeyOperatorBls24 = key.GetPublicKey();
-    ptx.possession = key.ProvePossession();
+    ptx.possession = key.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash));
     ptx.inputsHash = InsecureRand256();
     const size_t without_sig{2 + 32 + 1 + PK + SIG + 32};
 
@@ -823,10 +839,29 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
 
     // The proof of possession of another key, and a signature that is none
     bad = ptx;
-    bad.possession = NewKey().ProvePossession();
+    bad.possession = NewKey().ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash));
     state = TxValidationState{};
     BOOST_CHECK(!bad.IsTriviallyValid(state, true));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
+    // The proof this key made for another masternode, for another chain, and for nothing in particular
+    for (const auto& context : {CProUpBls24Tx::PossessionContext(InsecureRand256()),
+                                [&] {
+                                    auto other_chain{CProUpBls24Tx::PossessionContext(ptx.proTxHash)};
+                                    other_chain.back() ^= 1;
+                                    return other_chain;
+                                }(),
+                                std::vector<uint8_t>{}}) {
+        bad.possession = key.ProvePossession(context);
+        state = TxValidationState{};
+        BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
+    }
+    // It is the hash of the masternode and then the genesis block of the chain
+    const auto context{CProUpBls24Tx::PossessionContext(ptx.proTxHash)};
+    BOOST_REQUIRE_EQUAL(context.size(), 64U);
+    BOOST_CHECK(std::equal(ptx.proTxHash.begin(), ptx.proTxHash.end(), context.begin()));
+    const uint256 genesis{Params().GenesisBlock().GetHash()};
+    BOOST_CHECK(std::equal(genesis.begin(), genesis.end(), context.begin() + 32));
     BOOST_CHECK(bad.IsTriviallyValid(state, /*check_sigs=*/false));
     bad.possession = key.Sign(::SerializeHash(key.GetPublicKey()));
     state = TxValidationState{};

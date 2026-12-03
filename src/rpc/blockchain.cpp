@@ -1523,8 +1523,28 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
     }
     rv.pushKV("active", ThresholdState::ACTIVE == next_state);
     if (id == Consensus::DEPLOYMENT_BLS24 && ThresholdState::ACTIVE == next_state) {
-        rv.pushKV("signing_height", chainman.m_versionbitscache.StateSinceHeight(blockindex, chainman.GetConsensus(), id) +
-                                        chainman.GetConsensus().nBls24SwitchDelay);
+        const auto status{chainman.ActiveChainstate().m_special_tx.GetBls24SwitchStatus(blockindex)};
+        UniValue sw(UniValue::VOBJ);
+        if (status.switch_height == 0) sw.pushKV("next_decision_height", status.next_decision_height);
+        sw.pushKV("masternodes_valid", status.valid);
+        sw.pushKV("masternodes_registered", status.registered);
+        sw.pushKV("masternodes_required", status.required);
+        if (status.required_evo != 0) {
+            sw.pushKV("evonodes_valid", status.valid_evo);
+            sw.pushKV("evonodes_registered", status.registered_evo);
+            sw.pushKV("evonodes_required", status.required_evo);
+        }
+        UniValue quorums(UniValue::VOBJ);
+        for (const auto& q : status.quorums) {
+            UniValue entry(UniValue::VOBJ);
+            entry.pushKV("mined", q.mined);
+            entry.pushKV("needed", q.needed);
+            quorums.pushKV(std::string{Assert(Params().GetLLMQ(q.type))->name}, entry);
+        }
+        sw.pushKV("quorums", quorums);
+        sw.pushKV("ready", status.Ready());
+        if (status.switch_height != 0) rv.pushKV("signing_height", status.switch_height);
+        rv.pushKV("bls24_switch", sw);
     }
     rv.pushKV("bip9", bip9);
 
@@ -1639,7 +1659,26 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
     {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
-    {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
+    {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status, once the chain has decided it: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
+    {RPCResult::Type::OBJ, "bls24_switch", /*optional=*/true, "only for \"bls24\" with \"active\" status: what the switch to the quorums on BLS24-509 waits for",
+    {
+        {RPCResult::Type::NUM, "next_decision_height", /*optional=*/true, "the next height at which a block decides the switch if the conditions hold for its parent (only while it is not decided)"},
+        {RPCResult::Type::NUM, "masternodes_valid", "valid masternodes"},
+        {RPCResult::Type::NUM, "masternodes_registered", "valid masternodes with an operator key on BLS24-509"},
+        {RPCResult::Type::NUM, "masternodes_required", "the number of them the switch asks for"},
+        {RPCResult::Type::NUM, "evonodes_valid", /*optional=*/true, "valid evo masternodes (only if Platform passes to a quorum on BLS24-509)"},
+        {RPCResult::Type::NUM, "evonodes_registered", /*optional=*/true, "valid evo masternodes with an operator key on BLS24-509"},
+        {RPCResult::Type::NUM, "evonodes_required", /*optional=*/true, "the number of them the switch asks for"},
+        {RPCResult::Type::OBJ_DYN, "quorums", "the quorum types on BLS24-509 that take over a role",
+        {
+            {RPCResult::Type::OBJ, "name", "a quorum type",
+            {
+                {RPCResult::Type::NUM, "mined", "quorums of the type with a mined commitment"},
+                {RPCResult::Type::NUM, "needed", "the number of quorums the type signs with"},
+            }},
+        }},
+        {RPCResult::Type::BOOL, "ready", "whether the conditions of the switch hold"},
+    }},
     {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
     {
         {RPCResult::Type::NUM, "bit", /*optional=*/true, "the bit (0-28) in the block version field used to signal this softfork (only for \"started\" and \"locked_in\" status)"},

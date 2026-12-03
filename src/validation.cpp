@@ -3576,6 +3576,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        m_chainman.RecordBls24Decision(*pindexNew, blockConnecting);
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;
@@ -5462,6 +5463,7 @@ bool ChainstateManager::LoadBlockIndex()
         if (!ret) return false;
 
         m_blockman.ScanAndUnlinkAlreadyPrunedFiles();
+        LoadBls24Decisions();
 
         // Candidate admission below Asserts the snapshot base for the
         // background chainstate, so a base missing from the on-disk block
@@ -6968,15 +6970,72 @@ bool ChainstateManager::IsBls24SigningActive(const CBlockIndex* pindexPrev) cons
 
 bool ChainstateManager::IsBls24SigningActiveAtHeight(const CBlockIndex* known, int height) const
 {
+    if (known == nullptr || height <= 0) return false;
+    const int switch_height{Bls24SwitchHeight(known)};
+    return switch_height != 0 && height >= switch_height;
+}
+
+int ChainstateManager::Bls24SwitchHeight(const CBlockIndex* known) const
+{
+    if (known == nullptr || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return 0;
+    LOCK(m_bls24_decisions_mutex);
+    for (const auto& [decision, switch_height] : m_bls24_decisions) {
+        if (known->GetAncestor(decision->nHeight) == decision) return switch_height;
+    }
+    return 0;
+}
+
+static const std::string DB_BLS24_DECISION{"bls24_decision"};
+
+void ChainstateManager::RecordBls24Decision(const CBlockIndex& index, int switch_height) const
+{
+    const int decided_at{switch_height - GetConsensus().nBls24SwitchWindow};
+    if (switch_height <= 0 || decided_at <= 0 || index.nHeight < decided_at) return;
+    const CBlockIndex* decision{index.GetAncestor(decided_at)};
+    if (decision == nullptr) return;
+    {
+        LOCK(m_bls24_decisions_mutex);
+        if (std::ranges::any_of(m_bls24_decisions, [&](const auto& known) { return known.first == decision; })) return;
+        m_bls24_decisions.emplace_back(decision, switch_height);
+    }
+    LogPrintf("Block %s at height %d decided the switch to the quorums on BLS24-509 at height %d\n",
+              decision->GetBlockHash().ToString(), decision->nHeight, switch_height);
+    LOCK(::cs_main);
+    if (m_blockman.m_block_tree_db != nullptr) {
+        m_blockman.m_block_tree_db->Write(std::make_pair(DB_BLS24_DECISION, decision->GetBlockHash()), switch_height,
+                                          /*fSync=*/true);
+    }
+}
+
+void ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const
+{
     const auto& consensus{GetConsensus()};
-    if (known == nullptr || height <= 0 || !DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24)) return false;
-    // The state that holds for the block at that height is that of its parent
-    const CBlockIndex* pindexPrev{known->nHeight >= height ? known->GetAncestor(height - 1) : known};
-    if (pindexPrev == nullptr) return false;
-    VersionBitsCache& cache{VersionBitsCacheFor(pindexPrev)};
-    if (cache.State(pindexPrev, consensus, Consensus::DEPLOYMENT_BLS24) != ThresholdState::ACTIVE) return false;
-    const int active_since{cache.StateSinceHeight(pindexPrev, consensus, Consensus::DEPLOYMENT_BLS24)};
-    return height >= active_since + consensus.nBls24SwitchDelay;
+    // Only the block that decides is looked at: it is at a decision height
+    if (!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) || index.nHeight % consensus.nBls24SwitchWindow != 0 ||
+        block.vtx.empty() || block.vtx[0]->nType != TRANSACTION_COINBASE) {
+        return;
+    }
+    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    if (!cbtx || cbtx->nVersion < CCbTx::Version::CLSIG_SCHEME) return;
+    if (cbtx->bls24SwitchHeight == static_cast<uint32_t>(index.nHeight + consensus.nBls24SwitchWindow)) {
+        RecordBls24Decision(index, static_cast<int>(cbtx->bls24SwitchHeight));
+    }
+}
+
+void ChainstateManager::LoadBls24Decisions()
+{
+    AssertLockHeld(::cs_main);
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || m_blockman.m_block_tree_db == nullptr) return;
+    const std::unique_ptr<CDBIterator> it{m_blockman.m_block_tree_db->NewIterator()};
+    LOCK(m_bls24_decisions_mutex);
+    for (it->Seek(std::make_pair(DB_BLS24_DECISION, uint256{})); it->Valid(); it->Next()) {
+        std::pair<std::string, uint256> key;
+        int switch_height{0};
+        if (!it->GetKey(key) || key.first != DB_BLS24_DECISION) break;
+        const CBlockIndex* decision{m_blockman.LookupBlockIndex(key.second)};
+        if (decision == nullptr || !it->GetValue(switch_height)) continue;
+        m_bls24_decisions.emplace_back(decision, switch_height);
+    }
 }
 
 void ChainstateManager::MaybeRebalanceCaches()

@@ -113,7 +113,13 @@ void CheckStructure(Span<const uint8_t> buffer)
     CheckStructure<T>(buffer, [](DataStream& s, T& obj) { s >> obj; }, [](DataStream& s, const T& obj) { s << obj; });
 }
 
-void initialize_bls24_structures() { SelectParams(ChainType::REGTEST); }
+//! The curve is off on a network that has not configured it: these targets are about it being on
+void initialize_bls24() { bls24::SetEnabled(true); }
+void initialize_bls24_structures()
+{
+    SelectParams(ChainType::REGTEST);
+    initialize_bls24();
+}
 } // namespace
 
 FUZZ_TARGET(bls24_structures_deserialize, .init = initialize_bls24_structures)
@@ -161,11 +167,11 @@ FUZZ_TARGET(bls24_structures_deserialize, .init = initialize_bls24_structures)
     }
 }
 
-FUZZ_TARGET(bls24_decode_g1) { CheckDecoding<bls24::G1, bls24::G1_SIZE>(buffer); }
+FUZZ_TARGET(bls24_decode_g1, .init = initialize_bls24) { CheckDecoding<bls24::G1, bls24::G1_SIZE>(buffer); }
 
-FUZZ_TARGET(bls24_decode_g2) { CheckDecoding<bls24::G2, bls24::G2_SIZE>(buffer); }
+FUZZ_TARGET(bls24_decode_g2, .init = initialize_bls24) { CheckDecoding<bls24::G2, bls24::G2_SIZE>(buffer); }
 
-FUZZ_TARGET(bls24_objects_deserialize)
+FUZZ_TARGET(bls24_objects_deserialize, .init = initialize_bls24)
 {
     CheckWrapper<CBLSPublicKey>(buffer, BLSScheme::Bls24);
     CheckWrapper<CBLSSignature>(buffer, BLSScheme::Bls24);
@@ -185,7 +191,7 @@ FUZZ_TARGET(bls24_objects_deserialize)
     if (direct.IsValid()) assert(lazy.Get() == direct);
 }
 
-FUZZ_TARGET(bls24_verify)
+FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
 {
     // A public key, a signature and a message, all from the input: verification of whatever
     // decodes must give an answer, and the same one each time.
@@ -206,6 +212,6 @@ FUZZ_TARGET(bls24_verify)
     if (sig.IsValid() && pk.IsValid()) {
         assert(valid == sig.VerifyInsecureAggregated(pks, hashes));
         (void)sig.VerifySecureAggregated(pks, hash);
-        (void)sig.VerifyPossession(pk);
+        (void)sig.VerifyPossession(pk, hash);
     }
 }

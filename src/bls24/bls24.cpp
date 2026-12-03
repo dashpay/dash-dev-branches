@@ -9,6 +9,7 @@
 #include <support/cleanse.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstring>
 #include <memory>
@@ -220,6 +221,10 @@ Scalar ToScalar(const Number& number)
 }
 } // namespace
 
+static std::atomic<bool> g_enabled{false};
+bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
+void SetEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_relaxed); }
+
 G1::G1()
 {
     Enter();
@@ -241,6 +246,7 @@ bool G1::operator==(const G1& other) const
 
 bool G1::Decode(Span<const uint8_t> bytes)
 {
+    if (!Enabled()) return false;
     Enter();
     bool infinity;
     if (!DecodeCurvePoint(*this, bytes, infinity)) return false;
@@ -306,6 +312,7 @@ bool G2::operator==(const G2& other) const
 
 bool G2::Decode(Span<const uint8_t> bytes)
 {
+    if (!Enabled()) return false;
     Enter();
     bool infinity;
     if (!DecodeCurvePoint(*this, bytes, infinity)) return false;
@@ -415,11 +422,18 @@ G1 Sign(const uint8_t* secret, const uint256& hash)
     return sig;
 }
 
-G1 ProvePossession(const uint8_t* secret)
+//! What a proof of possession signs: the encoding of the key, then the context
+static std::vector<uint8_t> PossessionMessage(const G2& pk, Span<const uint8_t> context)
 {
-    std::array<uint8_t, G2_SIZE> pk;
-    PublicKeyOf(secret).Encode(pk.data());
-    G1 proof{HashToG1(pk, POP_DST)};
+    std::vector<uint8_t> message(G2_SIZE + context.size());
+    pk.Encode(message.data());
+    std::copy(context.begin(), context.end(), message.begin() + G2_SIZE);
+    return message;
+}
+
+G1 ProvePossession(const uint8_t* secret, Span<const uint8_t> context)
+{
+    G1 proof{HashToG1(PossessionMessage(PublicKeyOf(secret), context), POP_DST)};
     const Number k{secret};
     ep_mul_lwreg(P(proof), P(proof), k.get());
     return proof;
@@ -449,13 +463,12 @@ bool VerifyAggregated(Span<const G2* const> pks, Span<const uint256> hashes, con
     return PairingProductIsOne(g1, g2);
 }
 
-bool VerifyPossession(const G2& pk, const G1& proof)
+bool VerifyPossession(const G2& pk, const G1& proof, Span<const uint8_t> context)
 {
     Enter();
     if (pk.IsInfinity() || proof.IsInfinity()) return false;
-    std::array<uint8_t, G2_SIZE> bytes;
-    pk.Encode(bytes.data());
-    return PairingProductIsOne({*P(proof), *P(HashToG1(bytes, POP_DST))}, {*P(NegativeGenerator()), *P(pk)});
+    return PairingProductIsOne({*P(proof), *P(HashToG1(PossessionMessage(pk, context), POP_DST))},
+                               {*P(NegativeGenerator()), *P(pk)});
 }
 
 G1 WeightedSum(Span<const G1* const> points, Span<const Scalar> factors)

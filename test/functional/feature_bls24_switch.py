@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""The switch to the quorums on BLS24-509 waits for the keys and the quorums, by a rule of the chain.
+
+A block at a decision height decides the switch if, for its parent, enough of the valid masternodes
+hold an operator key on BLS24-509 and every role that moves has the quorums it signs with. It names
+the switch height in its coinbase and every later block repeats it. Until then every role stays
+with BLS12-381 and nothing stalls: with too few keys no quorum on BLS24-509 forms at all, ChainLocks
+are those of BLS12-381 and decision heights pass. Once enough masternodes register, the quorums form
+and the next decision height decides. A block that names another height than the rule gives is
+invalid. A competing branch decides for itself, a restarted node remembers and a new node agrees.
+"""
+
+import struct
+
+from test_framework.messages import CBlock, from_hex
+from test_framework.test_framework import DashTestFramework
+from test_framework.util import (
+    append_config,
+    assert_equal,
+    assert_greater_than,
+    initialize_datadir,
+)
+
+DKG_INTERVAL = 24
+V24_HEIGHT = 250
+ACTIVATION_HEIGHT = 15 * DKG_INTERVAL
+SWITCH_DELAY = DKG_INTERVAL
+SWITCH_WINDOW = 24
+
+LLMQ_TEST_BLS24 = 110
+SCHEME_BLS12_381 = 0
+SCHEME_BLS24_509 = 1
+
+
+class Bls24SwitchTest(DashTestFramework):
+    def add_options(self, parser):
+        self.add_wallet_options(parser)
+
+    def set_test_params(self):
+        args = [
+            f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
+            f"-bls24activationheight={ACTIVATION_HEIGHT}",
+            f"-bls24switchdelay={SWITCH_DELAY}",
+            # ChainLocks and EHF signals move, to llmq_test_bls24: the other roles stay
+            "-llmqinstantsenddip0024bls24=none",
+            "-llmqplatformbls24=none",
+        ]
+        self.set_dash_test_params(6, 5, [args] * 6)
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def switch_info(self, node=None):
+        return (node or self.nodes[0]).getdeploymentinfo()["deployments"]["bls24"]
+
+    def coinbase_payload(self, node, block_hash=None):
+        return node.getblock(block_hash or node.getbestblockhash(), 2)["tx"][0]["cbTx"]
+
+    def mine_to(self, height):
+        node = self.nodes[0]
+        while node.getblockcount() < height:
+            self.bump_mocktime(1)
+            self.generate(node, min(10, height - node.getblockcount()), sync_fun=self.sync_blocks)
+
+    def register(self, masternodes):
+        """The masternodes register a key each, by their operator key of BLS12-381, and are given its secret"""
+        node = self.nodes[0]
+        addresses = [node.getnewaddress() for _ in masternodes]
+        node.sendmany("", {address: 1 for address in addresses})
+        self.sync_mempools()
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        for mn, address in zip(masternodes, addresses):
+            key = node.bls24("generate")
+            self.bls24_keys[mn.proTxHash] = key
+            node.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)
+        self.mine_bls24_key_changes(masternodes)
+        for mn in masternodes:
+            append_config(mn.get_node(self).datadir_path, [f"masternodebls24privkey={self.bls24_keys[mn.proTxHash]['secret']}"])
+            self.stop_node(mn.nodeIdx)
+            self.start_masternode(mn)
+            self.connect_nodes(mn.nodeIdx, 0)
+        self.sync_blocks()
+        for mn in masternodes:
+            self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")
+
+    def with_switch_height(self, block_hash, switch_height):
+        """The block with another switch height in its coinbase, which is the last field of the payload"""
+        block = from_hex(CBlock(), self.nodes[0].getblock(block_hash, 0))
+        payload = block.vtx[0].vExtraPayload
+        assert_equal(struct.unpack("<I", payload[-4:])[0], self.coinbase_payload(self.nodes[0], block_hash)["bls24SwitchHeight"])
+        block.vtx[0].vExtraPayload = payload[:-4] + struct.pack("<I", switch_height)
+        block.vtx[0].rehash()
+        block.hashMerkleRoot = block.calc_merkle_root()
+        block.solve()
+        return block
+
+    def run_test(self):
+        node = self.nodes[0]
+        node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        self.wait_for_sporks_same()
+        self.mine_quorum()
+        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.bls24_keys = {}
+
+        self.test_too_few_keys()
+        self.test_decision()
+        self.test_wrong_switch_heights()
+        self.test_switch()
+        self.test_restart_and_fresh_node()
+        self.test_competing_branch()
+
+    def test_too_few_keys(self):
+        node = self.nodes[0]
+        self.log.info("Three of five masternodes hold a key: no quorum on BLS24-509 forms, no block decides, nothing stalls")
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        self.register(self.mninfo[:3])
+        status = self.switch_info()["bls24_switch"]
+        assert_equal(status["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY)
+        assert_equal((status["masternodes_valid"], status["masternodes_registered"], status["masternodes_required"]), (5, 3, 4))
+        assert_equal(status["ready"], False)
+
+        # Past two decision heights and three DKG cycles. Three members would make a quorum of
+        # llmq_test_bls24, were its members not held back until the share of the switch has registered.
+        self.mine_to(ACTIVATION_HEIGHT + SWITCH_DELAY + SWITCH_WINDOW + 3)
+        info = self.switch_info()
+        assert "signing_height" not in info
+        status = info["bls24_switch"]
+        assert_equal(status["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY + 2 * SWITCH_WINDOW)
+        assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 0, "needed": 2}})
+        assert "llmq_test_bls24" not in node.quorum("list") or node.quorum("list")["llmq_test_bls24"] == []
+        for height in (ACTIVATION_HEIGHT + SWITCH_DELAY, ACTIVATION_HEIGHT + SWITCH_DELAY + SWITCH_WINDOW):
+            assert_equal(self.coinbase_payload(node, node.getblockhash(height))["bls24SwitchHeight"], 0)
+        # The quorums of BLS12-381 go on: their DKGs, and ChainLocks by them
+        before = len(node.quorum("list")["llmq_test"])
+        self.mine_quorum()
+        assert_greater_than(len(node.quorum("list", 10)["llmq_test"]), before - 1)
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
+
+    def test_decision(self):
+        node = self.nodes[0]
+        self.log.info("A fourth masternode registers: the quorums form and the next decision height decides")
+        self.register(self.mninfo[3:4])
+        status = self.switch_info()["bls24_switch"]
+        assert_equal((status["masternodes_registered"], status["masternodes_required"]), (4, 4))
+        assert_equal(status["ready"], False)
+        # The members of a quorum are those of the list eight blocks below its base: past the
+        # start of the cycle that is under way, so that the next one sees the fourth key
+        self.mine_to(node.getblockcount() - node.getblockcount() % DKG_INTERVAL + DKG_INTERVAL + 1)
+        assert_equal(self.switch_info()["bls24_switch"]["quorums"], {"llmq_test_bls24": {"mined": 0, "needed": 2}})
+        for count in (1, 2):
+            self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+            status = self.switch_info()["bls24_switch"]
+            assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": count, "needed": 2}})
+        assert_equal(status["ready"], True)
+        # No member of the two quorums is the masternode without a key
+        outsider = self.mninfo[4].proTxHash
+        for quorum_hash in node.quorum("list")["llmq_test_bls24"]:
+            assert outsider not in [member["proTxHash"] for member in node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["members"]]
+
+        self.decision_height = status["next_decision_height"]
+        assert_equal(self.decision_height % SWITCH_WINDOW, 0)
+        # A block below the decision height decides nothing, whatever holds for it
+        self.mine_to(self.decision_height - 1)
+        assert_equal(self.coinbase_payload(node)["bls24SwitchHeight"], 0)
+        assert "signing_height" not in self.switch_info()
+        self.switch_height = self.decide_bls24_switch(node)
+        assert_equal(self.switch_height, self.decision_height + SWITCH_WINDOW)
+        assert_equal(node.getblockcount(), self.decision_height)
+        for n in self.nodes:
+            assert_equal(self.switch_info(n)["signing_height"], self.switch_height)
+        # Decided, and still every role is with BLS12-381 until that height
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        assert_equal(self.coinbase_payload(node, tip)["bls24SwitchHeight"], self.switch_height)
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
+
+    def test_wrong_switch_heights(self):
+        node = self.nodes[0]
+        self.log.info("A block that names another switch height than the rule gives is invalid")
+        cases = [
+            # a block that decides nothing names a height
+            (self.decision_height - 1, self.decision_height + SWITCH_WINDOW),
+            # the block that decides names none, an earlier one, a later one
+            (self.decision_height, 0),
+            (self.decision_height, self.decision_height + 1),
+            (self.decision_height, self.switch_height + SWITCH_WINDOW),
+            # a block after it names none, another
+            (self.decision_height + 1, 0),
+            (self.decision_height + 1, self.switch_height + 1),
+        ]
+        tip = node.getbestblockhash()
+        for i in range(1, len(self.nodes)):
+            self.disconnect_nodes(0, i)
+        # A ChainLock keeps its chain: let go of them on the node that is rewound
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800)
+        for height, wrong in cases:
+            block_hash = node.getblockhash(height)
+            block = self.with_switch_height(block_hash, wrong)
+            node.invalidateblock(block_hash)
+            assert_equal(node.getblockcount(), height - 1)
+            assert_equal(node.submitblock(block.serialize().hex()), "bad-cbtx-bls24-switch")
+            assert_equal(node.getblockcount(), height - 1)
+            node.reconsiderblock(block_hash)
+            assert_equal(node.getbestblockhash(), tip)
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        for i in range(1, len(self.nodes)):
+            self.connect_nodes(i, 0)
+        self.wait_for_sporks_same()
+
+    def test_switch(self):
+        node = self.nodes[0]
+        self.log.info("From the block before the switch height ChainLocks are those of the quorums on BLS24-509")
+        self.mine_to(self.switch_height - 2)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        for n in self.nodes:
+            assert_equal(n.getbestchainlock()["scheme"], SCHEME_BLS24_509)
+        self.mine_to(self.switch_height + 3)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
+        assert_equal(self.coinbase_payload(node)["bls24SwitchHeight"], self.switch_height)
+
+    def test_restart_and_fresh_node(self):
+        node = self.nodes[0]
+        self.log.info("A restarted node remembers the decision, a new node and a reindexed one arrive at it")
+        index = self.mninfo[4].nodeIdx
+        self.stop_node(index)
+        self.start_masternode(self.mninfo[4])
+        # Before it hears of any block
+        assert_equal(self.switch_info(self.nodes[index])["signing_height"], self.switch_height)
+        self.connect_nodes(index, 0)
+        self.sync_blocks()
+
+        fresh_index = len(self.nodes)
+        datadir = initialize_datadir(self.options.tmpdir, fresh_index, self.chain, self.disable_autoconnect)
+        self.append_dip3_config(datadir)
+        self.add_dynamically_node(self.extra_args[0])
+        self.start_node(fresh_index)
+        fresh = self.nodes[fresh_index]
+        self.connect_nodes(fresh_index, 0)
+        self.sync_blocks([node, fresh])
+        assert_equal(self.switch_info(fresh), self.switch_info(node))
+        new_tip = self.generate(node, 1, sync_fun=lambda: self.sync_blocks([node, fresh]))[0]
+        self.wait_for_chainlocked_block(fresh, new_tip)
+        assert_equal(fresh.getbestchainlock()["scheme"], SCHEME_BLS24_509)
+
+        self.restart_node(fresh_index, extra_args=self.extra_args[0] + ["-reindex"])
+        self.connect_nodes(fresh_index, 0)
+        self.sync_blocks([node, fresh])
+        assert_equal(self.switch_info(fresh), self.switch_info(node))
+        self.sync_blocks()
+
+    def test_competing_branch(self):
+        node = self.nodes[0]
+        self.log.info("A branch on which a masternode gave up its key before the decision height does not switch")
+        tip = node.getbestblockhash()
+        height = node.getblockcount()
+        for i in range(1, len(self.nodes)):
+            self.disconnect_nodes(0, i)
+        # A ChainLock keeps its chain: let go of them on the node that is rewound
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800)
+
+        # Back to three blocks below the decision height: decided on the branch that is left
+        branch_point = node.getblockhash(self.decision_height - 2)
+        node.invalidateblock(branch_point)
+        assert_equal(node.getblockcount(), self.decision_height - 3)
+        info = self.switch_info()
+        assert "signing_height" not in info
+        assert_equal(info["bls24_switch"]["ready"], True)
+        # One of the four steps down, with its key on BLS24-509: three of the four that remain valid
+        mn = self.mninfo[3]
+        fee_source = node.getnewaddress()
+        node.sendtoaddress(fee_source, 1)
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        node.protx("revoke", mn.proTxHash, self.bls24_keys[mn.proTxHash]["secret"], 1, fee_source)
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_equal(node.getblockcount(), self.decision_height - 1)
+        assert "pubKeyOperatorBls24" not in node.protx("info", mn.proTxHash)["state"]
+        status = self.switch_info()["bls24_switch"]
+        assert_equal((status["masternodes_valid"], status["masternodes_registered"], status["masternodes_required"]), (4, 3, 4))
+        assert_equal(status["ready"], False)
+        while node.getblockcount() < self.switch_height + 2:
+            self.bump_mocktime(1)
+            self.generate(node, 1, sync_fun=self.no_op)
+        info = self.switch_info()
+        assert "signing_height" not in info
+        assert_equal(info["bls24_switch"]["next_decision_height"], self.switch_height + SWITCH_WINDOW)
+        assert_equal(self.coinbase_payload(node, node.getblockhash(self.decision_height))["bls24SwitchHeight"], 0)
+        assert_equal(self.coinbase_payload(node)["bls24SwitchHeight"], 0)
+
+        self.log.info("Back on the branch that decided, the switch is where it was")
+        assert_greater_than(height, node.getblockcount())
+        node.reconsiderblock(branch_point)
+        self.wait_until(lambda: node.getbestblockhash() == tip, timeout=60)
+        assert_equal(self.switch_info()["signing_height"], self.switch_height)
+        assert_equal(self.coinbase_payload(node)["bls24SwitchHeight"], self.switch_height)
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        for i in range(1, len(self.nodes)):
+            self.connect_nodes(i, 0)
+        self.wait_for_sporks_same()
+        self.sync_blocks()
+
+
+if __name__ == '__main__':
+    Bls24SwitchTest().main()

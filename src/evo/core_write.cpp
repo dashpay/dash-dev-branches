@@ -162,6 +162,7 @@ UniValue CCbTx::ToJson() const
                 GetChainLockProof(scheme, proof);
                 ret.pushKV("bestCLScheme", scheme);
                 ret.pushKV("bestCLProof", HexStr(proof));
+                ret.pushKV("bls24SwitchHeight", bls24SwitchHeight);
             }
         }
     }

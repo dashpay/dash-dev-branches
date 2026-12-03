@@ -49,7 +49,9 @@ uint256 CCoinJoinQueue::GetHash() const { return SerializeHash(*this); }
 
 bool CCoinJoinQueue::CheckSignature(const CBLSPublicKey& blsPubKey) const
 {
-    if (!CBLSSignature(Span{vchSig}).VerifyInsecure(blsPubKey, GetSignatureHash())) {
+    CBLSSignature sig;
+    sig.SetBytes(vchSig, blsPubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
+    if (!sig.VerifyInsecure(blsPubKey, GetSignatureHash())) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinQueue::CheckSignature -- VerifyInsecure() failed\n");
         return false;
     }
@@ -82,7 +84,9 @@ uint256 CCoinJoinBroadcastTx::GetSignatureHash() const
 
 bool CCoinJoinBroadcastTx::CheckSignature(const CBLSPublicKey& blsPubKey) const
 {
-    if (!CBLSSignature(Span{vchSig}).VerifyInsecure(blsPubKey, GetSignatureHash())) {
+    CBLSSignature sig;
+    sig.SetBytes(vchSig, blsPubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
+    if (!sig.VerifyInsecure(blsPubKey, GetSignatureHash())) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinBroadcastTx::CheckSignature -- VerifyInsecure() failed\n");
         return false;
     }
@@ -802,7 +806,7 @@ CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const
         dsq.m_protxHash = dmn->proTxHash;
     }
 
-    if (!dsq.CheckSignature(dmn->pdmnState->pubKeyOperator.Get())) {
+    if (!dsq.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
         return {.misbehavior = 10};
     }
 

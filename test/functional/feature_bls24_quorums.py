@@ -40,7 +40,6 @@ DKG_INTERVAL = 24
 V24_HEIGHT = 300
 ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
 SWITCH_DELAY = 6 * DKG_INTERVAL
-SWITCH_HEIGHT = ACTIVATION_HEIGHT + SWITCH_DELAY
 
 LLMQ_TEST = 100
 LLMQ_TEST_BLS24 = 110
@@ -88,6 +87,8 @@ class Bls24QuorumsTest(DashTestFramework):
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
             f"-bls24activationheight={ACTIVATION_HEIGHT}",
             f"-bls24switchdelay={SWITCH_DELAY}",
+            # No evo masternode here, so no Platform quorum on either curve
+            "-llmqplatformbls24=none",
         ]
         self.set_dash_test_params(6, 5, [args] * 6)
 
@@ -129,6 +130,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_key_registration()
         quorum_hash = self.test_dkg_on_bls24()
         self.test_chainlocks_before_switch()
+        self.test_switch_decision()
         self.test_switch(quorum_hash)
         self.test_invalid_chainlocks()
         self.test_instantsend_after_switch()
@@ -180,7 +182,14 @@ class Bls24QuorumsTest(DashTestFramework):
         info = node.getdeploymentinfo()["deployments"]["bls24"]
         assert info["active"]
         assert_equal(info["height"], ACTIVATION_HEIGHT)
-        assert_equal(info["signing_height"], SWITCH_HEIGHT)
+        # The switch waits for the keys and the quorums: nothing is decided, and no block decides
+        # before the delay is over
+        assert "signing_height" not in info
+        assert_equal(info["bls24_switch"]["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY)
+        assert_equal(info["bls24_switch"]["masternodes_valid"], len(self.mninfo))
+        assert_equal(info["bls24_switch"]["masternodes_registered"], 0)
+        assert_equal(info["bls24_switch"]["masternodes_required"], 4)  # 80% of 5
+        assert_equal(info["bls24_switch"]["ready"], False)
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 1)
 
         # The coinbase names the scheme of its ChainLock from the activation on
@@ -189,6 +198,7 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(cbtx["version"], 5)
         assert_equal(cbtx["bestCLScheme"], SCHEME_BLS12_381)
         assert_equal(cbtx["bestCLProof"], "")
+        assert_equal(cbtx["bls24SwitchHeight"], 0)
         assert_equal(len(cbtx["bestCLSignature"]), 2 * SIG_SIZE_BLS12_381)
 
         self.bls24_keys = {}
@@ -212,7 +222,8 @@ class Bls24QuorumsTest(DashTestFramework):
             decoded = node.getrawtransaction(txid, True)
             assert_equal(decoded["type"], 17)
             assert_equal(decoded["proUpBls24Tx"]["pubKeyOperatorBls24"], key["public"])
-        self.mine_mempool()
+        self.mine_bls24_key_changes(self.mninfo)
+        assert_equal(node.getrawmempool(), [])
         for mn in self.mninfo:
             info = node.protx("info", mn.proTxHash)
             assert_equal(info["state"]["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
@@ -225,7 +236,7 @@ class Bls24QuorumsTest(DashTestFramework):
         node.protx("update_bls24_key", mn.proTxHash, replacement["secret"], self.bls24_keys[mn.proTxHash]["secret"],
                    fee_sources[-1])
         self.bls24_keys[mn.proTxHash] = replacement
-        self.mine_mempool()
+        self.mine_bls24_key_changes([mn])
         assert_equal(node.protx("info", mn.proTxHash)["state"]["pubKeyOperatorBls24"], replacement["public"])
 
         self.log.info("Masternodes are given their secret keys")
@@ -268,29 +279,54 @@ class Bls24QuorumsTest(DashTestFramework):
     def test_chainlocks_before_switch(self):
         node = self.nodes[0]
         self.log.info("Until the switch height ChainLocks stay with the quorums on BLS12-381")
-        assert_greater_than(SWITCH_HEIGHT - 3, node.getblockcount())
+        assert "signing_height" not in node.getdeploymentinfo()["deployments"]["bls24"]
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         best = node.getbestchainlock()
         assert_equal(best["scheme"], SCHEME_BLS12_381)
         assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS12_381)
 
+    def test_switch_decision(self):
+        node = self.nodes[0]
+        self.log.info("The switch is decided once every role has its quorums on BLS24-509")
+        # ChainLocks and EHF signals pass to llmq_test_bls24, which signs with two quorums
+        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
+        assert_equal(status["quorums"]["llmq_test_bls24"], {"mined": 2, "needed": 2})
+        assert_equal(status["masternodes_registered"], len(self.mninfo))
+        assert_equal(status["ready"], False)
+        # InstantSend passes to the rotating llmq_test_dip0024_bls24
+        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
+        assert_equal(status["quorums"]["llmq_test_dip0024_bls24"], {"mined": 2, "needed": 2})
+        assert_equal(status["ready"], True)
+        # Still every role is with BLS12-381 until the height a block decides
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
+        self.switch_height = self.decide_bls24_switch(node)
+        assert_greater_than(self.switch_height, ACTIVATION_HEIGHT + SWITCH_DELAY)
+        assert_equal(self.switch_height % DKG_INTERVAL, 0)
+        for n in self.nodes:
+            assert_equal(n.getdeploymentinfo()["deployments"]["bls24"]["signing_height"], self.switch_height)
+
     def test_switch(self, quorum_hash):
         node = self.nodes[0]
         self.log.info("From the switch height on, what is signed is signed by the quorums on BLS24-509")
         # A block is locked when it is the tip, by the quorum type in force for the block after it:
         # the last ChainLock of BLS12-381 is that of the block two below the switch height
-        while node.getblockcount() < SWITCH_HEIGHT - 3:
+        while node.getblockcount() < self.switch_height - 3:
             self.bump_mocktime(1)
-            self.generate(node, min(10, SWITCH_HEIGHT - 3 - node.getblockcount()), sync_fun=self.sync_blocks)
+            self.generate(node, min(10, self.switch_height - 3 - node.getblockcount()), sync_fun=self.sync_blocks)
         last_before = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
-        assert_equal(node.getblockcount(), SWITCH_HEIGHT - 2)
+        assert_equal(node.getblockcount(), self.switch_height - 2)
         self.wait_for_chainlocked_block_all_nodes(last_before)
         assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
         self.last_bls12_381_chainlock = node.getbestchainlock()
 
         first_after = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
-        assert_equal(node.getblockcount(), SWITCH_HEIGHT - 1)
+        assert_equal(node.getblockcount(), self.switch_height - 1)
         self.wait_for_chainlocked_block_all_nodes(first_after)
         for n in self.nodes:
             best = n.getbestchainlock()
@@ -300,11 +336,11 @@ class Bls24QuorumsTest(DashTestFramework):
         best = node.getbestchainlock()
         # height, block hash, scheme id, length of the proof and the proof
         assert_equal(len(best["hex"]), 2 * (4 + 32 + 1 + 1 + SIG_SIZE_BLS24_509))
-        assert node.verifychainlock(first_after, best["signature"], SWITCH_HEIGHT - 1)
+        assert node.verifychainlock(first_after, best["signature"], self.switch_height - 1)
         # The same request signed by the quorum of BLS12-381 would be none: neither does the last
         # signature of that quorum lock this block
-        assert not node.verifychainlock(first_after, self.last_bls12_381_chainlock["signature"], SWITCH_HEIGHT - 1)
-        assert node.verifychainlock(last_before, self.last_bls12_381_chainlock["signature"], SWITCH_HEIGHT - 2)
+        assert not node.verifychainlock(first_after, self.last_bls12_381_chainlock["signature"], self.switch_height - 1)
+        assert node.verifychainlock(last_before, self.last_bls12_381_chainlock["signature"], self.switch_height - 2)
 
         self.log.info("The coinbase of the next block carries it after the fields of version 4")
         next_block = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
@@ -392,8 +428,6 @@ class Bls24QuorumsTest(DashTestFramework):
     def test_instantsend_after_switch(self):
         node = self.nodes[0]
         self.log.info("InstantSend locks are signed by the rotating quorums on BLS24-509")
-        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
-        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
         txid = node.sendtoaddress(node.getnewaddress(), 1)
         self.locked_txid = txid
         self.wait_for_instantlock(txid)
@@ -418,11 +452,10 @@ class Bls24QuorumsTest(DashTestFramework):
         signed = node.signrawtransactionwithwallet(raw)["hex"]
         tx = tx_from_hex(signed)
         tx.rehash()
-        # The cycle of the rotating type on BLS24-509 that signs now
-        cycle_height = node.getblockcount() - node.getblockcount() % DKG_INTERVAL
-        cycle_hash = int(node.getblockhash(cycle_height), 16)
         inputs = [txin.prevout for txin in tx.vin]
         valid_lock = node.getislocks([self.locked_txid])[0]
+        # The cycle of the rotating type on BLS24-509 that signed that lock
+        cycle_hash = int(valid_lock["cycleHash"], 16)
 
         peer = node.add_p2p_connection(P2PInterface())
         # Version 1 names the quorums on BLS12-381, which sign no more: dropped, as a lock that
@@ -552,8 +585,8 @@ class Bls24QuorumsTest(DashTestFramework):
         }
 
         # To below the switch: the quorums on BLS12-381 are the ones that count again
-        node.invalidateblock(node.getblockhash(SWITCH_HEIGHT - 1))
-        assert_equal(node.getblockcount(), SWITCH_HEIGHT - 2)
+        node.invalidateblock(node.getblockhash(self.switch_height - 1))
+        assert_equal(node.getblockcount(), self.switch_height - 2)
         assert softfork_active(node, "bls24")
         assert_greater_than(len(node.quorum("list")["llmq_test"]), 0)
         cbtx = self.coinbase_payload(node)
@@ -591,6 +624,8 @@ class Bls24QuorumsTest(DashTestFramework):
     def test_masternode_list_diff(self):
         node = self.nodes[0]
         self.log.info("The masternode list diff carries the new quorums and the ChainLock signatures they were shuffled by")
+        # The quorums so far formed before the switch, under ChainLocks of BLS12-381: one more
+        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
         tip = node.getbestblockhash()
         peer = node.add_p2p_connection(P2PMnListDiffStore())
         diff = peer.getmnlistdiff(0, int(tip, 16))

@@ -159,6 +159,7 @@ RPCResult CCbTx::GetJsonHelp(const std::string& key, bool optional)
         {RPCResult::Type::STR_HEX, "bestCLSignature", /*optional=*/true, "Best ChainLock signature known by the miner, if it is one of BLS12-381. Zeros when the best ChainLock is of another scheme, which bestCLProof then holds"},
         {RPCResult::Type::NUM, "bestCLScheme", /*optional=*/true, "The scheme of the best ChainLock: 0 for BLS12-381 (bestCLSignature), 1 for BLS24-509 (bestCLProof)"},
         {RPCResult::Type::STR_HEX, "bestCLProof", /*optional=*/true, "The best ChainLock's signature when it is of a scheme other than BLS12-381, empty otherwise"},
+        {RPCResult::Type::NUM, "bls24SwitchHeight", /*optional=*/true, "The height from which the quorums on BLS24-509 sign, 0 while the chain has not decided it"},
         {RPCResult::Type::NUM, "creditPoolBalance", /*optional=*/true, "Balance in the Platform credit pool"},
         {RPCResult::Type::STR_HEX, "merkleRootAssetUnlocks", /*optional=*/true, "Merkle root of the instance hashes of the block's version 2 asset unlock transactions"},
     }};

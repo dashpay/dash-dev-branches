@@ -4,7 +4,8 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Platform withdrawals and EHF signals signed by quorums on BLS24-509, and roles left on BLS12-381.
 
-Until the switch height an asset unlock is of version 1 or 2 and an EHF signal of version 1, both
+The switch height is the one the chain decides once the masternodes hold keys on BLS24-509 and
+every role that moves has its quorums. Until the switch height an asset unlock is of version 1 or 2 and an EHF signal of version 1, both
 signed on BLS12-381, and the versions of BLS24-509 are refused. From the switch height it is the
 other way round: asset unlocks of version 3 and EHF signals of version 2, in the mempool and in a
 block, and masternodes sign their own EHF signals with the new quorum. InstantSend is left on
@@ -39,8 +40,7 @@ from test_framework.wallet_util import generate_keypair
 
 V24_HEIGHT = 250
 ACTIVATION_HEIGHT = 360
-SWITCH_DELAY = 120  # the default of regtest
-SWITCH_HEIGHT = ACTIVATION_HEIGHT + SWITCH_DELAY
+SWITCH_DELAY = 120  # the default of regtest: no block decides the switch before
 
 LLMQ_TEST = 100
 LLMQ_TEST_INSTANTSEND = 104
@@ -190,17 +190,37 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         self.mine_two_member_quorum("llmq_test_platform", LLMQ_TEST_PLATFORM)
         self.activate_by_name("v24")
         self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
-        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["signing_height"], SWITCH_HEIGHT)
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        assert "signing_height" not in info
+        assert_equal(info["bls24_switch"]["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY)
 
         self.register_keys(node_wallet, node)
-        self.mine_two_member_quorum("llmq_test_platform_bls24", LLMQ_TEST_PLATFORM_BLS24)
-        self.mine_two_member_quorum("llmq_test_bls24", LLMQ_TEST_BLS24)
+        self.mine_quorums_for_switch(node)
         held = self.test_before_switch(node, pubkey)
-        self.mine_to(node, SWITCH_HEIGHT)
+        self.switch_height = self.decide_bls24_switch(node)
+        self.mine_to(node, self.switch_height)
         self.test_asset_unlocks_after_switch(node, pubkey, held)
         self.test_ehf_signals_after_switch(node, held)
         self.test_own_ehf_signal(node)
         self.test_instantsend_stays_on_bls12_381(node_wallet, node)
+
+    def mine_quorums_for_switch(self, node):
+        """The switch waits until each type on BLS24-509 that takes over a role has the quorums it
+        signs with. InstantSend is left with BLS12-381 here, so those are Platform's and the one of
+        ChainLocks and EHF signals."""
+        types = {"llmq_test_platform_bls24": LLMQ_TEST_PLATFORM_BLS24, "llmq_test_bls24": LLMQ_TEST_BLS24}
+        for _ in range(6):
+            status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
+            assert_equal(sorted(status["quorums"]), sorted(types))
+            assert_equal(status["evonodes_registered"], 2)
+            assert_equal(status["evonodes_required"], 2)
+            lacking = [name for name, count in status["quorums"].items() if count["mined"] < count["needed"]]
+            if not lacking:
+                assert status["ready"]
+                return
+            assert not status["ready"]
+            self.mine_two_member_quorum(lacking[0], types[lacking[0]])
+        raise AssertionError("the quorums on BLS24-509 did not form")
 
     def register_keys(self, node_wallet, node):
         self.log.info("Both masternodes register an operator key on BLS24-509 and are given its secret")
@@ -215,7 +235,9 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
             node_wallet.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)
         self.sync_mempools()
         self.bump_mocktime(10 * 60 + 1)
-        self.generate(node, 1)
+        # A node drops a masternode whose key was set, for it to authenticate with that key: the
+        # restart below connects them again
+        self.generate(node, 1, sync_fun=self.no_op)
         for mn in self.mninfo:
             assert_equal(node.protx("info", mn.proTxHash)["state"]["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
         self.restart_all(TESTDUMMY_NEVER)
@@ -224,7 +246,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
 
     def test_before_switch(self, node, pubkey):
         self.log.info("Before the switch height: asset unlocks and EHF signals are those of BLS12-381")
-        assert node.getblockcount() < SWITCH_HEIGHT - 12
+        assert "signing_height" not in node.getdeploymentinfo()["deployments"]["bls24"]
         assert softfork_active(node, "v24")
         unlock_v2 = self.create_assetunlock(101, COIN, pubkey, version=2)
         txid = self.send_tx(unlock_v2)
@@ -255,7 +277,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
 
     def test_asset_unlocks_after_switch(self, node, pubkey, held):
         self.log.info("From the switch height: asset unlocks are of version 3, signed by the Platform quorum on BLS24-509")
-        assert_equal(node.getblockcount(), SWITCH_HEIGHT)
+        assert_equal(node.getblockcount(), self.switch_height)
         self.sync_blocks()
         self.send_tx(held["unlock_v2"], expected_error="bad-assetunlock-scheme")
         self.refused_in_block(node, held["unlock_v2"], "bad-assetunlock-scheme")

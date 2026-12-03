@@ -5,6 +5,7 @@
 #ifndef BITCOIN_BLS24_BLS24_H
 #define BITCOIN_BLS24_BLS24_H
 
+#include <bls24/enabled.h>
 #include <span.h>
 #include <uint256.h>
 
@@ -121,14 +122,15 @@ void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b);
 [[nodiscard]] G1 HashToG1(Span<const uint8_t> message, std::string_view dst);
 //! The signature of a 32-byte message hash under SIG_DST
 [[nodiscard]] G1 Sign(const uint8_t* secret, const uint256& hash);
-//! The signature of the encoding of the secret's own public key under POP_DST
-[[nodiscard]] G1 ProvePossession(const uint8_t* secret);
+//! The signature, under POP_DST, of the encoding of the secret's own public key followed by the
+//! context: what the key is registered for, so that the proof serves no other registration
+[[nodiscard]] G1 ProvePossession(const uint8_t* secret, Span<const uint8_t> context);
 
 //! e(sig, g2) == e(H(hash), pk). False for a key or signature at infinity.
 [[nodiscard]] bool Verify(const G2& pk, const uint256& hash, const G1& sig);
 //! e(sig, g2) == prod e(H(hash_i), pk_i). The caller makes sure the hashes are distinct.
 [[nodiscard]] bool VerifyAggregated(Span<const G2* const> pks, Span<const uint256> hashes, const G1& sig);
-[[nodiscard]] bool VerifyPossession(const G2& pk, const G1& proof);
+[[nodiscard]] bool VerifyPossession(const G2& pk, const G1& proof, Span<const uint8_t> context);
 
 //! The sum of the points, each times its factor, in variable time
 [[nodiscard]] G1 WeightedSum(Span<const G1* const> points, Span<const Scalar> factors);

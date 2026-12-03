@@ -187,6 +187,13 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
         consensus.nBls24SwitchDelay = *opts.switch_delay;
         LogPrintf("Setting the bls24 switch delay to %d blocks\n", *opts.switch_delay);
     }
+    if (opts.min_key_percent) {
+        if (*opts.min_key_percent < 1 || *opts.min_key_percent > 100) {
+            throw std::runtime_error("Invalid percentage for -bls24minkeypercent: 1 to 100.");
+        }
+        consensus.nBls24MinKeyPercent = *opts.min_key_percent;
+        LogPrintf("Setting the bls24 key share to %d percent\n", *opts.min_key_percent);
+    }
     const auto resolve = [&](const std::optional<std::string>& name, Consensus::LLMQType& type, const char* arg) {
         if (!name) return;
         if (*name == "none") {
@@ -293,7 +300,8 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
         SetBls24Dormant(4032);
-        consensus.nBls24SwitchDelay = 2304; // 4 days, twice what a full set of the slowest quorums takes
+        consensus.nBls24SwitchDelay = 2304; // 4 days before the first block that may decide the switch
+        consensus.nBls24SwitchWindow = 288; // half a day between the decision and the switch
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -508,6 +516,7 @@ public:
 
         SetBls24Dormant(100);
         consensus.nBls24SwitchDelay = 2304;
+        consensus.nBls24SwitchWindow = 288;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000

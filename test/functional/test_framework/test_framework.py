@@ -1672,6 +1672,47 @@ class DashTestFramework(BitcoinTestFramework):
         self.v20_height = height
         self.mn_rr_height = height
 
+    def mine_bls24_key_changes(self, changed, miner=None):
+        """Mines the mempool, in which the given masternodes set, replace or lose their operator
+        key on BLS24-509. A node drops a masternode whose key changed, for it to authenticate
+        with the key it has now: here that cuts it off the controller, which this undoes."""
+        controller = self.nodes[0]
+        miner = miner or controller
+        # Those the controller knows as masternodes: one that does not hold the secret of its
+        # registered key is none to its peers
+        verified = {peer.get("verified_proregtx_hash") for peer in controller.getpeerinfo()}
+        dropped = [mn for mn in changed if mn.proTxHash in verified]
+        self.sync_mempools()
+        self.bump_mocktime(10 * 60 + 1)
+        with controller.assert_debug_log([f"Disconnecting MN {mn.proTxHash}" for mn in dropped], timeout=30):
+            block_hash = self.generate(miner, 1, sync_fun=self.no_op)[0]
+        address = f"127.0.0.1:{p2p_port(0)}"
+        for mn in dropped:
+            # Both ends have let go of the connection before it is made anew
+            self.wait_until(lambda: not any(peer.get("verified_proregtx_hash") == mn.proTxHash for peer in controller.getpeerinfo()))
+            self.wait_until(lambda: not any(peer["addr"] == address for peer in mn.get_node(self).getpeerinfo()))
+            self.connect_nodes(mn.nodeIdx, 0)
+        self.sync_blocks()
+        return block_hash
+
+    def decide_bls24_switch(self, node=None):
+        """Mines to the block that decides the switch to the quorums on BLS24-509 and returns the
+        height it decides. The conditions of the switch have to hold at the next decision height."""
+        node = node or self.nodes[0]
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        if "signing_height" not in info:
+            decision_height = info["bls24_switch"]["next_decision_height"]
+            while node.getblockcount() < decision_height - 1:
+                self.bump_mocktime(1)
+                self.generate(node, min(10, decision_height - 1 - node.getblockcount()), sync_fun=self.sync_blocks)
+            info = node.getdeploymentinfo()["deployments"]["bls24"]
+            assert info["bls24_switch"]["ready"], info["bls24_switch"]
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            info = node.getdeploymentinfo()["deployments"]["bls24"]
+            assert_equal(info["signing_height"], decision_height + 24)
+            assert_equal(node.getblock(node.getbestblockhash())["cbTx"]["bls24SwitchHeight"], decision_height + 24)
+        return info["signing_height"]
+
     def activate_by_name(self, name, expected_activation_height=None, slow_mode=True):
         assert not softfork_active(self.nodes[0], name)
         self.log.info("Wait for " + name + " activation")

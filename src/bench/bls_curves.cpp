@@ -188,7 +188,11 @@ void KeyExchange(benchmark::Bench& bench, BLSCurve curve)
 
 #define BLS_CURVE_BENCH(name, ...)                                                                               \
     static void BLS12381_##name(benchmark::Bench& bench) { __VA_ARGS__(bench, BLSCurve::Bls12_381); }           \
-    static void BLS24509_##name(benchmark::Bench& bench) { __VA_ARGS__(bench, BLSCurve::Bls24_509); }           \
+    static void BLS24509_##name(benchmark::Bench& bench)                                                        \
+    {                                                                                                            \
+        bls24::SetEnabled(true);                                                                                 \
+        __VA_ARGS__(bench, BLSCurve::Bls24_509);                                                                 \
+    }                                                                                                            \
     BENCHMARK(BLS12381_##name, benchmark::PriorityLevel::HIGH)                                                   \
     BENCHMARK(BLS24509_##name, benchmark::PriorityLevel::HIGH)
 
@@ -199,6 +203,7 @@ void KeyExchange(benchmark::Bench& bench, BLSCurve curve)
     }                                                                                                            \
     static void BLS24509_##name##_##threshold##of##size(benchmark::Bench& bench)                                 \
     {                                                                                                            \
+        bls24::SetEnabled(true);                                                                                 \
         function(bench, BLSCurve::Bls24_509, size, threshold);                                                   \
     }                                                                                                            \
     BENCHMARK(BLS12381_##name##_##threshold##of##size, benchmark::PriorityLevel::HIGH)                           \
