@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <utility>
 
@@ -33,20 +34,31 @@ constexpr uint8_t FLAG_MASK{FLAG_COMPRESSED | FLAG_INFINITY | FLAG_SIGN};
 //! multiplication or pairing, so both are run on a bounded number of points at a time.
 constexpr size_t SIM_CHUNK{8};
 
+//! The context of one thread, released when the thread ends
+struct ThreadContext {
+    std::unique_ptr<ctx_t> ctx;
+    ~ThreadContext()
+    {
+        if (ctx) core_clean();
+    }
+};
+
 /**
- * RELIC keeps its curve parameters and its error state in a context of the thread. Every entry
- * point of this file goes through here first, which sets the context up when the thread has
- * none and clears a stale error.
+ * RELIC keeps its curve parameters and its error state in a context of the thread, of about
+ * 258 kB. Every entry point of this file goes through here first, which gives the thread a
+ * context when it has none and clears a stale error. A thread that never gets here has none.
  */
 void Enter()
 {
-    thread_local bool ready{false};
-    if (!ready) {
+    thread_local ThreadContext context;
+    if (!context.ctx) {
+        auto ctx{std::make_unique<ctx_t>()};
+        core_set(ctx.get());
         const bool ok{core_init() == RLC_OK && ep_param_set_any_pairf() == RLC_OK && ep_param_get() == B24_P509 &&
                       ep_curve_embed() == 24};
         // Without the curve nothing below is defined
         assert(ok);
-        ready = true;
+        context.ctx = std::move(ctx);
     }
     (void)err_get_code();
 }

@@ -30,6 +30,9 @@
 /* The library prints nothing unless it is built for its own tests. */
 #ifndef DASH_RELIC_TESTS
 #define RLC_QUIET
+/* No default context in thread-local storage: src/bls24 allocates the context of a thread when
+ * the thread first uses the curve. RELIC's own tests call core_init() without one. */
+#define DASH_RELIC_NO_DEFAULT_CTX
 #endif
 #define RLC_STLIB
 
