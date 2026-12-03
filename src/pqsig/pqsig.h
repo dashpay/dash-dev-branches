@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 /** Post-quantum signature schemes usable in post-quantum outputs. */
@@ -50,6 +51,17 @@ bool SlhDsaVerify(Span<const uint8_t> message, Span<const uint8_t> signature, Sp
 
 /** SHRINCS verification with an empty context, as post-quantum outputs use it. */
 bool ShrincsVerify(Span<const uint8_t> message, Span<const uint8_t> signature, Span<const uint8_t> pubkey);
+
+/**
+ * Sign message with the secret key of a SHRINCS or SLH-DSA key, selected by
+ * key_type, the way post-quantum outputs verify it.
+ *
+ * shrincs_state is the SHRINCS state counter to use, which the caller must
+ * have recorded as used, or nullopt for the stateless path. It is ignored for
+ * SLH-DSA. random is 16 fresh random bytes that hedge the stateless signatures.
+ */
+bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint64_t> shrincs_state,
+               Span<const uint8_t> random, Span<const uint8_t> message, std::vector<uint8_t>& signature);
 
 } // namespace pqsig
 

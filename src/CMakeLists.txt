@@ -239,6 +239,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   outputtype.cpp
   policy/feerate.cpp
   policy/policy.cpp
+  pqsig/pqscript.cpp
   protocol.cpp
   psbt.cpp
   rpc/external_signer.cpp
@@ -435,6 +436,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   policy/packages.cpp
   policy/settings.cpp
   pow.cpp
+  pqsig/retirement.cpp
   rest.cpp
   rpc/blockchain.cpp
   rpc/coinjoin.cpp

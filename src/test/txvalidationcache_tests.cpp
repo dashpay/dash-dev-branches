@@ -130,6 +130,10 @@ static void ValidateCheckInputsForAllFlags(const CTransaction &tx, uint32_t fail
         // Randomly selects flag combinations
         uint32_t test_flags = (uint32_t) insecure_rand.randrange((SCRIPT_VERIFY_END_MARKER - 1) << 1);
 
+        // The transactions here are authorised by ECDSA alone, which this flag rejects by
+        // design. pq_script_tests covers it.
+        test_flags &= ~SCRIPT_VERIFY_ECDSA_RETIRED;
+
         // Filter out incompatible flag choices
         if ((test_flags & SCRIPT_VERIFY_CLEANSTACK)) {
             // CLEANSTACK requires P2SH, see VerifyScript() in

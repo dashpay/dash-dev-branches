@@ -746,6 +746,7 @@ bool BlockManager::LoadBlockIndex()
         previous_index = pindex;
         pindex->nChainWork = (pindex->pprev ? pindex->pprev->nChainWork : 0) + GetBlockProof(*pindex);
         pindex->nTimeMax = (pindex->pprev ? std::max(pindex->pprev->nTimeMax, pindex->nTime) : pindex->nTime);
+        if (pindex->nStatus & BLOCK_PQ_TRIPWIRE) m_pq_tripwire_blocks.insert(pindex);
 
         // We can link the chain of blocks for which we've received transactions at some point, or
         // blocks that are assumed-valid on the basis of snapshot load (see

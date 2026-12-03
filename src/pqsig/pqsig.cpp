@@ -4,7 +4,11 @@
 
 #include <pqsig/pqsig.h>
 
+#include <support/cleanse.h>
+
 #include <slh_dsa.h>
+
+#include <algorithm>
 
 namespace pqsig {
 
@@ -39,6 +43,33 @@ bool SlhDsaVerify(Span<const uint8_t> message, Span<const uint8_t> signature, Sp
 bool ShrincsVerify(Span<const uint8_t> message, Span<const uint8_t> signature, Span<const uint8_t> pubkey)
 {
     return shrincs::Verify(message, signature, {}, pubkey);
+}
+
+bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint64_t> shrincs_state,
+               Span<const uint8_t> random, Span<const uint8_t> message, std::vector<uint8_t>& signature)
+{
+    if (random.size() != 16) return false;
+    switch (key_type) {
+    case KEY_TYPE_SHRINCS: {
+        if (seckey.size() != shrincs::SECKEY_SIZE) return false;
+        shrincs::SecKey key;
+        std::copy(seckey.begin(), seckey.end(), key.begin());
+        auto sig = shrincs::Sign(message, {}, key, shrincs_state, random);
+        memory_cleanse(key.data(), key.size());
+        if (!sig) return false;
+        signature = std::move(*sig);
+        return true;
+    }
+    case KEY_TYPE_SLHDSA_SHA2_128S: {
+        if (seckey.size() != SLHDSA_SECKEY_SIZE) return false;
+        SlhDsaSecKey key;
+        std::copy(seckey.begin(), seckey.end(), key.begin());
+        const bool ok{SlhDsaSign(message, key, random, signature)};
+        memory_cleanse(key.data(), key.size());
+        return ok;
+    }
+    }
+    return false;
 }
 
 } // namespace pqsig

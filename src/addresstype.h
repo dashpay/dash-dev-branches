@@ -69,7 +69,14 @@ CScriptID ToScriptID(const ScriptHash& script_hash);
  *  * ScriptHash: TxoutType::SCRIPTHASH destination (P2SH address)
  *  A CTxDestination is the internal data type encoded in a bitcoin address
  */
-using CTxDestination = std::variant<CNoDestination, PubKeyDestination, PKHash, ScriptHash>;
+/** The Merkle root of the script tree a post-quantum output commits to. */
+struct PQMerkleRoot : public BaseHash<uint256>
+{
+    PQMerkleRoot() : BaseHash() {}
+    explicit PQMerkleRoot(const uint256& root) : BaseHash(root) {}
+};
+
+using CTxDestination = std::variant<CNoDestination, PubKeyDestination, PKHash, ScriptHash, PQMerkleRoot>;
 
 /** Check whether a CTxDestination corresponds to one with an address. */
 bool IsValidDestination(const CTxDestination& dest);

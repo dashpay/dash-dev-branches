@@ -405,6 +405,23 @@ public:
         }
         return obj;
     }
+
+    UniValue operator()(const PQMerkleRoot& root) const
+    {
+        UniValue obj(UniValue::VOBJ);
+        std::vector<pqsig::LeafSpend> leaves;
+        if (provider && provider->GetPQLeafSpends(uint256{root}, leaves)) {
+            UniValue arr(UniValue::VARR);
+            for (const pqsig::LeafSpend& leaf : leaves) {
+                UniValue entry(UniValue::VOBJ);
+                entry.pushKV("script", HexStr(leaf.script));
+                entry.pushKV("control", HexStr(leaf.control));
+                arr.push_back(entry);
+            }
+            obj.pushKV("leaves", arr);
+        }
+        return obj;
+    }
 };
 
 static UniValue DescribeWalletAddress(const CWallet& wallet, const CTxDestination& dest)

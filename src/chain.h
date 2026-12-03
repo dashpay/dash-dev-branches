@@ -132,6 +132,13 @@ enum BlockStatus : uint32_t {
      * should not be used elsewhere.
      */
     BLOCK_ASSUMED_VALID      =   256,
+
+    /**
+     * The block spends an output locked to the post-quantum tripwire key while
+     * post-quantum outputs are active, which starts the retirement of ECDSA.
+     * Set when the block is connected.
+     */
+    BLOCK_PQ_TRIPWIRE        =   512,
 };
 
 /** The block chain is a tree shaped structure starting with the

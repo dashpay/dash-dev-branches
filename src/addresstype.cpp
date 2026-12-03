@@ -55,6 +55,10 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
         addressRet = ScriptHash(uint160(vSolutions[0]));
         return true;
     }
+    case TxoutType::PQ_MERKLEROOT: {
+        addressRet = PQMerkleRoot(uint256(vSolutions[0]));
+        return true;
+    }
     case TxoutType::MULTISIG:
     case TxoutType::NULL_DATA:
     case TxoutType::NONSTANDARD:
@@ -96,6 +100,11 @@ public:
     {
         return CScript() << OP_HASH160 << ToByteVector(scriptID) << OP_EQUAL;
     }
+
+    CScript operator()(const PQMerkleRoot& root) const
+    {
+        return CScript() << OP_2 << ToByteVector(root);
+    }
 };
 
 class ValidDestinationVisitor
@@ -105,6 +114,7 @@ public:
     bool operator()(const PubKeyDestination& dest) const { return false; }
     bool operator()(const PKHash& dest) const { return true; }
     bool operator()(const ScriptHash& dest) const { return true; }
+    bool operator()(const PQMerkleRoot& dest) const { return true; }
 };
 } // namespace
 

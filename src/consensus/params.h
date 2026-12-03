@@ -44,6 +44,8 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_V24,         // Deployment of doubling withdrawal limit, extended addresses
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
+    DEPLOYMENT_PQ,          // Deployment of post-quantum outputs and the ECDSA tripwire
+    DEPLOYMENT_PQ_LOCKDOWN, // Miner signalling that starts the retirement of ECDSA-only spending
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -158,6 +160,14 @@ struct Params {
      *  don't depend on it, so a first entry that can't use the standard port (such as I2P, which uses port 0)
      *  stays invalid there. */
     int IPv4OptionalHeight;
+    /** Blocks between the event that starts the retirement of ECDSA (a tripwire proof in a block, or
+     *  DEPLOYMENT_PQ_LOCKDOWN becoming active) and the first block in which a spend that rests on
+     *  ECDSA signatures alone is invalid. At least 1. */
+    int nPQRetirementGrace{4032};
+    /** Height from which a masternode's payout scripts may be post-quantum outputs. Separate from
+     *  DEPLOYMENT_PQ because Dash Platform cannot parse such a masternode list entry until it is
+     *  upgraded. std::numeric_limits<int>::max() while not scheduled. */
+    int PQMasternodePayoutHeight{std::numeric_limits<int>::max()};
     /** Don't warn about unknown BIP 9 activations below this height.
      * This prevents us from warning about the CSV and DIP activations. */
     int MinBIP9WarningHeight;

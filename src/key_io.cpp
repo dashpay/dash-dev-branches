@@ -39,6 +39,13 @@ public:
         return EncodeBase58Check(data);
     }
 
+    std::string operator()(const PQMerkleRoot& id) const
+    {
+        std::vector<unsigned char> data = m_params.Base58Prefix(CChainParams::PQ_MERKLEROOT_ADDRESS);
+        data.insert(data.end(), id.begin(), id.end());
+        return EncodeBase58Check(data);
+    }
+
     std::string operator()(const CNoDestination& no) const { return {}; }
     std::string operator()(const PubKeyDestination& pk) const { return {}; }
 };
@@ -51,6 +58,16 @@ CTxDestination DecodeDestination(const std::string& str, const CChainParams& par
 
     // Note this will be false if it is a valid Bech32 address for a different network
     bool is_bech32 = (ToLower(str.substr(0, params.Bech32PlatformHRP().size())) == params.Bech32PlatformHRP());
+
+    // Post-quantum output addresses carry a two-byte prefix and a 32-byte Merkle root.
+    const std::vector<unsigned char>& pq_prefix = params.Base58Prefix(CChainParams::PQ_MERKLEROOT_ADDRESS);
+    if (!is_bech32 && !pq_prefix.empty() && DecodeBase58Check(str, data, pq_prefix.size() + uint256::size()) &&
+        data.size() == pq_prefix.size() + uint256::size() && std::equal(pq_prefix.begin(), pq_prefix.end(), data.begin())) {
+        uint256 root;
+        std::copy(data.begin() + pq_prefix.size(), data.end(), root.begin());
+        return PQMerkleRoot(root);
+    }
+    data.clear();
 
     if (!is_bech32 && DecodeBase58Check(str, data, 21)) {
         // base58-encoded Dash addresses.

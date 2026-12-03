@@ -99,6 +99,22 @@ static constexpr unsigned int STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRIPT_VERI
                                                              SCRIPT_VERIFY_LOW_S |
                                                              SCRIPT_VERIFY_CONST_SCRIPTCODE};
 
+/**
+ * Flags for checking a spend outside block and mempool validation, where the
+ * state of the post-quantum deployment is not at hand: signing, PSBTs. They add
+ * the post-quantum rules, which only bear on post-quantum outputs.
+ */
+static constexpr unsigned int STANDARD_PQ_SCRIPT_VERIFY_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS |
+                                                                SCRIPT_VERIFY_PQ |
+                                                                SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ};
+
+/** The maximum size of a standard scriptSig that spends a post-quantum output:
+ *  three SLH-DSA-SHA2-128s signatures, a leaf script and a control block */
+static constexpr unsigned int MAX_STANDARD_PQ_SCRIPTSIG_SIZE{25000};
+/** What spending a post-quantum output is assumed to add to a transaction when deciding
+ *  whether the output is dust: an input with one first-use SHRINCS signature */
+static constexpr unsigned int PQ_DUST_SPEND_SIZE{650};
+
 /** For convenience, standard but not mandatory verify flags. */
 static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS};
 
@@ -109,7 +125,7 @@ CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFee);
 
 bool IsDust(const CTxOut& txout, const CFeeRate& dustRelayFee);
 
-bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType);
+bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_datacarrier_bytes, TxoutType& whichType, bool pq_active = false);
 
 
 // Changing the default transaction version requires a two step process: first
@@ -121,13 +137,14 @@ static constexpr decltype(CTransaction::nVersion) TX_MAX_STANDARD_VERSION{3};
 * Check for standard transaction types
 * @return True if all outputs (scriptPubKeys) use only standard transaction forms
 */
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason);
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool pq_active = false);
 /**
  * Check for standard transaction types
  * @param[in] mapInputs    Map of previous transactions that have outputs we're spending
+ * @param[in] pq_active    Whether post-quantum outputs are active for the next block
  * @return True if all inputs (scriptSigs) use only standard transaction forms
  */
-bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs);
+bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs, bool pq_active = false);
 
 /** Compute the virtual transaction size (taking sigops into account). */
 int64_t GetVirtualTransactionSize(int64_t nSize, int64_t nSigOp, unsigned int bytes_per_sigop);
