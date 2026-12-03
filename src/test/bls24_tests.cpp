@@ -14,6 +14,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <pthread.h>
+
 #include <algorithm>
 #include <array>
 #include <functional>
@@ -49,6 +51,32 @@ KeyBytes Encoded(const bls24::G2& point)
     KeyBytes bytes;
     point.Encode(bytes.data());
     return bytes;
+}
+
+//! The stack of a thread that is not the first on the hosts that give it the least. The
+//! instrumentation of a sanitizer makes every frame larger, so such a build gets more.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr size_t SMALL_STACK{4 * 512 * 1024};
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+constexpr size_t SMALL_STACK{4 * 512 * 1024};
+#else
+constexpr size_t SMALL_STACK{512 * 1024};
+#endif
+#else
+constexpr size_t SMALL_STACK{512 * 1024};
+#endif
+
+struct SmallStackWork {
+    std::function<bool()> run;
+    bool ok{false};
+};
+
+void* RunSmallStackWork(void* arg)
+{
+    auto& work{*static_cast<SmallStackWork*>(arg)};
+    work.ok = work.run();
+    return nullptr;
 }
 
 uint256 Id(uint32_t n)
@@ -1084,6 +1112,67 @@ BOOST_AUTO_TEST_CASE(every_thread_can_use_the_curve)
     }
     for (std::thread& thread : threads) thread.join();
     for (size_t i{0}; i < first_ok.size(); i++) BOOST_CHECK_MESSAGE(first_ok[i] == 1, "first use " << i);
+}
+
+BOOST_AUTO_TEST_CASE(the_largest_quorum_fits_a_small_stack)
+{
+    // Threads other than the first have 512 kB of stack on some hosts. What a member of a quorum
+    // of 400 with a threshold of 240 computes must fit, whatever it leaves to RELIC: a public key
+    // share, a recovered signature, the sum of all verification vectors' first entries, the
+    // verification of an aggregate and of a single signature.
+    FastRandomContext rng{uint256{77}};
+    const size_t size{400}, threshold{240};
+    std::vector<Secret> coefficients;
+    std::vector<bls24::G2> verification_vector;
+    std::vector<const bls24::G2*> vector_pointers;
+    std::vector<bls24::Scalar> factors;
+    for (size_t i{0}; i < size; i++) {
+        coefficients.push_back(RandomSecret(rng));
+        // Multiples of one point, which cost a fifth of what fresh keys would
+        verification_vector.push_back(i == 0 ? bls24::PublicKeyOf(coefficients[0].data()) : verification_vector[0]);
+        if (i != 0) verification_vector.back().Mul(coefficients[i].data());
+        factors.push_back(RandomSecret(rng));
+    }
+    for (const bls24::G2& point : verification_vector) {
+        vector_pointers.push_back(&point);
+    }
+    const uint256 hash{rng.rand256()};
+    std::vector<bls24::G1> shares;
+    std::vector<const bls24::G1*> share_pointers;
+    std::vector<uint256> ids;
+    for (size_t i{0}; i < threshold; i++) {
+        shares.push_back(bls24::Sign(coefficients[i].data(), hash));
+        ids.push_back(Id(i));
+    }
+    for (const bls24::G1& share : shares) {
+        share_pointers.push_back(&share);
+    }
+    const bls24::G1 sig{bls24::Sign(coefficients[0].data(), hash)};
+    std::vector<uint256> hashes(20);
+    std::generate(hashes.begin(), hashes.end(), [&] { return rng.rand256(); });
+
+    SmallStackWork work{[&] {
+        bls24::G2 pk_share;
+        bls24::G1 recovered;
+        if (!bls24::PublicKeyShare(pk_share, Span{vector_pointers}.first(threshold), ids[1])) return false;
+        if (!bls24::Recover(recovered, share_pointers, ids)) return false;
+        if (bls24::WeightedSum(Span<const bls24::G2* const>{vector_pointers}, factors).IsInfinity()) return false;
+        const auto share_factors{Span{factors}.first(threshold)};
+        if (bls24::WeightedSum(Span<const bls24::G1* const>{share_pointers}, share_factors).IsInfinity()) return false;
+        if (bls24::SecureAggregationFactors(vector_pointers).size() != size) return false;
+        // The aggregate is not of these hashes: what is measured is the verification running
+        if (bls24::VerifyAggregated(Span{vector_pointers}.first(hashes.size()), hashes, sig)) return false;
+        return bls24::Verify(verification_vector[0], hash, sig);
+    }};
+
+    pthread_attr_t attributes;
+    BOOST_REQUIRE_EQUAL(pthread_attr_init(&attributes), 0);
+    BOOST_REQUIRE_EQUAL(pthread_attr_setstacksize(&attributes, SMALL_STACK), 0);
+    pthread_t thread;
+    BOOST_REQUIRE_EQUAL(pthread_create(&thread, &attributes, RunSmallStackWork, &work), 0);
+    BOOST_REQUIRE_EQUAL(pthread_join(thread, nullptr), 0);
+    pthread_attr_destroy(&attributes);
+    BOOST_CHECK(work.ok);
 }
 
 // From here on the curve is used the way the rest of the code uses it: through the CBLS objects.

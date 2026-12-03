@@ -286,24 +286,49 @@ G2 NegativeGenerator()
     return generator;
 }
 
+//! The lines of the pairing's loop at one point of G2, with which a pairing does no arithmetic in G2
+struct PairingLines {
+    fp4_t lines[RLC_PP_TABLE_K24];
+};
+
+//! The lines at the negated generator of G2, the second point of every verification
+const PairingLines& NegativeGeneratorLines()
+{
+    static const std::unique_ptr<const PairingLines> table{[] {
+        auto lines{std::make_unique<PairingLines>()};
+        pp_map_pre_k24(lines->lines, P(NegativeGenerator()));
+        assert(Ok());
+        return lines;
+    }()};
+    return *table;
+}
+
 /**
- * Whether the product of the pairings e(g1_i, g2_i) is one. Runs the pairs a few at a time and
- * multiplies the results, at the price of one final exponentiation per run.
+ * Whether e(g1[0], -g2) times the product of the pairings e(g1[i + 1], g2[i]) is one, for the
+ * generator g2. Runs the pairs a few at a time and multiplies the results, at the price of one
+ * final exponentiation per run.
  */
 bool PairingProductIsOne(const std::vector<ep_st>& g1, const std::vector<ep4_st>& g2)
 {
-    assert(g1.size() == g2.size());
+    assert(g1.size() == g2.size() + 1);
+    const fp4_t* generator_lines[]{NegativeGeneratorLines().lines};
     fp24_t product, part;
     fp24_null(product);
     fp24_null(part);
     fp24_new(product);
     fp24_new(part);
     fp24_set_dig(product, 1);
-    for (size_t done{0}; done < g1.size(); done += SIM_CHUNK) {
-        const size_t count{std::min(SIM_CHUNK, g1.size() - done)};
+    for (size_t done{0}; done < g2.size(); done += SIM_CHUNK) {
+        const size_t count{std::min(SIM_CHUNK, g2.size() - done)};
         // An array of one-element arrays, which is what RELIC's point types are
-        pp_map_sim_oatep_k24(part, reinterpret_cast<const ep_t*>(g1.data() + done),
-                             reinterpret_cast<const ep4_t*>(g2.data() + done), static_cast<int>(count));
+        const auto points_g1{reinterpret_cast<const ep_t*>(g1.data() + 1 + done)};
+        const auto points_g2{reinterpret_cast<const ep4_t*>(g2.data() + done)};
+        if (done == 0) {
+            pp_map_sim_fix_k24(part, points_g1, points_g2, static_cast<int>(count),
+                               reinterpret_cast<const ep_t*>(g1.data()), generator_lines, 1);
+        } else {
+            pp_map_sim_oatep_k24(part, points_g1, points_g2, static_cast<int>(count));
+        }
         fp24_mul(product, product, part);
     }
     const bool one{fp24_cmp_dig(product, 1) == RLC_EQ};
@@ -649,13 +674,12 @@ bool VerifyAggregated(Span<const G2* const> pks, Span<const uint256> hashes, con
 
     // 1 == e(sig, -g2) * prod e(H(hash_i), pk_i)
     std::vector<ep_st> g1(pks.size() + 1);
-    std::vector<ep4_st> g2(pks.size() + 1);
+    std::vector<ep4_st> g2(pks.size());
     g1[0] = *P(sig);
-    g2[0] = *P(NegativeGenerator());
     for (size_t i{0}; i < pks.size(); i++) {
         if (pks[i]->IsInfinity()) return false;
         g1[i + 1] = *P(HashToG1(hashes[i], SIG_DST));
-        g2[i + 1] = *P(*pks[i]);
+        g2[i] = *P(*pks[i]);
     }
     return PairingProductIsOne(g1, g2);
 }
@@ -664,8 +688,7 @@ bool VerifyPossession(const G2& pk, const G1& proof, Span<const uint8_t> context
 {
     Enter();
     if (pk.IsInfinity() || proof.IsInfinity()) return false;
-    return PairingProductIsOne({*P(proof), *P(HashToG1(PossessionMessage(pk, context), POP_DST))},
-                               {*P(NegativeGenerator()), *P(pk)});
+    return PairingProductIsOne({*P(proof), *P(HashToG1(PossessionMessage(pk, context), POP_DST))}, {*P(pk)});
 }
 
 G1 WeightedSum(Span<const G1* const> points, Span<const Scalar> factors)
