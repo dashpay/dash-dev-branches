@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <utility>
@@ -134,12 +135,13 @@ Element Reduced(const Element& a, uint64_t carry)
     Element difference;
     uint64_t borrow{0};
     for (size_t i{0}; i < WORDS; i++) {
-        const uint128 d{uint128{a[i]} - ORDER[i] - borrow};
+        // 2^64 more than the difference, so that it is never below zero
+        const uint128 d{(uint128{1} << 64) + a[i] - ORDER[i] - borrow};
         difference[i] = static_cast<uint64_t>(d);
-        borrow = static_cast<uint64_t>(d >> 64) & 1;
+        borrow = 1 - static_cast<uint64_t>(d >> 64);
     }
     // All ones to take the difference, all zeros to keep a
-    const uint64_t take{uint64_t{0} - ((carry | (borrow ^ 1)) & 1)};
+    const uint64_t take{((carry | (borrow ^ 1)) & 1) * std::numeric_limits<uint64_t>::max()};
     Element out;
     for (size_t i{0}; i < WORDS; i++) {
         out[i] = (difference[i] & take) | (a[i] & ~take);
@@ -176,7 +178,7 @@ Element MontgomeryMul(const Element& a, const Element& b)
         t[WORDS] = static_cast<uint64_t>(top);
         t[WORDS + 1] = static_cast<uint64_t>(top >> 64);
 
-        const uint64_t m{t[0] * NEGATIVE_INVERSE};
+        const uint64_t m{static_cast<uint64_t>(uint128{t[0]} * NEGATIVE_INVERSE)};
         uint128 p{uint128{m} * ORDER[0] + t[0]};
         carry = static_cast<uint64_t>(p >> 64);
         for (size_t j{1}; j < WORDS; j++) {
@@ -407,7 +409,8 @@ G2 BucketSum(Span<const G2* const> points, const std::vector<bn_st>& factors)
     for (ep4_st& bucket : buckets) {
         ep4_set_infty(&bucket);
     }
-    for (size_t bit{longest}; bit-- > 0;) {
+    for (size_t bits_left{longest}; bits_left > 0; bits_left--) {
+        const size_t bit{bits_left - 1};
         for (size_t i{0}; i < images.size(); i++) {
             int8_t digit{digits[i * len + bit]};
             if (digit == 0) continue;
@@ -421,7 +424,8 @@ G2 BucketSum(Span<const G2* const> points, const std::vector<bn_st>& factors)
         // Bucket d holds what goes times 2d + 1
         ep4_set_infty(&running);
         ep4_set_infty(&total);
-        for (size_t d{buckets.size()}; d-- > 0;) {
+        for (size_t buckets_left{buckets.size()}; buckets_left > 0; buckets_left--) {
+            const size_t d{buckets_left - 1};
             ep4_add(&running, &running, &buckets[d]);
             if (d == 0) ep4_dbl(&total, &total);
             ep4_add(&total, &total, &running);

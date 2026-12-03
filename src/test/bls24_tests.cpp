@@ -1204,10 +1204,11 @@ BOOST_AUTO_TEST_CASE(wrapper_objects_carry_their_curve)
     BOOST_CHECK_EQUAL(CBLSSignature::SizeFor(BLSScheme::Bls24), 64U);
     BOOST_CHECK_EQUAL(CBLSSecretKey::SizeFor(BLSCurve::Bls24_509), 52U);
 
-    // Under a scheme of the other curve an object has no encoding: it is written as not set
-    BOOST_CHECK(pk.ToByteVector(BLSScheme::Basic) == std::vector<uint8_t>(48, 0));
-    BOOST_CHECK(sig.ToByteVector(BLSScheme::Basic) == std::vector<uint8_t>(96, 0));
-    BOOST_CHECK(pk.ToBytes() == (std::array<uint8_t, 48>{}));
+    // Under a scheme of the other curve an object has no encoding. To ask for it is a mistake
+    // of the caller that a debug build stops at, so what is checked is what the caller can ask.
+    BOOST_CHECK(pk.EncodesAs(BLSScheme::Bls24) && !pk.EncodesAs(BLSScheme::Basic) && !pk.EncodesAs(BLSScheme::Legacy));
+    BOOST_CHECK(sig.EncodesAs(BLSScheme::Bls24) && !sig.EncodesAs(BLSScheme::Basic) && !sig.EncodesAs(BLSScheme::Legacy));
+    BOOST_CHECK(CBLSPublicKey{}.EncodesAs(BLSScheme::Basic) && CBLSPublicKey{}.EncodesAs(BLSScheme::Bls24));
 
     // An object of BLS12-381 is what it always was
     CBLSSecretKey sk381;
@@ -1217,7 +1218,8 @@ BOOST_AUTO_TEST_CASE(wrapper_objects_carry_their_curve)
     const CBLSSignature sig381{sk381.Sign(hash)};
     BOOST_CHECK_EQUAL(GetSerializeSize(pk381), 48U);
     BOOST_CHECK_EQUAL(GetSerializeSize(sig381), 96U);
-    BOOST_CHECK(pk381.ToByteVector(BLSScheme::Bls24) == std::vector<uint8_t>(256, 0));
+    BOOST_CHECK(pk381.EncodesAs(BLSScheme::Basic) && pk381.EncodesAs(BLSScheme::Legacy) &&
+                !pk381.EncodesAs(BLSScheme::Bls24));
     BOOST_CHECK(sig381.VerifyInsecure(pk381, hash));
 
     // Objects of the two curves are never equal and never verify each other

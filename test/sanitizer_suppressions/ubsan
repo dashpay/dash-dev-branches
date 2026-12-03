@@ -42,7 +42,18 @@ shift-base:*/include/c++/
 shift-base:blst/
 shift-base:leveldb/
 shift-base:minisketch/
-shift-base:relic/
+# Vendored RELIC shifts bits out of the top of unsigned words: digits of a number (dig_t) and
+# the 32-bit halves of SHA-384's rotations. That is defined, and -fsanitize=integer reports it
+# under the name of the undefined shift of a signed value, so only the functions that do it are
+# listed: a shift of a signed value anywhere in relic/ is still reported.
+shift-base:bn_lsh1_low
+shift-base:bn_lshb_low
+shift-base:fp_is_zero
+shift-base:inv_apply
+shift-base:inv_steps
+shift-base:smb_apply
+shift-base:smb_steps
+shift-base:SHA384_512ProcessMessageBlock
 # Vendored immer's HAMT merge computes a bitmap shift past the hash width when
 # two keys share a full 64-bit hash. Only reachable through deliberately
 # colliding test keys (evo_snapshot_tests MN fixtures); harmless in immer.
