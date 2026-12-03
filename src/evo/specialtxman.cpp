@@ -709,7 +709,9 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         // have replaced the operator, or the key that authorised this one: the authorisation has to
         // hold for the masternode as it is now, or a replaced operator could leave its key behind.
         const llmq::Bls24State bls24{llmq::GetBls24State(m_chainman, pindexPrev)};
-        const SpecialTxRules rules{.bls24 = bls24.enabled, .bls24_signing = bls24.signing};
+        const SpecialTxRules rules{.bls_scheme = BLSSchemeAfter(pindexPrev, Params().GetConsensus()),
+                                   .bls24 = bls24.enabled,
+                                   .bls24_signing = bls24.signing};
         TxValidationState auth_state;
         if (!bls24.enabled || !CheckProUpBls24TxAuth(*opt_proTx, *dmn->pdmnState, rules, auth_state)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-bls24-stale");

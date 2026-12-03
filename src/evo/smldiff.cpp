@@ -19,6 +19,8 @@
 #include <univalue.h>
 #include <validation.h>
 
+#include <algorithm>
+
 
 // Forward declaration
 std::optional<std::pair<CBLSSignature, uint32_t>> GetNonNullCoinbaseChainlock(const node::BlockManager& blockman, const CBlockIndex* pindex);
@@ -146,6 +148,10 @@ void CSimplifiedMNListDiff::SetCLSigEntries(const CLSigEntries& entries)
         }
         CBLSSignature sig;
         sig.SetBytes(proof, scheme);
+        // Zeros stand for no ChainLock, as in version 1. Anything else has to be a signature.
+        if (!sig.IsValid() && std::ranges::any_of(proof, [](uint8_t b) { return b != 0; })) {
+            throw std::ios_base::failure("ChainLock signature that is none");
+        }
         quorumsCLSigs[sig].insert(indexes.begin(), indexes.end());
     }
 }

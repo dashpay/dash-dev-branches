@@ -59,9 +59,12 @@ static constexpr uint8_t ASSET_UNLOCK_STABLE_TXID_VERSION{2};
 static constexpr uint8_t ASSET_UNLOCK_SCHEME_VERSION{3};
 /** Size of the payload fields ahead of the quorum signing info: version, index and fee. */
 static constexpr size_t ASSET_UNLOCK_PREFIX_SIZE{1 + 8 + 4};
-/** Bounds of a version 3 payload: an empty proof, and the longest proof of a scheme known here. */
+/** Bounds of a version 3 payload: an empty proof, and the longest proof of a scheme known here,
+ *  which is a signature of BLS24-509. Every size in between is shorter than a payload of versions
+ *  1 and 2, so the size alone tells the two layouts apart. */
 static constexpr size_t ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE{ASSET_UNLOCK_PREFIX_SIZE + 4 + 32 + 1 + 1};
-static constexpr size_t ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE{ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE + 96};
+static constexpr size_t ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE{ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE + 64};
+static_assert(ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE < ASSET_UNLOCK_PAYLOAD_SIZE);
 /** DIP-27 signing request id prefix; the request id SHA256d(prefix ‖ index) identifies a
  *  withdrawal across every instance and version of its asset unlock transaction. */
 static constexpr std::string_view ASSET_UNLOCK_REQUESTID_PREFIX{"plwdtx"};
