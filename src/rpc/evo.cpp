@@ -323,6 +323,84 @@ static CBLSSecretKey ParseBLSSecretKey(const std::string& hexKey, const std::str
     return secKey;
 }
 
+static CBLSSecretKey ParseBls24SecretKey(const std::string& hexKey, const std::string& paramName)
+{
+    CBLSSecretKey secKey;
+
+    if (!secKey.SetHexStr(hexKey, BLSCurve::Bls24_509)) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s must be a valid secret key of BLS24-509", paramName));
+    }
+    return secKey;
+}
+
+static UniValue Bls24KeyToJson(const CBLSSecretKey& sk)
+{
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("secret", sk.ToString());
+    ret.pushKV("public", sk.GetPublicKey().ToString());
+    ret.pushKV("scheme", "bls24-509");
+    return ret;
+}
+
+static std::vector<RPCResult> Bls24KeyHelp()
+{
+    return {{RPCResult::Type::STR_HEX, "secret", "Secret key on BLS24-509 (52 bytes)"},
+            {RPCResult::Type::STR_HEX, "public", "Public key on BLS24-509 (256 bytes)"},
+            {RPCResult::Type::STR, "scheme", "Always \"bls24-509\""}};
+}
+
+static RPCHelpMan bls24_generate()
+{
+    return RPCHelpMan{
+        "bls24 generate",
+        "\nReturns a secret/public key pair on BLS24-509, the curve of the quorum types named *_bls24.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "", Bls24KeyHelp()},
+        RPCExamples{HelpExampleCli("bls24 generate", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            CBLSSecretKey sk;
+            sk.MakeNewKey(BLSCurve::Bls24_509);
+            return Bls24KeyToJson(sk);
+        },
+    };
+}
+
+static RPCHelpMan bls24_fromsecret()
+{
+    return RPCHelpMan{
+        "bls24 fromsecret",
+        "\nParses a secret key on BLS24-509 and returns the secret/public key pair.\n",
+        {
+            {"secret", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The secret key on BLS24-509"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", Bls24KeyHelp()},
+        RPCExamples{HelpExampleCli("bls24 fromsecret", "<104 hex characters>")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            return Bls24KeyToJson(ParseBls24SecretKey(request.params[0].get_str(), "secret"));
+        },
+    };
+}
+
+static RPCHelpMan bls24_help()
+{
+    return RPCHelpMan{"bls24",
+        "Set of commands for keys on BLS24-509.\n"
+        "To get help on individual commands, use \"help bls24 command\".\n"
+        "\nAvailable commands:\n"
+        "  generate          - Create a secret/public key pair on BLS24-509\n"
+        "  fromsecret        - Parse a secret key on BLS24-509 and return the secret/public key pair\n",
+        {
+            {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "The command to execute"},
+        },
+        RPCResult{RPCResult::Type::NONE, "", ""},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    throw JSONRPCError(RPC_INVALID_PARAMETER, "Must be a valid command");
+},
+    };
+}
+
 #ifdef ENABLE_WALLET
 // The shared-masternode helpers and RPCs below all feed into wallet-gated signing (protx
 // shared_sign / shared_dissolve), so they are only compiled with wallet support.
@@ -1238,6 +1316,59 @@ static RPCHelpMan protx_revoke()
 
             auto wallet_interface{MakeWalletInterface(node, pwallet)};
             return SubmissionToString(UnwrapOrThrow(evo::provider::Revoke(node, *wallet_interface, typed_request)));
+        },
+    };
+}
+
+static RPCHelpMan protx_update_bls24_key()
+{
+    return RPCHelpMan{
+        "protx update_bls24_key",
+        "\nCreates and sends a ProUpBls24Tx to the network. This sets the masternode's operator key on BLS24-509,\n"
+        "which it needs to be a member of the quorums on that curve. The masternode itself is given the same key\n"
+        "with -masternodebls24privkey. Valid once the bls24 deployment is active.\n" +
+            HELP_REQUIRING_PASSPHRASE,
+        {
+            GetRpcArg("proTxHash"),
+            {"bls24Key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO,
+             "The secret key on BLS24-509 to set as the operator key (\"bls24 generate\" makes one)."},
+            {"operatorKey", RPCArg::Type::STR, RPCArg::Default{""},
+             "The operator secret key that authorises it: the one on BLS12-381 (only until the quorums on BLS24-509 "
+             "have taken over signing), or the one on BLS24-509 that is replaced. If empty, the owner key authorises "
+             "it and must be in this wallet."},
+            GetRpcArg("feeSourceAddress"),
+            GetRpcArg("submit"),
+        },
+        {
+            RPCResult{"if \"submit\" is not set or set to true", RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+            RPCResult{"if \"submit\" is set to false", RPCResult::Type::STR_HEX, "hex",
+                      "The serialized signed ProTx in hex format"},
+        },
+        RPCExamples{HelpExampleCli("protx",
+                                   "update_bls24_key \"0123456701234567012345670123456701234567012345670123456701234567\" "
+                                   "\"<bls24 secret>\" \"072f36a77261cdd5d64c32d97bac417540eddca1d5612f416feb07ff75a8e240\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            NodeContext& node{EnsureAnyNodeContext(request.context)};
+            std::shared_ptr<CWallet> const pwallet{GetWalletForJSONRPCRequest(request)};
+            if (!pwallet) return UniValue::VNULL;
+            EnsureWalletIsUnlocked(*pwallet);
+
+            interfaces::ProviderUpdateBls24KeyRequest typed_request;
+            typed_request.pro_tx_hash = ParseHashV(request.params[0], "proTxHash");
+            typed_request.bls24_key = ParseBls24SecretKey(request.params[1].get_str(), "bls24Key");
+            if (!request.params[2].isNull() && !request.params[2].get_str().empty()) {
+                const std::string operator_key{request.params[2].get_str()};
+                typed_request.operator_key = operator_key.size() == 2 * CBLSSecretKey::SizeFor(BLSCurve::Bls24_509)
+                                                 ? ParseBls24SecretKey(operator_key, "operatorKey")
+                                                 : ParseBLSSecretKey(operator_key, "operatorKey");
+            }
+            typed_request.fee_source = ParseFeeSource(request.params[3]);
+            if (!request.params[4].isNull()) {
+                typed_request.submit = ParseBoolV(request.params[4], "submit");
+            }
+
+            auto wallet_interface{MakeWalletInterface(node, pwallet)};
+            return SubmissionToString(UnwrapOrThrow(evo::provider::UpdateBls24Key(node, *wallet_interface, typed_request)));
         },
     };
 }
@@ -2390,6 +2521,7 @@ static RPCHelpMan protx_help()
         "  update_registrar         - Create and send ProUpRegTx to network\n"
         "  update_registrar_legacy  - (DEPRECATED) Create ProUpRegTx by parsing BLS using the legacy scheme, then send it to network\n"
         "  revoke                   - Create and send ProUpRevTx to network\n"
+        "  update_bls24_key         - Create and send ProUpBls24Tx to network (operator key on BLS24-509)\n"
         "  shared_register_prepare         - Create an unsigned shared masternode ProTx\n"
         "  shared_register_prepare_evo     - Create an unsigned shared masternode ProTx for an EvoNode\n"
         "  shared_sign                     - Sign a shared masternode transaction with this wallet's share owner keys\n"
@@ -2667,6 +2799,7 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_register_submit},
         {"evo", &protx_update_registrar},
         {"evo", &protx_revoke},
+        {"evo", &protx_update_bls24_key},
         {"evo", &protx_shared_register_prepare},
         {"evo", &protx_shared_register_prepare_evo},
         {"evo", &protx_shared_sign},
@@ -2692,6 +2825,9 @@ void RegisterEvoRPCCommands(CRPCTable& t)
         {"evo", &bls_help},
         {"evo", &bls_generate},
         {"evo", &bls_fromsecret},
+        {"evo", &bls24_help},
+        {"evo", &bls24_generate},
+        {"evo", &bls24_fromsecret},
         {"evo", &protx_help},
         {"evo", &protx_diff},
         {"evo", &protx_listdiff},

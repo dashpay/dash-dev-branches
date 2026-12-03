@@ -258,6 +258,7 @@ static RPCHelpMan getbestchainlock()
                 {RPCResult::Type::STR_HEX, "blockhash", "The block hash hex-encoded"},
                 {RPCResult::Type::NUM, "height", "The block height or index"},
                 {RPCResult::Type::STR_HEX, "signature", "The ChainLock's BLS signature"},
+                {RPCResult::Type::NUM, "scheme", "What signed the ChainLock: 0 for a quorum on BLS12-381 (a 96-byte signature), 1 for a quorum on BLS24-509 (a 64-byte signature)"},
                 {RPCResult::Type::BOOL, "known_block", "True if the block is known by our node"},
                 {RPCResult::Type::STR_HEX, "hex", "The serialized, hex-encoded data for best ChainLock"},
             }},
@@ -280,6 +281,7 @@ static RPCHelpMan getbestchainlock()
     result.pushKV("blockhash", clsig.getBlockHash().GetHex());
     result.pushKV("height", clsig.getHeight());
     result.pushKV("signature", clsig.getSig().ToString());
+    result.pushKV("scheme", clsig.GetScheme());
 
     {
         const ChainstateManager& chainman = EnsureChainman(node);
@@ -1520,6 +1522,10 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
         rv.pushKV("height", chainman.m_versionbitscache.StateSinceHeight(blockindex, chainman.GetConsensus(), id));
     }
     rv.pushKV("active", ThresholdState::ACTIVE == next_state);
+    if (id == Consensus::DEPLOYMENT_BLS24 && ThresholdState::ACTIVE == next_state) {
+        rv.pushKV("signing_height", chainman.m_versionbitscache.StateSinceHeight(blockindex, chainman.GetConsensus(), id) +
+                                        chainman.GetConsensus().nBls24SwitchDelay);
+    }
     rv.pushKV("bip9", bip9);
 
     softforks.pushKV(DeploymentName(id), rv);
@@ -1633,6 +1639,7 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
     {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
+    {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
     {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
     {
         {RPCResult::Type::NUM, "bit", /*optional=*/true, "the bit (0-28) in the block version field used to signal this softfork (only for \"started\" and \"locked_in\" status)"},
@@ -1682,6 +1689,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
     for (auto ehf_deploy : { /* sorted by activation block */
                              Consensus::DEPLOYMENT_V24,
                              Consensus::DEPLOYMENT_EVO_SHARES,
+                             Consensus::DEPLOYMENT_BLS24,
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
     }

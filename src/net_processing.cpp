@@ -3091,7 +3091,9 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
         if (!push && (inv.type == MSG_CLSIG)) {
             chainlock::ChainLockSig o;
             if (m_chainlocks.GetChainLockByHash(inv.hash, o)) {
-                MakeAndPushMessage(pfrom, NetMsgType::CLSIG, o);
+                // The scheme of a ChainLock decides the message that carries it. A peer that asks
+                // for one of BLS24-509 knows that message, or would not know the hash to ask for.
+                MakeAndPushMessage(pfrom, o.getSig().IsBls24() ? NetMsgType::CLSIGBLS24 : NetMsgType::CLSIG, o);
                 push = true;
             }
         }
@@ -5878,10 +5880,21 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                            pfrom.GetId());
         PostProcessMessage(ProcessPlatformBanMessage(pfrom.GetId(), msg_type, vRecv), pfrom.GetId());
 
-        if (msg_type == NetMsgType::CLSIG) {
+        if (msg_type == NetMsgType::CLSIG || msg_type == NetMsgType::CLSIGBLS24) {
             if (m_chainlocks.IsEnabled()) {
                 chainlock::ChainLockSig clsig;
-                vRecv >> clsig;
+                if (msg_type == NetMsgType::CLSIGBLS24) {
+                    try {
+                        clsig.UnserializeWithScheme(vRecv);
+                    } catch (const std::ios_base::failure&) {
+                        // Not a ChainLock of a scheme known here, which costs what an invalid
+                        // signature costs
+                        Misbehaving(*peer, 10, "invalid clsigbls24");
+                        return;
+                    }
+                } else {
+                    vRecv >> clsig;
+                }
                 const CInv clsig_inv{MSG_CLSIG, ::SerializeHash(clsig)};
                 // A CLSIG is only ever sent in reply to a GETDATA (see ProcessGetData), so one we
                 // never asked this peer for was pushed at us. Drop it before ProcessNewChainLock,

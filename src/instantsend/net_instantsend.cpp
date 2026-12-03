@@ -17,6 +17,7 @@
 #include <llmq/quorumsman.h>
 #include <llmq/signhash.h>
 #include <llmq/signing.h>
+#include <llmq/utils.h>
 #include <masternode/sync.h>
 #include <node/interface_ui.h>
 #include <util/thread.h>
@@ -290,8 +291,12 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
 
     WITH_LOCK(::cs_main, m_peer_manager->PeerEraseObjectRequest(from, CInv{MSG_ISDLOCK, hash}));
 
-    if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION) {
-        // Not scored: peers that predate this check accept and relay such locks.
+    // One quorum type signs the locks of a height, and the version of a lock follows its curve. A
+    // lock of the other version is one that a peer on the other side of the switch to BLS24-509
+    // holds, so it is dropped without a score, as a version that is not known is: peers that
+    // predate this check accept and relay such locks.
+    const Consensus::LLMQType llmqType{llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
+    if (islock->nVersion != instantsend::InstantSendLock::VersionFor(llmqType)) {
         return;
     }
 
@@ -306,7 +311,6 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         return;
     }
 
-    auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
     const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
     assert(llmq_params_opt);
     if (!ValidateDeterministicCycleHeight(*cycle_height, *llmq_params_opt, from)) {
@@ -365,8 +369,28 @@ Uint256HashSet NetInstantSend::ProcessPendingInstantSendLocks(
 
 void NetInstantSend::ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
 {
+    // Around the switch to BLS24-509 locks of both versions can be pending. Each is checked against
+    // the quorum type of its version.
+    const auto& consensus{Params().GetConsensus()};
+    if (consensus.llmqTypeDIP0024InstantSendBls24 != Consensus::LLMQType::LLMQ_NONE) {
+        std::vector<instantsend::PendingISLockEntry> bls24_locks;
+        std::erase_if(locks_to_process, [&](instantsend::PendingISLockEntry& pending) {
+            if (pending.islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) return false;
+            bls24_locks.emplace_back(std::move(pending));
+            return true;
+        });
+        if (!bls24_locks.empty()) {
+            ProcessPendingISLocks(consensus.llmqTypeDIP0024InstantSendBls24, std::move(bls24_locks));
+        }
+        if (locks_to_process.empty()) return;
+    }
+    ProcessPendingISLocks(consensus.llmqTypeDIP0024InstantSend, std::move(locks_to_process));
+}
+
+void NetInstantSend::ProcessPendingISLocks(Consensus::LLMQType llmqType,
+                                           std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
+{
     // TODO Investigate if leaving this is ok
-    auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
     const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
     assert(llmq_params_opt);
     const auto& llmq_params = llmq_params_opt.value();
@@ -685,8 +709,10 @@ void NetInstantSend::TruncateRecoveredSigsForInputs(const instantsend::InstantSe
     if (m_signer) {
         m_signer->ClearInputsFromQueue(ids);
     }
+    const auto& consensus{Params().GetConsensus()};
     for (const auto& id : ids) {
-        m_sigman.TruncateRecoveredSig(Params().GetConsensus().llmqTypeDIP0024InstantSend, id);
+        // The votes on the inputs of a lock are of the quorum type that signed the lock
+        m_sigman.TruncateRecoveredSig(consensus.InstantSendType(islock.nVersion == instantsend::InstantSendLock::BLS24_VERSION), id);
     }
 }
 
@@ -703,7 +729,9 @@ void NetInstantSend::HandleFullyConfirmedBlock(const CBlockIndex* pindex)
 
         // And we don't need the recovered sig for the ISLOCK anymore, as the block in which it got mined is considered
         // fully confirmed now
-        m_sigman.TruncateRecoveredSig(Params().GetConsensus().llmqTypeDIP0024InstantSend, islock->GetRequestId());
+        m_sigman.TruncateRecoveredSig(Params().GetConsensus().InstantSendType(
+                                          islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION),
+                                      islock->GetRequestId());
 
         // No need to keep recovered sigs for fully confirmed IS locks, as there is no chance for conflicts
         // from now on. All inputs are spent now and can't be spend in any other TX.

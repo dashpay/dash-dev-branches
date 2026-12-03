@@ -143,6 +143,18 @@ struct ProviderRevokeRequest {
     bool submit{true};
 };
 
+//! Sets a masternode's operator key on BLS24-509 (special transaction type 17)
+struct ProviderUpdateBls24KeyRequest {
+    uint256 pro_tx_hash;
+    //! The secret of the key to register. The transaction proves possession of it.
+    CBLSSecretKey bls24_key;
+    //! The operator key that authorises the new key: the one on BLS12-381, or the one on BLS24-509
+    //! that is replaced. Left unset, the owner key authorises it and is taken from the wallet.
+    CBLSSecretKey operator_key;
+    std::optional<CTxDestination> fee_source;
+    bool submit{true};
+};
+
 //! One entry of a shared masternode's collateral share table
 struct SharedShareSpec {
     CAmount amount{0};

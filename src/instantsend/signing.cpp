@@ -17,6 +17,7 @@
 #include <instantsend/lock.h>
 #include <llmq/quorumsman.h>
 #include <llmq/signing_shares.h>
+#include <llmq/utils.h>
 #include <logging.h>
 #include <masternode/sync.h>
 #include <spork.h>
@@ -384,7 +385,9 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
     // block after we retroactively locked all transactions.
     if (!IsInstantSendMempoolSigningEnabled() && !fRetroactive) return;
 
-    if (!TrySignInputLocks(tx, fRetroactive, params.llmqTypeDIP0024InstantSend, params)) {
+    const Consensus::LLMQType llmqType{
+        llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
+    if (!TrySignInputLocks(tx, fRetroactive, llmqType, params)) {
         return;
     }
 
@@ -406,7 +409,7 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
         ids.emplace_back(id);
 
         uint256 otherTxHash;
-        if (m_sigman.GetVoteForId(params.llmqTypeDIP0024InstantSend, id, otherTxHash)) {
+        if (m_sigman.GetVoteForId(llmqType, id, otherTxHash)) {
             if (otherTxHash != tx.GetHash()) {
                 LogPrintf("%s -- txid=%s: input %s is conflicting with previous vote for tx %s\n", __func__,
                           tx.GetHash().ToString(), outpoint.ToStringShort(), otherTxHash.ToString());
@@ -416,10 +419,22 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
         }
 
         // don't even try the actual signing if any input is conflicting
-        if (m_sigman.IsConflicting(params.llmqTypeDIP0024InstantSend, id, tx.GetHash())) {
+        if (m_sigman.IsConflicting(llmqType, id, tx.GetHash())) {
             LogPrintf("%s -- txid=%s: m_sigman.IsConflicting returned true. id=%s\n", __func__, tx.GetHash().ToString(),
                       id.ToString());
             return false;
+        }
+
+        // The votes and recovered signatures of the quorum type that signed before the switch to
+        // BLS24-509 still bind: an input voted or locked there for another transaction is not
+        // voted for again by the type that signs now.
+        if (const Consensus::LLMQType before{params.llmqTypeDIP0024InstantSend}; before != llmqType) {
+            if ((m_sigman.GetVoteForId(before, id, otherTxHash) && otherTxHash != tx.GetHash()) ||
+                m_sigman.IsConflicting(before, id, tx.GetHash())) {
+                LogPrintf("%s -- txid=%s: input %s is conflicting with a vote or lock of the quorum type that signed before\n",
+                          __func__, tx.GetHash().ToString(), outpoint.ToStringShort());
+                return false;
+            }
         }
     }
     if (!fRetroactive && alreadyVotedCount == ids.size()) {
@@ -450,9 +465,11 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
 {
     if (IsProviderTx(tx)) return;
 
-    const auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
+    const Consensus::LLMQType llmqType{
+        llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
 
     InstantSendLock islock;
+    islock.nVersion = InstantSendLock::VersionFor(llmqType);
     islock.txid = tx.GetHash();
     islock.inputs = GetLockInputs(tx);
 

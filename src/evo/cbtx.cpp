@@ -17,10 +17,49 @@
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <node/blockstorage.h>
+#include <streams.h>
 #include <util/time.h>
 
+#include <algorithm>
 
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state)
+
+void CCbTx::GetChainLockProof(uint8_t& scheme, std::vector<uint8_t>& proof) const
+{
+    proof.clear();
+    scheme = CL_SCHEME_BLS12_381;
+    if (bestCLSignature.NativeScheme() == BLSScheme::Bls24) {
+        scheme = CL_SCHEME_BLS24_509;
+        VectorWriter{proof, 0, BLSEncoded(bestCLSignature, BLSScheme::Bls24)};
+    }
+}
+
+void CCbTx::SetChainLockProof(uint8_t scheme, const std::vector<uint8_t>& proof)
+{
+    switch (scheme) {
+    case CL_SCHEME_BLS12_381:
+        if (!proof.empty()) throw std::ios_base::failure("ChainLock proof with a scheme that has none");
+        return;
+    case CL_SCHEME_BLS24_509: {
+        if (proof.size() != CBLSSignature::SizeFor(BLSScheme::Bls24)) {
+            throw std::ios_base::failure("ChainLock proof of the wrong size");
+        }
+        if (bestCLSignature != CBLSLazySignature()) {
+            throw std::ios_base::failure("two ChainLocks in one coinbase");
+        }
+        // Zeros would read as no ChainLock, which is what scheme 0 says
+        if (std::ranges::all_of(proof, [](uint8_t b) { return b == 0; })) {
+            throw std::ios_base::failure("empty ChainLock proof");
+        }
+        SpanReader reader{proof};
+        bestCLSignature.Unserialize(reader, BLSScheme::Bls24);
+        return;
+    }
+    }
+    throw std::ios_base::failure("unknown ChainLock scheme");
+}
+
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state,
+               bool is_bls24_active)
 {
     if (cbTx.nVersion == CCbTx::Version::INVALID || cbTx.nVersion >= CCbTx::Version::UNKNOWN) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
@@ -48,15 +87,28 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
         }
+
+        // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock,
+        // so that it can carry one of BLS24-509 once those are signed.
+        const bool requires_scheme{is_bls24_active && requires_unlock_root};
+        if ((requires_scheme && cbTx.nVersion < CCbTx::Version::CLSIG_SCHEME) ||
+            (!requires_scheme && cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME)) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+        }
     }
 
     // The signature is deserialized lazily and is always basic. Get() resets the wrapper when
     // the bytes are not a basic point, which is what the eager parser did with bytes encoded
     // in the opposite scheme; bytes that decode in neither scheme made it throw, so they
     // are rejected here.
-    if (cbTx.nVersion >= CCbTx::Version::CLSIG_AND_BALANCE) {
+    if (cbTx.bestCLSignature.NativeScheme() == BLSScheme::Bls24) {
+        // A proof of BLS24-509 is the encoding of a point of the group or the payload is invalid
+        if (!cbTx.bestCLSignature.Get().IsValid()) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-payload");
+        }
+    } else if (cbTx.nVersion >= CCbTx::Version::CLSIG_AND_BALANCE) {
         DataStream ss{};
-        ss << cbTx.bestCLSignature;
+        ss << BLSEncoded(cbTx.bestCLSignature, BLSScheme::Basic);
         if (!cbTx.bestCLSignature.Get().IsValid()) {
             try {
                 CBLSSignature sig;

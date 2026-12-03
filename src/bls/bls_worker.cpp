@@ -75,14 +75,15 @@ void CBLSWorker::Stop()
 }
 
 #ifndef BUILD_BITCOIN_INTERNAL
-bool CBLSWorker::GenerateContributions(int quorumThreshold, Span<CBLSId> ids, BLSVerificationVectorPtr& vvecRet, std::vector<CBLSSecretKey>& skSharesRet)
+bool CBLSWorker::GenerateContributions(int quorumThreshold, Span<CBLSId> ids, BLSVerificationVectorPtr& vvecRet,
+                                       std::vector<CBLSSecretKey>& skSharesRet, const BLSCurve curve)
 {
     auto svec = std::vector<CBLSSecretKey>(static_cast<size_t>(quorumThreshold));
     vvecRet = std::make_shared<std::vector<CBLSPublicKey>>(static_cast<size_t>(quorumThreshold));
     skSharesRet.resize(ids.size());
 
     for (int i = 0; i < quorumThreshold; i++) {
-        svec[i].MakeNewKey();
+        svec[i].MakeNewKey(curve);
     }
     size_t batchSize = 8;
     std::vector<std::future<bool>> futures;

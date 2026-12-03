@@ -321,7 +321,8 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_ASSET_UNLOCK &&
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
-                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
+                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
+                tx.nType != TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -6908,6 +6909,19 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
         DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0024))};
     const bool fHaveDIP0024Quorums{
         optHaveDIP0024Quorums.value_or(pindexPrev->nHeight >= GetConsensus().DIP0024QuorumsHeight)};
+
+    const bool bls24_enabled{DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                             DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_BLS24)};
+    if (Consensus::IsBls24LLMQ(llmqType)) {
+        // The quorums on BLS24-509 run their DKGs from the activation of the deployment on, a
+        // rotating type under the condition of the rotating types of BLS12-381.
+        if (!bls24_enabled) return false;
+        const auto params{GetParams().GetLLMQ(llmqType)};
+        return params && (!params->useRotation || fDIP0024IsActive);
+    }
+    // A type whose roles have all passed to quorums on BLS24-509 runs no further DKG
+    if (bls24_enabled && GetConsensus().IsRetiredByBls24(llmqType) && IsBls24SigningActive(pindexPrev)) return false;
+
     switch (llmqType) {
     case Consensus::LLMQType::LLMQ_DEVNET:
         return true;
@@ -6945,6 +6959,24 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
 
     // Something wrong with conditions above, they are not consistent
     assert(false);
+}
+
+bool ChainstateManager::IsBls24SigningActive(const CBlockIndex* pindexPrev) const
+{
+    return pindexPrev != nullptr && IsBls24SigningActiveAtHeight(pindexPrev, pindexPrev->nHeight + 1);
+}
+
+bool ChainstateManager::IsBls24SigningActiveAtHeight(const CBlockIndex* known, int height) const
+{
+    const auto& consensus{GetConsensus()};
+    if (known == nullptr || height <= 0 || !DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24)) return false;
+    // The state that holds for the block at that height is that of its parent
+    const CBlockIndex* pindexPrev{known->nHeight >= height ? known->GetAncestor(height - 1) : known};
+    if (pindexPrev == nullptr) return false;
+    VersionBitsCache& cache{VersionBitsCacheFor(pindexPrev)};
+    if (cache.State(pindexPrev, consensus, Consensus::DEPLOYMENT_BLS24) != ThresholdState::ACTIVE) return false;
+    const int active_since{cache.StateSinceHeight(pindexPrev, consensus, Consensus::DEPLOYMENT_BLS24)};
+    return height >= active_since + consensus.nBls24SwitchDelay;
 }
 
 void ChainstateManager::MaybeRebalanceCaches()
@@ -7049,11 +7081,15 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
 
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
+    const bool bls24_enabled{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                             DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_BLS24)};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
+        .bls24 = bls24_enabled,
+        .bls24_signing = bls24_enabled && chainman.IsBls24SigningActive(pindexPrev),
     };
 }
 

@@ -285,11 +285,15 @@ inline constexpr const char* QSIGSESANN{"qsigsesann"};
 inline constexpr const char* QSIGSHARESINV{"qsigsinv"};
 inline constexpr const char* QGETSIGSHARES{"qgetsigs"};
 inline constexpr const char* QBSIGSHARES{"qbsigs"};
+/** Batches of signature shares of quorums on BLS24-509: QBSIGSHARES with 64-byte shares. */
+inline constexpr const char* QBSIGSHARESBLS24{"qbsigs24"};
 inline constexpr const char* QSIGREC{"qsigrec"};
 inline constexpr const char* QSIGSHARE{"qsigshare"};
 inline constexpr const char* QGETDATA{"qgetdata"};
 inline constexpr const char* QDATA{"qdata"};
 inline constexpr const char* CLSIG{"clsig"};
+/** A ChainLock signed by a quorum on BLS24-509: height, block hash, scheme and proof. */
+inline constexpr const char* CLSIGBLS24{"clsigbls24"};
 inline constexpr const char* ISDLOCK{"isdlock"};
 inline constexpr const char* MNAUTH{"mnauth"};
 inline constexpr const char* GETHEADERS2{"getheaders2"};
@@ -365,11 +369,13 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
     NetMsgType::QSIGSHARESINV,
     NetMsgType::QGETSIGSHARES,
     NetMsgType::QBSIGSHARES,
+    NetMsgType::QBSIGSHARESBLS24,
     NetMsgType::QSIGREC,
     NetMsgType::QSIGSHARE,
     NetMsgType::QGETDATA,
     NetMsgType::QDATA,
     NetMsgType::CLSIG,
+    NetMsgType::CLSIGBLS24,
     NetMsgType::ISDLOCK,
     NetMsgType::MNAUTH,
     NetMsgType::GETHEADERS2,

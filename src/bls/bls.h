@@ -494,6 +494,24 @@ struct BLSEncoded {
     [[nodiscard]] std::string ToString() const { return obj.ToString(scheme); }
 };
 
+//! A secret key together with the curve it is on in the structure that owns it, for a reader
+//! that takes no argument.
+struct BLSKeyOnCurve {
+    CBLSSecretKey& key;
+    BLSCurve curve;
+
+    template <typename Stream>
+    inline void Serialize(Stream& s) const
+    {
+        key.Serialize(s, curve);
+    }
+    template <typename Stream>
+    inline void Unserialize(Stream& s)
+    {
+        key.Unserialize(s, curve);
+    }
+};
+
 class CBLSSignature : public CBLSWrapper<blst_p2, BLS_CURVE_SIG_SIZE, CBLSSignature>
 {
     friend class CBLSSecretKey;
@@ -581,7 +599,9 @@ private:
         }
         const auto encoded{DecodeLocked().ToByteVector(scheme)};
         const Buffer bytes(encoded.begin(), encoded.end());
-        if (objInitialized && !bufValid) {
+        // Under a scheme of the other curve an object is written as not set. That is no encoding of
+        // it and is not kept as one.
+        if (objInitialized && !bufValid && BLSIsBls24(scheme) == BLSIsBls24(obj.NativeScheme())) {
             vecBytes = bytes;
             bufValid = true;
             bufScheme = scheme;

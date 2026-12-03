@@ -9,6 +9,7 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
+#include <evo/bls24keytx.h>
 #include <evo/deterministicmns.h>
 #include <evo/evochainstate.h>
 #include <evo/netinfo.h>
@@ -53,6 +54,7 @@ using interfaces::ProviderPayout;
 using interfaces::ProviderPlatformEndpoints;
 using interfaces::ProviderRegistrationRequest;
 using interfaces::ProviderRevokeRequest;
+using interfaces::ProviderUpdateBls24KeyRequest;
 using interfaces::ProviderTxError;
 using interfaces::ProviderTxErrorCode;
 using interfaces::ProviderTxResult;
@@ -1124,6 +1126,81 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
     if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
     tx = std::get<CMutableTransaction>(std::move(funded_result));
     SignPayload(tx, payload, request.operator_key);
+    SetTxPayload(tx, payload);
+    return Finish(node, wallet, tx, request.submit);
+}
+
+ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, Wallet& wallet,
+                                                      const ProviderUpdateBls24KeyRequest& request)
+{
+    if (!request.bls24_key.IsValid() || !request.bls24_key.IsBls24()) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER, "bls24Key must be a valid secret key of BLS24-509");
+    }
+    if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
+
+    const ChainSnapshot chain_snapshot{SnapshotChain(node, request.pro_tx_hash, std::nullopt)};
+    if (auto error{CheckWallet(wallet)}) return *error;
+    const auto& dmn{chain_snapshot.dmn};
+    if (!dmn) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
+    }
+
+    CProUpBls24Tx payload;
+    payload.proTxHash = request.pro_tx_hash;
+    payload.pubKeyOperatorBls24 = request.bls24_key.GetPublicKey();
+    payload.possession = request.bls24_key.ProvePossession();
+    if (!request.operator_key.IsValid()) {
+        payload.auth = CProUpBls24Tx::Auth::OWNER;
+        if (dmn->pdmnState->IsShared()) {
+            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                         "a shared masternode has no owner key: authorise with an operator key");
+        }
+    } else if (request.operator_key.IsBls24()) {
+        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS24;
+        if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperatorBls24.Get()) {
+            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                         "the operator key does not belong to the registered public key on BLS24-509");
+        }
+    } else {
+        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381;
+        if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperator.Get()) {
+            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                         "the operator key does not belong to the registered public key");
+        }
+        if (auto error{RequireV19ForOperatorSignature(chain_snapshot)}) return *error;
+    }
+
+    CTxDestination fund_destination;
+    if (auto error{ResolveFeeSource(request.fee_source, dmn->pdmnState->scriptOperatorPayout, *dmn->pdmnState,
+                                    "No payout or fee source addresses found, can't set the key", fund_destination)}) {
+        return *error;
+    }
+
+    if (payload.auth == CProUpBls24Tx::Auth::OWNER &&
+        !wallet.isSpendable(GetScriptForDestination(PKHash{dmn->pdmnState->keyIDOwner}))) {
+        return Error(ProviderTxErrorCode::CONSENSUS_REJECTED,
+                     strprintf("Private key for owner address %s not found in your wallet",
+                               EncodeDestination(PKHash{dmn->pdmnState->keyIDOwner})));
+    }
+
+    CMutableTransaction tx;
+    tx.nVersion = 3;
+    tx.nType = TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+    // The fee is for the transaction with its signature
+    payload.vchSig.resize(payload.auth == CProUpBls24Tx::Auth::OWNER
+                              ? size_t{CPubKey::COMPACT_SIGNATURE_SIZE}
+                              : CBLSSignature::SizeFor(BLSSchemeOf(request.operator_key.GetCurve())));
+    auto funded_result{Fund(wallet, std::move(tx), payload, fund_destination)};
+    if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
+    tx = std::get<CMutableTransaction>(std::move(funded_result));
+    if (payload.auth == CProUpBls24Tx::Auth::OWNER) {
+        if (auto error{SignPayload(tx, payload, dmn->pdmnState->keyIDOwner, wallet)}) return *error;
+    } else {
+        UpdateInputsHash(tx, payload);
+        payload.vchSig = request.operator_key.Sign(::SerializeSigHash(payload))
+                             .ToByteVector(BLSSchemeOf(request.operator_key.GetCurve()));
+    }
     SetTxPayload(tx, payload);
     return Finish(node, wallet, tx, request.submit);
 }

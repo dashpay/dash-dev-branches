@@ -37,6 +37,7 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../evo/cbtx.cpp
   ../evo/creditpool.cpp
   ../evo/deterministicmns.cpp
+  ../evo/bls24keytx.cpp
   ../evo/dmnstate.cpp
   ../evo/evochainstate.cpp
   ../evo/evodb.cpp

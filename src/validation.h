@@ -1318,6 +1318,14 @@ public:
     //! false. Do not tighten this to gsl::not_null: attacker-supplied quorum hashes reach it as
     //! `pindex->pprev`, and a not_null precondition turns that into a process abort rather than a
     //! rejection.
+    //! Whether the quorums on BLS24-509 sign in the block after pindexPrev: the bls24 deployment
+    //! has been active for the switch delay by then. Before that they exist but have no role.
+    bool IsBls24SigningActive(const CBlockIndex* pindexPrev) const;
+    //! The same for a block at the given height on the chain of `known`, which may be an ancestor of
+    //! that block or a descendant. Ahead of `known` the answer is what holds if the deployment's
+    //! state does not change, which is the case once it is active.
+    bool IsBls24SigningActiveAtHeight(const CBlockIndex* known, int height) const;
+
     bool IsQuorumTypeEnabled(const Consensus::LLMQType llmqType, const CBlockIndex* pindexPrev,
                              std::optional<bool> optDIP0024IsActive = std::nullopt,
                              std::optional<bool> optHaveDIP0024Quorums = std::nullopt) const;

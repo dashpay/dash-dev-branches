@@ -40,6 +40,7 @@ enum {
     TRANSACTION_PROVIDER_DISSOLVE = 10,
     TRANSACTION_PROVIDER_UPDATE_SHARE = 11,
     TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR = 12,
+    TRANSACTION_PROVIDER_UPDATE_BLS24_KEY = 17,
 };
 
 /** Size of the trailing payload fields holding the quorum signing info (requestedHeight,
@@ -52,6 +53,15 @@ static constexpr size_t ASSET_UNLOCK_PAYLOAD_SIZE{1 + 8 + 4 + ASSET_UNLOCK_QUORU
 /** First asset unlock payload version whose transaction hash excludes the quorum signing info,
  *  so that every re-signed instance of one withdrawal shares one txid. */
 static constexpr uint8_t ASSET_UNLOCK_STABLE_TXID_VERSION{2};
+/** The asset unlock payload version whose quorum signing info names a scheme and carries its proof
+ *  as a byte string: requestedHeight, quorumHash, a scheme id and the proof. Its transaction hash
+ *  is over the transaction with the payload cut down to version, index and fee. */
+static constexpr uint8_t ASSET_UNLOCK_SCHEME_VERSION{3};
+/** Size of the payload fields ahead of the quorum signing info: version, index and fee. */
+static constexpr size_t ASSET_UNLOCK_PREFIX_SIZE{1 + 8 + 4};
+/** Bounds of a version 3 payload: an empty proof, and the longest proof of a scheme known here. */
+static constexpr size_t ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE{ASSET_UNLOCK_PREFIX_SIZE + 4 + 32 + 1 + 1};
+static constexpr size_t ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE{ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE + 96};
 /** DIP-27 signing request id prefix; the request id SHA256d(prefix ‖ index) identifies a
  *  withdrawal across every instance and version of its asset unlock transaction. */
 static constexpr std::string_view ASSET_UNLOCK_REQUESTID_PREFIX{"plwdtx"};
@@ -402,8 +412,12 @@ struct CMutableTransaction
 template <typename TxType>
 inline bool IsAssetUnlockPayload(const TxType& tx)
 {
-    return tx.nVersion >= CTransaction::SPECIAL_VERSION && tx.nType == TRANSACTION_ASSET_UNLOCK &&
-           tx.vExtraPayload.size() == ASSET_UNLOCK_PAYLOAD_SIZE;
+    if (tx.nVersion < CTransaction::SPECIAL_VERSION || tx.nType != TRANSACTION_ASSET_UNLOCK) return false;
+    const size_t size{tx.vExtraPayload.size()};
+    if (size >= ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE && tx.vExtraPayload[0] == ASSET_UNLOCK_SCHEME_VERSION) {
+        return size <= ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE;
+    }
+    return size == ASSET_UNLOCK_PAYLOAD_SIZE;
 }
 
 /** Whether this asset unlock's hash is computed with the quorum signing info zeroed (payload

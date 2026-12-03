@@ -2069,6 +2069,7 @@ inline bool IsQuorumPriorityMessage(const std::string& msg_type)
     // LLMQ signing/data messages
     if (msg_type == NetMsgType::QSIGSHARE ||
         msg_type == NetMsgType::QBSIGSHARES ||
+        msg_type == NetMsgType::QBSIGSHARESBLS24 ||
         msg_type == NetMsgType::QSIGSHARESINV ||
         msg_type == NetMsgType::QGETSIGSHARES ||
         msg_type == NetMsgType::QSIGSESANN ||
@@ -2077,6 +2078,7 @@ inline bool IsQuorumPriorityMessage(const std::string& msg_type)
     }
     // High-level lock messages (ChainLocks, InstantSend locks)
     if (msg_type == NetMsgType::CLSIG ||
+        msg_type == NetMsgType::CLSIGBLS24 ||
         msg_type == NetMsgType::ISDLOCK) {
         return true;
     }

@@ -40,6 +40,10 @@ private:
     MasternodeState m_state GUARDED_BY(cs){MasternodeState::WAITING_FOR_PROTX};
     std::string m_error GUARDED_BY(cs);
     uint256 m_protx_hash GUARDED_BY(cs);
+    //! The operator's key on BLS24-509, if the node was given one. It is what the node acts with in
+    //! quorums on that curve.
+    CBLSPublicKey m_operator_pk_bls24 GUARDED_BY(cs);
+    CBLSSecretKey m_operator_sk_bls24 GUARDED_BY(cs);
 
 public:
     CActiveMasternodeManager() = delete;
@@ -62,6 +66,11 @@ public:
     [[nodiscard]] bool Decrypt(const EncryptedObj<Obj>& obj, size_t idx, Obj& ret_obj) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] CBLSSignature Sign(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    //! With the operator key of a quorum's curve. Not valid when the node has no key on BLS24-509.
+    [[nodiscard]] CBLSSignature Sign(const uint256& hash, bool bls24) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    void SetBls24OperatorKey(const CBLSSecretKey& sk) EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    [[nodiscard]] bool HasBls24OperatorKey() const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    [[nodiscard]] CBLSPublicKey GetPubKey(bool bls24) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] std::vector<uint8_t> SignBasic(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     [[nodiscard]] COutPoint GetOutPoint() const { READ_LOCK(cs); return m_outpoint; }

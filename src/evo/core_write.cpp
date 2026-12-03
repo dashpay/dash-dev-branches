@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/assetlocktx.h>
+#include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
 #include <evo/dmn_types.h>
 #include <evo/dmnstate.h>
@@ -133,6 +134,9 @@ UniValue CAssetUnlockPayload::ToJson() const
     ret.pushKV("requestedHeight", requestedHeight);
     ret.pushKV("quorumHash", quorumHash.ToString());
     ret.pushKV("quorumSig", quorumSig.ToString());
+    if (nVersion >= SCHEME_VERSION) {
+        ret.pushKV("scheme", scheme);
+    }
     return ret;
 }
 
@@ -146,10 +150,18 @@ UniValue CCbTx::ToJson() const
         ret.pushKV("merkleRootQuorums", merkleRootQuorums.ToString());
         if (nVersion >= CCbTx::Version::CLSIG_AND_BALANCE) {
             ret.pushKV("bestCLHeightDiff", bestCLHeightDiff);
-            ret.pushKV("bestCLSignature", bestCLSignature.ToString());
+            // The field of BLS12-381 as it is in the payload: zeros next to a ChainLock of another scheme
+            ret.pushKV("bestCLSignature", bestCLSignature.Get().ToString(BLSScheme::Basic));
             ret.pushKV("creditPoolBalance", ValueFromAmount(creditPoolBalance));
             if (nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                 ret.pushKV("merkleRootAssetUnlocks", merkleRootAssetUnlocks.ToString());
+            }
+            if (nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                uint8_t scheme;
+                std::vector<uint8_t> proof;
+                GetChainLockProof(scheme, proof);
+                ret.pushKV("bestCLScheme", scheme);
+                ret.pushKV("bestCLProof", HexStr(proof));
             }
         }
     }
@@ -194,6 +206,9 @@ UniValue CDeterministicMNState::ToJson(MnType nType) const
         obj.pushKV("payoutAddress", EncodeDestination(dest));
     }
     obj.pushKV("pubKeyOperator", OperatorKey().ToString());
+    if (HasBls24OperatorKey()) {
+        obj.pushKV("pubKeyOperatorBls24", pubKeyOperatorBls24.ToString(BLSScheme::Bls24));
+    }
     if (ExtractDestination(scriptOperatorPayout, dest)) {
         obj.pushKV("operatorPayoutAddress", EncodeDestination(dest));
     }
@@ -264,6 +279,10 @@ UniValue CDeterministicMNStateDiff::ToJson(MnType nType) const
     }
     if (fields & Field_pubKeyOperator) {
         obj.pushKV("pubKeyOperator", state.OperatorKey().ToString());
+    }
+    if (fields & Field_pubKeyOperatorBls24) {
+        // A key that was removed is all zeros
+        obj.pushKV("pubKeyOperatorBls24", state.pubKeyOperatorBls24.ToString(BLSScheme::Bls24));
     }
     if (nType == MnType::Evo) {
         if (fields & Field_platformNodeID) {
@@ -371,6 +390,27 @@ UniValue CProUpRegTx::ToJson() const
         ret.pushKV("payoutAddress", EncodeDestination(dest));
     }
     ret.pushKV("pubKeyOperator", OperatorKey().ToString());
+    ret.pushKV("inputsHash", inputsHash.ToString());
+    return ret;
+}
+
+UniValue CProUpBls24Tx::ToJson() const
+{
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("version", nVersion);
+    ret.pushKV("proTxHash", proTxHash.ToString());
+    switch (auth) {
+    case Auth::OPERATOR_BLS12_381:
+        ret.pushKV("authorizedBy", "operator");
+        break;
+    case Auth::OPERATOR_BLS24:
+        ret.pushKV("authorizedBy", "operator_bls24");
+        break;
+    case Auth::OWNER:
+        ret.pushKV("authorizedBy", "owner");
+        break;
+    }
+    ret.pushKV("pubKeyOperatorBls24", pubKeyOperatorBls24.ToString(BLSScheme::Bls24));
     ret.pushKV("inputsHash", inputsHash.ToString());
     return ret;
 }

@@ -39,7 +39,7 @@ CRecoveredSigsDb::~CRecoveredSigsDb() = default;
 
 bool CRecoveredSigsDb::HasRecoveredSig(Consensus::LLMQType llmqType, const uint256& id, const uint256& msgHash) const
 {
-    if (llmqType == Params().GetConsensus().llmqTypePlatform &&
+    if (Params().GetConsensus().IsPlatformType(llmqType) &&
         db->Exists(std::make_tuple(std::string("rs_m"), llmqType, id, msgHash))) {
         return true;
     }
@@ -133,7 +133,7 @@ bool CRecoveredSigsDb::GetRecoveredSigById(Consensus::LLMQType llmqType, const u
 bool CRecoveredSigsDb::GetRecoveredSig(Consensus::LLMQType llmqType, const uint256& id, const uint256& msgHash,
                                        CRecoveredSig& ret) const
 {
-    if (llmqType == Params().GetConsensus().llmqTypePlatform) {
+    if (Params().GetConsensus().IsPlatformType(llmqType)) {
         uint256 hash;
         if (db->Read(std::make_tuple(std::string("rs_m"), llmqType, id, msgHash), hash)) {
             return GetRecoveredSigByHash(hash, ret);
@@ -150,7 +150,7 @@ void CRecoveredSigsDb::WriteRecoveredSig(const llmq::CRecoveredSig& recSig)
 
     uint32_t curTime = GetTime<std::chrono::seconds>().count();
 
-    if (recSig.getLlmqType() == Params().GetConsensus().llmqTypePlatform) {
+    if (Params().GetConsensus().IsPlatformType(recSig.getLlmqType())) {
         // Keep each Platform message independently: arrival order does not establish freshness.
         batch.Write(std::make_pair(std::string("rs_p"), recSig.GetHash()), recSig);
         batch.Write(std::make_tuple(std::string("rs_m"), recSig.getLlmqType(), recSig.getId(), recSig.getMsgHash()),
@@ -180,7 +180,7 @@ void CRecoveredSigsDb::WriteRecoveredSig(const llmq::CRecoveredSig& recSig)
 
     db->WriteBatch(batch);
 
-    if (recSig.getLlmqType() != Params().GetConsensus().llmqTypePlatform) {
+    if (!Params().GetConsensus().IsPlatformType(recSig.getLlmqType())) {
         hasSigForIdCache.insert(std::make_pair(recSig.getLlmqType(), recSig.getId()), true);
     }
     hasSigForSessionCache.insert(signHash.Get(), true);
@@ -647,7 +647,7 @@ bool CSigningManager::ProcessRecoveredSig(const std::shared_ptr<const CRecovered
     LogPrint(BCLog::LLMQ, "CSigningManager::%s -- valid recSig. signHash=%s, id=%s, msgHash=%s\n", __func__,
             signHash.ToString(), recoveredSig->getId().ToString(), recoveredSig->getMsgHash().ToString());
 
-    if (llmqType == Params().GetConsensus().llmqTypePlatform) {
+    if (Params().GetConsensus().IsPlatformType(llmqType)) {
         if (db.HasRecoveredSig(llmqType, recoveredSig->getId(), recoveredSig->getMsgHash())) return false;
     } else {
         CRecoveredSig otherRecoveredSig;
@@ -719,7 +719,7 @@ bool CSigningManager::HasRecoveredSigForSession(const uint256& signHash) const
 
 bool CSigningManager::HasRecoveredSigForSigning(Consensus::LLMQType llmqType, const uint256& id, const uint256& msgHash) const
 {
-    return llmqType == Params().GetConsensus().llmqTypePlatform ? db.HasRecoveredSig(llmqType, id, msgHash)
+    return Params().GetConsensus().IsPlatformType(llmqType) ? db.HasRecoveredSig(llmqType, id, msgHash)
                                                                 : db.HasRecoveredSigForId(llmqType, id);
 }
 
@@ -731,7 +731,7 @@ bool CSigningManager::GetRecoveredSig(Consensus::LLMQType llmqType, const uint25
 
 bool CSigningManager::IsConflicting(Consensus::LLMQType llmqType, const uint256& id, const uint256& msgHash) const
 {
-    if (llmqType == Params().GetConsensus().llmqTypePlatform) return false;
+    if (Params().GetConsensus().IsPlatformType(llmqType)) return false;
     if (!db.HasRecoveredSigForId(llmqType, id)) {
         // no recovered sig present, so no conflict
         return false;

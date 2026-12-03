@@ -13,6 +13,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 class BlockValidationState;
 class CBlock;
@@ -39,6 +40,9 @@ public:
         MERKLE_ROOT_QUORUMS = 2,
         CLSIG_AND_BALANCE = 3,
         MERKLE_ROOT_ASSETUNLOCKS = 4,
+        //! The best ChainLock may be of a scheme other than BLS12-381: a scheme id and the proof of
+        //! such a ChainLock follow the fields of version 4, which keep their places and sizes.
+        CLSIG_SCHEME = 5,
         UNKNOWN,
     };
 
@@ -63,15 +67,37 @@ public:
             READWRITE(obj.merkleRootQuorums);
             if (obj.nVersion >= Version::CLSIG_AND_BALANCE) {
                 READWRITE(COMPACTSIZE(obj.bestCLHeightDiff));
-                READWRITE(obj.bestCLSignature);
+                // The 96 bytes of a signature of BLS12-381. A ChainLock of another scheme leaves
+                // them zero, as no ChainLock does, and is in the proof below.
+                READWRITE(BLSEncoded(const_cast<CBLSLazySignature&>(obj.bestCLSignature), BLSScheme::Basic));
                 READWRITE(obj.creditPoolBalance);
                 if (obj.nVersion >= Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     READWRITE(obj.merkleRootAssetUnlocks);
+                }
+                if (obj.nVersion >= Version::CLSIG_SCHEME) {
+                    uint8_t scheme{CL_SCHEME_BLS12_381};
+                    std::vector<uint8_t> proof;
+                    SER_WRITE(obj, obj.GetChainLockProof(scheme, proof));
+                    READWRITE(scheme, LIMITED_VECTOR(proof, MAX_CL_PROOF_SIZE));
+                    SER_READ(obj, obj.SetChainLockProof(scheme, proof));
                 }
             }
         }
 
     }
+
+    //! The scheme of the best ChainLock, as written after the fields of version 4
+    static constexpr uint8_t CL_SCHEME_BLS12_381{0};
+    static constexpr uint8_t CL_SCHEME_BLS24_509{1};
+    //! No scheme known here has a proof longer than a signature of BLS12-381
+    static constexpr size_t MAX_CL_PROOF_SIZE{96};
+
+    //! What version 5 writes for the ChainLock held in bestCLSignature: scheme 0 and no proof for
+    //! one of BLS12-381 or none at all, scheme 1 and the 64 bytes for one of BLS24-509.
+    void GetChainLockProof(uint8_t& scheme, std::vector<uint8_t>& proof) const;
+    //! Takes what version 5 read into bestCLSignature. Fails the read on a scheme that is not
+    //! known, on a proof of the wrong size and on a proof next to a signature of BLS12-381.
+    void SetChainLockProof(uint8_t scheme, const std::vector<uint8_t>& proof);
 
     [[nodiscard]] static RPCResult GetJsonHelp(const std::string& key, bool optional);
     std::string ToString() const;
@@ -80,7 +106,8 @@ public:
 };
 template<> struct is_serializable_enum<CCbTx::Version> : std::true_type {};
 
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state);
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state,
+               bool is_bls24_active = false);
 
 bool CalcCbTxMerkleRootQuorums(const CBlock& block, const CBlockIndex* pindexPrev,
                                const llmq::CQuorumBlockProcessor& quorum_block_processor, uint256& merkleRootRet,

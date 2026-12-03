@@ -138,6 +138,11 @@ protected:
     const Consensus::LLMQParams& params;
     const CBlockIndex* const m_quorum_base_block_index;
 
+    //! The curve and scheme of the quorum, which every key and signature of its DKG is on, the
+    //! operator keys of the members included
+    [[nodiscard]] BLSScheme Scheme() const { return GetBLSScheme(params.type); }
+    [[nodiscard]] BLSCurve Curve() const { return BLSCurveOf(Scheme()); }
+
 protected:
     int quorumIndex{0};
     std::vector<std::unique_ptr<CDKGMember>> members;

@@ -14,6 +14,7 @@
 #include <evo/specialtx.h>
 #include <instantsend/instantsend.h>
 #include <llmq/quorumsman.h>
+#include <llmq/utils.h>
 #include <masternode/sync.h>
 #include <msg_result.h>
 #include <node/interface_ui.h>
@@ -159,7 +160,8 @@ MessageProcessingResult ChainlockHandler::ProcessNewChainLock(const NodeId from,
 
     const CBlockIndex* pindex_start = WITH_LOCK(::cs_main,
         return llmq::SelectQuorumForSigningStartBlock(m_chainman.ActiveChain(), clsig.getHeight()));
-    if (const auto ret = chainlock::VerifyChainLock(Params().GetConsensus(), qman, clsig, pindex_start);
+    if (const auto ret = chainlock::VerifyChainLock(llmq::GetChainLockQuorumType(m_chainman, pindex_start, clsig.getHeight()), qman,
+                                                    clsig, pindex_start);
         ret != llmq::VerifyRecSigStatus::Valid) {
         LogPrint(BCLog::CHAINLOCKS, "ChainlockHandler::%s -- invalid CLSIG (%s), status=%d peer=%d\n", __func__,
                  clsig.ToString(), std23::to_underlying(ret), from);

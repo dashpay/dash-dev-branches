@@ -48,6 +48,9 @@ interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateRegistrar(
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> Revoke(node::NodeContext& node, interfaces::Wallet& wallet,
                                                                       const interfaces::ProviderRevokeRequest& request);
 
+interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateBls24Key(
+    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderUpdateBls24KeyRequest& request);
+
 interfaces::ProviderTxResult<interfaces::PreparedSharedRegistration> PrepareSharedRegistration(
     node::NodeContext& node, const interfaces::SharedRegistrationRequest& request);
 

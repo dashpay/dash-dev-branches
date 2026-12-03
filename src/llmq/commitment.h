@@ -50,6 +50,10 @@ public:
     static constexpr uint16_t LEGACY_BLS_INDEXED_QUORUM_VERSION = 2;
     static constexpr uint16_t BASIC_BLS_NON_INDEXED_QUORUM_VERSION = 3;
     static constexpr uint16_t BASIC_BLS_INDEXED_QUORUM_VERSION = 4;
+    //! A commitment of a quorum on BLS24-509: a 256-byte quorum key and 64-byte signatures, the
+    //! members' aggregate under their operator keys of that curve
+    static constexpr uint16_t BLS24_NON_INDEXED_QUORUM_VERSION = 5;
+    static constexpr uint16_t BLS24_INDEXED_QUORUM_VERSION = 6;
 
     uint16_t nVersion{LEGACY_BLS_NON_INDEXED_QUORUM_VERSION};
     Consensus::LLMQType llmqType{Consensus::LLMQType::LLMQ_NONE};
@@ -84,12 +88,32 @@ public:
     bool VerifyNull() const;
     bool VerifySizes(const Consensus::LLMQParams& params) const;
 
-    //! Legacy iff nVersion is one of the two legacy-BLS commitment versions.
+    //! Legacy iff nVersion is one of the two legacy-BLS commitment versions, Bls24 iff it is one of
+    //! the two of BLS24-509.
     [[nodiscard]] constexpr BLSScheme GetBLSScheme() const
     {
+        if (nVersion == BLS24_NON_INDEXED_QUORUM_VERSION || nVersion == BLS24_INDEXED_QUORUM_VERSION) {
+            return BLSScheme::Bls24;
+        }
         return nVersion == LEGACY_BLS_NON_INDEXED_QUORUM_VERSION || nVersion == LEGACY_BLS_INDEXED_QUORUM_VERSION
                    ? BLSScheme::Legacy // NOLINT(bls-legacy-scheme)
                    : BLSScheme::Basic;
+    }
+
+    [[nodiscard]] constexpr bool IsIndexed() const
+    {
+        return nVersion == LEGACY_BLS_INDEXED_QUORUM_VERSION || nVersion == BASIC_BLS_INDEXED_QUORUM_VERSION ||
+               nVersion == BLS24_INDEXED_QUORUM_VERSION;
+    }
+
+    //! The version of a commitment of a quorum type, which for one on BLS24-509 is that of its curve
+    [[nodiscard]] static constexpr uint16_t GetVersion(const Consensus::LLMQParams& params, const bool is_rotation_enabled,
+                                                       const bool is_basic_scheme_active)
+    {
+        if (params.bls24) {
+            return is_rotation_enabled ? BLS24_INDEXED_QUORUM_VERSION : BLS24_NON_INDEXED_QUORUM_VERSION;
+        }
+        return GetVersion(is_rotation_enabled, is_basic_scheme_active);
     }
 
     [[nodiscard]] static constexpr uint16_t GetVersion(const bool is_rotation_enabled, const bool is_basic_scheme_active)
@@ -109,7 +133,7 @@ public:
                 obj.llmqType,
                 obj.quorumHash
         );
-        if (obj.nVersion == LEGACY_BLS_INDEXED_QUORUM_VERSION || obj.nVersion == BASIC_BLS_INDEXED_QUORUM_VERSION) {
+        if (obj.IsIndexed()) {
             READWRITE(
                     obj.quorumIndex
             );

@@ -32,7 +32,7 @@ CFinalCommitment::CFinalCommitment(const Consensus::LLMQParams& params, const ui
 
 bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_params,
                                             CCheckQueueControl<utils::BlsCheck>* queue_control,
-                                            const BLSScheme scheme) const
+                                            const BLSScheme block_scheme) const
 {
     const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
     if (!llmq_params_opt.has_value()) {
@@ -41,6 +41,9 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
         return false;
     }
     const auto& llmq_params = llmq_params_opt.value();
+    // A quorum on BLS24-509 has one scheme, whatever the block's scheme of BLS12-381 is. Its members
+    // sign with their operator keys of that curve.
+    const BLSScheme scheme{llmq_params.bls24 ? BLSScheme::Bls24 : block_scheme};
 
     // Reachable directly from CQuorumBlockProcessor::ProcessBlock(), not only via Verify(), so
     // repeat its parentless-base check here.
@@ -67,7 +70,7 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
     }
     if (llmq_params.is_single_member()) {
         LogPrintf("pubkey operator: %s\n", members[0]->pdmnState->OperatorKey().ToString());
-        if (!membersSig.VerifyInsecure(members[0]->pdmnState->pubKeyOperator.Get(), commitmentHash, scheme)) {
+        if (!membersSig.VerifyInsecure(members[0]->pdmnState->QuorumOperatorKey(llmq_params.bls24), commitmentHash, scheme)) {
             LogPrint(BCLog::LLMQ, "CFinalCommitment -- q[%s] invalid member signature\n", quorumHash.ToString());
             return false;
         }
@@ -77,7 +80,7 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
             if (!signers[i]) {
                 continue;
             }
-            memberPubKeys.emplace_back(members[i]->pdmnState->pubKeyOperator.Get());
+            memberPubKeys.emplace_back(members[i]->pdmnState->QuorumOperatorKey(llmq_params.bls24));
         }
         std::string members_id_string{
             strprintf("CFinalCommitment -- q[%s] invalid aggregated members signature", quorumHash.ToString())};
@@ -127,7 +130,7 @@ bool CFinalCommitment::Verify(const llmq::UtilParameters& util_params, const std
     }
 
     const uint16_t expected_nversion{
-        CFinalCommitment::GetVersion(IsQuorumRotationEnabled(llmq_params, util_params.m_base_index),
+        CFinalCommitment::GetVersion(llmq_params, IsQuorumRotationEnabled(llmq_params, util_params.m_base_index),
                                      DeploymentActiveAfter(util_params.m_base_index, util_params.m_chainman.GetConsensus(),
                                                            Consensus::DEPLOYMENT_V19))};
     if (nVersion == 0 || nVersion != expected_nversion) {

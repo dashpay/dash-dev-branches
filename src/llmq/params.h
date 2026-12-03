@@ -5,6 +5,8 @@
 #ifndef BITCOIN_LLMQ_PARAMS_H
 #define BITCOIN_LLMQ_PARAMS_H
 
+#include <bls/scheme.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -44,6 +46,19 @@ enum class LLMQType : uint8_t {
 
     // for devnets only. rotated version (v2) for devnets
     LLMQ_DEVNET_DIP0024 = 105, // 8 members, 4 (50%) threshold, one per hour. Params might differ when -llmqdevnetparams is used
+
+    // Quorums on BLS24-509. Each has the shape of the BLS12-381 type it is named after and takes
+    // over that type's role once the bls24 deployment has switched signing. 111 is skipped: it is
+    // taken outside of Dash Core.
+    LLMQ_TEST_BLS24 = 110,            // as LLMQ_TEST
+    LLMQ_TEST_DIP0024_BLS24 = 112,    // as LLMQ_TEST_DIP0024
+    LLMQ_TEST_PLATFORM_BLS24 = 113,   // as LLMQ_TEST_PLATFORM
+    LLMQ_DEVNET_BLS24 = 114,          // as LLMQ_DEVNET
+    LLMQ_DEVNET_DIP0024_BLS24 = 115,  // as LLMQ_DEVNET_DIP0024
+    LLMQ_DEVNET_PLATFORM_BLS24 = 116, // as LLMQ_DEVNET_PLATFORM
+    LLMQ_50_60_BLS24 = 117,           // as LLMQ_50_60
+    LLMQ_60_75_BLS24 = 118,           // as LLMQ_60_75
+    LLMQ_25_67_BLS24 = 119,           // as LLMQ_25_67
 };
 
 // Configures a LLMQ and its DKG
@@ -119,6 +134,11 @@ struct LLMQParams {
 
     // How many members should we try to send all sigShares to before we give up.
     int recoveryMembers{0};
+
+    // Whether the quorum's keys and signatures are on BLS24-509 instead of BLS12-381. Such a quorum has
+    // a 256-byte public key and 64-byte signatures, and its members are masternodes that registered a
+    // BLS24-509 operator key.
+    bool bls24{false};
 public:
     [[nodiscard]] constexpr int max_cycles(int quorums_count) const
     {
@@ -136,7 +156,7 @@ static_assert(std::is_trivially_copyable_v<Consensus::LLMQParams>, "LLMQParams i
 static_assert(std::is_trivially_assignable_v<Consensus::LLMQParams, Consensus::LLMQParams>, "LLMQParams is not trivially assignable");
 
 
-static constexpr std::array<LLMQParams, 14> available_llmqs = {
+static constexpr std::array<LLMQParams, 23> available_llmqs = {
 
     /**
      * llmq_test
@@ -509,11 +529,246 @@ static constexpr std::array<LLMQParams, 14> available_llmqs = {
         .recoveryMembers = 12,
     },
 
+    /**
+     * LLMQ_TEST on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_TEST_BLS24,
+        .name = "llmq_test_bls24",
+        .useRotation = false,
+        .size = 3,
+        .minSize = 2,
+        .threshold = 2,
+
+        .dkgInterval = 24, // one DKG per hour
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 2,
+
+        .signingActiveQuorumCount = 2, // just a few ones to allow easier testing
+
+        .keepOldConnections = 3,
+        .keepOldKeys = 4,
+        .recoveryMembers = 3,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_TEST_DIP0024 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_TEST_DIP0024_BLS24,
+        .name = "llmq_test_dip0024_bls24",
+        .useRotation = true,
+        .size = 4,
+        .minSize = 4,
+        .threshold = 3,
+
+        .dkgInterval = 24, // DKG cycle
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 12, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 20,
+        .dkgBadVotesThreshold = 2,
+
+        .signingActiveQuorumCount = 2, // just a few ones to allow easier testing
+
+        .keepOldConnections = 4,
+        .keepOldKeys = 4,
+        .recoveryMembers = 3,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_TEST_PLATFORM on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_TEST_PLATFORM_BLS24,
+        .name = "llmq_test_platform_bls24",
+        .useRotation = false,
+        .size = 3,
+        .minSize = 2,
+        .threshold = 2,
+
+        .dkgInterval = 24, // DKG cycle
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 2,
+
+        .signingActiveQuorumCount = 2, // just a few ones to allow easier testing
+
+        .keepOldConnections = 4,
+        .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
+        .recoveryMembers = 3,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_DEVNET on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_DEVNET_BLS24,
+        .name = "llmq_devnet_bls24",
+        .useRotation = false,
+        .size = 12,
+        .minSize = 7,
+        .threshold = 6,
+
+        .dkgInterval = 24, // one DKG per hour
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 7,
+
+        .signingActiveQuorumCount = 4, // just a few ones to allow easier testing
+
+        .keepOldConnections = 5,
+        .keepOldKeys = 8,
+        .recoveryMembers = 6,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_DEVNET_DIP0024 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_DEVNET_DIP0024_BLS24,
+        .name = "llmq_devnet_dip0024_bls24",
+        .useRotation = true,
+        .size = 8,
+        .minSize = 6,
+        .threshold = 4,
+
+        .dkgInterval = 48, // DKG cycle
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 12, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 20,
+        .dkgBadVotesThreshold = 7,
+
+        .signingActiveQuorumCount = 2, // just a few ones to allow easier testing
+
+        .keepOldConnections = 4,
+        .keepOldKeys = 4,
+        .recoveryMembers = 4,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_DEVNET_PLATFORM on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_DEVNET_PLATFORM_BLS24,
+        .name = "llmq_devnet_platform_bls24",
+        .useRotation = false,
+        .size = 12,
+        .minSize = 9,
+        .threshold = 8,
+
+        .dkgInterval = 24, // one DKG per hour
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 7,
+
+        .signingActiveQuorumCount = 4, // just a few ones to allow easier testing
+
+        .keepOldConnections = 5,
+        .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
+        .recoveryMembers = 6,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_50_60 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_50_60_BLS24,
+        .name = "llmq_50_60_bls24",
+        .useRotation = false,
+        .size = 50,
+        .minSize = 40,
+        .threshold = 30,
+
+        .dkgInterval = 24, // one DKG per hour
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 40,
+
+        .signingActiveQuorumCount = 24, // a full day worth of LLMQs
+        .keepOldConnections = 25,
+        .keepOldKeys = 48,
+        .recoveryMembers = 25,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_60_75 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_60_75_BLS24,
+        .name = "llmq_60_75_bls24",
+        .useRotation = true,
+        .size = 60,
+        .minSize = 50,
+        .threshold = 45,
+
+        .dkgInterval = 24 * 12, // DKG cycle every 12 hours
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 42, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 50,
+        .dkgBadVotesThreshold = 48,
+
+        .signingActiveQuorumCount = 32,
+        .keepOldConnections = 64,
+        .keepOldKeys = 64,
+        .recoveryMembers = 25,
+        .bls24 = true,
+    },
+
+    /**
+     * LLMQ_25_67 on BLS24-509
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_25_67_BLS24,
+        .name = "llmq_25_67_bls24",
+        .useRotation = false,
+        .size = 25,
+        .minSize = 22,
+        .threshold = 17,
+
+        .dkgInterval = 24, // one DKG per hour
+        .dkgPhaseBlocks = 2,
+        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 18,
+        .dkgBadVotesThreshold = 22,
+
+        .signingActiveQuorumCount = 24, // a full day worth of LLMQs
+
+        .keepOldConnections = 25,
+        .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
+        .recoveryMembers = 12,
+        .bls24 = true,
+    },
+
 }; // available_llmqs
+
+//! Whether a quorum type is on BLS24-509. A type that Dash Core does not know is not.
+[[nodiscard]] constexpr bool IsBls24LLMQ(LLMQType type)
+{
+    return std::ranges::any_of(available_llmqs, [type](const LLMQParams& params) { return params.type == type && params.bls24; });
+}
 
 } // namespace Consensus
 
 namespace llmq {
+//! The scheme of the keys and signatures of a quorum type: that of its curve
+[[nodiscard]] constexpr BLSScheme GetBLSScheme(Consensus::LLMQType type)
+{
+    return Consensus::IsBls24LLMQ(type) ? BLSScheme::Bls24 : BLSScheme::Basic;
+}
+
 //! DKG intervals beyond its signing-active period during which a Platform quorum is still accepted
 //! as the signer of Platform state.
 static constexpr int PLATFORM_QUORUM_SLACK{2};

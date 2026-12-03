@@ -204,6 +204,28 @@ static void ReadRegTestLLMQInstantSendDIP0024Args(const ArgsManager& args, CChai
     options.llmq_dip0024_instantsend = args.GetArg("-llmqtestinstantsenddip0024", "");
 }
 
+static void ReadBls24Args(const ArgsManager& args, CChainParams::Bls24Options& options)
+{
+    if (args.IsArgSet("-bls24activationheight")) {
+        options.activation_height = args.GetIntArg("-bls24activationheight", 0);
+    }
+    if (args.IsArgSet("-bls24switchdelay")) {
+        options.switch_delay = args.GetIntArg("-bls24switchdelay", 0);
+    }
+    if (args.IsArgSet("-llmqchainlocksbls24")) {
+        options.llmq_chainlocks = args.GetArg("-llmqchainlocksbls24", "");
+    }
+    if (args.IsArgSet("-llmqinstantsenddip0024bls24")) {
+        options.llmq_dip0024_instantsend = args.GetArg("-llmqinstantsenddip0024bls24", "");
+    }
+    if (args.IsArgSet("-llmqplatformbls24")) {
+        options.llmq_platform = args.GetArg("-llmqplatformbls24", "");
+    }
+    if (args.IsArgSet("-llmqmnhfbls24")) {
+        options.llmq_mnhf = args.GetArg("-llmqmnhfbls24", "");
+    }
+}
+
 void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
 {
     if (auto value = args.GetBoolArg("-fastprune")) options.fastprune = *value;
@@ -215,6 +237,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
     ReadRegTestLLMQInstantSendDIP0024Args(args, options);
+    ReadBls24Args(args, options.bls24);
 }
 
 static void ReadDevNetSubsidyAndDiffArgs(const ArgsManager& args, CChainParams::DevNetOptions& options)
@@ -295,6 +318,7 @@ void ReadDevNetArgs(const ArgsManager& args, CChainParams::DevNetOptions& option
     }
     ReadDevNetLLMQDevnetParamsArgs(args, options);
     ReadDevNetPowTargetSpacingArgs(args, options);
+    ReadBls24Args(args, options.bls24);
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;
@@ -335,6 +359,12 @@ void SetupChainParamsOptions(ArgsManager& argsman)
 {
     SetupChainParamsBaseOptions(argsman);
 
+    argsman.AddArg("-bls24activationheight=<n>", "Signal for the bls24 deployment from the first block and activate the quorums on BLS24-509 no earlier than this height. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24switchdelay=<n>", "Blocks between the activation of the bls24 deployment and the block from which ChainLocks, InstantSend, EHF signals and asset unlocks are signed by the quorums on BLS24-509 (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqchainlocksbls24=<quorum name>", "The quorum on BLS24-509 that takes over ChainLocks, or \"none\" to keep them on BLS12-381. (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqinstantsenddip0024bls24=<quorum name>", "The quorum on BLS24-509 that takes over InstantSend, or \"none\". (default: llmq_devnet_dip0024_bls24 on devnet, llmq_test_dip0024_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqmnhfbls24=<quorum name>", "The quorum on BLS24-509 that takes over EHF signals, or \"none\". (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqplatformbls24=<quorum name>", "The quorum on BLS24-509 that takes over Platform, or \"none\". (default: llmq_devnet_platform_bls24 on devnet, llmq_test_platform_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-budgetparams=<masternode>:<budget>:<superblock>", "Override masternode, budget and superblock start heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-dip3params=<activation>:<enforcement>", "Override DIP3 activation and enforcement heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-highsubsidyblocks=<n>", "The number of blocks with a higher than normal subsidy to mine at the start of a chain. Block after that height will have fixed subsidy base. (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

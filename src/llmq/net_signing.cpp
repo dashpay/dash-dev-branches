@@ -25,7 +25,7 @@
 #include <unordered_map>
 
 namespace llmq {
-std::vector<CBatchedSigShares> UnserializeBatchedSigShares(DataStream& vRecv)
+std::vector<CBatchedSigShares> UnserializeBatchedSigShares(DataStream& vRecv, const BLSScheme scheme)
 {
     std::vector<CBatchedSigShares> msgs;
     const uint64_t msgs_size{ReadCompactSize(vRecv, /*range_check=*/false)};
@@ -36,6 +36,7 @@ std::vector<CBatchedSigShares> UnserializeBatchedSigShares(DataStream& vRecv)
     size_t total_sigs_count{0};
     while (msgs.size() < msgs_size) {
         msgs.emplace_back();
+        msgs.back().scheme = scheme;
         vRecv >> msgs.back();
         total_sigs_count += msgs.back().sigShares.size();
         if (total_sigs_count > MAX_MSGS_TOTAL_BATCHED_SIGS) {
@@ -131,10 +132,13 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
             BanNode(pfrom.GetId());
             return;
         }
-    } else if (msg_type == NetMsgType::QBSIGSHARES) {
+    } else if (msg_type == NetMsgType::QBSIGSHARES || msg_type == NetMsgType::QBSIGSHARESBLS24) {
         std::vector<CBatchedSigShares> msgs;
         try {
-            msgs = UnserializeBatchedSigShares(vRecv);
+            // The message says which curve the shares are on. A batch for a session of the other
+            // curve is refused when the session is looked up.
+            msgs = UnserializeBatchedSigShares(vRecv, msg_type == NetMsgType::QBSIGSHARESBLS24 ? BLSScheme::Bls24
+                                                                                                : BLSScheme::Basic);
         } catch (const std::ios_base::failure& e) {
             LogPrint(BCLog::LLMQ_SIGS, "NetSigning::%s -- rejected %s from peer=%d: %s\n",
                      __func__, msg_type, pfrom.GetId(), e.what());

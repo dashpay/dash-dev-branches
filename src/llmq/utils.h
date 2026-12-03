@@ -55,6 +55,26 @@ bool IsQuorumRotationEnabled(const Consensus::LLMQParams& llmqParams, gsl::not_n
 
 std::vector<Consensus::LLMQType> GetEnabledQuorumTypes(const ChainstateManager& chainman,
                                                        gsl::not_null<const CBlockIndex*> pindex);
+
+/** How far the bls24 deployment has come for the block after pindexPrev. */
+struct Bls24State {
+    //! The deployment is active: quorums on BLS24-509 run their DKGs and operators register keys
+    bool enabled{false};
+    //! It has been active for the switch delay: those quorums sign, and BLS12-381 is not relied on
+    bool signing{false};
+};
+Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
+
+/** The quorum type whose ChainLock locks a block at the given height: the type that signs when
+ *  that block is the tip, so the one on BLS24-509 from the block before the height from which
+ *  those quorums sign. `known` is a block of the chain in question, at or past the height or not. */
+Consensus::LLMQType GetChainLockQuorumType(const ChainstateManager& chainman, const CBlockIndex* known, int height);
+
+/** The quorum type that has a role in the block after pindexPrev. */
+Consensus::LLMQType GetChainLocksType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
+Consensus::LLMQType GetInstantSendType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
+Consensus::LLMQType GetPlatformType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
+Consensus::LLMQType GetMnhfType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 std::vector<std::reference_wrapper<const Consensus::LLMQParams>> GetEnabledQuorumParams(
     const ChainstateManager& chainman, gsl::not_null<const CBlockIndex*> pindex);
 

@@ -202,6 +202,23 @@ public:
     };
 
     /**
+     * Startup parameters of the quorums on BLS24-509, for the chains that can turn them on.
+     */
+    struct Bls24Options {
+        //! Start signalling for the bls24 deployment from the first block, and activate it no
+        //! earlier than this height
+        std::optional<int> activation_height{};
+        //! Blocks between activation and the block from which the BLS24-509 quorums sign
+        std::optional<int> switch_delay{};
+        //! Names of the BLS24-509 quorums that take over each role, or "none" to leave a role
+        //! with its BLS12-381 quorum
+        std::optional<std::string> llmq_chainlocks{};
+        std::optional<std::string> llmq_dip0024_instantsend{};
+        std::optional<std::string> llmq_platform{};
+        std::optional<std::string> llmq_mnhf{};
+    };
+
+    /**
      * DevNetOptions holds configurations for creating a devnet CChainParams.
      */
     struct DevNetOptions {
@@ -218,6 +235,7 @@ public:
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
+        Bls24Options bls24{};
     };
 
     /**
@@ -233,6 +251,7 @@ public:
         std::unordered_map<Consensus::LLMQType, LLMQParameters> llmq_test_parameters{};
         //! Name of the LLMQ to use for InstantSend (DIP0024)
         std::optional<std::string> llmq_dip0024_instantsend{};
+        Bls24Options bls24{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);
@@ -280,6 +299,10 @@ protected:
     int nCreditPoolPeriodBlocks;
 
     void AddLLMQ(Consensus::LLMQType llmqType);
+    //! Defines the bls24 deployment as one that never starts, with the given signalling window
+    void SetBls24Dormant(int window);
+    //! Applies the startup parameters of a devnet or of regtest
+    void ApplyBls24Options(const Bls24Options& opts);
 };
 
 #endif // BITCOIN_KERNEL_CHAINPARAMS_H

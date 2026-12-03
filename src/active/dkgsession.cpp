@@ -111,14 +111,21 @@ std::optional<CDKGContribution> ActiveDKGSession::Contribute()
         for (const auto i : util::irange(svec.size())) {
             uint256 seed{::SerializeHash(std::make_pair(m_quorum_base_block_index->GetBlockHash(), static_cast<uint32_t>(i)))};
             *seed.begin() = 0; // keep it below the group order
-            svec[i] = CBLSSecretKey{Span{seed}};
+            if (params.bls24) {
+                // The same number on the other curve, whose secret keys are longer
+                std::vector<uint8_t> bytes(CBLSSecretKey::SizeFor(BLSCurve::Bls24_509), 0);
+                std::copy(seed.begin(), seed.end(), bytes.end() - seed.size());
+                svec[i] = CBLSSecretKey{bytes, BLSCurve::Bls24_509};
+            } else {
+                svec[i] = CBLSSecretKey{Span{seed}};
+            }
             vvecContribution->emplace_back(svec[i].GetPublicKey());
         }
         m_sk_contributions.resize(memberIds.size());
         for (const auto i : util::irange(memberIds.size())) {
             m_sk_contributions[i].SecretKeyShare(svec, memberIds[i]);
         }
-    } else if (!blsWorker.GenerateContributions(params.threshold, memberIds, vvecContribution, m_sk_contributions)) {
+    } else if (!blsWorker.GenerateContributions(params.threshold, memberIds, vvecContribution, m_sk_contributions, Curve())) {
         // this should never happen actually
         logger.Batch("GenerateContributions failed");
         return std::nullopt;
@@ -150,6 +157,7 @@ std::optional<CDKGContribution> ActiveDKGSession::SendContributions()
 
     cxxtimer::Timer t1(true);
     qc.contributions = std::make_shared<CBLSIESMultiRecipientObjects<CBLSSecretKey>>();
+    qc.contributions->curve = Curve();
     qc.contributions->InitEncrypt(members.size());
 
     for (const auto i : util::irange(members.size())) {
@@ -158,7 +166,7 @@ std::optional<CDKGContribution> ActiveDKGSession::SendContributions()
 
         if (i != myIdx && ShouldSimulateError(DKGError::type::CONTRIBUTION_LIE)) {
             logger.Batch("lying for %s", m->dmn->proTxHash.ToString());
-            skContrib.MakeNewKey();
+            skContrib.MakeNewKey(Curve());
         }
 
         if (i != myIdx && ShouldSimulateError(DKGError::type::CONTRIBUTION_INVALID)) {
@@ -169,7 +177,7 @@ std::optional<CDKGContribution> ActiveDKGSession::SendContributions()
             skContrib = CBLSSecretKey{};
         }
 
-        if (!qc.contributions->Encrypt(i, m->dmn->pdmnState->pubKeyOperator.Get(), skContrib)) {
+        if (!qc.contributions->Encrypt(i, m->dmn->pdmnState->QuorumOperatorKey(params.bls24), skContrib)) {
             logger.Batch("failed to encrypt contribution for %s", m->dmn->proTxHash.ToString());
             return std::nullopt;
         }
@@ -177,7 +185,7 @@ std::optional<CDKGContribution> ActiveDKGSession::SendContributions()
 
     logger.Batch("encrypted contributions. time=%d", t1.count());
 
-    qc.sig = m_mn_activeman.Sign(qc.GetSignHash());
+    qc.sig = m_mn_activeman.Sign(qc.GetSignHash(), params.bls24);
 
     logger.Flush();
 
@@ -434,7 +442,7 @@ std::optional<CDKGComplaint> ActiveDKGSession::SendComplaint()
 
     logger.Batch("sending complaint. badCount=%d, complaintCount=%d", badCount, complaintCount);
 
-    qc.sig = m_mn_activeman.Sign(qc.GetSignHash());
+    qc.sig = m_mn_activeman.Sign(qc.GetSignHash(), params.bls24);
 
     logger.Flush();
 
@@ -524,7 +532,7 @@ std::optional<CDKGJustification> ActiveDKGSession::SendJustification(const Uint2
         return std::nullopt;
     }
 
-    qj.sig = m_mn_activeman.Sign(qj.GetSignHash());
+    qj.sig = m_mn_activeman.Sign(qj.GetSignHash(), params.bls24);
 
     logger.Flush();
 
@@ -675,30 +683,30 @@ std::optional<CDKGPrematureCommitment> ActiveDKGSession::SendCommitment()
 
     if (lieType == 0) {
         CBLSSecretKey k;
-        k.MakeNewKey();
+        k.MakeNewKey(Curve());
         qc.quorumPublicKey = k.GetPublicKey();
     } else if (lieType == 1) {
         (*qc.quorumVvecHash.begin())++;
     }
 
     uint256 commitmentHash = BuildCommitmentHash(qc.llmqType, qc.quorumHash, qc.validMembers, qc.quorumPublicKey,
-                                                 qc.quorumVvecHash, BLSScheme::Basic);
+                                                 qc.quorumVvecHash, Scheme());
 
     if (lieType == 2) {
         (*commitmentHash.begin())++;
     }
 
-    qc.sig = m_mn_activeman.Sign(commitmentHash);
+    qc.sig = m_mn_activeman.Sign(commitmentHash, params.bls24);
     qc.quorumSig = skShare.Sign(commitmentHash);
 
     if (lieType == 3) {
-        auto buf = qc.sig.ToBytes();
+        auto buf = qc.sig.ToByteVector();
         buf[5]++;
-        qc.sig.SetBytes(buf);
+        qc.sig.SetBytes(buf, Scheme());
     } else if (lieType == 4) {
-        auto buf = qc.quorumSig.ToBytes();
+        auto buf = qc.quorumSig.ToByteVector();
         buf[5]++;
-        qc.quorumSig.SetBytes(buf);
+        qc.quorumSig.SetBytes(buf, Scheme());
     }
 
     t3.stop();
@@ -770,11 +778,11 @@ std::vector<CFinalCommitment> ActiveDKGSession::FinalizeCommitments()
 
         const bool isQuorumRotationEnabled{IsQuorumRotationEnabled(params, m_quorum_base_block_index)};
         // TODO: always put `true` here: so far as v19 is activated, we always write BASIC now
-        fqc.nVersion = CFinalCommitment::GetVersion(isQuorumRotationEnabled, DeploymentActiveAfter(m_quorum_base_block_index, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_V19));
+        fqc.nVersion = CFinalCommitment::GetVersion(params, isQuorumRotationEnabled, DeploymentActiveAfter(m_quorum_base_block_index, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_V19));
         fqc.quorumIndex = isQuorumRotationEnabled ? quorumIndex : 0;
 
         uint256 commitmentHash = BuildCommitmentHash(fqc.llmqType, fqc.quorumHash, fqc.validMembers,
-                                                     fqc.quorumPublicKey, fqc.quorumVvecHash, BLSScheme::Basic);
+                                                     fqc.quorumPublicKey, fqc.quorumVvecHash, Scheme());
 
         std::vector<CBLSSignature> aggSigs;
         std::vector<CBLSPublicKey> aggPks;
@@ -792,7 +800,7 @@ std::vector<CFinalCommitment> ActiveDKGSession::FinalizeCommitments()
 
             fqc.signers[signerIndex] = true;
             aggSigs.emplace_back(qc.sig);
-            aggPks.emplace_back(m->dmn->pdmnState->pubKeyOperator.Get());
+            aggPks.emplace_back(m->dmn->pdmnState->QuorumOperatorKey(params.bls24));
 
             signerIds.emplace_back(m->id);
             thresholdSigs.emplace_back(qc.quorumSig);
@@ -843,7 +851,7 @@ CFinalCommitment ActiveDKGSession::FinalizeSingleCommitment()
     fqc.validMembers = {true};
 
     CBLSSecretKey sk1;
-    sk1.MakeNewKey();
+    sk1.MakeNewKey(Curve());
 
     fqc.quorumPublicKey = sk1.GetPublicKey();
     fqc.quorumVvecHash = {};
@@ -852,19 +860,19 @@ CFinalCommitment ActiveDKGSession::FinalizeSingleCommitment()
     // TODO: use sk1 here instead and use recovery mechanism from shares, but that's not trivial to do
     const bool workaround_qpublic_key = true;
     if (workaround_qpublic_key) {
-        fqc.quorumPublicKey = m_mn_activeman.GetPubKey();
+        fqc.quorumPublicKey = m_mn_activeman.GetPubKey(params.bls24);
     }
     const bool isQuorumRotationEnabled{false};
-    fqc.nVersion = CFinalCommitment::GetVersion(isQuorumRotationEnabled,
+    fqc.nVersion = CFinalCommitment::GetVersion(params, isQuorumRotationEnabled,
                                                 DeploymentActiveAfter(m_quorum_base_block_index, m_chainman.GetConsensus(),
                                                                       Consensus::DEPLOYMENT_V19));
     fqc.quorumIndex = 0;
 
     uint256 commitmentHash = BuildCommitmentHash(fqc.llmqType, fqc.quorumHash, fqc.validMembers, fqc.quorumPublicKey,
-                                                 fqc.quorumVvecHash, BLSScheme::Basic);
+                                                 fqc.quorumVvecHash, Scheme());
     fqc.quorumSig = sk1.Sign(commitmentHash);
 
-    fqc.membersSig = m_mn_activeman.Sign(commitmentHash);
+    fqc.membersSig = m_mn_activeman.Sign(commitmentHash, params.bls24);
 
     if (workaround_qpublic_key) {
         fqc.quorumSig = fqc.membersSig;

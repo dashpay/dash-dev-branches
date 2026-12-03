@@ -65,6 +65,15 @@ public:
     {
         return {pubKeyOperator, OperatorKeyScheme()};
     }
+    //! The operator's key on BLS24-509, if it registered one. It is what makes the masternode
+    //! eligible for quorums on that curve and is the key it acts with in them.
+    CBLSLazyPublicKey pubKeyOperatorBls24;
+    [[nodiscard]] bool HasBls24OperatorKey() const { return pubKeyOperatorBls24 != CBLSLazyPublicKey(); }
+    //! The operator key of a quorum's curve
+    [[nodiscard]] const CBLSPublicKey& QuorumOperatorKey(bool bls24) const
+    {
+        return bls24 ? pubKeyOperatorBls24.Get() : pubKeyOperator.Get();
+    }
     CKeyID keyIDVoting;
     std::shared_ptr<NetInfoInterface> netInfo{nullptr};
     CScript scriptPayout;
@@ -99,10 +108,17 @@ public:
     template <typename Stream>
     CDeterministicMNState(deserialize_type, Stream& s) { s >> *this; }
 
+    //! Set in the stored version of a state that has a key on BLS24-509, which then follows the
+    //! other fields. A state without one is stored as it always was.
+    static constexpr int BLS24_KEY_FLAG{1 << 16};
+
     SERIALIZE_METHODS(CDeterministicMNState, obj)
     {
+        int stored_version{obj.nVersion};
+        SER_WRITE(obj, stored_version |= (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0));
+        READWRITE(stored_version);
+        SER_READ(obj, obj.nVersion = stored_version & ~BLS24_KEY_FLAG);
         READWRITE(
-            obj.nVersion,
             obj.nRegisteredHeight,
             obj.nLastPaidHeight,
             obj.nConsecutivePayments,
@@ -131,12 +147,18 @@ public:
             obj.platformP2PPort,
             obj.platformHTTPPort);
         }
+        if (stored_version & BLS24_KEY_FLAG) {
+            READWRITE(BLSEncoded(const_cast<CBLSLazyPublicKey&>(obj.pubKeyOperatorBls24), BLSScheme::Bls24));
+        } else {
+            SER_READ(obj, obj.pubKeyOperatorBls24 = CBLSLazyPublicKey());
+        }
     }
 
     void ResetOperatorFields()
     {
         nVersion = ProTxVersion::LegacyBLS;
         pubKeyOperator = CBLSLazyPublicKey();
+        pubKeyOperatorBls24 = CBLSLazyPublicKey();
         netInfo = NetInfoInterface::MakeNetInfo(nVersion);
         scriptOperatorPayout = CScript();
         nRevocationReason = CProUpRevTx::REASON_NOT_SPECIFIED;
@@ -210,6 +232,7 @@ public:
         Field_shares = 0x100000,
         Field_nEarlyPeriodBlocks = 0x200000,
         Field_nEarlyPenalty = 0x400000,
+        Field_pubKeyOperatorBls24 = 0x800000,
     };
 
 private:
@@ -245,7 +268,8 @@ private:
         DMN_STATE_MEMBER(nConsecutivePayments),
         DMN_STATE_MEMBER(platformNodeID),
         DMN_STATE_MEMBER(platformP2PPort),
-        DMN_STATE_MEMBER(platformHTTPPort)
+        DMN_STATE_MEMBER(platformHTTPPort),
+        DMN_STATE_MEMBER(pubKeyOperatorBls24)
     );
 #undef DMN_STATE_MEMBER
 
@@ -313,6 +337,10 @@ public:
                 if (obj.fields & member.mask) {
                     READWRITE(NetInfoSerWrapper(const_cast<std::shared_ptr<NetInfoInterface>&>(obj.state.netInfo),
                                                 obj.state.nVersion >= ProTxVersion::ExtAddr));
+                }
+            } else if constexpr (BaseType::mask == Field_pubKeyOperatorBls24) {
+                if (obj.fields & member.mask) {
+                    READWRITE(BLSEncoded(const_cast<CBLSLazyPublicKey&>(obj.state.pubKeyOperatorBls24), BLSScheme::Bls24));
                 }
             } else {
                 if (obj.fields & member.mask) {

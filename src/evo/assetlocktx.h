@@ -80,6 +80,11 @@ public:
      *  info (requestedHeight, quorumHash, quorumSig) so every re-signed instance of one withdrawal
      *  shares one txid; see IsAssetUnlockWithStableTxid(). Gated on DEPLOYMENT_V24. */
     static constexpr uint8_t CURRENT_VERSION = 2;
+    /** The quorum signing info names the scheme of the quorum that signed and carries the signature
+     *  as a byte string. This is the version of every withdrawal once a Platform quorum type on
+     *  BLS24-509 signs them. Its txid is stable as that of version 2 is. */
+    static constexpr uint8_t SCHEME_VERSION = ASSET_UNLOCK_SCHEME_VERSION;
+    static constexpr uint8_t SCHEME_BLS24_509 = 1;
     static constexpr auto SPECIALTX_TYPE = TRANSACTION_ASSET_UNLOCK;
     static_assert(CURRENT_VERSION >= ASSET_UNLOCK_STABLE_TXID_VERSION);
 
@@ -91,7 +96,31 @@ private:
     uint32_t fee{0};
     uint32_t requestedHeight{0};
     uint256 quorumHash{0};
+    //! From SCHEME_VERSION on: what signed. Kept apart from the signature, as the message that is
+    //! signed names the scheme and has no signature.
+    uint8_t scheme{0};
     CBLSSignature quorumSig{};
+
+    template <typename Stream>
+    void WriteProof(Stream& s) const
+    {
+        std::vector<uint8_t> proof;
+        if (quorumSig.IsBls24()) proof = quorumSig.ToByteVector(BLSScheme::Bls24);
+        s << scheme << proof;
+    }
+    template <typename Stream>
+    void ReadProof(Stream& s)
+    {
+        std::vector<uint8_t> proof;
+        s >> scheme >> LIMITED_VECTOR(proof, CBLSSignature::SizeFor(BLSScheme::Bls24));
+        if (scheme != SCHEME_BLS24_509 || (!proof.empty() && proof.size() != CBLSSignature::SizeFor(BLSScheme::Bls24))) {
+            throw std::ios_base::failure("unknown asset unlock scheme or proof size");
+        }
+        quorumSig.Reset();
+        if (proof.empty()) return;
+        quorumSig.SetBytes(proof, BLSScheme::Bls24);
+        if (!quorumSig.IsValid()) throw std::ios_base::failure("invalid asset unlock proof");
+    }
 
 public:
     CAssetUnlockPayload(uint8_t nVersion, uint64_t index, uint32_t fee, uint32_t requestedHeight,
@@ -101,6 +130,7 @@ public:
         fee(fee),
         requestedHeight(requestedHeight),
         quorumHash(quorumHash),
+        scheme(nVersion >= SCHEME_VERSION ? SCHEME_BLS24_509 : 0),
         quorumSig(quorumSig)
     {}
 
@@ -113,9 +143,14 @@ public:
             obj.index,
             obj.fee,
             obj.requestedHeight,
-            obj.quorumHash,
-            obj.quorumSig
+            obj.quorumHash
         );
+        if (obj.nVersion >= SCHEME_VERSION) {
+            SER_WRITE(obj, obj.WriteProof(s));
+            SER_READ(obj, obj.ReadProof(s));
+        } else {
+            READWRITE(BLSEncoded(const_cast<CBLSSignature&>(obj.quorumSig), BLSScheme::Basic));
+        }
     }
 
     std::string ToString() const;
@@ -123,9 +158,10 @@ public:
     [[nodiscard]] static RPCResult GetJsonHelp(const std::string& key, bool optional);
     [[nodiscard]] UniValue ToJson() const;
 
-    bool VerifySig(const llmq::CQuorumManager& qman, const uint256& msgHash, gsl::not_null<const CBlockIndex*> pindexTip, TxValidationState& state, bool check_sigs) const;
+    bool VerifySig(const llmq::CQuorumManager& qman, const uint256& msgHash, gsl::not_null<const CBlockIndex*> pindexTip, TxValidationState& state, bool check_sigs, bool bls24_signing = false) const;
     bool VerifySig(const llmq::CQuorumManager& qman, const CChain& chain, const uint256& msgHash,
-                   gsl::not_null<const CBlockIndex*> pindexTip, TxValidationState& state, bool check_sigs) const
+                   gsl::not_null<const CBlockIndex*> pindexTip, TxValidationState& state, bool check_sigs,
+                   bool bls24_signing = false) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     // getters
@@ -159,6 +195,9 @@ public:
         return quorumSig;
     }
 
+    //! The curve of the quorum that signed, by the version of the payload
+    bool IsBls24() const { return nVersion >= SCHEME_VERSION; }
+
     // used by mempool to know when possible to drop a transaction as expired
     static constexpr int HEIGHT_DIFF_EXPIRING = 48;
     int getHeightToExpiry() const
@@ -168,11 +207,13 @@ public:
 };
 
 bool CheckAssetLockTx(const CTransaction& tx, TxValidationState& state, bool is_v24_active);
-bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes, bool is_v24_active, TxValidationState& state, bool check_sigs = true);
+//! bls24_signing says whether the quorums on BLS24-509 sign in the block the withdrawal is checked
+//! for, which decides the Platform quorum type that must have signed it and the payload version.
+bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes, bool is_v24_active, TxValidationState& state, bool check_sigs = true, bool bls24_signing = false);
 bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CChain& chain,
                         const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                         const std::optional<CRangesSet>& indexes, bool is_v24_active, TxValidationState& state,
-                        bool check_sigs = true)
+                        bool check_sigs = true, bool bls24_signing = false)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 bool GetAssetUnlockFee(const CTransaction& tx, CAmount& txfee, TxValidationState& state);
 

@@ -63,6 +63,10 @@ struct SpecialTxRules {
     //! Scheme for operator signatures in provider transactions. Commitment signatures are derived
     //! by the quorum block processor from BLSSchemeAfter.
     BLSScheme bls_scheme{BLSScheme::Basic};
+    //! The bls24 deployment is active: masternodes may register operator keys on BLS24-509
+    bool bls24{false};
+    //! The quorums on BLS24-509 sign: BLS12-381 is no longer relied on
+    bool bls24_signing{false};
 };
 
 /** The ChainLock a block's coinbase certifies, as far as this node can tell. */
@@ -114,6 +118,8 @@ private:
     const llmq::CQuorumManager& m_qman;
 
 public:
+    [[nodiscard]] const ChainstateManager& Chainman() const { return m_chainman; }
+
     explicit CSpecialTxProcessor(CEvoDB& evodb, CDeterministicMNManager& dmnman,
                                  llmq::CQuorumBlockProcessor& qblockman, llmq::CQuorumSnapshotManager& qsnapman,
                                  const ChainstateManager& chainman, const node::BlockManager& blockman,
@@ -260,6 +266,12 @@ bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
 bool CheckProDisTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                    const Consensus::Params& consensus_params, bool is_v24_active, TxValidationState& state,
                    bool check_sigs);
+class CDeterministicMNState;
+class CProUpBls24Tx;
+/** Whether the signature of a ProUpBls24Tx is that of who it names, for a masternode in the given
+ *  state. Sets the reason in state when it is not. */
+bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState& mn_state, const SpecialTxRules& rules,
+                           TxValidationState& state);
 bool CheckProUpShareTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                        CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, bool is_v24_active,
                        TxValidationState& state, bool check_sigs);

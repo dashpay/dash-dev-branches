@@ -10,7 +10,9 @@
 #include <llmq/params.h>
 
 #include <chrono>
+#include <initializer_list>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace Consensus {
@@ -44,6 +46,7 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_V24,         // Deployment of doubling withdrawal limit, extended addresses
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
+    DEPLOYMENT_BLS24,       // Deployment of quorums on the BLS24-509 curve
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -205,6 +208,69 @@ struct Params {
     LLMQType llmqTypeDIP0024InstantSend{LLMQType::LLMQ_NONE};
     LLMQType llmqTypePlatform{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
+
+    /** The quorum types on BLS24-509 that take over the four roles above once DEPLOYMENT_BLS24 has
+     *  been active for nBls24SwitchDelay blocks. LLMQ_NONE leaves a role with its BLS12-381 type. */
+    LLMQType llmqTypeChainLocksBls24{LLMQType::LLMQ_NONE};
+    LLMQType llmqTypeDIP0024InstantSendBls24{LLMQType::LLMQ_NONE};
+    LLMQType llmqTypePlatformBls24{LLMQType::LLMQ_NONE};
+    LLMQType llmqTypeMnhfBls24{LLMQType::LLMQ_NONE};
+    /** Blocks between the activation of DEPLOYMENT_BLS24, when the BLS24-509 quorums start their
+     *  DKGs, and the block from which they sign. It has to cover the time a full set of quorums of
+     *  every type takes to form. */
+    int nBls24SwitchDelay{0};
+    /** The least delay there can be. The quorum that signs for a height is selected a few blocks
+     *  below it, and whether the BLS24-509 quorums sign for a height has to be the same seen from
+     *  there as from the height itself: with fewer blocks than this between activation and switch
+     *  it would not be. */
+    static constexpr int MIN_BLS24_SWITCH_DELAY{24};
+
+    //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
+    [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypeChainLocksBls24 != LLMQType::LLMQ_NONE ? llmqTypeChainLocksBls24 : llmqTypeChainLocks;
+    }
+    [[nodiscard]] LLMQType InstantSendType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypeDIP0024InstantSendBls24 != LLMQType::LLMQ_NONE ? llmqTypeDIP0024InstantSendBls24
+                                                                                      : llmqTypeDIP0024InstantSend;
+    }
+    [[nodiscard]] LLMQType PlatformType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypePlatformBls24 != LLMQType::LLMQ_NONE ? llmqTypePlatformBls24 : llmqTypePlatform;
+    }
+    [[nodiscard]] LLMQType MnhfType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypeMnhfBls24 != LLMQType::LLMQ_NONE ? llmqTypeMnhfBls24 : llmqTypeMnhf;
+    }
+    //! Whether a type has a role on either curve
+    [[nodiscard]] bool IsPlatformType(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE && (type == llmqTypePlatform || type == llmqTypePlatformBls24);
+    }
+    [[nodiscard]] bool IsInstantSendType(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE && (type == llmqTypeDIP0024InstantSend || type == llmqTypeDIP0024InstantSendBls24);
+    }
+    [[nodiscard]] bool IsChainLocksType(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE && (type == llmqTypeChainLocks || type == llmqTypeChainLocksBls24);
+    }
+    //! Whether a BLS12-381 type has a role and loses every role it has when the quorums on
+    //! BLS24-509 take over, so that it has no further use
+    [[nodiscard]] bool IsRetiredByBls24(LLMQType type) const
+    {
+        bool has_role{false};
+        for (const auto& [role, counterpart] : {std::pair{llmqTypeChainLocks, llmqTypeChainLocksBls24},
+                                                std::pair{llmqTypeDIP0024InstantSend, llmqTypeDIP0024InstantSendBls24},
+                                                std::pair{llmqTypePlatform, llmqTypePlatformBls24},
+                                                std::pair{llmqTypeMnhf, llmqTypeMnhfBls24}}) {
+            if (role != type) continue;
+            if (counterpart == LLMQType::LLMQ_NONE) return false;
+            has_role = true;
+        }
+        return has_role;
+    }
 
     int DeploymentHeight(BuriedDeployment dep) const
     {
