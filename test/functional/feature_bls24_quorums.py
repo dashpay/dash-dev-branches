@@ -52,6 +52,7 @@ LLMQ_TEST = 100
 LLMQ_TEST_V17 = 102
 LLMQ_TEST_INSTANTSEND = 104
 LLMQ_TEST_BLS24 = 110
+LLMQ_TEST_PLATFORM_BLS24 = 113
 LLMQ_TEST_DIP0024_BLS24 = 112
 
 SCHEME_BLS12_381 = 0
@@ -247,6 +248,10 @@ class Bls24QuorumsTest(DashTestFramework):
         cbtx = self.coinbase_payload(node)
         assert_equal(cbtx["version"], 5)
         assert_equal(cbtx["bestCLScheme"], SCHEME_BLS12_381)
+        # A type on BLS24-509 that takes over no role, as the one of Platform here, runs no DKG
+        assert "llmq_test_bls24" in node.quorum("list")
+        assert "llmq_test_platform_bls24" not in node.quorum("list")
+        self.mine_null_commitment(LLMQ_TEST_PLATFORM_BLS24, version=5, bls24_form=True, refused="bad-qc-type-not-enabled")
         assert_equal(cbtx["bestCLProof"], "")
         assert_equal(cbtx["bls24SwitchHeight"], 0)
         assert_equal(len(cbtx["bestCLSignature"]), 2 * SIG_SIZE_BLS12_381)

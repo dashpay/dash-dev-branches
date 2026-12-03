@@ -24,6 +24,7 @@
 #include <llmq/params.h>
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
+#include <llmq/utils.h>
 #include <node/protocol_version.h>
 #include <primitives/transaction.h>
 #include <streams.h>
@@ -121,6 +122,14 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK_EQUAL(params.bls24, value == 110 || (value >= 112 && value <= 119) || (value >= 140 && value <= 142));
         BOOST_CHECK_EQUAL(Consensus::IsBls24LLMQ(params.type), params.bls24);
         BOOST_CHECK(llmq::GetBLSScheme(params.type) == (params.bls24 ? BLSScheme::Bls24 : BLSScheme::Basic));
+        // A member left out of a commitment is penalised by a type on BLS12-381 until the quorums on BLS24-509 sign,
+        // and by no type on BLS24-509 in this build
+        BOOST_CHECK_EQUAL(params.dkgPoSePenalty, !params.bls24);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(params, /*bls24_signing=*/false), !params.bls24);
+        BOOST_CHECK(!llmq::CommitmentPenalisesMembers(params, /*bls24_signing=*/true));
+        Consensus::LLMQParams penalising{params};
+        penalising.dkgPoSePenalty = true;
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(penalising, /*bls24_signing=*/true), params.bls24);
         if (!params.bls24) continue;
         count++;
         // Each has the shape of the type whose name it extends
@@ -194,6 +203,25 @@ BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
     const auto regtest{CChainParams::RegTest(with_height)};
     BOOST_CHECK(regtest->GetConsensus().HasBls24Quorums());
     BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight, 37);
+    // The types that take over a role run DKGs, and a role may be left with BLS12-381. On a devnet the shapes of the
+    // other networks are there to be given a role by an option, and have none without
+    BOOST_CHECK(regtest->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24));
+    with_height.bls24.llmq_platform = "none";
+    const auto without_platform{CChainParams::RegTest(with_height)};
+    BOOST_CHECK(!without_platform->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24));
+    BOOST_CHECK(without_platform->GetConsensus().HasBls24Role(BLS24_TYPE));
+    BOOST_CHECK(!without_platform->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_NONE));
+    CChainParams::DevNetOptions devnet_options;
+    devnet_options.name = "bls24";
+    devnet_options.bls24.activation_height = 37;
+    const auto devnet{CChainParams::DevNet(devnet_options)};
+    for (const auto& params : devnet->GetConsensus().llmqs) {
+        if (params.bls24 && params.size > 12) BOOST_CHECK(!devnet->GetConsensus().HasBls24Role(params.type));
+    }
+    BOOST_CHECK(devnet->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_DEVNET_BLS24));
+    devnet_options.bls24.llmq_chainlocks = "llmq_400_60_bls24";
+    BOOST_CHECK(CChainParams::DevNet(devnet_options)->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_400_60_BLS24));
+
     for (const bool height : {false, true}) {
         CChainParams::RegTestOptions signalled;
         if (height) signalled.bls24.activation_height = 37;

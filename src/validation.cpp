@@ -6977,9 +6977,11 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
     const bool bls24_enabled{DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
                              DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_BLS24)};
     if (Consensus::IsBls24LLMQ(llmqType)) {
-        // The quorums on BLS24-509 run their DKGs from the activation of the deployment on, a
-        // rotating type under the condition of the rotating types of BLS12-381.
-        if (!bls24_enabled) return false;
+        // The quorums on BLS24-509 that take over a role run their DKGs from the activation of the
+        // deployment on, a rotating type under the condition of the rotating types of BLS12-381.
+        // A type without a role runs none: its DKG would cost what one of the curve costs and
+        // serve nothing.
+        if (!bls24_enabled || !GetConsensus().HasBls24Role(llmqType)) return false;
         const auto params{GetParams().GetLLMQ(llmqType)};
         return params && (!params->useRotation || fDIP0024IsActive);
     }

@@ -284,6 +284,13 @@ struct Params {
     {
         return std::ranges::any_of(llmqs, [](const LLMQParams& params) { return params.bls24; });
     }
+    //! Whether a quorum type on BLS24-509 takes over a role on this network. One that does not runs no DKG.
+    [[nodiscard]] bool HasBls24Role(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE &&
+               (type == llmqTypeChainLocksBls24 || type == llmqTypeDIP0024InstantSendBls24 ||
+                type == llmqTypePlatformBls24 || type == llmqTypeMnhfBls24);
+    }
     [[nodiscard]] bool IsChainLocksType(LLMQType type) const
     {
         return type != LLMQType::LLMQ_NONE && (type == llmqTypeChainLocks || type == llmqTypeChainLocksBls24);

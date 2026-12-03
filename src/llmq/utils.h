@@ -64,6 +64,13 @@ struct Bls24State {
     bool signing{false};
 };
 Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
+//! Whether the members that a mined commitment of a type leaves out of its valid members are PoSe-penalised. A type on
+//! BLS24-509 says so itself (Consensus::LLMQParams::dkgPoSePenalty). A commitment of BLS12-381 penalises no one once
+//! the quorums on BLS24-509 sign: who can forge that curve can make a commitment name any member as failed.
+[[nodiscard]] constexpr bool CommitmentPenalisesMembers(const Consensus::LLMQParams& params, bool bls24_signing)
+{
+    return params.bls24 ? params.dkgPoSePenalty : !bls24_signing;
+}
 //! The height from which the deployment is active, which it has to be for the block after pindexPrev
 int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 //! Whether Platform's withdrawals can pass to a quorum on BLS24-509 with the block after

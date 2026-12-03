@@ -905,9 +905,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             const auto members = llmq::utils::GetAllQuorumMembers(opt_qc->commitment.llmqType,
                                                                   {m_dmnman, m_qsnapman, m_chainman,
                                                                    pQuorumBaseBlockIndex});
-            // A commitment of BLS12-381 penalises no one once the quorums on BLS24-509 sign: who
-            // can forge that curve can make a commitment name any member as failed
-            if (llmq_params_opt->bls24 || !llmq::GetBls24State(m_chainman, pindexPrev).signing) {
+            if (llmq::CommitmentPenalisesMembers(*llmq_params_opt, llmq::GetBls24State(m_chainman, pindexPrev).signing)) {
                 HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
             }
         }
