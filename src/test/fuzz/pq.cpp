@@ -186,7 +186,11 @@ FUZZ_TARGET(pq_script_spend, .init = initialize_pq)
     const std::vector<uint8_t> path{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 4) * 32 + provider.ConsumeIntegralInRange<size_t>(0, 1))};
     control.insert(control.end(), path.begin(), path.end());
 
-    uint256 root{ComputePQMerkleRoot(control, ComputePQLeafHash(control[0] & 0xfe, leaf))};
+    // The root the control block leads to, if it has a form that leads anywhere: the verifier
+    // rejects other sizes before it folds the path, and the function relies on that.
+    const bool control_well_formed{(control.size() - PQ_CONTROL_BASE_SIZE) % PQ_CONTROL_NODE_SIZE == 0};
+    uint256 root{control_well_formed ? ComputePQMerkleRoot(control, ComputePQLeafHash(control[0] & PQ_LEAF_VERSION_MASK, leaf))
+                                     : ConsumeUInt256(provider)};
     if (provider.ConsumeBool()) root = ConsumeUInt256(provider);
 
     CMutableTransaction tx;
@@ -218,7 +222,9 @@ FUZZ_TARGET(pq_script_spend, .init = initialize_pq)
     if (provider.ConsumeBool()) script_sig << std::vector<unsigned char>{leaf.begin(), leaf.end()} << control;
     tx.vin[in].scriptSig = script_sig;
 
-    const unsigned int flags{provider.ConsumeIntegral<unsigned int>() | SCRIPT_VERIFY_PQ};
+    unsigned int flags{provider.ConsumeIntegral<unsigned int>() | SCRIPT_VERIFY_PQ};
+    // Callers never ask for a clean stack without P2SH, and the interpreter relies on it
+    if (flags & SCRIPT_VERIFY_CLEANSTACK) flags |= SCRIPT_VERIFY_P2SH;
     PrecomputedTransactionData txdata;
     const bool with_spent{provider.ConsumeBool()};
     txdata.Init(tx, with_spent ? std::vector<CTxOut>{spent} : std::vector<CTxOut>{}, /*force=*/provider.ConsumeBool());

@@ -94,7 +94,7 @@ struct BenchSpend {
     }
 
     template <typename SignFn>
-    void SignAll(uint8_t key_type, SignFn sign)
+    void SignInputs(uint8_t key_type, SignFn sign)
     {
         txdata = PrecomputedTransactionData{};
         txdata.Init(tx, std::vector<CTxOut>{spent}, /*force=*/true);
@@ -111,9 +111,9 @@ struct BenchSpend {
         }
     }
 
-    void SignAll(const BenchKey& key, std::optional<uint64_t> shrincs_state)
+    void SignInputs(const BenchKey& key, std::optional<uint64_t> shrincs_state)
     {
-        SignAll(key.type, [&](const uint256& sighash, size_t) {
+        SignInputs(key.type, [&](const uint256& sighash, size_t) {
             std::vector<unsigned char> sig;
             const std::array<unsigned char, 16> random{};
             const bool ok{pqsig::SignTyped(key.type, key.seckey, shrincs_state, random, sighash, sig)};
@@ -245,7 +245,7 @@ void EcdsaSignBaseline(benchmark::Bench& bench)
 void VerifyInput(benchmark::Bench& bench, const BenchKey& key, std::optional<uint64_t> state)
 {
     BenchSpend spend{key.typed, 1};
-    spend.SignAll(key, state);
+    spend.SignInputs(key, state);
     bench.unit("input").run([&] {
         const bool ok{spend.Verify(0)};
         assert(ok);
@@ -261,7 +261,7 @@ void PQVerifyInputEcdsaLeaf(benchmark::Bench& bench)
     const EccGuard ecc;
     const CKey key{BenchEcdsaKey()};
     BenchSpend spend{pqsig::TypedEcdsaPubKey(key.GetPubKey()), 1};
-    spend.SignAll(pqsig::KEY_TYPE_ECDSA_EVEN | (key.GetPubKey()[0] & 1), [&](const uint256& sighash, size_t) {
+    spend.SignInputs(pqsig::KEY_TYPE_ECDSA_EVEN | (key.GetPubKey()[0] & 1), [&](const uint256& sighash, size_t) {
         std::vector<unsigned char> sig;
         const bool ok{key.Sign(sighash, sig)};
         assert(ok);
@@ -284,7 +284,7 @@ void PQVerifyBlockOfShrincsSpends(benchmark::Bench& bench)
 {
     const BenchKey key{BenchShrincsKey()};
     BenchSpend probe{key.typed, 1};
-    probe.SignAll(key, 0);
+    probe.SignInputs(key, 0);
     const size_t input_size{probe.InputSize(0)};
     const size_t inputs_per_tx{(MAX_LEGACY_BLOCK_SIZE - 100) / input_size};
     const size_t tx_count{MaxBlockSize() / (inputs_per_tx * input_size + 100)};
@@ -293,7 +293,7 @@ void PQVerifyBlockOfShrincsSpends(benchmark::Bench& bench)
     spends.reserve(tx_count);
     for (size_t i = 0; i < tx_count; ++i) {
         spends.emplace_back(key.typed, inputs_per_tx, i);
-        spends.back().SignAll(key, 0);
+        spends.back().SignInputs(key, 0);
     }
     bench.unit("block").epochs(3).epochIterations(1).run([&] {
         for (const BenchSpend& spend : spends) {
