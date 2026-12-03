@@ -245,8 +245,9 @@ public:
     //! Check if transaction is in mempool.
     virtual bool isInMempool(const uint256& txid) = 0;
 
-    //! Whether the transaction is in the mempool and is one that the retirement of ECDSA makes invalid.
-    virtual bool restsOnEcdsaAlone(const uint256& txid) = 0;
+    //! Whether the transaction is in the mempool and leaves it when ECDSA is retired: it, or a
+    //! mempool transaction it spends from, is one that the retirement makes invalid.
+    virtual bool leavesMempoolAtEcdsaRetirement(const uint256& txid) = 0;
 
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;

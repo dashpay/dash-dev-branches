@@ -581,6 +581,13 @@ public:
     /** Returns an iterator to the given hash, if found */
     std::optional<txiter> GetIter(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 
+    /**
+     * Whether the transaction is in the mempool and leaves it when ECDSA is retired: it, or a
+     * transaction in the mempool that it spends from, has an input that rests on ECDSA alone
+     * or is an asset unlock.
+     */
+    bool LeavesAtEcdsaRetirement(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+
     /** Translate a set of hashes into a set of pool iterators to avoid repeated lookups */
     setEntries GetIterSet(const std::set<uint256>& hashes) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 

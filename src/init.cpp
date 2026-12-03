@@ -2155,6 +2155,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             });
         }
         if (status == node::ChainstateLoadStatus::SUCCESS) {
+            // Before anything reads a tripwire mark, the check of the loaded blocks included
+            if (bilingual_str marks_error; !WITH_LOCK(::cs_main, return chainman.DropStalePQTripwireMarks(marks_error))) {
+                return InitError(marks_error);
+            }
+        }
+        if (status == node::ChainstateLoadStatus::SUCCESS) {
             uiInterface.InitMessage(_("Verifying blocks…").translated);
             if (chainman.m_blockman.m_have_pruned && options.check_blocks > chainman.GetParams().MinBlocksToKeep()) {
                 LogWarning("pruned datadir may not have more than %d blocks; only checking available blocks\n",
@@ -2321,12 +2327,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     {
         // Which blocks hold a tripwire proof is recorded block by block, by versions that track
         // the tripwire. Blocks of the active chain that another version connected, or that
-        // were looked at under another tripwire key or deployment schedule, are looked at now.
+        // were connected under another tripwire key or deployment schedule, are disconnected
+        // now. They are connected again with the blocks that arrive.
         LOCK(::cs_main);
         if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {
             pqsig::SetOutputsActiveAtTip(GetPQRetirementState(tip, chainman).pq_active);
         }
-        if (bilingual_str error; !chainman.RestorePQTripwireMarks(error)) {
+        if (bilingual_str error; !chainman.DisconnectPQUntrackedBlocks(error)) {
             return InitError(error);
         }
         if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {

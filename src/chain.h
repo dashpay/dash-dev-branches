@@ -141,8 +141,8 @@ enum BlockStatus : uint32_t {
     BLOCK_PQ_TRIPWIRE        =   512,
 
     /**
-     * A version that tracks the post-quantum tripwire has looked at what this
-     * block spends, under the parameters the block index records, and
+     * A version that tracks the post-quantum tripwire has connected this block
+     * as the tip of a chain, under the parameters the block index records, and
      * BLOCK_PQ_TRIPWIRE says what it found. A version that does not track the
      * tripwire never sets this, for a block it connects or otherwise, and
      * keeps it as it finds it. Whether a block spends a tripwire output

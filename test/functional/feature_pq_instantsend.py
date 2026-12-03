@@ -171,31 +171,42 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             late = self.pay([legacy_coins.pop()], receiver_address, 1)
             late_pq = self.pay([pq_coins[1]], receiver_address, 1)
             self.wait_for_instantlock(late_pq)
+        # Nor a payment from a post-quantum output that only exists if a payment of that kind
+        # is mined: the change of the first one, which was locked in time
+        early_change = next(o["n"] for o in node.gettransaction(early, True, True)["decoded"]["vout"]
+                            if o["scriptPubKey"]["address"] != receiver_address)
+        with signer.assert_debug_log(expected_msgs=[NOT_LOCKED]):
+            child = self.pay([{"txid": early, "vout": early_change}], receiver_address, 1)
+            later_pq = self.pay([pq_coins[2]], receiver_address, 1)
+            self.wait_for_instantlock(later_pq)
         self.bump_mocktime(30)
         time.sleep(3)
         for n in self.nodes:
-            assert_equal(n.getrawtransaction(late, True)["instantlock"], False)
-        assert_equal(self.view(receiver, late), {"confirmations": 0, "instantlock": False, "trusted": False})
-        assert_equal(self.view(receiver, late_pq), {"confirmations": 0, "instantlock": True, "trusted": True})
+            for txid in (late, child):
+                assert_equal(n.getrawtransaction(txid, True)["instantlock"], False)
+        for txid in (late, child):
+            assert_equal(self.view(receiver, txid), {"confirmations": 0, "instantlock": False, "trusted": False})
+        for txid in (late_pq, later_pq):
+            assert_equal(self.view(receiver, txid), {"confirmations": 0, "instantlock": True, "trusted": True})
         # Until the retirement they are as valid as ever, and a miner that takes them settles the matter
         assert_equal(node.testmempoolaccept([node.gettransaction(late)["hex"]])[0]["reject-reason"], "txn-already-in-mempool")
 
         self.log.info("At the retirement what no block took leaves the mempools, and the locks go with it")
         self.mine_empty(retirement - 1 - node.getblockcount())
         assert_equal(node.getpqinfo()["ecdsa_retired"], True)
-        gone = (early, mixed, late, withdrawal_txid)
+        gone = (early, mixed, late, child, withdrawal_txid)
         for n in self.nodes:
             self.wait_until(lambda: not any(txid in n.getrawmempool() for txid in gone))
-            assert late_pq in n.getrawmempool()
+            assert late_pq in n.getrawmempool() and later_pq in n.getrawmempool()
             for txid in gone:
                 assert_raises_rpc_error(-5, "No such mempool or blockchain transaction", n.getrawtransaction, txid)
         for n in (node, receiver):
             n.syncwithvalidationinterfacequeue()
-        for txid in (early, mixed, late):
+        for txid in (early, mixed, late, child):
             assert_equal(self.view(receiver, txid), {"confirmations": 0, "instantlock": False, "trusted": False})
             assert_equal(node.gettransaction(txid)["details"][0]["abandoned"], True)
         balances = receiver.getbalances()["mine"]
-        assert_equal(balances["trusted"], had + Decimal(1))
+        assert_equal(balances["trusted"], had + Decimal(2))
         assert_equal(balances["untrusted_pending"], 0)
         for txid in (early, late):
             assert_equal(node.testmempoolaccept([node.gettransaction(txid)["hex"]])[0]["reject-reason"], RETIRED)
@@ -217,7 +228,7 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         # The pool grows with every block and was not paid out of
         assert self.credit_pool() > pool
         assert_equal(node.getassetunlockstatuses(["501"])[0]["status"], "unknown")
-        for txid in (again, late_pq):
+        for txid in (again, late_pq, later_pq):
             assert_equal(receiver.gettransaction(txid)["confirmations"], 2)
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), node.getbestblockhash())

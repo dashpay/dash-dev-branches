@@ -1104,8 +1104,15 @@ BOOST_AUTO_TEST_CASE(a_load_that_is_refused_changes_nothing)
         BOOST_CHECK(!refused.PermitFile());
         BOOST_CHECK(!refused.man.IsStatefulAllowed());
         BOOST_CHECK(!Spend(refused.man, dest, 2).IsStateful());
+        // No key is made ready either: what states it would have is not settled yet
+        BOOST_CHECK(refused.man.TopUp(TEST_KEYPOOL + 3));
+        BOOST_CHECK(!refused.man.GetNewPQDestination(PQAddressType::SLHDSA));
         BOOST_CHECK(refused.Records() == records);
         BOOST_CHECK(refused.StoredPermit().has_value());
+        // Once the load has gone through, keys are made as ever
+        BOOST_CHECK(refused.man.CommitLoad());
+        BOOST_CHECK(refused.man.TopUp(TEST_KEYPOOL + 3));
+        BOOST_CHECK(refused.Records().size() > records.size());
     }
     // In its own, where reading it must not take the permit from the file either
     {

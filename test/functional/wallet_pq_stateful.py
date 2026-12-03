@@ -236,8 +236,8 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             return sorted(a["address"] for a in wallet.pqgetwalletinfo(True)["addresses"] if a.get("shrincs_reused"))
 
         # Anyone can have a transaction refused as a double spend of a coin of this wallet. One
-        # that carries no signature, or the wallet's own signature of another transaction,
-        # shows no second signer.
+        # that carries no signature is not even shown to the wallet, and one that carries the
+        # wallet's own signature of another transaction shows it no second signer.
         own = self.spend(pair, own_coin)
         assert_equal(state_of(shrincs_signature(node, own)), 0)
         node.sendrawtransaction(own)

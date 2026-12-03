@@ -189,7 +189,8 @@ class PQLockdownTest(BitcoinTestFramework):
                 if out["scriptPubKey"]["type"] == "pqmerkleroot":
                     paid.add(out["scriptPubKey"]["address"])
         assert_equal(paid, {pq_payout, second_payout})
-        winners = node.masternode("payments", node.getbestblockhash(), 1)[0]["masternodes"][0]["payees"]
+        winners = [payee for block in node.masternode("payments", node.getbestblockhash(), -3)
+                   for masternode in block["masternodes"] for payee in masternode["payees"]]
         assert any("pqAddress" in payee and "address" not in payee for payee in winners), winners
 
         self.log.info("A window with too few signalling blocks does not lock the miners in")

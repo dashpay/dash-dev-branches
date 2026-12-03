@@ -879,6 +879,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         const std::vector<CRecipient>& vecSend_in,
         int change_pos,
         const CCoinControl& coin_control,
+        bool will_be_signed,
         int nExtraPayloadSize) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
@@ -1252,8 +1253,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
     // Return the constructed transaction data.
     CTransactionRef tx = MakeTransactionRef(std::move(txNew));
 
-    // Limit size
-    if (static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE) {
+    // Limit size. A transaction that the caller signs is measured when it is signed.
+    if (!will_be_signed && static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE) {
         return util::Error{_("Transaction too large")};
     }
 
@@ -1308,6 +1309,10 @@ static util::Result<CreatedTransactionResult> SignCreatedTransaction(CWallet& wa
     EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
+    // A one-time signature is not spent on a transaction that is known to be too large
+    if (wallet.GetPQChainState().active && created.estimated_size > MAX_STANDARD_TX_SIZE) {
+        return util::Error{_("Transaction too large")};
+    }
     CMutableTransaction signed_tx{*created.tx};
     if (!wallet.SignTransaction(signed_tx)) {
         return util::Error{_("Signing transaction failed")};
@@ -1353,7 +1358,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     // out. One that is only funded is signed later, after who knows what else.
     const PQSizeEstimate size_estimate{wallet.PeekPQScriptPubKeyMan(), /*exact=*/sign};
 
-    auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, nExtraPayloadSize);
+    auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign, nExtraPayloadSize);
     TRACE4(coin_selection, normal_create_tx_internal,
            wallet.GetName().c_str(),
            bool(res),
@@ -1373,7 +1378,7 @@ util::Result<CreatedTransactionResult> CreateTransaction(
             ExtractDestination(txr_ungrouped.tx->vout[ungrouped_change_pos].scriptPubKey, tmp_cc.destChange);
         }
 
-        auto txr_grouped = CreateTransactionInternal(wallet, vecSend, change_pos, tmp_cc, nExtraPayloadSize);
+        auto txr_grouped = CreateTransactionInternal(wallet, vecSend, change_pos, tmp_cc, sign, nExtraPayloadSize);
         // if fee of this alternative one is within the range of the max fee, we use this one
         const bool use_aps{txr_grouped.has_value() ? (txr_grouped->fee <= txr_ungrouped.fee + wallet.m_max_aps_fee) : false};
         TRACE5(coin_selection, aps_create_tx_internal,
@@ -1387,8 +1392,13 @@ util::Result<CreatedTransactionResult> CreateTransaction(
                 txr_ungrouped.fee, txr_grouped->fee, use_aps ? "grouped" : "non-grouped");
             if (use_aps) {
                 if (!sign) return txr_grouped;
-                // Only the transaction that is used is signed. If this one cannot be, the other is.
-                if (auto signed_grouped{SignCreatedTransaction(wallet, *txr_grouped)}) return signed_grouped;
+                // Only the transaction that is used is signed. If this one cannot be, the other
+                // is, unless signing takes one-time states: the first attempt may have taken
+                // some, and the sizes of the other were worked out before it did.
+                const PQScriptPubKeyMan* const pq_man{wallet.PeekPQScriptPubKeyMan()};
+                const bool takes_states{pq_man != nullptr && pq_man->IsStatefulAllowed()};
+                auto signed_grouped{SignCreatedTransaction(wallet, *txr_grouped)};
+                if (signed_grouped || takes_states) return signed_grouped;
             }
         }
     }

@@ -5,15 +5,20 @@
 """The tripwire across versions of the software.
 
 Which block holds a tripwire proof is kept on the block index. A version that
-does not know the tripwire follows the same chain and records nothing. A node
-that ran such a version for a while, in whatever order with this one, must
-come back to the state every other node has: with the proof spent while it
-was away, before it went, on a chain it left again while it was away, with
-its old block files pruned, with the chain state rebuilt, and after being
-killed before it wrote what it had connected.
+does not know the tripwire follows the same chain, records nothing and checks
+none of the rules that come with post-quantum outputs. A node that ran such a
+version for a while, in whatever order with this one, connects the blocks of
+that time again when it is back, and so comes to the state every other node
+has: with the proof spent while it was away, before it went, on a chain it
+left again while it was away, with the chain state rebuilt, on a pruned node
+that still has those blocks, and on one that has not, which says how to get
+them. A node that is killed before it wrote the block it connected connects
+it again like any node.
 
 --untracking-dashd names a dashd without the tripwire code to run in between.
-Without it this dashd runs with -pqtestuntracked, which does the same.
+With it the test also has a node follow a chain that only such a version
+accepts. Without it this dashd runs with -pqtestuntracked, which records
+nothing but checks every rule.
 """
 
 from test_framework.key import ECKey
@@ -190,11 +195,12 @@ class PQDowngradeTest(BitcoinTestFramework):
         self.assert_as_miner(BEFORE)
 
         self.log.info("A node that was away while the tripwire was spent, left again and spent again")
-        self.run_tracking(BETWEEN)
+        with self.nodes[BETWEEN].assert_debug_log(expected_msgs=["DisconnectPQUntrackedBlocks: the "]):
+            self.run_tracking(BETWEEN)
         self.assert_as_miner(BETWEEN)
         assert_equal(self.nodes[BETWEEN].getpqinfo()["tripwire_height"], tripwire_height)
-        # Each block is looked at once: the next start finds nothing left to do
-        with self.nodes[BETWEEN].assert_debug_log(expected_msgs=[], unexpected_msgs=["RestorePQTripwireMarks: looked at"]):
+        # Each block is connected again once: the next start finds nothing left to do
+        with self.nodes[BETWEEN].assert_debug_log(expected_msgs=[], unexpected_msgs=["DisconnectPQUntrackedBlocks: the "]):
             self.restart_node(BETWEEN, self.pq_args)
         self.connect_nodes(MINER, BETWEEN)
         self.assert_as_miner(BETWEEN)
@@ -220,7 +226,26 @@ class PQDowngradeTest(BitcoinTestFramework):
         for index in self.connected:
             assert_equal(self.nodes[index].getbestblockhash(), miner.getbestblockhash())
 
-        self.log.info("A pruned node that no longer has what a block spent says how to get it back")
+        if self.options.untracking_dashd:
+            self.log.info("A node that followed a chain this version refuses, while it ran the other one, leaves that chain")
+            before = self.nodes[BEFORE]
+            self.run_untracking(BEFORE)
+            self.disconnect_nodes(MINER, BEFORE)
+            # The other version knows nothing of the retirement: it takes a spend that rests on
+            # ECDSA alone, and builds the longer chain on it
+            before.sendrawtransaction(legacy_spend)
+            refused_block = self.generate(before, 1, sync_fun=self.no_op)[0]
+            assert legacy_spend[:20] in before.getblock(refused_block, 0)
+            self.generate(before, 3, sync_fun=self.no_op)
+            self.mine(2, nodes=[i for i in self.connected if i != BEFORE])
+            assert_greater_than(before.getblockcount(), miner.getblockcount())
+            self.run_tracking(BEFORE)
+            self.sync_blocks([miner, before])
+            self.assert_as_miner(BEFORE)
+            assert_equal(before.getblock(refused_block)["confirmations"], -1)
+            assert_equal([t["status"] for t in before.getchaintips() if t["height"] > miner.getblockcount()], ["invalid"])
+
+        self.log.info("A pruned node that no longer has the blocks another version connected says how to get them back")
         pruned = self.nodes[PRUNED]
         self.run_untracking(PRUNED)
         self.mine(3)
@@ -233,7 +258,7 @@ class PQDowngradeTest(BitcoinTestFramework):
         pruned.args[0] = self.own_binary
         pruned.assert_start_raises_init_error(
             self.tracking_args(PRUNED),
-            r"was connected by a version that does not track the post-quantum tripwire.*Restart with -reindex \(-reindex-chainstate cannot be used on a pruned node\)",
+            r"was connected by a version that does not track the post-quantum tripwire.*no longer on disk. Restart with -reindex \(-reindex-chainstate cannot be used on a pruned node\)",
             match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(PRUNED, self.tracking_args(PRUNED) + ["-reindex"])
         self.connect_nodes(MINER, PRUNED)

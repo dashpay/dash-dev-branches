@@ -382,6 +382,9 @@ void PQScriptPubKeyMan::SetCaughtUpCheck(std::function<bool()> caught_up)
 
 bool PQScriptPubKeyMan::CaughtUp() const
 {
+    // One answer for a transaction that is sized and then signed: a header that arrives in
+    // between must not make the signature larger than the size its fee was worked out for
+    if (m_caught_up_in_estimate) return *m_caught_up_in_estimate;
     return !m_caught_up || m_caught_up();
 }
 
@@ -503,6 +506,9 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
 {
     LOCK(m_wallet_mutex);
     if (ReadyCount(type) >= count) return true;
+    // While a wallet file is being loaded nothing is written for it, and whether the keys it
+    // makes may sign statefully is not settled. The wallet tops up when the load has gone through.
+    if (!m_load_committed) return false;
     if (!EnsureMeta(error)) {
         if (!error.empty()) return false;
         // First use: bind the records to the seed
@@ -538,6 +544,8 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
 bool PQScriptPubKeyMan::TopUp(unsigned int size)
 {
     LOCK(m_wallet_mutex);
+    // Not while the wallet file is being loaded: see TopUpType()
+    if (!m_load_committed) return true;
     bool ok{true};
     for (const PQAddressType type : PQ_ADDRESS_TYPES) {
         // Only types that are in use: generating keys nobody asked for costs time at every unlock.
@@ -638,7 +646,7 @@ std::vector<WalletDestination> PQScriptPubKeyMan::MarkUnusedAddresses(WalletBatc
     }
     if (batch.WritePQNextIndex(static_cast<uint8_t>(type), index + 1)) m_next_index[type] = index + 1;
     bilingual_str error;
-    if (!TopUpType(type, m_keypool_size, error)) {
+    if (!TopUpType(type, m_keypool_size, error) && m_load_committed) {
         LogPrintf("PQScriptPubKeyMan: could not make more %s addresses ready (locked wallet?)\n", FormatPQAddressType(type));
     }
     return result;
@@ -692,7 +700,10 @@ size_t PQScriptPubKeyMan::SignatureSize(Span<const unsigned char> typed_pubkey) 
 void PQScriptPubKeyMan::BeginSizeEstimate(bool exact)
 {
     LOCK(m_wallet_mutex);
-    if (m_size_estimates.empty()) m_size_estimate_exact = exact;
+    if (m_size_estimates.empty()) {
+        m_size_estimate_exact = exact;
+        m_caught_up_in_estimate = !m_caught_up || m_caught_up();
+    }
     if (m_size_estimates.empty() && IsStatefulAllowed()) {
         // Sizes are worked out for stateful signatures only while the permit outside the
         // wallet file still matches. If it does not, signing would find out and sign stateless,
@@ -724,6 +735,7 @@ void PQScriptPubKeyMan::EndSizeEstimate()
 {
     LOCK(m_wallet_mutex);
     if (!m_size_estimates.empty()) m_size_estimates.pop_back();
+    if (m_size_estimates.empty()) m_caught_up_in_estimate.reset();
 }
 
 std::optional<uint64_t> PQScriptPubKeyMan::TakeState(const KeyId& id, const uint256& message, bool& failed) const

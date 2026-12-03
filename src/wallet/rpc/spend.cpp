@@ -510,11 +510,12 @@ static std::vector<RPCArg> FundTxDoc(bool solving_data = true)
     return args;
 }
 
-void FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& fee_out, int& change_position, const UniValue& options, CCoinControl& coinControl, bool override_min_fee)
+void FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& fee_out, int& change_position, const UniValue& options, CCoinControl& coinControl, bool override_min_fee, bool wait_for_chain = true)
 {
     // Make sure the results are valid at least up to the most recent block
-    // the user could have gotten from another RPC command prior to now
-    wallet.BlockUntilSyncedToCurrentChain();
+    // the user could have gotten from another RPC command prior to now.
+    // A caller that holds the wallet's lock has done this before it took the lock.
+    if (wait_for_chain) wallet.BlockUntilSyncedToCurrentChain();
 
     change_position = -1;
     bool lockUnspents = false;
@@ -1070,9 +1071,10 @@ RPCHelpMan send()
             SetOptionsInputWeights(options["inputs"], options);
             // The transaction is signed before anything else can sign with this wallet, so the
             // state each stateful post-quantum signature will use is known while fees are worked out
+            pwallet->BlockUntilSyncedToCurrentChain();
             LOCK(pwallet->cs_wallet);
             const PQSizeEstimate size_estimate{pwallet->PeekPQScriptPubKeyMan(), /*exact=*/true};
-            FundTransaction(*pwallet, rawTx, fee, change_position, options, coin_control, /* override_min_fee */ false);
+            FundTransaction(*pwallet, rawTx, fee, change_position, options, coin_control, /*override_min_fee=*/false, /*wait_for_chain=*/false);
 
             return FinishTransaction(pwallet, options, rawTx);
         }

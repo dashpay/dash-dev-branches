@@ -301,23 +301,29 @@ class PQRetirementTest(BitcoinTestFramework):
         other_key.generate()
         other_args = self.pq_args[:2] + [f"-pqtesttripwirekey={other_key.get_pubkey().get_bytes().hex()}"]
         height = node.getblockcount()
-        # Under another key every block is looked at again when the node starts: this chain
-        # holds no proof for that key
-        with third.assert_debug_log(expected_msgs=["RestorePQTripwireMarks: looked at"]):
+        # Under another key the node connects every block since the activation again when it
+        # starts: this chain holds no proof for that key
+        with third.assert_debug_log(expected_msgs=["DisconnectPQUntrackedBlocks: the "]):
             self.restart_node(2, other_args)
+        self.wait_until(lambda: third.getblockcount() == height)
         other_info = third.getpqinfo()
         assert_equal(other_info["hash"], node.getbestblockhash())
         assert_equal(other_info["tripwire"]["pubkey"], other_key.get_pubkey().get_bytes().hex())
         assert "tripwire_height" not in other_info
         assert_equal(other_info["ecdsa_retired"], False)
         # Which is what a node says that never knew another key, and what it says the next time
-        with third.assert_debug_log(expected_msgs=[], unexpected_msgs=["RestorePQTripwireMarks: looked at"]):
+        with third.assert_debug_log(expected_msgs=[], unexpected_msgs=["DisconnectPQUntrackedBlocks: the "]):
             self.restart_node(2, other_args)
+        assert_equal(third.getblockcount(), height)
         assert "tripwire_height" not in third.getpqinfo()
-        # And back: the proof is found again, with or without building the chain state again
+        # And back: the proof is found again, and the blocks after the retirement are judged by
+        # it again, with or without building the whole chain state again
         self.restart_node(2, self.pq_args)
+        self.wait_until(lambda: third.getblockcount() == height)
         assert_equal(third.getpqinfo()["tripwire_height"], tripwire_height)
+        assert_equal(third.getpqinfo()["ecdsa_retired"], True)
         self.restart_node(2, other_args)
+        self.wait_until(lambda: third.getblockcount() == height)
         assert "tripwire_height" not in third.getpqinfo()
         self.restart_node(2, self.pq_args + ["-reindex-chainstate"])
         self.wait_until(lambda: third.getblockcount() == height)

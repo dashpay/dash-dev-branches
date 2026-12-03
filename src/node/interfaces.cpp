@@ -1636,12 +1636,11 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->exists(txid);
     }
-    bool restsOnEcdsaAlone(const uint256& txid) override
+    bool leavesMempoolAtEcdsaRetirement(const uint256& txid) override
     {
         if (!m_node.mempool) return false;
         LOCK(m_node.mempool->cs);
-        const auto it{m_node.mempool->GetIter(txid)};
-        return it.has_value() && ((*it)->GetPQFacts().rests_on_ecdsa_alone || (*it)->GetTx().IsPlatformTransfer());
+        return m_node.mempool->LeavesAtEcdsaRetirement(txid);
     }
     bool hasDescendantsInMempool(const uint256& txid) override
     {

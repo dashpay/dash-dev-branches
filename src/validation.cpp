@@ -1758,7 +1758,10 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
             // tried: it may carry a signature by one of their keys that they did not make. That
             // is how a wallet learns of a second signer whose transaction lost against its own,
             // which is in no mempool and no block the wallet is ever shown.
-            if (pqsig::AreOutputsActiveAtTip() && pqsig::HasPQSpendShape(*tx)) {
+            // A transaction that breaks a consensus rule is not shown: sending one costs a
+            // peer its connection, and what is shown costs wallets work.
+            if (result.m_state.GetResult() != TxValidationResult::TX_CONSENSUS && pqsig::AreOutputsActiveAtTip() &&
+                pqsig::HasPQSpendShape(*tx)) {
                 GetMainSignals().PQSpendRefused(tx);
             }
         }
@@ -3139,11 +3142,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // A valid spend of an output locked to the tripwire key proves an ECDSA forgery. Whether a
     // block holds one depends only on the block and its ancestors, so the mark is kept on the
     // block index entry and survives the block leaving the active chain.
-    // The mark is set or cleared each time the block is connected, so that it follows from the
-    // chain and the parameters in force and from nothing else, and the block is recorded as
-    // looked at. A block of the active chain that lacks that record was connected by a version
-    // that does not track the tripwire; it is looked at when this version next starts.
-    if (pqsig::TracksTripwire()) {
+    // The mark is set or cleared each time the block is connected as the new tip, so that it
+    // follows from the chain and the parameters in force and from nothing else, and the block
+    // is recorded as connected by a version that tracks the tripwire. A block of the active
+    // chain that lacks that record is connected again when this version next starts. A block
+    // that is only checked against a copy of the coins (the check of the loaded chain state)
+    // is not recorded: its ancestors may be such blocks.
+    if (pqsig::TracksTripwire() && pindex->pprev == m_chain.Tip()) {
         if (pq_tripwire_spent && !(pindex->nStatus & BLOCK_PQ_TRIPWIRE)) {
             LogPrintf("%s: block %s at height %d spends a post-quantum tripwire output: ECDSA-only spends are invalid from height %d on this chain unless an earlier trigger applies\n",
                       __func__, pindex->GetBlockHash().ToString(), pindex->nHeight, pindex->nHeight + params.GetConsensus().nPQRetirementGrace);
@@ -3620,61 +3625,80 @@ public:
     }
 };
 
-bool ChainstateManager::RestorePQTripwireMarks(bilingual_str& error)
+bool ChainstateManager::DropStalePQTripwireMarks(bilingual_str& error)
 {
     AssertLockHeld(::cs_main);
     if (!pqsig::TracksTripwire()) return true;
 
-    // Whether a block spends a tripwire output is kept on its block index entry. The entry of a
-    // block says so only if a version that tracks the tripwire looked at the block under the
-    // parameters in force. That is a fact about every single block, recorded with it, so that
-    // no order of versions, parameters, reorganisations or crashes can leave a block of the
-    // active chain unlooked at without it showing: here every such block is looked at before
-    // anything asks for the state of the retirement.
+    // Whether a block spends a tripwire output depends on the tripwire key, and whether that
+    // counts on the schedule of the deployment. Marks made under other values of the two say
+    // nothing, and neither does the record that a block was looked at.
     static const std::string DB_PQ_MARK_PARAMS{"pqtripwiremarkparams"};
-    const Consensus::Params& consensus{GetConsensus()};
-    const uint256 mark_params{pqsig::TripwireMarkParamsHash(consensus)};
+    const uint256 mark_params{pqsig::TripwireMarkParamsHash(GetConsensus())};
     uint256 stored_mark_params;
-    const bool params_current{m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params) && stored_mark_params == mark_params};
-    if (!params_current) m_blockman.ClearPQTripwireMarks();
+    if (m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params) && stored_mark_params == mark_params) return true;
+    m_blockman.ClearPQTripwireMarks();
+    if (!m_blockman.WriteBlockIndexDB() || !m_blockman.m_block_tree_db->Write(DB_PQ_MARK_PARAMS, mark_params)) {
+        error = _("Failed to write to the block index database");
+        return false;
+    }
+    return true;
+}
 
-    const CPubKey tripwire_key{pqsig::TripwirePubKeyFor(consensus)};
-    int looked_at{0};
+bool ChainstateManager::DisconnectPQUntrackedBlocks(bilingual_str& error)
+{
+    AssertLockHeld(::cs_main);
+    if (!pqsig::TracksTripwire()) return true;
+
+    // The retirement of ECDSA is computed from marks on the block index, and the entry of a
+    // block carries its mark only if a version that tracks the tripwire connected the block
+    // under the parameters in force. A block of an active chain for which that is not so was
+    // connected by another version, which follows the same chain without knowing these rules,
+    // or before the parameters changed. Its mark is missing, and so is everything else this
+    // version would have checked in it and in the blocks after it. Such blocks are disconnected
+    // here, before anything asks for the state of the retirement, and connected again by this
+    // version like any block that arrives. That every block of an active chain from the
+    // activation on was connected by this code is thereby a fact about each block, recorded
+    // with it, which no order of versions, parameters, reorganisations or crashes can undo
+    // without it showing here.
+    const Consensus::Params& consensus{GetConsensus()};
     for (Chainstate* chainstate : GetAll()) {
         const CBlockIndex* const tip{chainstate->m_chain.Tip()};
         if (tip == nullptr || !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_PQ)) continue;
         const int pq_height{VersionBitsCacheFor(tip).StateSinceHeight(tip, consensus, Consensus::DEPLOYMENT_PQ)};
-        for (int height = std::max(pq_height, 1); height <= tip->nHeight; ++height) {
-            CBlockIndex* const pindex{chainstate->m_chain[height]};
-            if (pindex->nStatus & BLOCK_PQ_CHECKED) continue;
-            // What the block spent is in its undo data, in every version
-            CBlockUndo undo;
-            if (!(pindex->nStatus & BLOCK_HAVE_UNDO) || !m_blockman.UndoReadFromDisk(undo, *pindex)) {
-                error = strprintf(_("Post-quantum outputs are active on this chain, and block %s at height %d was connected by a version that does not track the post-quantum tripwire, or under another tripwire key or deployment schedule. What that block spent is no longer on disk. Restart with %s."),
-                                  pindex->GetBlockHash().ToString(), height,
-                                  m_blockman.IsPruneMode() ? "-reindex (-reindex-chainstate cannot be used on a pruned node)" : "-reindex-chainstate");
-                return false;
-            }
-            bool spent{false};
-            for (const CTxUndo& tx_undo : undo.vtxundo) {
-                for (const Coin& coin : tx_undo.vprevout) {
-                    spent = spent || pqsig::IsTripwireScript(coin.out.scriptPubKey, tripwire_key);
-                }
-            }
-            if (spent) {
-                LogPrintf("%s: block %s at height %d spends a post-quantum tripwire output, and was connected by a version that did not record it\n",
-                          __func__, pindex->GetBlockHash().ToString(), height);
-            }
-            m_blockman.SetPQTripwireMark(*pindex, spent);
-            ++looked_at;
-        }
-    }
-    if (looked_at > 0) LogPrintf("%s: looked at %d blocks that no version tracking the post-quantum tripwire had connected\n", __func__, looked_at);
-    if (looked_at > 0 || !params_current) {
-        if (!m_blockman.WriteBlockIndexDB() || !m_blockman.m_block_tree_db->Write(DB_PQ_MARK_PARAMS, mark_params)) {
-            error = _("Failed to write to the block index database");
+        int first{std::max(pq_height, 1)};
+        while (first <= tip->nHeight && (chainstate->m_chain[first]->nStatus & BLOCK_PQ_CHECKED)) ++first;
+        if (first > tip->nHeight) continue;
+
+        for (int height = first; height <= tip->nHeight; ++height) {
+            const CBlockIndex* const pindex{chainstate->m_chain[height]};
+            if ((pindex->nStatus & BLOCK_HAVE_DATA) && (pindex->nStatus & BLOCK_HAVE_UNDO)) continue;
+            error = strprintf(_("Post-quantum outputs are active on this chain, and block %s at height %d was connected by a version that does not track the post-quantum tripwire, or under another tripwire key or deployment schedule. It has to be connected again, and it is no longer on disk. Restart with %s."),
+                              pindex->GetBlockHash().ToString(), height,
+                              m_blockman.IsPruneMode() ? "-reindex (-reindex-chainstate cannot be used on a pruned node)" : "-reindex-chainstate");
             return false;
         }
+
+        LogPrintf("%s: the %d blocks from height %d on were connected by a version that does not track the post-quantum tripwire, or under another tripwire key or deployment schedule. They are connected again.\n",
+                  __func__, tip->nHeight - first + 1, first);
+        LOCK(chainstate->MempoolMutex());
+        while (chainstate->m_chain.Height() >= first) {
+            BlockValidationState state;
+            if (!chainstate->DisconnectTip(state, /*disconnectpool=*/nullptr)) {
+                error = strprintf(_("Failed to disconnect block %s: %s"), chainstate->m_chain.Tip()->GetBlockHash().ToString(), state.ToString());
+                return false;
+            }
+            // What is left is done the next time the node starts
+            if (m_interrupt) break;
+        }
+        // The blocks that were disconnected, and whatever else has no less work than the new
+        // tip, compete for the chain again
+        for (auto& [hash, block_index] : m_blockman.m_block_index) {
+            if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && block_index.HaveTxsDownloaded()) {
+                chainstate->TryAddBlockIndexCandidate(&block_index);
+            }
+        }
+        if (m_interrupt) return true;
     }
     return true;
 }

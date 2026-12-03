@@ -1636,6 +1636,10 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx)
     // but a signature that the wallet verifies itself.
     LOCK(cs_wallet);
     if (!m_pq_spk_man) return;
+    // Anyone can have transactions refused that name outputs of this wallet, at no cost to
+    // themselves. What is looked at in one of them is bounded: a number of inputs that a
+    // payment of a second signer does not reach, each once.
+    static constexpr size_t MAX_INPUTS_LOOKED_AT{32};
     std::vector<unsigned int> ours;
     std::map<COutPoint, Coin> coins;
     for (unsigned int i = 0; i < tx->vin.size(); ++i) {
@@ -1644,8 +1648,10 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx)
         if (prev_it != mapWallet.end() && prevout.n < prev_it->second.tx->vout.size()) {
             const CTxOut& txout{prev_it->second.tx->vout[prevout.n]};
             // Known from the wallet's own records, also when the chain has spent it since
-            coins[prevout] = Coin{txout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false};
-            if (m_pq_spk_man->IsMine(txout.scriptPubKey) == ISMINE_SPENDABLE) ours.push_back(i);
+            const bool first_time{coins.try_emplace(prevout, Coin{txout, /*nHeightIn=*/1, /*fCoinBaseIn=*/false}).second};
+            if (first_time && ours.size() < MAX_INPUTS_LOOKED_AT && m_pq_spk_man->IsMine(txout.scriptPubKey) == ISMINE_SPENDABLE) {
+                ours.push_back(i);
+            }
         } else {
             coins[prevout];
         }
@@ -4045,6 +4051,8 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
             warnings.push_back(Untranslated("The wallet could not record the state of its post-quantum keys. Its SHRINCS keys sign on the stateless path in this session."));
         }
         for (const std::string& warning : walletInstance->m_pq_spk_man->Warnings()) warnings.push_back(Untranslated(warning));
+        // Keys are made ready from here on, with the states the wallet may or may not use
+        walletInstance->m_pq_spk_man->TopUp();
     }
 
     return true;

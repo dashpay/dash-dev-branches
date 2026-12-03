@@ -323,6 +323,8 @@ private:
     //! Inputs counted per key in each size estimate that is going on, the innermost last.
     mutable std::vector<std::map<KeyId, uint64_t>> m_size_estimates;
     bool m_size_estimate_exact{false};
+    //! Whether the wallet had caught up with the chain when the outermost size estimate began.
+    std::optional<bool> m_caught_up_in_estimate;
     PQChainState m_chain_state;
     std::function<bool()> m_caught_up;
     //! What FinishLoad() decided and CommitLoad() has yet to record.
