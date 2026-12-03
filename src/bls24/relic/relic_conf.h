@@ -20,7 +20,7 @@
 #ifndef RLC_CONF_H
 #define RLC_CONF_H
 
-#define RLC_STRING	"RELIC"
+#define RLC_STRING "RELIC"
 #define RLC_VERSION "0.8.0"
 #define RLC_CC "dash"
 #define RLC_FLAGS ""
@@ -94,7 +94,7 @@
 /* #undef WITH_MPC */
 
 /** Easy C-only backend. */
-#define RLC_EASY	 1
+#define RLC_EASY  1
 /** GMP backend. */
 #define RLC_GMP      2
 /** GMP constant-time backend. */
@@ -280,9 +280,9 @@
 /** Shift-and-add multiplication. */
 #define FB_BASIC    1
 /** Lopez-Dahab multiplication. */
-#define FB_LODAH	 2
+#define FB_LODAH  2
 /** Integrated modular multiplication. */
-#define FB_INTEG	 3
+#define FB_INTEG  3
 /** Chosen binary field multiplication method. */
 #define FB_MUL   FB_LODAH
 
@@ -291,35 +291,35 @@
 /** Table-based squaring. */
 #define FB_QUICK    2
 /** Integrated modular squaring. */
-#define FB_INTEG	 3
+#define FB_INTEG  3
 /** Chosen binary field squaring method. */
 #define FB_SQR   FB_QUICK
 
 /** Shift-and-add modular reduction. */
 #define FB_BASIC    1
 /** Fast reduction modulo a trinomial or pentanomial. */
-#define FB_QUICK	 2
+#define FB_QUICK  2
 /** Chosen binary field modular reduction method. */
 #define FB_RDC   FB_QUICK
 
 /** Square root by repeated squaring. */
 #define FB_BASIC    1
 /** Fast square root extraction. */
-#define FB_QUICK	 2
+#define FB_QUICK  2
 /** Chosen binary field modular reduction method. */
 #define FB_SRT   FB_QUICK
 
 /** Trace by repeated squaring. */
 #define FB_BASIC    1
 /** Fast trace computation. */
-#define FB_QUICK	 2
+#define FB_QUICK  2
 /** Chosen trace computation method. */
 #define FB_TRC   FB_QUICK
 
 /** Solve by half-trace computation. */
 #define FB_BASIC    1
 /** Solve with precomputed half-traces. */
-#define FB_QUICK	 2
+#define FB_QUICK  2
 /** Chosen method to solve a quadratic equation. */
 #define FB_SLV   FB_QUICK
 
@@ -350,7 +350,7 @@
 /** Iterated squaring/square-root by consecutive squaring/square-root. */
 #define FB_BASIC    1
 /** Iterated squaring/square-root by table-based method. */
-#define FB_QUICK	 2
+#define FB_QUICK  2
 /** Chosen method to solve a quadratic equation. */
 #define FB_ITR   FB_QUICK
 
@@ -361,33 +361,33 @@
 #define EP_PRECO
 
 /** Affine coordinates. */
-#define EP_BASIC	 1
+#define EP_BASIC  1
 /** Projective coordinates. */
-#define EP_PROJC	 2
+#define EP_PROJC  2
 /** Jacobian coordinates. */
-#define EP_JACOB	 3
+#define EP_JACOB  3
 /** Chosen prime elliptic curve coordinate method. */
-#define EP_ADD	 EP_JACOB
+#define EP_ADD  EP_JACOB
 
 /** Binary point multiplication. */
-#define EP_BASIC	 1
+#define EP_BASIC  1
 /** Left-to-right regular recoding. */
-#define EP_LWREG	 2
+#define EP_LWREG  2
 /** Montgomery powering ladder. */
-#define EP_MONTY	 3
+#define EP_MONTY  3
 /** Left-to-right Width-w NAF. */
-#define EP_LWNAF	 4
+#define EP_LWNAF  4
 /** Chosen prime elliptic curve point multiplication method. */
-#define EP_MUL	 EP_LWNAF
+#define EP_MUL  EP_LWNAF
 
 /** Single-table comb method. */
-#define EP_BASIC	 1
+#define EP_BASIC  1
 /** Regular signed comb method. */
-#define EP_LWREG	 2
+#define EP_LWREG  2
 /** Double-table comb method. */
 #define EP_COMBD    3
 /** Chosen prime elliptic curve fixed point multiplication method. */
-#define EP_FIX	 EP_LWREG
+#define EP_FIX  EP_LWREG
 
 /** Basic hash to x-coordinate and increment. */
 #define EP_BASIC    1
@@ -408,35 +408,35 @@
 #define EB_METHD "PROJC;LWNAF;BASIC"
 
 /** Affine coordinates. */
-#define EB_BASIC	 1
+#define EB_BASIC  1
 /** López-Dahab Projective coordinates. */
-#define EB_PROJC	 2
+#define EB_PROJC  2
 /** Chosen binary elliptic curve coordinate method. */
-#define EB_ADD	 EB_PROJC
+#define EB_ADD  EB_PROJC
 
 /** Binary point multiplication. */
-#define EB_BASIC	 1
+#define EB_BASIC  1
 /** L�pez-Dahab point multiplication. */
-#define EB_LODAH	 2
+#define EB_LODAH  2
 /** Halving. */
 #define EB_HALVE    3
 /** Left-to-right width-w (T)NAF. */
-#define EB_LWNAF	 4
+#define EB_LWNAF  4
 /** Right-to-left width-w (T)NAF. */
-#define EB_RWNAF	 5
+#define EB_RWNAF  5
 /** Chosen binary elliptic curve point multiplication method. */
-#define EB_MUL	 EB_LWNAF
+#define EB_MUL  EB_LWNAF
 
 /** Single-table comb method. */
-#define EB_BASIC	 1
+#define EB_BASIC  1
 /** Regular signed comb method. */
-#define EB_LWREG	 2
+#define EB_LWREG  2
 /** Double-table comb method. */
 #define EB_COMBD    3
 /** Left-to-right Width-w NAF. */
-#define EB_LWNAF	 4
+#define EB_LWNAF  4
 /** Chosen binary elliptic curve fixed point multiplication method. */
-#define EB_FIX	 EB_BASIC
+#define EB_FIX  EB_BASIC
 
 /** Build precomputation table for generator. */
 #define ED_PRECO
@@ -447,31 +447,31 @@
 /** Affine coordinates. */
 #define ED_BASIC    1
 /** Simple projective twisted Edwards coordinates */
-#define ED_PROJC	 2
+#define ED_PROJC  2
 /** Extended projective twisted Edwards coordinates */
-#define ED_EXTND	 3
+#define ED_EXTND  3
 /** Chosen binary elliptic curve coordinate method. */
-#define ED_ADD	 ED_PROJC
+#define ED_ADD  ED_PROJC
 
 /** Binary point multiplication. */
-#define ED_BASIC	 1
+#define ED_BASIC  1
 /** Left-to-right regular recoding. */
-#define ED_LWREG	 2
+#define ED_LWREG  2
 /** Montgomery powering ladder. */
-#define ED_MONTY	 3
+#define ED_MONTY  3
 /** Left-to-right Width-w NAF. */
-#define ED_LWNAF	 4
+#define ED_LWNAF  4
 /** Chosen prime elliptic twisted Edwards curve point multiplication method. */
-#define ED_MUL	 ED_LWNAF
+#define ED_MUL  ED_LWNAF
 
 /** Single-table comb method. */
-#define ED_BASIC	 1
+#define ED_BASIC  1
 /** Regular signed comb method. */
-#define ED_LWREG	 2
+#define ED_LWREG  2
 /** Double-table comb method. */
 #define ED_COMBD    3
 /** Chosen prime elliptic twisted Edwards curve fixed point multiplication method. */
-#define ED_FIX	 ED_BASIC
+#define ED_FIX  ED_BASIC
 
 /** Prime curves. */
 #define EC_PRIME    1
@@ -480,7 +480,7 @@
 /** Edwards curves */
 #define EC_EDDIE    3
 /** Chosen elliptic curve type. */
-#define EC_CUR	 EC_PRIME
+#define EC_CUR  EC_PRIME
 
 /** Chosen elliptic curve cryptography method. */
 #define EC_METHD "PRIME"
@@ -562,7 +562,7 @@
 /** Override library generator with the callback. */
 #define RLC_CALL     4
 /** Chosen random generator. */
-#define RLC_RAND	 RLC_CALL
+#define RLC_RAND  RLC_CALL
 
 /** No seeding, a fixed zero seed. */
 #define RLC_NONE     1
@@ -573,7 +573,7 @@
 /** Use Windows' CryptGenRandom. */
 #define RLC_WCGR     4
 /** Chosen random generator seeder. */
-#define RLC_SEED	 RLC_NONE
+#define RLC_SEED  RLC_NONE
 
 /** GNU/Linux operating system. */
 #define RLC_LINUX    1
@@ -607,7 +607,7 @@
 /** POSIX multithreading support. */
 #define RLC_PTHREAD  2
 /** Chosen multithreading API. */
-#define RLC_MULTI	 RLC_PTHREAD
+#define RLC_MULTI  RLC_PTHREAD
 
 /** Monotonic high-resolution timer. */
 #define RLC_HREAL    1
@@ -627,7 +627,7 @@
 /* #undef RLC_LABEL */
 
 #ifndef ASM
-#include "relic_label.h"
+#include <relic_label.h>
 void conf_print(void);
 #endif /* ASM */
 
