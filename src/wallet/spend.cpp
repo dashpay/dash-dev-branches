@@ -13,6 +13,7 @@
 #include <evo/dmn_types.h>
 #include <evo/specialtx.h>
 #include <interfaces/chain.h>
+#include <key_io.h>
 #include <numeric>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -25,6 +26,7 @@
 #include <util/trace.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
+#include <wallet/context.h>
 #include <wallet/fees.h>
 #include <wallet/receive.h>
 #include <wallet/spend.h>
@@ -879,6 +881,10 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
 {
     AssertLockHeld(wallet.cs_wallet);
 
+    // Every coin that is looked at from here on is allowed a signature of its own size: of
+    // the coins of one SHRINCS key, each later one signs with a later state.
+    const PQSizeEstimate size_estimate{wallet.PeekPQScriptPubKeyMan()};
+
     // Before activation such an output can be spent by anyone, or is not relayed at all
     if (!wallet.GetPQChainState().active &&
         std::any_of(vecSend_in.cbegin(), vecSend_in.cend(), [](const CRecipient& r) { return std::holds_alternative<PQMerkleRoot>(r.dest); })) {
@@ -1452,4 +1458,70 @@ bool GenBudgetSystemCollateralTx(CWallet& wallet, CTransactionRef& tx, uint256 h
     tx = res->tx;
     return true;
 }
+util::Result<std::vector<uint256>> SweepReusedPQCoins(CWallet& wallet)
+{
+    LOCK(wallet.cs_wallet);
+    std::vector<uint256> txids;
+    PQScriptPubKeyMan* const man{wallet.PeekPQScriptPubKeyMan()};
+    if (!man) return txids;
+    const std::vector<CScript> reused{man->ReusedScripts()};
+    if (reused.empty()) return txids;
+    if (wallet.IsLocked()) return util::Error{_("The wallet is locked: unlock it to move the coins of a reused SHRINCS key")};
+
+    const std::vector<COutput> available{AvailableCoinsListUnspent(wallet).All()};
+    for (const CScript& script : reused) {
+        std::vector<COutput> coins;
+        for (const COutput& coin : available) {
+            if (coin.txout.scriptPubKey == script && coin.spendable) coins.push_back(coin);
+        }
+        const auto type{man->TypeOfScript(script)};
+        while (type && !coins.empty()) {
+            CCoinControl coin_control;
+            coin_control.m_allow_other_inputs = false;
+            CAmount total{0};
+            for (size_t n = 0; n < PQ_SWEEP_MAX_INPUTS && !coins.empty(); ++n) {
+                coin_control.Select(coins.back().outpoint);
+                total += coins.back().txout.nValue;
+                coins.pop_back();
+            }
+            const auto dest{man->GetNewPQDestination(*type)};
+            if (!dest) return util::Error{util::ErrorString(dest)};
+            const std::vector<CRecipient> recipients{{*dest, total, /*fSubtractFeeFromAmount=*/true}};
+            const auto created{CreateTransaction(wallet, recipients, RANDOM_CHANGE_POSITION, coin_control, /*sign=*/true)};
+            if (!created) return util::Error{util::ErrorString(created)};
+            if (const auto committed{wallet.CommitTransaction(created->tx, {}, {})}; !committed) {
+                return util::Error{util::ErrorString(committed)};
+            }
+            wallet.WalletLogPrintf("Moved %s from an address whose SHRINCS key was reused to %s in %s\n", FormatMoney(total),
+                                   EncodeDestination(*dest), created->tx->GetHash().ToString());
+            txids.push_back(created->tx->GetHash());
+        }
+    }
+    return txids;
+}
+
+void MaybeSweepReusedPQCoins(WalletContext& context)
+{
+    for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) {
+        std::vector<std::string> alerts;
+        bool reused{false};
+        {
+            LOCK(pwallet->cs_wallet);
+            PQScriptPubKeyMan* const man{pwallet->PeekPQScriptPubKeyMan()};
+            if (!man) continue;
+            alerts = man->TakeAlerts();
+            reused = !man->ReusedScripts().empty();
+        }
+        if (!pwallet->HaveChain()) continue;
+        for (const std::string& alert : alerts) {
+            pwallet->chain().initWarning(Untranslated(strprintf("Wallet \"%s\": %s", pwallet->GetName(), alert)));
+        }
+        if (!reused || !gArgs.GetBoolArg("-pqsweepreused", true)) continue;
+        if (pwallet->IsLocked() || pwallet->IsScanning() || pwallet->chain().isInitialBlockDownload()) continue;
+        if (const auto swept{SweepReusedPQCoins(*pwallet)}; !swept) {
+            pwallet->WalletLogPrintf("Could not move the coins of a reused SHRINCS key: %s\n", util::ErrorString(swept).original);
+        }
+    }
+}
+
 } // namespace wallet

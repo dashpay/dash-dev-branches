@@ -277,7 +277,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "pruneblockchain", 0, "height" },
     { "keypoolrefill", 0, "newsize" },
     { "pqkeypoolrefill", 1, "count" },
-    { "pqsetstateful", 0, "allow" },
+    { "pqsetstateful", 0, "stateful" },
     { "pqgetwalletinfo", 0, "verbose" },
     { "setpqlockdownsignal", 0, "signal" },
     { "getrawmempool", 0, "verbose" },

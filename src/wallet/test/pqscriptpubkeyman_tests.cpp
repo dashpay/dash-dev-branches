@@ -10,7 +10,11 @@
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <script/script.h>
+#include <script/solver.h>
+#include <streams.h>
 #include <test/util/setup_common.h>
+#include <util/fs.h>
+#include <util/string.h>
 #include <util/translation.h>
 #include <wallet/platformkeys.h>
 #include <wallet/pqscriptpubkeyman.h>
@@ -25,6 +29,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace wallet {
@@ -34,14 +40,39 @@ constexpr unsigned int TEST_KEYPOOL{2};
 constexpr size_t FIRST_STATEFUL_SIG{shrincs::STATEFUL_SIG_SIZE_MIN};
 constexpr uint64_t CAPACITY{256};
 
+int g_permit_dir_counter{0};
+
+/** A directory of its own for the files a wallet keeps outside its database, as a data directory would hold them. */
+fs::path NewPermitDir()
+{
+    return gArgs.GetDataDirBase() / "pqpermits" / fs::u8path(ToString(g_permit_dir_counter++));
+}
+
+/** What copying a whole data directory does to the files a wallet keeps outside its database. */
+fs::path CopyOfPermitDir(const fs::path& dir)
+{
+    const fs::path copy{NewPermitDir()};
+    fs::create_directories(copy);
+    for (const auto& file : fs::directory_iterator(dir)) fs::copy_file(file.path(), copy / fs::path{file.path().filename()}, fs::copy_options::none);
+    return copy;
+}
+
 /** A wallet database with a post-quantum key manager on a seed that can be locked away. */
 struct TestWallet {
     CWallet wallet;
     bool unlocked{true};
+    fs::path permit_dir;
     PQScriptPubKeyMan man;
 
-    TestWallet(interfaces::Chain* chain, uint8_t seed_byte, bool stateful, MockableData records = {})
-        : wallet{chain, "", CreateMockableWalletDatabase(std::move(records))},
+    /**
+     * stateful: the wallet has just generated its seed and its user asks for stateful signing.
+     * records: what the database holds, which the manager is loaded from the way a wallet that
+     * is opened loads it. is_copy: the database carries the mark of a backupwallet copy.
+     */
+    TestWallet(interfaces::Chain* chain, uint8_t seed_byte, bool stateful, MockableData records = {},
+               std::optional<fs::path> permit_dir_in = std::nullopt, bool is_copy = false)
+        : wallet{chain, "", CreateMockableWalletDatabase(records)},
+          permit_dir{permit_dir_in ? *permit_dir_in : NewPermitDir()},
           man{wallet, wallet.cs_wallet,
               [this, seed_byte](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
                   if (!unlocked) return false;
@@ -51,12 +82,70 @@ struct TestWallet {
                   master.SetSeed(seed);
                   return platformkeys::DeriveExtKey(master, path, out);
               },
-              /*coin_type=*/1, TEST_KEYPOOL}
+              /*coin_type=*/1, TEST_KEYPOOL, permit_dir}
     {
-        man.FinishLoad(stateful ? man.SeedId() : std::nullopt);
+        LoadRecords(records);
+        man.FinishLoad(is_copy);
+        man.VerifyPermit();
+        if (stateful) {
+            man.SetSeedGeneratedHere(*man.SeedId());
+            BOOST_REQUIRE(man.EnableStateful(PQ_STATEFUL_PROMISE));
+        }
+    }
+
+    void LoadRecords(const MockableData& records)
+    {
+        for (const auto& [raw_key, raw_value] : records) {
+            DataStream key{raw_key};
+            DataStream value{raw_value};
+            std::string type;
+            key >> type;
+            if (type == DBKeys::PQ_KEY) {
+                uint8_t address_type;
+                uint32_t index;
+                PQKeyRecord record;
+                key >> address_type >> index;
+                value >> record;
+                man.LoadKey(static_cast<PQAddressType>(address_type), index, record);
+            } else if (type == DBKeys::PQ_STATE) {
+                uint8_t address_type;
+                uint32_t index;
+                PQKeyState state;
+                key >> address_type >> index;
+                value >> state;
+                man.LoadState(static_cast<PQAddressType>(address_type), index, state);
+            } else if (type == DBKeys::PQ_USED_STATE) {
+                uint8_t address_type;
+                uint32_t index;
+                uint64_t state;
+                PQUsedState used;
+                key >> address_type >> index >> state;
+                value >> used;
+                man.LoadUsedState(static_cast<PQAddressType>(address_type), index, state, used);
+            } else if (type == DBKeys::PQ_NEXT_INDEX) {
+                uint8_t address_type;
+                uint32_t next;
+                key >> address_type;
+                value >> next;
+                man.LoadNextIndex(static_cast<PQAddressType>(address_type), next);
+            } else if (type == DBKeys::PQ_META) {
+                PQMeta meta;
+                value >> meta;
+                man.LoadMeta(meta);
+            } else if (type == DBKeys::PQ_STATEFUL_PERMIT) {
+                PQStatefulPermit permit;
+                value >> permit;
+                man.LoadStatefulPermit(permit);
+            } else if (type == DBKeys::PQ_STATEFUL_ENDED) {
+                PQStatefulEnded ended;
+                value >> ended;
+                man.LoadStatefulEnded(ended);
+            }
+        }
     }
 
     MockableDatabase& Database() { return dynamic_cast<MockableDatabase&>(wallet.GetDatabase()); }
+    MockableData Records() { return Database().m_records; }
 
     CTxDestination NewAddress(PQAddressType type)
     {
@@ -65,12 +154,25 @@ struct TestWallet {
         return *dest;
     }
 
+    template <typename Record, typename Key>
+    std::optional<Record> Stored(const Key& key)
+    {
+        Record record;
+        if (!Database().MakeBatch()->Read(key, record)) return std::nullopt;
+        return record;
+    }
+
     std::optional<PQKeyState> StoredState(PQAddressType type, uint32_t index)
     {
-        PQKeyState state;
-        if (!Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_STATE, std::make_pair(static_cast<uint8_t>(type), index)), state)) return std::nullopt;
-        return state;
+        return Stored<PQKeyState>(std::make_pair(DBKeys::PQ_STATE, std::make_pair(static_cast<uint8_t>(type), index)));
     }
+
+    std::optional<PQUsedState> StoredUsedState(PQAddressType type, uint32_t index, uint64_t state)
+    {
+        return Stored<PQUsedState>(std::make_pair(DBKeys::PQ_USED_STATE, std::make_pair(std::make_pair(static_cast<uint8_t>(type), index), state)));
+    }
+
+    std::optional<PQStatefulPermit> StoredPermit() { return Stored<PQStatefulPermit>(DBKeys::PQ_STATEFUL_PERMIT); }
 
     PQScriptPubKeyMan::AddressInfo Info(const CTxDestination& dest)
     {
@@ -80,6 +182,12 @@ struct TestWallet {
         }
         BOOST_FAIL("address not in the wallet");
         return {};
+    }
+
+    void Observe(const CTxDestination& dest, const CMutableTransaction& tx)
+    {
+        WalletBatch batch{wallet.GetDatabase()};
+        man.ObserveSpend(batch, GetScriptForDestination(dest), tx.vin[0].scriptSig);
     }
 };
 
@@ -126,11 +234,30 @@ struct Spend {
         sizes.resize(sizes.size() - 2);
         return sizes;
     }
+
+    bool IsStateful() const { return complete && LargestSignature() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1; }
+
+    /** The state a stateful signature was made with. */
+    uint64_t State() const
+    {
+        CScript::const_iterator pc{tx.vin[0].scriptSig.begin()};
+        opcodetype opcode;
+        std::vector<unsigned char> sig;
+        BOOST_REQUIRE(tx.vin[0].scriptSig.GetOp(pc, opcode, sig));
+        const auto state{shrincs::StateCounterFromSignature(Span{sig}.first(sig.size() - 1), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)};
+        BOOST_REQUIRE(state);
+        return *state;
+    }
+};
+
+struct PQWalletTestingSetup : TestingSetup {
+    PQWalletTestingSetup() { SetPQOutputsKnown(true); }
+    ~PQWalletTestingSetup() { SetPQOutputsKnown(false); }
 };
 
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(pqscriptpubkeyman_tests, TestingSetup)
+BOOST_FIXTURE_TEST_SUITE(pqscriptpubkeyman_tests, PQWalletTestingSetup)
 
 BOOST_AUTO_TEST_CASE(addresses_derive_from_the_seed_alone)
 {
@@ -152,14 +279,15 @@ BOOST_AUTO_TEST_CASE(addresses_derive_from_the_seed_alone)
         Spend spend{a.man, first};
         BOOST_CHECK(spend.complete);
         BOOST_CHECK(spend.Verifies());
+        // A wallet that only has the seed spends the same coins, statelessly
+        Spend from_seed{same_seed.man, first};
+        BOOST_CHECK(from_seed.Verifies());
         // A wallet on another seed has nothing to sign with
         BOOST_CHECK(!Spend(other_seed.man, first).complete);
     }
-    BOOST_CHECK(a.man.IsStatefulAllowed());
-    BOOST_CHECK(!same_seed.man.IsStatefulAllowed());
 
     // Records that belong to one seed are refused with another
-    TestWallet moved{m_node.chain.get(), 2, true, a.Database().m_records};
+    TestWallet moved{m_node.chain.get(), 2, false};
     PQMeta meta;
     BOOST_REQUIRE(a.Database().MakeBatch()->Read(DBKeys::PQ_META, meta));
     moved.man.LoadMeta(meta);
@@ -183,16 +311,72 @@ BOOST_AUTO_TEST_CASE(ready_addresses_serve_a_locked_wallet)
     BOOST_CHECK(!w.man.GetNewPQDestination(PQAddressType::SLHDSA));
 
     // A locked wallet does not sign, and uses no state by trying
+    const uint256 token{w.StoredPermit()->token};
     BOOST_CHECK(!Spend(w.man, first).complete);
     BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, 0)->next, 0U);
     BOOST_CHECK_EQUAL(*w.Info(first).state_next, 0U);
+    BOOST_CHECK(w.StoredPermit()->token == token);
 
     w.unlocked = true;
     BOOST_CHECK(w.man.TopUp());
     w.NewAddress(PQAddressType::SHRINCS);
 }
 
-BOOST_AUTO_TEST_CASE(state_is_recorded_before_each_signature)
+BOOST_AUTO_TEST_CASE(stateless_unless_asked)
+{
+    // A wallet signs stateless, and writes nothing about states it does not have
+    TestWallet plain{m_node.chain.get(), 12, false};
+    BOOST_CHECK(!plain.man.IsStatefulAllowed());
+    BOOST_CHECK(plain.Records().empty());
+    const CTxDestination dest{plain.NewAddress(PQAddressType::SHRINCS)};
+    BOOST_CHECK(!plain.StoredPermit());
+    BOOST_CHECK_EQUAL(plain.StoredState(PQAddressType::SHRINCS, 0)->next, CAPACITY);
+    Spend spend{plain.man, dest};
+    BOOST_CHECK(spend.Verifies());
+    BOOST_CHECK_EQUAL(spend.SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+    BOOST_CHECK(!plain.StoredUsedState(PQAddressType::SHRINCS, 0, 0));
+
+    // It cannot be asked to sign statefully: it does not know where its seed came from
+    BOOST_CHECK(!plain.man.EnableStateful(PQ_STATEFUL_PROMISE));
+    // Nor can one whose seed is not the one it generated, such as imported descriptors
+    plain.man.SetSeedGeneratedHere(uint256::ONE);
+    BOOST_CHECK(!plain.man.EnableStateful(PQ_STATEFUL_PROMISE));
+
+    // A wallet that has just generated its seed can, with the promise word for word
+    plain.man.SetSeedGeneratedHere(*plain.man.SeedId());
+    BOOST_CHECK(!plain.man.EnableStateful(""));
+    BOOST_CHECK(!plain.man.EnableStateful("yes"));
+    BOOST_CHECK(!plain.man.IsStatefulAllowed());
+    BOOST_CHECK(plain.man.EnableStateful(PQ_STATEFUL_PROMISE));
+    BOOST_CHECK(plain.man.IsStatefulAllowed());
+    BOOST_CHECK(plain.StoredPermit());
+
+    // The keys that existed stay stateless; the ones made from now on have their states
+    Spend still{plain.man, dest};
+    BOOST_CHECK_EQUAL(still.SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+    CTxDestination fresh;
+    do {
+        fresh = plain.NewAddress(PQAddressType::SHRINCS);
+    } while (plain.Info(fresh).stateful_left == 0U);
+    BOOST_CHECK_EQUAL(Spend(plain.man, fresh).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
+
+    // Turning it off is for good
+    plain.man.DisableStateful();
+    BOOST_CHECK(!plain.man.IsStatefulAllowed());
+    BOOST_CHECK(!plain.StoredPermit());
+    BOOST_CHECK_EQUAL(Spend(plain.man, fresh).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+    BOOST_CHECK(!plain.man.EnableStateful(PQ_STATEFUL_PROMISE));
+    BOOST_CHECK(plain.man.GetStatefulEnded());
+
+    // SLH-DSA has no state
+    const CTxDestination slhdsa{plain.NewAddress(PQAddressType::SLHDSA)};
+    BOOST_CHECK(!plain.Info(slhdsa).state_next);
+    Spend slh_spend{plain.man, slhdsa};
+    BOOST_CHECK(slh_spend.Verifies());
+    BOOST_CHECK_EQUAL(slh_spend.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
+}
+
+BOOST_AUTO_TEST_CASE(state_and_message_are_recorded_before_each_signature)
 {
     TestWallet w{m_node.chain.get(), 4, true};
     const CTxDestination dest{w.NewAddress(PQAddressType::SHRINCS)};
@@ -200,11 +384,18 @@ BOOST_AUTO_TEST_CASE(state_is_recorded_before_each_signature)
     BOOST_CHECK_EQUAL(*w.Info(dest).stateful_left, CAPACITY);
 
     for (uint64_t n = 0; n < 3; ++n) {
+        const uint256 token_before{w.StoredPermit()->token};
         Spend spend{w.man, dest, static_cast<uint8_t>(n + 1)};
         BOOST_REQUIRE(spend.complete);
         BOOST_CHECK(spend.Verifies());
         BOOST_CHECK_EQUAL(spend.SignatureSizes().at(0), FIRST_STATEFUL_SIG + 16 * n + 1);
+        BOOST_CHECK_EQUAL(spend.State(), n);
         BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, 0)->next, n + 1);
+        // What the state signed is on record, and the permit is a new one
+        const auto used{w.StoredUsedState(PQAddressType::SHRINCS, 0, n)};
+        BOOST_REQUIRE(used);
+        BOOST_CHECK_EQUAL(used->kind, PQUsedState::SIGNED_HERE);
+        BOOST_CHECK(w.StoredPermit()->token != token_before);
     }
 
     // If the state cannot be written, nothing is signed
@@ -220,22 +411,51 @@ BOOST_AUTO_TEST_CASE(state_is_recorded_before_each_signature)
     Spend again{w.man, dest};
     BOOST_CHECK_EQUAL(again.SignatureSizes().at(0), FIRST_STATEFUL_SIG + 16 * 4 + 1);
     BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, 0)->next, 5U);
+}
 
-    // The size fees are worked out from is never less than the size of the signature made next
+BOOST_AUTO_TEST_CASE(signature_size_for_fees)
+{
+    TestWallet w{m_node.chain.get(), 5, true};
+    const CTxDestination dest{w.NewAddress(PQAddressType::SHRINCS)};
     const auto provider{w.man.GetSolvingProvider(GetScriptForDestination(dest))};
     BOOST_REQUIRE(provider);
     std::vector<pqsig::LeafSpend> leaves;
     BOOST_REQUIRE(provider->GetPQLeafSpends(uint256{std::get<PQMerkleRoot>(dest)}, leaves));
     const auto keys{pqsig::ParseAllOfLeafScript(leaves.at(0).script)};
     BOOST_REQUIRE(keys);
-    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(keys->at(0)), shrincs::SignatureSize(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, 5 + PQ_SIGNATURE_SIZE_STATE_HEADROOM));
-    BOOST_CHECK_GT(provider->GetPQSignatureSize(keys->at(0)), again.SignatureSizes().at(0));
-}
+    const auto size_at{[](std::optional<uint64_t> state) { return shrincs::SignatureSize(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, state); }};
 
-BOOST_AUTO_TEST_CASE(a_used_up_or_forbidden_key_signs_stateless)
-{
-    TestWallet w{m_node.chain.get(), 5, true};
-    const CTxDestination dest{w.NewAddress(PQAddressType::SHRINCS)};
+    // One input: the next state, and room for a few signatures made in between
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(keys->at(0)), size_at(PQ_SIGNATURE_SIZE_STATE_HEADROOM));
+
+    // The inputs of one transaction that spend from one address sign with one state after the other
+    for (const uint64_t next : {uint64_t{0}, uint64_t{100}, uint64_t{240}, uint64_t{247}, uint64_t{250}}) {
+        w.man.LoadState(PQAddressType::SHRINCS, 0, PQKeyState{next});
+        w.man.BeginSizeEstimate();
+        size_t estimated{0}, actual{0};
+        for (uint64_t input = 0; input < 30; ++input) {
+            const size_t size{provider->GetPQSignatureSize(keys->at(0))};
+            const uint64_t state{next + input};
+            BOOST_CHECK_EQUAL(size, size_at(state + PQ_SIGNATURE_SIZE_STATE_HEADROOM < CAPACITY ? std::optional{state + PQ_SIGNATURE_SIZE_STATE_HEADROOM} : std::nullopt));
+            estimated += size;
+            actual += size_at(state < CAPACITY ? std::optional{state} : std::nullopt);
+            // Never less than what the signatures will take, for any number of inputs
+            BOOST_CHECK_GE(estimated, actual);
+        }
+        // While coins are chosen for a transaction its size is estimated more than once, each
+        // time counting its inputs from the first. What was allowed for the coins before is
+        // not less, and the outer count goes on afterwards.
+        {
+            const PQSizeEstimate inner{&w.man};
+            BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(keys->at(0)), size_at(next + PQ_SIGNATURE_SIZE_STATE_HEADROOM < CAPACITY ? std::optional{next + PQ_SIGNATURE_SIZE_STATE_HEADROOM} : std::nullopt));
+        }
+        BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(keys->at(0)), size_at(next + 30 + PQ_SIGNATURE_SIZE_STATE_HEADROOM < CAPACITY ? std::optional{next + 30 + PQ_SIGNATURE_SIZE_STATE_HEADROOM} : std::nullopt));
+        w.man.EndSizeEstimate();
+        // Outside an estimate of one transaction, each request stands alone
+        BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(keys->at(0)), provider->GetPQSignatureSize(keys->at(0)));
+    }
+
+    // The last state, and the stateless signatures after it
     w.man.LoadState(PQAddressType::SHRINCS, 0, PQKeyState{CAPACITY - 1});
     Spend last{w.man, dest};
     BOOST_CHECK(last.Verifies());
@@ -244,131 +464,238 @@ BOOST_AUTO_TEST_CASE(a_used_up_or_forbidden_key_signs_stateless)
     BOOST_CHECK(after.Verifies());
     BOOST_CHECK_EQUAL(after.SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
     BOOST_CHECK_EQUAL(*w.Info(dest).stateful_left, 0U);
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(keys->at(0)), shrincs::STATELESS_SIG_SIZE);
 
-    const CTxDestination second{w.NewAddress(PQAddressType::SHRINCS)};
-    BOOST_CHECK_EQUAL(Spend(w.man, second).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
-    BOOST_CHECK(w.man.SetStatefulAllowed(false));
-    BOOST_CHECK(!w.man.IsStatefulAllowed());
-    BOOST_CHECK_EQUAL(Spend(w.man, second).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
-    BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, 1)->next, CAPACITY);
-
-    // Allowing it again gives the keys that exist nothing back
-    BOOST_CHECK(w.man.SetStatefulAllowed(true));
-    Spend stateless{w.man, second};
-    BOOST_CHECK(stateless.Verifies());
-    BOOST_CHECK_EQUAL(stateless.SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
-    CTxDestination fresh;
-    do {
-        fresh = w.NewAddress(PQAddressType::SHRINCS);
-    } while (w.Info(fresh).stateful_left == 0U);
-    BOOST_CHECK_EQUAL(Spend(w.man, fresh).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
-
-    // SLH-DSA has no state
-    const CTxDestination slhdsa{w.NewAddress(PQAddressType::SLHDSA)};
-    BOOST_CHECK(!w.Info(slhdsa).state_next);
-    Spend slh_spend{w.man, slhdsa};
-    BOOST_CHECK(slh_spend.Verifies());
-    BOOST_CHECK_EQUAL(slh_spend.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
+    // A wallet that does not sign statefully is told the stateless size
+    TestWallet plain{m_node.chain.get(), 5, false};
+    BOOST_REQUIRE(plain.NewAddress(PQAddressType::SHRINCS) == dest);
+    BOOST_CHECK_EQUAL(plain.man.GetSolvingProvider(GetScriptForDestination(dest))->GetPQSignatureSize(keys->at(0)), shrincs::STATELESS_SIG_SIZE);
 }
 
-BOOST_AUTO_TEST_CASE(who_may_sign_statefully)
+BOOST_AUTO_TEST_CASE(a_copy_of_the_file_does_not_sign_statefully)
 {
-    // The record of a seed generated in this file does not speak for another seed that
-    // became the wallet's later, for example by importing descriptors
-    TestWallet generated{m_node.chain.get(), 12, true};
-    TestWallet imported{m_node.chain.get(), 13, false};
-    imported.man.FinishLoad(generated.man.SeedId());
-    const CTxDestination from_imported{imported.NewAddress(PQAddressType::SHRINCS)};
-    BOOST_CHECK(!imported.man.IsStatefulAllowed());
-    BOOST_CHECK_EQUAL(Spend(imported.man, from_imported).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+    // Every way a second wallet file can come to hold the keys and states of a first. In each,
+    // at most one of the two signs statefully afterwards, and no state signs twice.
+    const auto check{[](TestWallet& original, TestWallet& copy, const CTxDestination& dest, bool copy_goes_on) {
+        Spend from_original{original.man, dest, 21};
+        Spend from_copy{copy.man, dest, 22};
+        BOOST_REQUIRE(from_original.Verifies());
+        BOOST_REQUIRE(from_copy.Verifies());
+        BOOST_CHECK(!(from_original.IsStateful() && from_copy.IsStateful()));
+        BOOST_CHECK_EQUAL(from_copy.IsStateful(), copy_goes_on);
+        // Whoever goes on never signs with a state the other one used
+        std::set<uint64_t> states;
+        for (int round = 0; round < 3; ++round) {
+            for (TestWallet* wallet : {&original, &copy}) {
+                Spend spend{wallet->man, dest, static_cast<uint8_t>(30 + round)};
+                BOOST_REQUIRE(spend.Verifies());
+                if (spend.IsStateful()) BOOST_CHECK(states.insert(spend.State()).second);
+            }
+        }
+        BOOST_CHECK_EQUAL(original.man.IsStatefulAllowed(), !copy_goes_on && original.man.IsStatefulAllowed());
+    }};
 
-    // A key made while the stateful path is forbidden stays stateless when the path is allowed:
-    // another holder of the seed has the same key
-    TestWallet restored{m_node.chain.get(), 14, false};
-    const CTxDestination before{restored.NewAddress(PQAddressType::SHRINCS)};
-    BOOST_CHECK_EQUAL(restored.StoredState(PQAddressType::SHRINCS, 0)->next, CAPACITY);
-    BOOST_CHECK(restored.man.SetStatefulAllowed(true));
-    BOOST_CHECK(restored.man.IsStatefulAllowed());
-    BOOST_CHECK_EQUAL(Spend(restored.man, before).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
-    CTxDestination later;
-    do {
-        later = restored.NewAddress(PQAddressType::SHRINCS);
-    } while (restored.Info(later).stateful_left == 0U);
-    BOOST_CHECK_EQUAL(Spend(restored.man, later).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
-
-    // Asked for before the first key exists, it holds for every key
-    TestWallet chosen{m_node.chain.get(), 15, false};
-    BOOST_CHECK(chosen.man.SetStatefulAllowed(true));
-    BOOST_CHECK_EQUAL(Spend(chosen.man, chosen.NewAddress(PQAddressType::SHRINCS)).SignatureSizes().at(0), FIRST_STATEFUL_SIG + 1);
-
-    // Forbidding takes effect in this session even if it cannot be written down
-    TestWallet failing{m_node.chain.get(), 16, true};
-    const CTxDestination dest{failing.NewAddress(PQAddressType::SHRINCS)};
-    failing.Database().m_pass = false;
-    BOOST_CHECK(!failing.man.SetStatefulAllowed(false));
-    BOOST_CHECK(!failing.man.IsStatefulAllowed());
-    BOOST_CHECK_EQUAL(*failing.Info(dest).stateful_left, 0U);
-    failing.Database().m_pass = true;
-    BOOST_CHECK_EQUAL(Spend(failing.man, dest).SignatureSizes().at(0), shrincs::STATELESS_SIG_SIZE + 1);
+    {
+        // A copy of the file that is opened after the original signed: the permit moved on
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        const MockableData copied{original.Records()};
+        BOOST_CHECK(Spend(original.man, dest).IsStateful());
+        TestWallet copy{m_node.chain.get(), 6, false, copied, original.permit_dir};
+        BOOST_CHECK(!copy.man.IsStatefulAllowed());
+        BOOST_CHECK(copy.man.GetStatefulEnded());
+        BOOST_CHECK_EQUAL(copy.StoredState(PQAddressType::SHRINCS, 0)->next, CAPACITY);
+        BOOST_CHECK(original.man.IsStatefulAllowed());
+        check(original, copy, dest, false);
+        BOOST_CHECK(original.man.IsStatefulAllowed());
+        // The copy cannot be asked to sign statefully again
+        copy.man.SetSeedGeneratedHere(*copy.man.SeedId());
+        BOOST_CHECK(!copy.man.EnableStateful(PQ_STATEFUL_PROMISE));
+    }
+    {
+        // A copy that is opened next to the original, which has not signed since: opening it
+        // replaces the permit, and the original finds out when it signs
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        TestWallet copy{m_node.chain.get(), 6, false, original.Records(), original.permit_dir};
+        BOOST_CHECK(copy.man.IsStatefulAllowed());
+        check(original, copy, dest, true);
+        BOOST_CHECK(!original.man.IsStatefulAllowed());
+        BOOST_CHECK(original.man.GetStatefulEnded());
+    }
+    {
+        // The original restored from an older copy of itself
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        const MockableData older{original.Records()};
+        Spend later{original.man, dest};
+        BOOST_CHECK_EQUAL(later.State(), 0U);
+        TestWallet restored{m_node.chain.get(), 6, false, older, original.permit_dir};
+        BOOST_CHECK(!restored.man.IsStatefulAllowed());
+        BOOST_CHECK(!Spend(restored.man, dest, 2).IsStateful());
+    }
+    {
+        // A copy in another data directory: nothing outside the file agrees with it
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        TestWallet elsewhere{m_node.chain.get(), 6, false, original.Records()};
+        BOOST_CHECK(!elsewhere.man.IsStatefulAllowed());
+        check(original, elsewhere, dest, false);
+        BOOST_CHECK(original.man.IsStatefulAllowed());
+    }
+    {
+        // A copy made by backupwallet carries a mark, wherever it is opened
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        TestWallet backup{m_node.chain.get(), 6, false, original.Records(), original.permit_dir, /*is_copy=*/true};
+        BOOST_CHECK(!backup.man.IsStatefulAllowed());
+        BOOST_CHECK(!backup.StoredPermit());
+        check(original, backup, dest, false);
+        BOOST_CHECK(original.man.IsStatefulAllowed());
+    }
+    {
+        // A dump of the wallet leaves the permit out. What is created from it has the states,
+        // and gives them up.
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        MockableData dumped{original.Records()};
+        DataStream permit_key{};
+        permit_key << DBKeys::PQ_STATEFUL_PERMIT;
+        BOOST_REQUIRE_EQUAL(dumped.erase(SerializeData{permit_key.begin(), permit_key.end()}), 1U);
+        TestWallet from_dump{m_node.chain.get(), 6, false, dumped, original.permit_dir};
+        BOOST_CHECK(!from_dump.man.IsStatefulAllowed());
+        BOOST_CHECK_EQUAL(from_dump.StoredState(PQAddressType::SHRINCS, 0)->next, CAPACITY);
+        check(original, from_dump, dest, false);
+        BOOST_CHECK(original.man.IsStatefulAllowed());
+    }
+    {
+        // A wallet made from the same seed words has the keys and none of the states
+        TestWallet original{m_node.chain.get(), 6, true};
+        const CTxDestination dest{original.NewAddress(PQAddressType::SHRINCS)};
+        TestWallet from_seed{m_node.chain.get(), 6, false};
+        BOOST_REQUIRE(from_seed.NewAddress(PQAddressType::SHRINCS) == dest);
+        BOOST_CHECK(!from_seed.man.EnableStateful(PQ_STATEFUL_PROMISE));
+        check(original, from_seed, dest, false);
+    }
+    {
+        // A failed write when the permission ends: it has ended for this session, and the
+        // file outside the wallet no longer agrees with what is left in the wallet
+        TestWallet failing{m_node.chain.get(), 6, true};
+        const CTxDestination dest{failing.NewAddress(PQAddressType::SHRINCS)};
+        failing.Database().m_pass = false;
+        failing.man.DisableStateful();
+        failing.Database().m_pass = true;
+        BOOST_CHECK(!failing.man.IsStatefulAllowed());
+        BOOST_CHECK_EQUAL(*failing.Info(dest).stateful_left, 0U);
+        BOOST_CHECK(!Spend(failing.man, dest).IsStateful());
+        BOOST_REQUIRE(failing.StoredPermit());
+        TestWallet reopened{m_node.chain.get(), 6, false, failing.Records(), failing.permit_dir};
+        BOOST_CHECK(!reopened.man.IsStatefulAllowed());
+        BOOST_CHECK(!Spend(reopened.man, dest).IsStateful());
+    }
 }
 
-BOOST_AUTO_TEST_CASE(another_signer_ends_the_stateful_path)
+BOOST_AUTO_TEST_CASE(another_signer_is_detected)
 {
-    // Two copies of one wallet, each believing it is the only one
-    TestWallet a{m_node.chain.get(), 6, true};
-    TestWallet b{m_node.chain.get(), 6, true};
+    // What nothing in the wallet can prevent: the whole data directory was copied, wallet file
+    // and permit, and both copies are used. They have the same keys and the same states and
+    // take them in step, each signing its own transaction with state 0.
+    TestWallet a{m_node.chain.get(), 9, true};
     const CTxDestination dest{a.NewAddress(PQAddressType::SHRINCS)};
     const CTxDestination other{a.NewAddress(PQAddressType::HYBRID)};
-    BOOST_REQUIRE(b.NewAddress(PQAddressType::SHRINCS) == dest);
+    const fs::path copied_dir{CopyOfPermitDir(a.permit_dir)};
+    TestWallet b{m_node.chain.get(), 9, false, a.Records(), copied_dir};
+    BOOST_REQUIRE(a.man.IsStatefulAllowed() && b.man.IsStatefulAllowed());
 
-    // Its own signatures tell a wallet nothing new
-    Spend own{a.man, dest};
-    {
-        WalletBatch batch{a.wallet.GetDatabase()};
-        a.man.ObserveSpend(batch, GetScriptForDestination(dest), own.tx.vin[0].scriptSig);
-    }
+    Spend from_a{a.man, dest, 1};
+    Spend from_b{b.man, dest, 2};
+    BOOST_REQUIRE(from_a.IsStateful() && from_b.IsStateful());
+    BOOST_REQUIRE_EQUAL(from_a.State(), 0U);
+    BOOST_REQUIRE_EQUAL(from_b.State(), 0U);
+
+    // Its own signature tells a wallet nothing new, however often it sees it
+    a.Observe(dest, from_a.tx);
+    a.Observe(dest, from_a.tx);
     BOOST_CHECK(a.man.IsStatefulAllowed());
-    BOOST_CHECK_EQUAL(*a.Info(dest).state_next, 1U);
+    BOOST_CHECK(a.man.Warnings().empty());
+    BOOST_CHECK(a.man.ReusedScripts().empty());
 
-    // The other copy signs twice; this one sees the second signature only
-    Spend unseen{b.man, dest, 2};
-    Spend seen{b.man, dest, 3};
-    BOOST_REQUIRE(seen.complete);
-    {
-        WalletBatch batch{a.wallet.GetDatabase()};
-        a.man.ObserveSpend(batch, GetScriptForDestination(dest), seen.tx.vin[0].scriptSig);
+    // The other one's signature of the same state does: each copy learns it from the other
+    for (auto [wallet, foreign] : {std::pair{&a, &from_b}, std::pair{&b, &from_a}}) {
+        wallet->Observe(dest, foreign->tx);
+        BOOST_CHECK(!wallet->man.IsStatefulAllowed());
+        BOOST_REQUIRE(wallet->man.GetStatefulEnded());
+        BOOST_CHECK(wallet->man.GetStatefulEnded()->another_signer);
+        BOOST_CHECK(wallet->Info(dest).reused);
+        BOOST_CHECK(!wallet->Info(other).reused);
+        BOOST_REQUIRE_EQUAL(wallet->man.ReusedScripts().size(), 1U);
+        BOOST_CHECK(wallet->man.ReusedScripts().at(0) == GetScriptForDestination(dest));
+        BOOST_CHECK_EQUAL(wallet->man.Warnings().size(), 2U);
+        BOOST_CHECK(!wallet->man.TakeAlerts().empty());
+        BOOST_CHECK(wallet->man.TakeAlerts().empty());
+        BOOST_CHECK(wallet->StoredState(PQAddressType::SHRINCS, 0)->reused);
+        BOOST_CHECK(!wallet->StoredPermit());
+        // Every key signs stateless from now on, which is how the coins are moved
+        for (const CTxDestination& address : {dest, other}) {
+            BOOST_CHECK_EQUAL(*wallet->Info(address).stateful_left, 0U);
+            BOOST_CHECK_EQUAL(wallet->StoredState(address == dest ? PQAddressType::SHRINCS : PQAddressType::HYBRID, 0)->next, CAPACITY);
+            Spend spend{wallet->man, address, 3};
+            BOOST_CHECK(spend.Verifies());
+            BOOST_CHECK_EQUAL(spend.LargestSignature(), shrincs::STATELESS_SIG_SIZE + 1);
+        }
+        // It stays known after the wallet is opened again, and stateful signing stays off
+        TestWallet reopened{m_node.chain.get(), 9, false, wallet->Records(), wallet->permit_dir};
+        BOOST_CHECK(reopened.Info(dest).reused);
+        BOOST_CHECK(!reopened.man.IsStatefulAllowed());
+        reopened.man.SetSeedGeneratedHere(*reopened.man.SeedId());
+        BOOST_CHECK(!reopened.man.EnableStateful(PQ_STATEFUL_PROMISE));
     }
-    BOOST_CHECK(!a.man.IsStatefulAllowed());
-    for (const CTxDestination& address : {dest, other}) {
-        BOOST_CHECK_EQUAL(*a.Info(address).stateful_left, 0U);
-        Spend spend{a.man, address};
-        BOOST_CHECK(spend.Verifies());
-        BOOST_CHECK_EQUAL(spend.LargestSignature(), shrincs::STATELESS_SIG_SIZE + 1);
-    }
-    BOOST_CHECK_EQUAL(a.StoredState(PQAddressType::SHRINCS, 0)->next, CAPACITY);
-    BOOST_CHECK_EQUAL(a.StoredState(PQAddressType::HYBRID, 0)->next, CAPACITY);
-    PQMeta meta;
-    BOOST_REQUIRE(a.Database().MakeBatch()->Read(DBKeys::PQ_META, meta));
-    BOOST_CHECK(!meta.stateful_allowed);
 
-    // Coins at an address this copy never handed out show the same thing
-    TestWallet c{m_node.chain.get(), 6, true};
-    BOOST_REQUIRE(c.NewAddress(PQAddressType::SHRINCS) == dest);
-    const CTxDestination ahead{b.NewAddress(PQAddressType::SHRINCS)};
-    BOOST_CHECK_EQUAL(c.man.IsMine(ahead), ISMINE_SPENDABLE);
-    BOOST_CHECK(!c.Info(ahead).handed_out);
-    {
-        WalletBatch batch{c.wallet.GetDatabase()};
-        BOOST_CHECK_EQUAL(c.man.MarkUnusedAddresses(batch, GetScriptForDestination(ahead), std::nullopt).size(), 1U);
-    }
-    BOOST_CHECK(c.Info(ahead).handed_out);
-    BOOST_CHECK(!c.man.IsStatefulAllowed());
+    // A wallet with the same seed that never signed statefully sees it from the two signatures
+    TestWallet watcher{m_node.chain.get(), 9, false};
+    BOOST_REQUIRE(watcher.NewAddress(PQAddressType::SHRINCS) == dest);
+    watcher.Observe(dest, from_a.tx);
+    BOOST_CHECK(!watcher.Info(dest).reused);
+    watcher.Observe(dest, from_a.tx);
+    BOOST_CHECK(!watcher.Info(dest).reused);
+    watcher.Observe(dest, from_b.tx);
+    BOOST_CHECK(watcher.Info(dest).reused);
+
+    // A signature with a state this wallet has not come to yet: another signer, no reuse so far
+    TestWallet behind{m_node.chain.get(), 10, true};
+    const CTxDestination behind_dest{behind.NewAddress(PQAddressType::SHRINCS)};
+    const fs::path ahead_dir{CopyOfPermitDir(behind.permit_dir)};
+    TestWallet ahead{m_node.chain.get(), 10, false, behind.Records(), ahead_dir};
+    Spend unseen{ahead.man, behind_dest, 4};
+    Spend seen{ahead.man, behind_dest, 5};
+    BOOST_REQUIRE_EQUAL(seen.State(), 1U);
+    behind.Observe(behind_dest, seen.tx);
+    BOOST_CHECK(!behind.man.IsStatefulAllowed());
+    BOOST_CHECK(behind.man.GetStatefulEnded()->another_signer);
+    BOOST_CHECK(!behind.Info(behind_dest).reused);
+    BOOST_CHECK(!Spend(behind.man, behind_dest, 6).IsStateful());
+
+    // Coins at an address this wallet never handed out show another holder of the seed too
+    TestWallet c{m_node.chain.get(), 11, true};
+    TestWallet d{m_node.chain.get(), 11, false};
+    const CTxDestination first{c.NewAddress(PQAddressType::SHRINCS)};
+    BOOST_REQUIRE(d.NewAddress(PQAddressType::SHRINCS) == first);
+    const CTxDestination next{d.NewAddress(PQAddressType::SHRINCS)};
+    BOOST_CHECK_EQUAL(c.man.IsMine(next), ISMINE_SPENDABLE);
+    BOOST_CHECK(!c.Info(next).handed_out);
     {
         // Coins at an address that was handed out are the ordinary case
-        WalletBatch batch{b.wallet.GetDatabase()};
-        BOOST_CHECK(b.man.MarkUnusedAddresses(batch, GetScriptForDestination(dest), std::nullopt).empty());
+        WalletBatch batch{c.wallet.GetDatabase()};
+        BOOST_CHECK(c.man.MarkUnusedAddresses(batch, GetScriptForDestination(first), std::nullopt).empty());
     }
-    BOOST_CHECK(b.man.IsStatefulAllowed());
+    BOOST_CHECK(c.man.IsStatefulAllowed());
+    {
+        WalletBatch batch{c.wallet.GetDatabase()};
+        BOOST_CHECK_EQUAL(c.man.MarkUnusedAddresses(batch, GetScriptForDestination(next), std::nullopt).size(), 1U);
+    }
+    BOOST_CHECK(c.Info(next).handed_out);
+    BOOST_CHECK(!c.man.IsStatefulAllowed());
+    BOOST_CHECK(c.man.GetStatefulEnded()->another_signer);
 }
 
 BOOST_AUTO_TEST_CASE(the_two_leaf_address_follows_the_retirement)
@@ -401,7 +728,7 @@ BOOST_AUTO_TEST_CASE(malformed_records_are_not_loaded)
     PQKeyRecord good;
     BOOST_REQUIRE(w.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(PQAddressType::HYBRID), uint32_t{0})), good));
 
-    TestWallet loaded{m_node.chain.get(), 8, true};
+    TestWallet loaded{m_node.chain.get(), 8, false};
     PQKeyRecord truncated{good};
     truncated.shrincs.pop_back();
     loaded.man.LoadKey(PQAddressType::HYBRID, 0, truncated);

@@ -8,6 +8,7 @@
 #include <util/translation.h>
 #include <wallet/pqscriptpubkeyman.h>
 #include <wallet/rpc/util.h>
+#include <wallet/spend.h>
 #include <wallet/wallet.h>
 
 #include <univalue.h>
@@ -107,18 +108,28 @@ RPCHelpMan pqkeypoolrefill()
 RPCHelpMan pqsetstateful()
 {
     return RPCHelpMan{"pqsetstateful",
-        "\nAllows or forbids the stateful path of this wallet's SHRINCS keys.\n"
-        "A stateful signature is 548 bytes and up, a stateless one 5777 bytes. Signing twice from one state\n"
-        "lets an observer forge, which happens when two copies of a wallet sign independently. A wallet\n"
-        "whose seed was generated in this file allows the stateful path by default; a wallet created from\n"
-        "an existing seed and a wallet file restored from a backup do not.\n"
-        "Only allow it if no other wallet, device or copy of this file uses this seed for post-quantum\n"
-        "addresses. Forbidding it uses up the remaining states of the existing keys for good.\n",
+        "\nTurns stateful SHRINCS signing on or off for this wallet. It is off unless turned on.\n"
+        "A stateless SHRINCS signature is 5777 bytes. A stateful one is 548 bytes and up, and is made with\n"
+        "a state of the key that must never be used twice: two signatures made with one state let whoever\n"
+        "sees them forge a third, and take every coin at that address.\n"
+        "\nTurning it on is a promise that only you can keep:\n"
+        " - this wallet file is the only thing that will ever sign with this wallet's seed;\n"
+        " - it will never be replaced by a copy of itself, of whatever age and however made (a backup,\n"
+        "   a snapshot of the machine or of the disk, a synchronised folder);\n"
+        " - nobody will make a wallet from its seed words while this one is in use.\n"
+        "The wallet guards against what it can see: copies made with backupwallet or dash-wallet do not\n"
+        "sign statefully, nor does a copy of the wallet file that is loaded in another data directory or\n"
+        "after the original was used, and a signature that this wallet did not make ends stateful signing.\n"
+        "It cannot see a copy of the whole data directory or of the machine. That is what the promise is for.\n"
+        "\nIt can be turned on only in the session that created the wallet with a new seed, and it applies to\n"
+        "the addresses made after that. Once it has ended, for whatever reason, it cannot start again in\n"
+        "this wallet: the keys sign stateless from then on.\n",
         {
-            {"allow", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Whether SHRINCS keys may sign on their stateful path"},
+            {"stateful", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Whether SHRINCS keys sign on their stateful path"},
+            {"promise", RPCArg::Type::STR, RPCArg::Default{""}, "To turn it on, these words: \"" + PQ_STATEFUL_PROMISE + "\""},
         },
-        RPCResult{RPCResult::Type::BOOL, "", "The setting now in effect"},
-        RPCExamples{HelpExampleCli("pqsetstateful", "false")},
+        RPCResult{RPCResult::Type::BOOL, "", "Whether the wallet signs statefully now"},
+        RPCExamples{HelpExampleCli("pqsetstateful", "true \"" + PQ_STATEFUL_PROMISE + "\"") + HelpExampleCli("pqsetstateful", "false")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
@@ -126,10 +137,38 @@ RPCHelpMan pqsetstateful()
 
     LOCK(pwallet->cs_wallet);
     PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
-    if (!man.SetStatefulAllowed(request.params[0].get_bool())) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to write to the wallet database");
+    if (request.params[0].get_bool()) {
+        const auto enabled{man.EnableStateful(request.params[1].isNull() ? "" : request.params[1].get_str())};
+        if (!enabled) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(enabled).original);
+    } else {
+        man.DisableStateful();
     }
     return man.IsStatefulAllowed();
+},
+    };
+}
+
+RPCHelpMan pqsweepreused()
+{
+    return RPCHelpMan{"pqsweepreused",
+        "\nMoves the coins of every address whose SHRINCS key signed two different messages with one state\n"
+        "to a new address of this wallet. Such a key lets whoever saw both signatures forge more.\n"
+        "The wallet does this by itself when it finds such a key and is unlocked (see -pqsweepreused).\n"
+        "Needs the wallet unlocked.\n",
+        {},
+        RPCResult{RPCResult::Type::ARR, "", "The transactions sent", {{RPCResult::Type::STR_HEX, "txid", ""}}},
+        RPCExamples{HelpExampleCli("pqsweepreused", "")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    std::shared_ptr<CWallet> const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!pwallet) return UniValue::VNULL;
+
+    pwallet->BlockUntilSyncedToCurrentChain();
+    const auto swept{SweepReusedPQCoins(*pwallet)};
+    if (!swept) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(swept).original);
+    UniValue result(UniValue::VARR);
+    for (const uint256& txid : *swept) result.push_back(txid.GetHex());
+    return result;
 },
     };
 }
@@ -148,7 +187,9 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::BOOL, "active", /*optional=*/true, "Whether post-quantum outputs are active on the chain"},
                 {RPCResult::Type::BOOL, "retirement_scheduled", /*optional=*/true, "Whether the retirement of ECDSA has been started"},
                 {RPCResult::Type::BOOL, "ecdsa_retired", /*optional=*/true, "Whether spends that rest on ECDSA alone are invalid"},
-                {RPCResult::Type::BOOL, "stateful_allowed", /*optional=*/true, "Whether SHRINCS keys may sign on their stateful path"},
+                {RPCResult::Type::BOOL, "stateful_allowed", /*optional=*/true, "Whether SHRINCS keys that have states left sign on their stateful path. Off unless turned on with pqsetstateful"},
+                {RPCResult::Type::STR, "stateful_ended", /*optional=*/true, "Why stateful signing ended in this wallet, if it did. It cannot start again"},
+                {RPCResult::Type::ARR, "warnings", /*optional=*/true, "What needs attention", {{RPCResult::Type::STR, "", ""}}},
                 {RPCResult::Type::BOOL, "change_is_post_quantum", /*optional=*/true, "Whether change goes to a post-quantum address"},
                 {RPCResult::Type::OBJ_DYN, "types", /*optional=*/true, "Per address type",
                 {
@@ -168,6 +209,7 @@ RPCHelpMan pqgetwalletinfo()
                         {RPCResult::Type::BOOL, "handed_out", ""},
                         {RPCResult::Type::NUM, "shrincs_state", /*optional=*/true, "Stateful signatures issued, or possibly issued"},
                         {RPCResult::Type::NUM, "shrincs_stateful_left", /*optional=*/true, "Stateful signatures left. 0: the next signature is stateless"},
+                        {RPCResult::Type::BOOL, "shrincs_reused", /*optional=*/true, "Two messages were signed with one state of this address's key: its coins are not safe here"},
                     }},
                 }},
             }},
@@ -189,6 +231,10 @@ RPCHelpMan pqgetwalletinfo()
     result.pushKV("retirement_scheduled", chain_state.retirement_scheduled);
     result.pushKV("ecdsa_retired", chain_state.ecdsa_retired);
     result.pushKV("stateful_allowed", man->IsStatefulAllowed());
+    if (const auto ended{man->GetStatefulEnded()}) result.pushKV("stateful_ended", ended->reason);
+    UniValue warnings(UniValue::VARR);
+    for (const std::string& warning : man->Warnings()) warnings.push_back(warning);
+    result.pushKV("warnings", warnings);
     result.pushKV("change_is_post_quantum", pwallet->WantsPQChange());
 
     const auto addresses = man->ListAddresses();
@@ -218,6 +264,7 @@ RPCHelpMan pqgetwalletinfo()
             entry.pushKV("handed_out", info.handed_out);
             if (info.state_next) entry.pushKV("shrincs_state", *info.state_next);
             if (info.stateful_left) entry.pushKV("shrincs_stateful_left", *info.stateful_left);
+            if (info.reused) entry.pushKV("shrincs_reused", true);
             list.push_back(entry);
         }
         result.pushKV("addresses", list);

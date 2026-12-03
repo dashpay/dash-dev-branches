@@ -21,6 +21,14 @@ namespace wallet {
 static const std::string DUMP_MAGIC = "BITCOIN_CORE_WALLET_DUMP";
 uint32_t DUMP_VERSION = 1;
 
+static bool IsPQStatefulPermitKey(Span<const std::byte> key)
+{
+    static const DataStream PERMIT_KEY{[] { DataStream ss{}; ss << DBKeys::PQ_STATEFUL_PERMIT; return ss; }()};
+    return key.size() == PERMIT_KEY.size() && std::equal(key.begin(), key.end(), PERMIT_KEY.begin());
+}
+
+static bool IsPQStatefulPermitKey(const std::vector<unsigned char>& key) { return IsPQStatefulPermitKey(MakeByteSpan(key)); }
+
 bool DumpWallet(const ArgsManager& args, WalletDatabase& db, bilingual_str& error)
 {
     // Get the dumpfile
@@ -79,6 +87,9 @@ bool DumpWallet(const ArgsManager& args, WalletDatabase& db, bilingual_str& erro
                 ret = false;
                 break;
             }
+            // The permission to sign SHRINCS statefully belongs to the wallet file it was
+            // given to. A dump is a copy, and so is whatever is created from it.
+            if (IsPQStatefulPermitKey(ss_key)) continue;
             std::string key_str = HexStr(ss_key);
             std::string value_str = HexStr(ss_value);
             line = strprintf("%s,%s\n", key_str, value_str);
@@ -252,6 +263,8 @@ bool CreateFromDump(const ArgsManager& args, const std::string& name, const fs::
 
             std::vector<unsigned char> k = ParseHex(key);
             std::vector<unsigned char> v = ParseHex(value);
+            // A dump made by a version that does not drop the permission still must not pass it on
+            if (IsPQStatefulPermitKey(k)) continue;
             if (!batch->Write(Span{k}, Span{v})) {
                 error = strprintf(_("Error: Unable to write record to new wallet"));
                 ret = false;

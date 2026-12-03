@@ -550,6 +550,8 @@ private:
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
+    //! The seed this wallet generated in this session, if it did
+    std::optional<uint256> m_pq_seed_generated_here GUARDED_BY(cs_wallet);
     //! Held while a backup copy is made, see BackupWallet().
     mutable RecursiveMutex m_pq_backup_mutex;
 
@@ -1280,6 +1282,8 @@ public:
     //! The manager of the post-quantum addresses, set up on first use in a wallet that could
     //! not have one when it was loaded, or nullptr.
     PQScriptPubKeyMan* GetPQScriptPubKeyMan() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! The manager if the wallet has one already
+    PQScriptPubKeyMan* PeekPQScriptPubKeyMan() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { return m_pq_spk_man.get(); }
     //! Ask the chain about post-quantum outputs and the retirement of ECDSA, and remember it.
     void RefreshPQChainState() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     PQChainState GetPQChainState() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { return m_pq_chain_state; }

@@ -13,6 +13,7 @@
 #include <wallet/wallet.h>
 
 #include <optional>
+#include <vector>
 
 namespace wallet {
 //! Special value for setting a random position for change output
@@ -233,6 +234,21 @@ util::Result<CreatedTransactionResult> CreateTransaction(CWallet& wallet, const 
 bool FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl);
 
 bool GenBudgetSystemCollateralTx(CWallet& wallet, CTransactionRef& tx, uint256 hash, CAmount amount, const COutPoint& outpoint = COutPoint());
+struct WalletContext;
+
+/** How many coins one transaction of SweepReusedPQCoins() moves: their signatures are stateless ones. */
+inline constexpr size_t PQ_SWEEP_MAX_INPUTS{10};
+
+/**
+ * Move every coin at an address whose SHRINCS key signed two messages with one state to a new
+ * address of the same kind. Whoever saw both signatures can forge more, so the coins are only
+ * safe elsewhere. Returns the transactions that were sent.
+ */
+util::Result<std::vector<uint256>> SweepReusedPQCoins(CWallet& wallet);
+
+/** Tell the user what the post-quantum key managers have to report, and sweep where a key was reused. */
+void MaybeSweepReusedPQCoins(WalletContext& context);
+
 } // namespace wallet
 
 #endif // BITCOIN_WALLET_SPEND_H

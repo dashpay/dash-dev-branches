@@ -584,8 +584,11 @@ public:
         util::Result<CreatedTransactionResult> result{util::Error{}};
         for (const COutput& coin : address_coins) {
             coin_control.Select(coin.outpoint);
+            // The caller signs the result. Signing here as well would use up one more SHRINCS
+            // state per input, and the fee would then be worked out for smaller signatures
+            // than the final ones.
             result = CreateTransaction(*m_wallet, recipients, RANDOM_CHANGE_POSITION, coin_control,
-                                       /*sign=*/true, tx.vExtraPayload.size());
+                                       /*sign=*/!std::holds_alternative<PQMerkleRoot>(fund_destination), tx.vExtraPayload.size());
             if (result) break;
         }
         if (!result) return util::Error{util::ErrorString(result)};

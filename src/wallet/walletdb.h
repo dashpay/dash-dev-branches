@@ -91,11 +91,13 @@ extern const std::string OLD_KEY;
 extern const std::string ORDERPOSNEXT;
 extern const std::string PLATFORM_DATA;
 extern const std::string PQ_BACKUP_MARKER;
-extern const std::string PQ_FRESH_SEED;
 extern const std::string PQ_KEY;
 extern const std::string PQ_META;
 extern const std::string PQ_NEXT_INDEX;
 extern const std::string PQ_STATE;
+extern const std::string PQ_STATEFUL_ENDED;
+extern const std::string PQ_STATEFUL_PERMIT;
+extern const std::string PQ_USED_STATE;
 extern const std::string POOL;
 extern const std::string PURPOSE;
 extern const std::string PRIVATESEND_SALT;
@@ -115,6 +117,9 @@ extern const std::unordered_set<std::string> LEGACY_TYPES;
 struct PQKeyRecord;
 struct PQKeyState;
 struct PQMeta;
+struct PQStatefulEnded;
+struct PQStatefulPermit;
+struct PQUsedState;
 
 class CKeyMetadata
 {
@@ -258,10 +263,13 @@ public:
     bool WritePQState(uint8_t type, uint32_t index, const PQKeyState& state);
     bool WritePQNextIndex(uint8_t type, uint32_t next);
     bool WritePQMeta(const PQMeta& meta);
-    //! Marks a wallet whose seed was generated in this file and has never been anywhere else
-    bool WritePQFreshSeed(const uint256& seed_id);
-    std::optional<uint256> ReadPQFreshSeed();
-    bool ErasePQFreshSeed();
+    //! The permission to sign statefully, which the user gave and which no copy of the file keeps
+    bool WritePQStatefulPermit(const PQStatefulPermit& permit);
+    bool ErasePQStatefulPermit();
+    //! Why the permission ended, if it did
+    bool WritePQStatefulEnded(const PQStatefulEnded& ended);
+    //! What is known of one state of a SHRINCS key: what this wallet signed with it, or what another signer did
+    bool WritePQUsedState(uint8_t type, uint32_t index, uint64_t state, const PQUsedState& used);
     //! Present in a copy made by backupwallet, and in a wallet that crashed while making one
     bool WritePQBackupMarker();
     bool ErasePQBackupMarker();

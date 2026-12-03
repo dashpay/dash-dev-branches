@@ -2050,6 +2050,10 @@ bool CWallet::DummySignTx(CMutableTransaction &txNew, const std::vector<CTxOut> 
     // Fill in dummy signatures for fee calculation.
     int nIn = 0;
     const bool can_grind_r = CanGrindR();
+    // The size of a stateful post-quantum signature depends on how many inputs before it the
+    // same key signs in this transaction.
+    LOCK(cs_wallet);
+    const PQSizeEstimate size_estimate{m_pq_spk_man.get()};
     for (const auto& txout : txouts)
     {
         CTxIn& txin = txNew.vin[nIn];
@@ -3859,6 +3863,10 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
     assert(!walletInstance->m_chain || walletInstance->m_chain == &chain);
     walletInstance->m_chain = &chain;
     walletInstance->RefreshPQChainState();
+    if (walletInstance->m_pq_spk_man) {
+        walletInstance->m_pq_spk_man->VerifyPermit();
+        for (const std::string& warning : walletInstance->m_pq_spk_man->Warnings()) warnings.push_back(Untranslated(warning));
+    }
 
     // Unless allowed, ensure wallet files are not reused across chains:
     if (!gArgs.GetBoolArg("-walletcrosschain", DEFAULT_WALLETCROSSCHAIN)) {
@@ -4105,14 +4113,14 @@ bool CWallet::BackupWallet(const std::string& strDest) const
 {
     // TODO: bitcoin#30678 added a best block write here that bitcoin#30221 then replaced with this call; drop its hunk when backporting it
     WITH_LOCK(cs_wallet, WriteBestBlock());
-    // The copy carries the SHRINCS states as they are now, and the seed that every later key
-    // derives from, while this wallet goes on signing. A marker tells whoever loads the copy
-    // not to sign statefully with any of it, whether or not post-quantum keys exist yet. It is
-    // only in the file during the copy; if the wallet stops before removing it, it too falls
-    // back to stateless signing. One copy at a time, or the marker of one could be removed
-    // while another is still being made.
+    // The copy of a wallet that signs statefully carries its SHRINCS states as they are now,
+    // while this wallet goes on signing. A marker tells whoever loads the copy that it is one.
+    // It is only in the file during the copy; if the wallet stops before removing it, it too
+    // falls back to stateless signing. One copy at a time, or the marker of one could be
+    // removed while another is still being made. A wallet that does not sign statefully
+    // writes nothing here.
     LOCK(m_pq_backup_mutex);
-    const bool mark{IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS)};
+    const bool mark{WITH_LOCK(cs_wallet, return m_pq_spk_man && m_pq_spk_man->HasStatefulPermit())};
     if (mark && !WalletBatch(GetDatabase()).WritePQBackupMarker()) return false;
     const bool ok{GetDatabase().Backup(strDest)};
     if (mark && !WalletBatch(GetDatabase()).ErasePQBackupMarker()) return false;
@@ -5021,7 +5029,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
     };
     const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
     m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, derive, static_cast<uint32_t>(Params().ExtCoinType()),
-                                                       static_cast<unsigned int>(keypool));
+                                                       static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
     return m_pq_spk_man.get();
 }
 
@@ -5032,7 +5040,8 @@ PQScriptPubKeyMan* CWallet::GetPQScriptPubKeyMan()
     // A wallet created in this session had no flags yet when its records were loaded.
     PQScriptPubKeyMan* man{SetupPQScriptPubKeyMan()};
     if (!man) return nullptr;
-    man->FinishLoad(WalletBatch(GetDatabase()).ReadPQFreshSeed());
+    man->FinishLoad(/*is_copy=*/false);
+    if (m_pq_seed_generated_here) man->SetSeedGeneratedHere(*m_pq_seed_generated_here);
     RefreshPQChainState();
     return man;
 }
@@ -5143,19 +5152,18 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const SecureString& mnemonic_arg, 
     if (!IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
         if (!RunWithinTxn(GetDatabase(), /*process_desc=*/"setup descriptors", [&](WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet){
             SetupOwnDescriptorScriptPubKeyMans(batch, mnemonic_arg, mnemonic_passphrase);
-            // A seed generated here has never signed anywhere else, which is what lets the
-            // SHRINCS keys derived from it keep state. A seed that was given to us may have.
-            // The record names the seed, so that it does not speak for another one that
-            // becomes this wallet's later.
-            if (mnemonic_arg.empty()) {
-                const auto derive = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
-                    return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
-                };
-                const auto seed_id{PQScriptPubKeyMan::ComputeSeedId(derive, static_cast<uint32_t>(Params().ExtCoinType()))};
-                if (seed_id && !batch.WritePQFreshSeed(*seed_id)) return false;
-            }
             return true;
         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
+        // A seed this wallet has just made exists nowhere else, which is the one thing that
+        // can let the SHRINCS keys derived from it keep state. It is known now and never
+        // again, so it is not written down: the user has this session to ask for it.
+        if (mnemonic_arg.empty()) {
+            const auto derive = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+                return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
+            };
+            m_pq_seed_generated_here = PQScriptPubKeyMan::ComputeSeedId(derive, static_cast<uint32_t>(Params().ExtCoinType()));
+            if (m_pq_spk_man && m_pq_seed_generated_here) m_pq_spk_man->SetSeedGeneratedHere(*m_pq_seed_generated_here);
+        }
     } else {
         ExternalSigner signer = ExternalSignerScriptPubKeyMan::GetExternalSigner();
 

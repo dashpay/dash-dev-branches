@@ -64,11 +64,13 @@ const std::string OLD_KEY{"wkey"};
 const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string PLATFORM_DATA{"platform_data"};
 const std::string PQ_BACKUP_MARKER{"pqbackup"};
-const std::string PQ_FRESH_SEED{"pqfreshseed"};
 const std::string PQ_KEY{"pqkey"};
 const std::string PQ_META{"pqmeta"};
 const std::string PQ_NEXT_INDEX{"pqnext"};
 const std::string PQ_STATE{"pqstate"};
+const std::string PQ_STATEFUL_ENDED{"pqstatefulended"};
+const std::string PQ_STATEFUL_PERMIT{"pqstatefulpermit"};
+const std::string PQ_USED_STATE{"pqusedstate"};
 const std::string POOL{"pool"};
 const std::string PURPOSE{"purpose"};
 const std::string PRIVATESEND_SALT{"ps_salt"};
@@ -291,21 +293,24 @@ bool WalletBatch::WritePQMeta(const PQMeta& meta)
     return WriteIC(DBKeys::PQ_META, meta, true);
 }
 
-bool WalletBatch::WritePQFreshSeed(const uint256& seed_id)
+bool WalletBatch::WritePQStatefulPermit(const PQStatefulPermit& permit)
 {
-    return WriteIC(DBKeys::PQ_FRESH_SEED, seed_id, true);
+    return WriteIC(DBKeys::PQ_STATEFUL_PERMIT, permit, true);
 }
 
-std::optional<uint256> WalletBatch::ReadPQFreshSeed()
+bool WalletBatch::ErasePQStatefulPermit()
 {
-    uint256 seed_id;
-    if (!m_batch->Read(DBKeys::PQ_FRESH_SEED, seed_id)) return std::nullopt;
-    return seed_id;
+    return EraseIC(DBKeys::PQ_STATEFUL_PERMIT);
 }
 
-bool WalletBatch::ErasePQFreshSeed()
+bool WalletBatch::WritePQStatefulEnded(const PQStatefulEnded& ended)
 {
-    return EraseIC(DBKeys::PQ_FRESH_SEED);
+    return WriteIC(DBKeys::PQ_STATEFUL_ENDED, ended, true);
+}
+
+bool WalletBatch::WritePQUsedState(uint8_t type, uint32_t index, uint64_t state, const PQUsedState& used)
+{
+    return WriteIC(std::make_pair(DBKeys::PQ_USED_STATE, std::make_pair(std::make_pair(type, index), state)), used, true);
 }
 
 bool WalletBatch::WritePQBackupMarker()
@@ -1343,22 +1348,43 @@ static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_
     });
     result = std::max(result, next_res.m_result);
 
+    // A record of a used state that cannot be read must not be mistaken for a state nobody used.
+    LoadResult used_res = LoadRecords(pwallet, batch, DBKeys::PQ_USED_STATE,
+        [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
+        uint8_t type;
+        uint32_t index;
+        uint64_t state;
+        PQUsedState used;
+        try {
+            key >> type >> index >> state;
+            value >> used;
+        } catch (const std::exception& e) {
+            err = e.what();
+            return DBErrors::CORRUPT;
+        }
+        man->LoadUsedState(static_cast<PQAddressType>(type), index, state, used);
+        return DBErrors::LOAD_OK;
+    });
+    result = std::max(result, used_res.m_result);
+
     PQMeta meta;
     if (batch.Read(DBKeys::PQ_META, meta)) man->LoadMeta(meta);
+    PQStatefulEnded ended;
+    if (batch.Read(DBKeys::PQ_STATEFUL_ENDED, ended)) man->LoadStatefulEnded(ended);
+    PQStatefulPermit permit;
+    if (batch.Read(DBKeys::PQ_STATEFUL_PERMIT, permit)) man->LoadStatefulPermit(permit);
 
-    std::optional<uint256> fresh_seed_id;
-    if (uint256 seed_id; batch.Read(DBKeys::PQ_FRESH_SEED, seed_id)) fresh_seed_id = seed_id;
     const bool is_backup_copy{batch.Exists(DBKeys::PQ_BACKUP_MARKER)};
-    man->FinishLoad(is_backup_copy ? std::nullopt : fresh_seed_id);
+    // Without the permission nothing in here signs statefully again, whatever its states say:
+    // a file that lost the record on its way here must not gain anything by it.
+    if (!man->FinishLoad(is_backup_copy)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
     if (is_backup_copy) {
         // This file is a copy made by backupwallet, or the wallet stopped while making one. The
-        // original may have signed since, or may sign with keys this copy has not made yet, so
-        // nothing in here may sign statefully: not the keys it has, and not the seed either.
+        // original may have signed since, or may sign with keys this copy has not made yet. The
+        // marker goes last: if a write failed, this session is stateless all the same, and the
+        // next load finds the marker and tries again.
         pwallet->WalletLogPrintf("This wallet file is a backup copy: its SHRINCS keys sign on the stateless path from now on\n");
-        // The marker goes last. If a write fails, this session is stateless all the same, and
-        // the next load finds the marker and tries again.
-        const bool recorded{man->SetStatefulAllowed(false) && (!fresh_seed_id || batch.Erase(DBKeys::PQ_FRESH_SEED))};
-        if (!recorded || !batch.Erase(DBKeys::PQ_BACKUP_MARKER)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
+        if (!batch.Erase(DBKeys::PQ_BACKUP_MARKER)) result = std::max(result, DBErrors::NONCRITICAL_ERROR);
     }
     return result;
 }

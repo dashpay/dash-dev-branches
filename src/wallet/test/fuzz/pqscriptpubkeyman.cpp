@@ -4,7 +4,9 @@
 
 #include <addresstype.h>
 #include <script/script.h>
+#include <common/args.h>
 #include <script/signingprovider.h>
+#include <script/solver.h>
 #include <test/fuzz/FuzzedDataProvider.h>
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
@@ -27,6 +29,7 @@ void initialize_pq_wallet_records()
 {
     static const auto testing_setup{MakeNoLogFileContext<const TestingSetup>()};
     g_setup = testing_setup.get();
+    SetPQOutputsKnown(true);
 }
 
 /**
@@ -39,7 +42,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     CWallet wallet{g_setup->m_node.chain.get(), "", CreateMockableWalletDatabase()};
     PQScriptPubKeyMan man{wallet, wallet.cs_wallet,
                           [](const platformkeys::Path&, platformkeys::ExtKey256&) { return false; },
-                          /*coin_type=*/1, /*keypool_size=*/2};
+                          /*coin_type=*/1, /*keypool_size=*/2, gArgs.GetDataDirBase() / "pqpermits"};
 
     LIMITED_WHILE(provider.ConsumeBool(), 30)
     {
@@ -56,9 +59,20 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
             [&] { man.LoadNextIndex(type, provider.ConsumeIntegral<uint32_t>()); },
             [&] {
                 if (const auto meta{ConsumeDeserializable<PQMeta>(provider)}) man.LoadMeta(*meta);
+            },
+            [&] {
+                if (const auto used{ConsumeDeserializable<PQUsedState>(provider)}) man.LoadUsedState(type, index, provider.ConsumeIntegral<uint64_t>(), *used);
+            },
+            [&] {
+                if (const auto permit{ConsumeDeserializable<PQStatefulPermit>(provider)}) man.LoadStatefulPermit(*permit);
+            },
+            [&] {
+                if (const auto ended{ConsumeDeserializable<PQStatefulEnded>(provider)}) man.LoadStatefulEnded(*ended);
             });
     }
-    man.FinishLoad(provider.ConsumeBool() ? std::optional<uint256>{ConsumeUInt256(provider)} : std::nullopt);
+    (void)man.FinishLoad(provider.ConsumeBool());
+    if (provider.ConsumeBool()) man.VerifyPermit();
+    if (provider.ConsumeBool()) man.SetSeedGeneratedHere(ConsumeUInt256(provider));
 
     const CScript script_sig{ConsumeScript(provider)};
     for (const auto& info : man.ListAddresses()) {
@@ -84,7 +98,12 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
         (void)man.GetNewPQDestination(type);
     }
     (void)man.TopUp();
-    (void)man.SetStatefulAllowed(provider.ConsumeBool());
+    (void)man.EnableStateful(provider.ConsumeBool() ? PQ_STATEFUL_PROMISE : provider.ConsumeRandomLengthString(80));
+    if (provider.ConsumeBool()) man.DisableStateful();
+    (void)man.IsStatefulAllowed();
+    (void)man.Warnings();
+    (void)man.TakeAlerts();
+    (void)man.ReusedScripts();
     (void)man.IsInUse();
     (void)man.GetScriptPubKeys();
 }
