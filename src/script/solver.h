@@ -26,6 +26,14 @@ enum class TxoutType {
     PQ_MERKLEROOT, //!< post-quantum output committing to a Merkle root of scripts
 };
 
+/**
+ * Whether Solver() knows post-quantum outputs. It does on a chain whose rules schedule them.
+ * On any other chain such a script is what it was before: one of the many that mean nothing.
+ * Set when the chain is selected.
+ */
+void SetPQOutputsKnown(bool known);
+bool ArePQOutputsKnown();
+
 /** Get the name of a TxoutType as a string */
 std::string GetTxnOutputType(TxoutType t);
 

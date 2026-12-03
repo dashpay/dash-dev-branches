@@ -63,6 +63,8 @@ static const int64_t PQ_VALIDATION_BUDGET_OFFSET = 50;
 static const int64_t PQ_VALIDATION_COST_ECDSA = 50;
 static const int64_t PQ_VALIDATION_COST_SHRINCS = 500;
 static const int64_t PQ_VALIDATION_COST_SLHDSA = 1000;
+// A check against a key type that is not defined yet. Types defined later cost at least this.
+static const int64_t PQ_VALIDATION_COST_UNKNOWN = 50;
 
 // Threshold for nLockTime: below this value it is interpreted as block number,
 // otherwise as UNIX timestamp.

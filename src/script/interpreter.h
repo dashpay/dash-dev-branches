@@ -176,7 +176,7 @@ struct ScriptExecutionData
     unsigned int m_pq_sig_checks = 0;
 };
 
-/** Hash of a leaf of a post-quantum output's script tree, as BIP 341 defines it. */
+/** Hash of a leaf of a post-quantum output's script tree: BIP 341's construction under this output type's own tag. */
 uint256 ComputePQLeafHash(uint8_t leaf_version, const CScript& script);
 /** Hash of the parent of two nodes, which are ordered before hashing. */
 uint256 ComputePQBranchHash(Span<const unsigned char> a, Span<const unsigned char> b);
@@ -300,7 +300,11 @@ public:
 
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptExecutionData& execdata, ScriptError* error = nullptr);
 bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& script, unsigned int flags, const BaseSignatureChecker& checker, SigVersion sigversion, ScriptError* error = nullptr);
-bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* error = nullptr);
+/**
+ * rests_on_ecdsa_alone, if given, is told whether the scripts checked an ECDSA signature
+ * successfully and no post-quantum one. It means something only for a spend that is valid.
+ */
+bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* error = nullptr, bool* rests_on_ecdsa_alone = nullptr);
 
 int FindAndDelete(CScript& script, const CScript& b);
 

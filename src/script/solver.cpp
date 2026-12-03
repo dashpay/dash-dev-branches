@@ -10,10 +10,16 @@
 #include <span.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <string>
 
 typedef std::vector<unsigned char> valtype;
+
+static std::atomic<bool> g_pq_outputs_known{false};
+
+void SetPQOutputsKnown(bool known) { g_pq_outputs_known = known; }
+bool ArePQOutputsKnown() { return g_pq_outputs_known; }
 
 std::string GetTxnOutputType(TxoutType t)
 {
@@ -115,7 +121,7 @@ TxoutType Solver(const CScript& scriptPubKey, std::vector<std::vector<unsigned c
         return TxoutType::SCRIPTHASH;
     }
 
-    if (scriptPubKey.IsPayToMerkleRoot()) {
+    if (g_pq_outputs_known && scriptPubKey.IsPayToMerkleRoot()) {
         vSolutionsRet.emplace_back(scriptPubKey.begin() + 2, scriptPubKey.end());
         return TxoutType::PQ_MERKLEROOT;
     }

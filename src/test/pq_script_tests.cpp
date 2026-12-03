@@ -183,9 +183,44 @@ uint256 LeafHash(const pqsig::LeafSpend& leaf)
 {
     return ComputePQLeafHash(PQ_LEAF_VERSION, leaf.script);
 }
+
+/** The chains the tests select have no schedule for post-quantum outputs. Most tests need one. */
+void SelectParamsWithPQ(ChainType chain)
+{
+    SelectParams(chain);
+    SetPQOutputsKnown(true);
+}
+
+struct PQOutputsKnownSetup : BasicTestingSetup {
+    PQOutputsKnownSetup() { SetPQOutputsKnown(true); }
+    ~PQOutputsKnownSetup() { SetPQOutputsKnown(false); }
+};
 } // namespace
 
-BOOST_FIXTURE_TEST_SUITE(pq_script_tests, BasicTestingSetup)
+BOOST_FIXTURE_TEST_SUITE(pq_script_tests, PQOutputsKnownSetup)
+
+BOOST_AUTO_TEST_CASE(unknown_without_a_schedule)
+{
+    // On a chain whose rules do not schedule post-quantum outputs, the script is one of the many
+    // that mean nothing and the address is not one: mainnet, testnet and regtest as they are.
+    const CScript spk{pqsig::ScriptForMerkleRoot(uint256::ONE)};
+    const std::string address{EncodeDestination(PQMerkleRoot{uint256::ONE})};
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+        SelectParams(chain);
+        BOOST_CHECK(!ArePQOutputsKnown());
+        std::vector<valtype> solutions;
+        BOOST_CHECK(Solver(spk, solutions) == TxoutType::NONSTANDARD);
+        CTxDestination dest;
+        BOOST_CHECK(!ExtractDestination(spk, dest));
+        BOOST_CHECK(!IsValidDestination(DecodeDestination(EncodeDestination(PQMerkleRoot{uint256::ONE}))));
+        TxoutType type;
+        BOOST_CHECK(!IsStandard(spk, std::nullopt, type, /*pq_active=*/true));
+    }
+    SelectParams(ChainType::MAIN);
+    BOOST_CHECK(!IsValidDestination(DecodeDestination(address)));
+    SetPQOutputsKnown(true);
+    BOOST_CHECK(IsValidDestination(DecodeDestination(address)));
+}
 
 BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
 {
@@ -234,34 +269,64 @@ BOOST_AUTO_TEST_CASE(dip_test_vectors)
     BOOST_CHECK_EQUAL(HexStr(pqsig::ScriptForMerkleRoot(counting_root)), "5220000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
     BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{counting_root}), "Xq2RrfSBvQJw4eQ6vSrQHQs7jPSvyc5fbr4iSNdjV99N7LVahLSd");
 
+    // From here on the values are those contrib/pqsig/gen_dip_vectors.py computes from the
+    // text of the DIP, with no code of ours.
     pqsig::TypedPubKey slhdsa_key{pqsig::KEY_TYPE_SLHDSA_SHA2_128S};
     for (unsigned char i = 1; i <= 32; ++i) slhdsa_key.push_back(i);
     pqsig::TypedPubKey shrincs_key{pqsig::KEY_TYPE_SHRINCS};
     for (unsigned char i = 1; i <= 48; ++i) shrincs_key.push_back(i);
+    const pqsig::TypedPubKey ecdsa_key{ParseHex("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")};
     const CScript leaf_a{pqsig::AllOfLeafScript({slhdsa_key})};
     const CScript leaf_b{pqsig::AllOfLeafScript({shrincs_key})};
+    const CScript leaf_c{pqsig::AllOfLeafScript({ecdsa_key})};
     BOOST_CHECK_EQUAL(HexStr(leaf_a), "21100102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20ac");
+    BOOST_CHECK_EQUAL(HexStr(leaf_b), "31010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30ac");
+    BOOST_CHECK_EQUAL(HexStr(leaf_c), "210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac");
     const uint256 hash_a{ComputePQLeafHash(PQ_LEAF_VERSION, leaf_a)};
     const uint256 hash_b{ComputePQLeafHash(PQ_LEAF_VERSION, leaf_b)};
-    BOOST_CHECK_EQUAL(HexStr(hash_a), "b765785dfe5f926f1895c60ea215c85cf7b8d1749071b6a680c2e9c2c4542c64");
-    BOOST_CHECK_EQUAL(HexStr(hash_b), "421c3542aa2246be965e89f2f0abe1a923d400bcb653af99c22b6ee834796ef5");
+    const uint256 hash_c{ComputePQLeafHash(PQ_LEAF_VERSION, leaf_c)};
+    BOOST_CHECK_EQUAL(HexStr(hash_a), "469005860639b70e270dcf9b76691037b25ebbcc1864c7a969407d018c76416a");
+    BOOST_CHECK_EQUAL(HexStr(hash_b), "ffbf7a80a03a5f76ee14be30ef94939b6f30bcc23b74540dbbe2500924c103b0");
+    BOOST_CHECK_EQUAL(HexStr(hash_c), "6e083c7c4c0e68871137e3b582cb9f20a1617290589d705a2a992bc663f644ac");
 
     const pqsig::ScriptTree one_leaf{SingleLeaf(leaf_a)};
     BOOST_CHECK(one_leaf.root == hash_a);
     BOOST_CHECK_EQUAL(HexStr(one_leaf.leaves[0].control), "d1");
-    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{one_leaf.root}), "Xq3pdBDdvTGbTZgTDq2KLNj2wJspcFW67iYiqSbS8bRoFqYDokGK");
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{one_leaf.root}), "Xq2xvzLfz9b9WdCJCLpDX7SVNL6N29pXmKm2AW4yFG1TKcCpgv9j");
 
     const auto two_leaves{pqsig::BuildScriptTree({leaf_a, leaf_b})};
     BOOST_REQUIRE(two_leaves);
-    BOOST_CHECK_EQUAL(HexStr(two_leaves->root), "84616feebc73535fd956f47ed178841ea270e9836c0ef02f439035c13eed6065");
+    BOOST_CHECK_EQUAL(HexStr(two_leaves->root), "b5f1d484fbbb53afdede90802432d51bf1d931318d98dd46f7791fe35a2d9d33");
     BOOST_CHECK_EQUAL(HexStr(two_leaves->leaves[0].control), "d1" + HexStr(hash_b));
     BOOST_CHECK_EQUAL(HexStr(two_leaves->leaves[1].control), "d1" + HexStr(hash_a));
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{two_leaves->root}), "Xq3oz6T5kgdzmVzAHdtdJNKfjCMfUEfEq646thvovsAnWeLT8CPM");
 
-    SelectParams(ChainType::TESTNET);
+    // Signature hashes. Input 0 spends the one-leaf tree of leaf c, input 1 the two-leaf tree of
+    // a and b; once in a plain transaction, once in one that carries a payload.
+    SpendContext ctx{{CTxOut{50 * COIN, pqsig::ScriptForMerkleRoot(hash_c)}, CTxOut{30 * COIN, pqsig::ScriptForMerkleRoot(two_leaves->root)}}};
+    const auto sighash{[&](size_t in, const uint256& leaf, uint8_t hash_type, uint8_t key_type) {
+        return HexStr(ctx.SigHash(in, leaf, hash_type, key_type));
+    }};
+    BOOST_CHECK_EQUAL(sighash(0, hash_c, SIGHASH_ALL, 0x02), "74b0db6c246606f273b31ee5294d493176457a5dbdafb068f9b069435d158f3c");
+    BOOST_CHECK_EQUAL(sighash(1, hash_a, SIGHASH_ALL, pqsig::KEY_TYPE_SLHDSA_SHA2_128S), "a6c956caae95d2c0f7a5e7be21f96099ab2a2b7dffd8e6891856b32bea0a9bf6");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_ALL, pqsig::KEY_TYPE_SHRINCS), "f9573f248bb28d537beba1b5c888f9cfbdfa37e35974a613f1763f3763034808");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_NONE, pqsig::KEY_TYPE_SHRINCS), "e136a39fbae9cfa4fe66375bdc71bee88a902ceeced09706f5909bbd3361466e");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_SINGLE, pqsig::KEY_TYPE_SHRINCS), "486a5a386c3279c93124b358dd32c262c11b2ebf92791d079a730c956d0f8b17");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_ALL | SIGHASH_ANYONECANPAY, pqsig::KEY_TYPE_SHRINCS), "797e2a6b51032e7e27a5aab80ccc8fca5657143983a2548a63f3f4aaae96b0ec");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_NONE | SIGHASH_ANYONECANPAY, pqsig::KEY_TYPE_SHRINCS), "346863dc5f6139f74199d84595794970b7970b74efdef7b474253736a6246b50");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_SINGLE | SIGHASH_ANYONECANPAY, pqsig::KEY_TYPE_SHRINCS), "2df0e77698ec6182394c6712fb092751493bf85cd4f19654f711d8ff5ac30fdc");
+    ctx.tx.nVersion = 3;
+    ctx.tx.nType = 8;
+    for (unsigned char byte = 0xa0; byte < 0xb0; ++byte) ctx.tx.vExtraPayload.push_back(byte);
+    BOOST_CHECK_EQUAL(sighash(0, hash_c, SIGHASH_ALL, 0x02), "cef87661a593a509f1ba83a2131bfc5c8fdeca70807145fba11b1949300a1044");
+    BOOST_CHECK_EQUAL(sighash(1, hash_a, SIGHASH_ALL, pqsig::KEY_TYPE_SLHDSA_SHA2_128S), "9cee19ef939ac1a0f2da513056086e04645d29d31e50225f1be9b4f20b5cbb48");
+    BOOST_CHECK_EQUAL(sighash(1, hash_b, SIGHASH_ALL, pqsig::KEY_TYPE_SHRINCS), "da0a918b8c517eff99579fccd66962bf2236e90832e13dc2325efcb2138b337d");
+
+    SelectParamsWithPQ(ChainType::TESTNET);
     BOOST_CHECK_EQUAL(EncodeDestination(PKHash(tripwire)), "yTrDDo6SqshhAagMX62LKLuvYH2p45VYSm");
     BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{counting_root}), "Tq12EN9xqstnGC1yERpToDnNVamYYA1maGDR9RdcNHb5EyHrR88U");
-    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{one_leaf.root}), "Tq2QzswQqvrSf7JKXozNrBeHhWCSAoSC68hRYVbK1jsWPUG9YgrZ");
-    SelectParams(ChainType::MAIN);
+    BOOST_CHECK_EQUAL(EncodeDestination(PQMerkleRoot{one_leaf.root}), "Tq1ZJh4SudAziApAWKnH2vMk8XQyahkdjjuisZ4r8QTATEye7NiP");
+    SelectParamsWithPQ(ChainType::MAIN);
 }
 
 BOOST_AUTO_TEST_CASE(output_type_and_address)
@@ -296,12 +361,12 @@ BOOST_AUTO_TEST_CASE(output_type_and_address)
 
     // Testnet, devnets and regtest share another prefix, and an address of one network does
     // not decode on the other.
-    SelectParams(ChainType::REGTEST);
+    SelectParamsWithPQ(ChainType::REGTEST);
     const std::string test_address{EncodeDestination(dest)};
     BOOST_CHECK_EQUAL(test_address.substr(0, 2), "Tq");
     BOOST_CHECK(DecodeDestination(test_address) == dest);
     BOOST_CHECK(!IsValidDestination(DecodeDestination(address)));
-    SelectParams(ChainType::MAIN);
+    SelectParamsWithPQ(ChainType::MAIN);
     BOOST_CHECK(!IsValidDestination(DecodeDestination(test_address)));
     // Legacy addresses are unaffected.
     const CTxDestination legacy{PKHash(MakeEcdsaKey(3).GetPubKey())};
@@ -833,6 +898,28 @@ BOOST_AUTO_TEST_CASE(validation_budget)
         (run(repeats) ? seen_affordable : seen_exceeded) = true;
     }
     BOOST_CHECK(seen_affordable && seen_exceeded);
+
+    // A check against a key type that is not defined yet costs what the cheapest check costs,
+    // so that the type can be given a cost later without a spend that is valid today failing.
+    {
+        const pqsig::TypedPubKey future_key{0x20, 0x01};
+        const auto run_future{[&](int checks) {
+            CScript leaf_script;
+            for (int i = 1; i < checks; ++i) leaf_script << OP_DUP << future_key << OP_CHECKSIGVERIFY;
+            leaf_script << future_key << OP_CHECKSIG;
+            const pqsig::ScriptTree tree = SingleLeaf(leaf_script);
+            SpendContext ctx{{PQOutput(tree)}};
+            ctx.tx.vin[0].scriptSig = SpendScriptSig({valtype{0x2a}}, tree.leaves[0]);
+            const int64_t budget{PQ_VALIDATION_BUDGET_OFFSET + static_cast<int64_t>(ctx.tx.vin[0].scriptSig.size())};
+            const ScriptError err{ctx.Verify(0, PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ)};
+            BOOST_CHECK_MESSAGE(err == (budget >= PQ_VALIDATION_COST_UNKNOWN * checks ? SCRIPT_ERR_OK : SCRIPT_ERR_PQ_VALIDATION_BUDGET),
+                                checks << " checks of an unknown key type: " << ScriptErrorString(err));
+            return err;
+        }};
+        BOOST_CHECK(run_future(1) == SCRIPT_ERR_OK);
+        BOOST_CHECK(run_future(14) == SCRIPT_ERR_PQ_VALIDATION_BUDGET);
+        BOOST_CHECK_EQUAL(PQ_VALIDATION_COST_UNKNOWN, std::min({PQ_VALIDATION_COST_ECDSA, PQ_VALIDATION_COST_SHRINCS, PQ_VALIDATION_COST_SLHDSA}));
+    }
 
     // Every post-quantum signature is larger than what its check costs.
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SHRINCS, int64_t{shrincs::STATEFUL_SIG_SIZE_MIN});

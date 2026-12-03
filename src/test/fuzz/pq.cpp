@@ -81,7 +81,13 @@ bool Mutate(FuzzedDataProvider& provider, std::vector<uint8_t>& sig)
 void initialize_pq()
 {
     static const auto testing_setup = MakeNoLogFileContext<>();
+    SetPQOutputsKnown(true);
     Valid();
+}
+
+void initialize_pq_scripts()
+{
+    SetPQOutputsKnown(true);
 }
 
 } // namespace
@@ -135,7 +141,7 @@ FUZZ_TARGET(pq_slhdsa_verify, .init = initialize_pq)
     }
 }
 
-FUZZ_TARGET(pq_leaf_script)
+FUZZ_TARGET(pq_leaf_script, .init = initialize_pq_scripts)
 {
     FuzzedDataProvider provider(buffer.data(), buffer.size());
     std::vector<CScript> leaves;

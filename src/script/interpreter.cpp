@@ -394,10 +394,14 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) {
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_KEY_TYPE);
         }
-        // It counts as a post-quantum check, so that defining the type later only narrows
-        // what is valid, also after ECDSA is retired.
+        // It counts as a post-quantum check and costs what the cheapest check costs, so that
+        // defining the type later only narrows what is valid, also after ECDSA is retired.
         fSuccess = !vchSig.empty();
-        if (fSuccess) ++execdata.m_pq_sig_checks;
+        if (fSuccess) {
+            execdata.m_validation_budget -= PQ_VALIDATION_COST_UNKNOWN;
+            if (execdata.m_validation_budget < 0) return set_error(serror, SCRIPT_ERR_PQ_VALIDATION_BUDGET);
+            ++execdata.m_pq_sig_checks;
+        }
         return true;
     }
     if (vchPubKey.size() != pubkey_size) return set_error(serror, SCRIPT_ERR_PUBKEYTYPE);
@@ -1696,8 +1700,8 @@ uint256 SignatureHash(const CScript& scriptCode, const T& txTo, unsigned int nIn
 template uint256 SignatureHash<CMutableTransaction>(const CScript& scriptCode, const CMutableTransaction& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache);
 template uint256 SignatureHash<CTransaction>(const CScript& scriptCode, const CTransaction& txTo, unsigned int nIn, int nHashType, const CAmount& amount, SigVersion sigversion, const PrecomputedTransactionData* cache);
 
-const HashWriter HASHER_PQ_LEAF{TaggedHash("TapLeaf")};
-const HashWriter HASHER_PQ_BRANCH{TaggedHash("TapBranch")};
+const HashWriter HASHER_PQ_LEAF{TaggedHash("DashPQ/leaf")};
+const HashWriter HASHER_PQ_BRANCH{TaggedHash("DashPQ/branch")};
 const HashWriter HASHER_PQ_SIGHASH{TaggedHash("DashPQ/sighash")};
 
 uint256 ComputePQLeafHash(uint8_t leaf_version, const CScript& script)
@@ -2035,11 +2039,9 @@ static bool CheckEcdsaRetirement(unsigned int flags, const ScriptExecutionData& 
     return set_success(serror);
 }
 
-bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror)
+static bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigned int flags, const BaseSignatureChecker& checker, ScriptExecutionData& execdata, ScriptError* serror)
 {
     set_error(serror, SCRIPT_ERR_UNKNOWN_ERROR);
-
-    ScriptExecutionData execdata;
 
     if ((flags & SCRIPT_VERIFY_PQ) && scriptPubKey.IsPayToMerkleRoot()) {
         const Span<const unsigned char> program{Span{scriptPubKey}.subspan(2)};
@@ -2108,4 +2110,12 @@ bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigne
     }
 
     return CheckEcdsaRetirement(flags, execdata, serror);
+}
+
+bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, bool* rests_on_ecdsa_alone)
+{
+    ScriptExecutionData execdata;
+    const bool ok{VerifyScript(scriptSig, scriptPubKey, flags, checker, execdata, serror)};
+    if (rests_on_ecdsa_alone) *rests_on_ecdsa_alone = execdata.m_ecdsa_sig_checks > 0 && execdata.m_pq_sig_checks == 0;
+    return ok;
 }
