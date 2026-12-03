@@ -379,28 +379,44 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
-void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip)
+void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
 {
     AssertLockHeld(cs_main);
     AssertLockHeld(m_mempool->cs);
-    static const std::set<uint16_t> TYPES{TRANSACTION_PROVIDER_UPDATE_SERVICE,
-                                          TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
-                                          TRANSACTION_PROVIDER_UPDATE_REVOKE,
-                                          TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR,
-                                          TRANSACTION_PROVIDER_UPDATE_BLS24_KEY,
-                                          TRANSACTION_MNHF_SIGNAL};
+    static const std::set<uint16_t> SIGNED_BY_QUORUMS{TRANSACTION_MNHF_SIGNAL, TRANSACTION_ASSET_UNLOCK};
+    static const std::set<uint16_t> ALL{TRANSACTION_MNHF_SIGNAL,
+                                        TRANSACTION_ASSET_UNLOCK,
+                                        TRANSACTION_PROVIDER_UPDATE_SERVICE,
+                                        TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
+                                        TRANSACTION_PROVIDER_UPDATE_REVOKE,
+                                        TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR,
+                                        TRANSACTION_PROVIDER_UPDATE_BLS24_KEY};
+    const auto& consensus{m_chainman.GetConsensus()};
     const SpecialTxRules rules{GetSpecialTxRules(&tip, m_chainman)};
-    m_mempool->removeStaleSpecialTxs(TYPES, [&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    m_mempool->removeStaleSpecialTxs(operator_txs ? ALL : SIGNED_BY_QUORUMS, [&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         TxValidationState state;
+        // A signal or an unlock is of the curve of the quorums that sign for its role. Whatever
+        // else may keep one waiting is not a matter of this deployment.
         if (tx.nType == TRANSACTION_MNHF_SIGNAL) {
-            // A signal is of the version of the quorums that sign. Whatever else may keep it
-            // waiting is not a matter of this deployment.
             const auto payload{GetTxPayload<MNHFTxPayload>(tx)};
-            if (!payload || (payload->GetBLSScheme() == BLSScheme::Bls24) == rules.bls24_signing) return false;
+            if (!payload || (payload->GetBLSScheme() == BLSScheme::Bls24) == consensus.MnhfOnBls24(rules.bls24_signing)) {
+                return false;
+            }
             state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-mnhf-version");
-        } else if (m_special_tx.CheckSpecialTx(tx, &tip, rules, CoinsTip(), /*check_sigs=*/true, state)) {
-            // With signatures: the key an operator signed with may be the one that changed
-            return false;
+        } else if (tx.nType == TRANSACTION_ASSET_UNLOCK) {
+            const auto payload{GetTxPayload<CAssetUnlockPayload>(tx)};
+            if (!payload || payload->IsBls24() == consensus.PlatformOnBls24(rules.bls24_signing)) return false;
+            state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-assetunlock-scheme");
+        } else {
+            // Without signatures: the rules changed and no key did. A change of a key takes the
+            // transactions it concerns with it when it is mined (CTxMemPool::removeProTxConflicts)
+            try {
+                if (m_special_tx.CheckSpecialTx(tx, &tip, rules, CoinsTip(), /*check_sigs=*/false, state)) return false;
+            } catch (const evo::LocalStateError& e) {
+                // What this node cannot judge stays where it is
+                LogPrintf("%s: %s\n", __func__, e.what());
+                return false;
+            }
         }
         LogPrint(BCLog::MEMPOOL, "removing %s from the mempool: no longer valid after block %d (%s)\n",
                  tx.GetHash().ToString(), tip.nHeight, state.ToString());
@@ -515,7 +531,8 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
-    if (bls24::Enabled() && m_chain.Tip()) RemoveStaleBls24Txs(*m_chain.Tip());
+    // The filter above has checked the provider transactions, with their signatures
+    if (bls24::Enabled() && m_chain.Tip()) RemoveStaleBls24Txs(*m_chain.Tip(), /*operator_txs=*/false);
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -3642,14 +3659,9 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew->pprev);
         m_mempool->removeExpiredAssetUnlock(pindexNew->nHeight);
         disconnectpool.removeForBlock(blockConnecting.vtx);
-        // What the block changed for the transactions that wait: the quorums on BLS24-509 sign
-        // from the next block, or a masternode has another key on that curve
-        if (bls24::Enabled() &&
-            (m_chainman.Bls24SwitchHeight(pindexNew) == pindexNew->nHeight + 1 ||
-             std::any_of(blockConnecting.vtx.begin(), blockConnecting.vtx.end(), [](const CTransactionRef& tx) {
-                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
-             }))) {
-            RemoveStaleBls24Txs(*pindexNew);
+        // The quorums on BLS24-509 sign from the next block: what its rules refuse does not wait for it
+        if (bls24::Enabled() && m_chainman.Bls24SwitchHeight(pindexNew) == pindexNew->nHeight + 1) {
+            RemoveStaleBls24Txs(*pindexNew, /*operator_txs=*/true);
         }
     }
     // Update m_chain & related variables.

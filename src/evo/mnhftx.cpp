@@ -127,7 +127,7 @@ static bool CheckMNHFTxImpl(const node::BlockManager& blockman, GetQuorum&& get_
 
     // One quorum type signs the signals of a block, and the version of the payload follows its curve
     const Consensus::LLMQType llmqType{Params().GetConsensus().MnhfType(bls24_signing)};
-    if ((mnhfTx.GetBLSScheme() == BLSScheme::Bls24) != Consensus::IsBls24LLMQ(llmqType)) {
+    if ((mnhfTx.GetBLSScheme() == BLSScheme::Bls24) != Params().GetConsensus().MnhfOnBls24(bls24_signing)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-mnhf-version");
     }
 

@@ -222,6 +222,22 @@ BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
     devnet_options.bls24.llmq_chainlocks = "llmq_400_60_bls24";
     BOOST_CHECK(CChainParams::DevNet(devnet_options)->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_400_60_BLS24));
 
+    // What a block's EHF signals and asset unlocks are signed on follows the type of the role: BLS12-381 until the
+    // quorums on BLS24-509 sign, and after that too where the role was left with it
+    for (const bool signing : {false, true}) {
+        BOOST_CHECK_EQUAL(regtest->GetConsensus().MnhfOnBls24(signing), signing);
+        BOOST_CHECK_EQUAL(regtest->GetConsensus().PlatformOnBls24(signing), signing);
+        BOOST_CHECK_EQUAL(without_platform->GetConsensus().MnhfOnBls24(signing), signing);
+        BOOST_CHECK(!without_platform->GetConsensus().PlatformOnBls24(signing));
+        BOOST_CHECK(!defaults.MnhfOnBls24(signing));
+        BOOST_CHECK(!defaults.PlatformOnBls24(signing));
+    }
+    CChainParams::RegTestOptions without_mnhf;
+    without_mnhf.bls24.activation_height = 37;
+    without_mnhf.bls24.llmq_mnhf = "none";
+    BOOST_CHECK(!CChainParams::RegTest(without_mnhf)->GetConsensus().MnhfOnBls24(/*bls24_signing=*/true));
+    BOOST_CHECK(CChainParams::RegTest(without_mnhf)->GetConsensus().PlatformOnBls24(/*bls24_signing=*/true));
+
     for (const bool height : {false, true}) {
         CChainParams::RegTestOptions signalled;
         if (height) signalled.bls24.activation_height = 37;

@@ -269,6 +269,11 @@ struct Params {
     {
         return bls24_signing && llmqTypeMnhfBls24 != LLMQType::LLMQ_NONE ? llmqTypeMnhfBls24 : llmqTypeMnhf;
     }
+    //! Whether the EHF signals, or the asset unlocks, of a block are those of BLS24-509: by the
+    //! curve of the type that signs them, which is the one on BLS12-381 for as long as the
+    //! quorums on BLS24-509 do not sign and for good where the role was left with it.
+    [[nodiscard]] bool MnhfOnBls24(bool bls24_signing) const { return IsBls24LLMQ(MnhfType(bls24_signing)); }
+    [[nodiscard]] bool PlatformOnBls24(bool bls24_signing) const { return IsBls24LLMQ(PlatformType(bls24_signing)); }
     //! Whether a type has a role on either curve
     [[nodiscard]] bool IsPlatformType(LLMQType type) const
     {

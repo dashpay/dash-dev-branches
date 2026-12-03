@@ -198,6 +198,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         self.mine_quorums_for_switch(node)
         held = self.test_before_switch(node, pubkey)
         self.switch_height = self.decide_bls24_switch(node)
+        self.test_mempool_at_the_switch(node_wallet, node, pubkey, held)
         self.mine_to(node, self.switch_height)
         self.test_asset_unlocks_after_switch(node, pubkey, held)
         self.test_ehf_signals_after_switch(node, held)
@@ -276,6 +277,20 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         held_signal_v1 = self.ehf_signal(1, 25, LLMQ_TEST)
         assert_equal(self.signals_in_mempool(mn_node, TESTDUMMY_BIT), [])
         return {"unlock_v2": held_unlock_v2, "signal_v1": held_signal_v1, "signal_v2": signal_v2}
+
+    def test_mempool_at_the_switch(self, node_wallet, node, pubkey, held):
+        self.log.info("An asset unlock and an EHF signal of BLS12-381 that wait in the mempool leave it at the switch")
+        self.mine_to(node, self.switch_height - 2)
+        waiting = [self.send_tx(self.create_assetunlock(105, COIN, pubkey, version=2)), self.send_tx(held["signal_v1"])]
+        self.sync_mempools()
+        for n in self.nodes:
+            assert set(waiting) <= set(n.getrawmempool())
+        # The last block of the old rules, without them: the next block would refuse both
+        self.bump_mocktime(1)
+        self.generateblock(node, node_wallet.getnewaddress(), [])
+        assert_equal(node.getblockcount(), self.switch_height - 1)
+        for n in self.nodes:
+            assert not set(waiting) & set(n.getrawmempool())
 
     def test_asset_unlocks_after_switch(self, node, pubkey, held):
         self.log.info("From the switch height: asset unlocks are of version 3, signed by the Platform quorum on BLS24-509")

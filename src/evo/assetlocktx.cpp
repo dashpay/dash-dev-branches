@@ -118,7 +118,7 @@ static bool VerifyAssetUnlockSig(const CAssetUnlockPayload& payload, ScanQuorums
     // One Platform quorum type signs the withdrawals of a block, and the version of the payload
     // follows its curve. Which type signs depends on the height, so a withdrawal of the other
     // version is one an honest peer at another height relays.
-    if (payload.IsBls24() != Consensus::IsBls24LLMQ(llmqType)) {
+    if (payload.IsBls24() != Params().GetConsensus().PlatformOnBls24(bls24_signing)) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-assetunlock-scheme");
     }
 
