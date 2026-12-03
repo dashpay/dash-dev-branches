@@ -112,6 +112,9 @@ BASE_SCRIPTS = [
     'feature_pq_outputs.py --descriptors',
     'feature_pq_retirement.py --descriptors',
     'feature_pq_lockdown.py --descriptors',
+    'feature_pq_masternodes.py --descriptors',
+    'wallet_pq_stateful.py --descriptors',
+    'rpc_pq_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
