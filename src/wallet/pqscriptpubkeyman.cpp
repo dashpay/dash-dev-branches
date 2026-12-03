@@ -84,7 +84,11 @@ std::optional<uint256> ReadPermitFile(const fs::path& dir, const uint256& id) EX
 bool WritePermitFile(const fs::path& dir, const uint256& id, const uint256& token) EXCLUSIVE_LOCKS_REQUIRED(g_permit_file_mutex)
 {
     // On disk before it is relied on, and whole or not at all
-    if (!TryCreateDirectories(dir) && !fs::is_directory(dir)) return false;
+    try {
+        if (!TryCreateDirectories(dir) && !fs::is_directory(dir)) return false;
+    } catch (const fs::filesystem_error&) {
+        return false;
+    }
     const fs::path path{PermitFilePath(dir, id)};
     const fs::path tmp{path + ".new"};
     FILE* file{fsbridge::fopen(tmp, "wb")};
@@ -94,7 +98,8 @@ bool WritePermitFile(const fs::path& dir, const uint256& id, const uint256& toke
     ok = ok && FileCommit(file);
     std::fclose(file);
     if (!ok || !RenameOver(tmp, path)) {
-        fs::remove(tmp);
+        std::error_code ignored;
+        fs::remove(tmp, ignored);
         return false;
     }
     DirectoryCommit(dir);
@@ -369,7 +374,7 @@ void PQScriptPubKeyMan::VerifyPermit()
         const auto outside{ReadPermitFile(m_permit_dir, m_permit->id)};
         // Loading replaces the token as a signature does. Of several copies of one file, the
         // first to be loaded is the one that goes on; the others no longer match.
-        const PQStatefulPermit replaced{m_permit->id, RandomToken()};
+        const PQStatefulPermit replaced{m_permit->id, RandomToken(), m_permit->seed_id};
         if (!outside) {
             failure = "there is no permit for this wallet file outside it: the file was copied or moved here from elsewhere";
         } else if (*outside != m_permit->token) {
@@ -466,6 +471,11 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
             return false;
         }
         m_meta = meta;
+    }
+    if (m_permit && m_permit->seed_id != m_meta->seed_id) {
+        // The wallet's seed was replaced after the permission was given (importdescriptors).
+        // Whoever has that seed elsewhere may be signing with it.
+        EndStateful("the wallet's seed is not the one stateful signing was turned on for", /*another_signer=*/false);
     }
     WalletBatch batch(m_storage.GetDatabase());
     const uint32_t next{m_next_index.count(type) ? m_next_index[type] : 0};
@@ -603,6 +613,8 @@ std::vector<pqsig::LeafSpend> PQScriptPubKeyMan::SpendableLeaves(const KeyId& id
 std::optional<uint64_t> PQScriptPubKeyMan::NextStatefulCounter(const KeyId& id) const
 {
     if (!IsStatefulAllowed()) return std::nullopt;
+    // The keys are those of the seed the records are bound to, and the permission is for one seed
+    if (!m_meta || m_meta->seed_id != m_permit->seed_id) return std::nullopt;
     const auto it = m_states.find(id);
     if (it == m_states.end() || it->second.reused) return std::nullopt;
     if (it->second.next >= SHRINCS_CAPACITY) return std::nullopt;
@@ -630,7 +642,31 @@ size_t PQScriptPubKeyMan::SignatureSize(Span<const unsigned char> typed_pubkey) 
 void PQScriptPubKeyMan::BeginSizeEstimate()
 {
     LOCK(m_wallet_mutex);
+    if (m_size_estimates.empty() && IsStatefulAllowed()) {
+        // Sizes are worked out for stateful signatures only while the permit outside the
+        // wallet file still matches. If it does not, signing would find out and sign stateless,
+        // ten times the size, for a fee worked out for the small one.
+        const bool matches{WITH_LOCK(g_permit_file_mutex, return ReadPermitFile(m_permit_dir, m_permit->id) == m_permit->token)};
+        if (!matches) {
+            EndStateful("the permit outside the wallet file no longer matches: another copy of this wallet file was used", /*another_signer=*/false);
+        }
+    }
     m_size_estimates.emplace_back();
+}
+
+bool PQScriptPubKeyMan::NoteSweepFailure(const std::string& reason)
+{
+    LOCK(m_wallet_mutex);
+    m_sweep_retry_after = GetTime<std::chrono::seconds>() + PQ_SWEEP_RETRY_INTERVAL;
+    if (m_sweep_failure == reason) return false;
+    m_sweep_failure = reason;
+    return true;
+}
+
+bool PQScriptPubKeyMan::SweepIsWaiting() const
+{
+    LOCK(m_wallet_mutex);
+    return GetTime<std::chrono::seconds>() < m_sweep_retry_after;
 }
 
 void PQScriptPubKeyMan::EndSizeEstimate()
@@ -660,7 +696,7 @@ std::optional<uint64_t> PQScriptPubKeyMan::TakeState(const KeyId& id, const uint
             PQKeyState updated{m_states.at(id)};
             updated.next = *state + 1;
             const PQUsedState used{PQUsedState::SIGNED_HERE, message};
-            const PQStatefulPermit replaced{m_permit->id, RandomToken()};
+            const PQStatefulPermit replaced{m_permit->id, RandomToken(), m_permit->seed_id};
             const bool written{RunWithinTxn(m_storage.GetDatabase(), "post-quantum signature state", [&](WalletBatch& batch) {
                 return batch.WritePQState(static_cast<uint8_t>(id.first), id.second, updated) &&
                        batch.WritePQUsedState(static_cast<uint8_t>(id.first), id.second, *state, used) &&
@@ -929,11 +965,14 @@ util::Result<void> PQScriptPubKeyMan::EnableStateful(const std::string& promise)
     if (!m_seed_generated_here || *m_seed_generated_here != *seed_id) {
         return util::Error{_("Stateful signing can only be turned on for a wallet in the session that created it with a new seed: a wallet that was loaded from a file, restored, or created from an existing seed cannot know that it is the only one")};
     }
+    if (m_meta && m_meta->seed_id != *seed_id) {
+        return util::Error{_("The post-quantum addresses of this wallet belong to another seed")};
+    }
     if (promise != PQ_STATEFUL_PROMISE) {
         return util::Error{strprintf(_("To turn stateful signing on, confirm with these words: \"%s\""), PQ_STATEFUL_PROMISE)};
     }
     LOCK(g_permit_file_mutex);
-    const PQStatefulPermit permit{RandomToken(), RandomToken()};
+    const PQStatefulPermit permit{RandomToken(), RandomToken(), *seed_id};
     if (!WalletBatch(m_storage.GetDatabase()).WritePQStatefulPermit(permit)) {
         return util::Error{_("Failed to write to the wallet database")};
     }

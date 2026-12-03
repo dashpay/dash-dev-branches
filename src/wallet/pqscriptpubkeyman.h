@@ -16,6 +16,7 @@
 #include <wallet/scriptpubkeyman.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -47,6 +48,8 @@ inline constexpr uint8_t PQ_WALLET_SHRINCS_DEPTH{255};
  * another spend from the same address may be signed between the estimate and the signature.
  */
 inline constexpr uint64_t PQ_SIGNATURE_SIZE_STATE_HEADROOM{8};
+//! How long the automatic move of coins from a reused key waits after it failed.
+inline constexpr std::chrono::seconds PQ_SWEEP_RETRY_INTERVAL{600};
 /** What pqsetstateful must be told, word for word, before a wallet signs statefully. */
 inline const std::string PQ_STATEFUL_PROMISE{"this is the only copy and it will never be restored from a copy"};
 /** DIP-9 feature index of the branch the post-quantum keys derive from: m/9'/coin'/64'/0'. */
@@ -92,8 +95,10 @@ struct PQMeta {
 struct PQStatefulPermit {
     uint256 id;
     uint256 token;
+    //! The seed the permission was given for. Keys of any other seed sign stateless.
+    uint256 seed_id;
 
-    SERIALIZE_METHODS(PQStatefulPermit, obj) { READWRITE(obj.id, obj.token); }
+    SERIALIZE_METHODS(PQStatefulPermit, obj) { READWRITE(obj.id, obj.token, obj.seed_id); }
 };
 
 /** Why a wallet no longer signs statefully. It never does again. */
@@ -233,6 +238,11 @@ public:
     void BeginSizeEstimate();
     void EndSizeEstimate();
 
+    //! Remembers why moving the coins of a reused key failed. False if it failed for this reason before.
+    bool NoteSweepFailure(const std::string& reason);
+    //! Whether the automatic move should wait after a failure: each attempt takes a new address.
+    bool SweepIsWaiting() const;
+
     void SetChainState(const PQChainState& state);
     PQChainState GetChainState() const;
 
@@ -272,6 +282,8 @@ private:
     std::map<CKeyID, KeyId> m_ecdsa_keys;
     mutable std::map<KeyId, std::map<uint64_t, PQUsedState>> m_used;
     std::optional<PQMeta> m_meta;
+    std::string m_sweep_failure;
+    std::chrono::seconds m_sweep_retry_after{0};
     mutable std::optional<PQStatefulPermit> m_permit;
     //! The permit was compared with its counterpart outside the wallet file and agreed.
     mutable bool m_permit_verified{false};

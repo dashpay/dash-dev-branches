@@ -247,6 +247,26 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(node, self.spend(saved, saved_coins[1]))), None)
         saved.unloadwallet()
 
+        self.log.info("A seed that is brought in after the wallet was told is not the seed it was told for")
+        giver = self.stateful_wallet(node, "giver")
+        taker = self.stateful_wallet(node, "taker")
+        brought = [{"desc": d["desc"], "timestamp": "now", "active": True, "internal": d.get("internal", False)}
+                   for d in giver.listdescriptors(True)["descriptors"] if d["active"]]
+        assert all(r["success"] for r in taker.importdescriptors(brought))
+        shared_address = giver.pqgetnewaddress()
+        assert_equal(taker.pqgetnewaddress(), shared_address)
+        assert_equal(giver.pqgetwalletinfo()["stateful_allowed"], True)
+        info = taker.pqgetwalletinfo(True)
+        assert_equal(info["stateful_allowed"], False)
+        assert "not the one stateful signing was turned on for" in info["stateful_ended"]
+        assert all(a["shrincs_stateful_left"] == 0 for a in info["addresses"])
+        shared_coins = self.fund(shared_address, 2)
+        assert_equal(state_of(shrincs_signature(node, self.spend(giver, shared_coins[0]))), 0)
+        assert_equal(state_of(shrincs_signature(node, self.spend(taker, shared_coins[1]))), None)
+        assert_raises_rpc_error(-4, "cannot start again", taker.pqsetstateful, True, PROMISE)
+        giver.unloadwallet()
+        taker.unloadwallet()
+
         self.log.info("Fees for many inputs from one address, also where its states run out")
         fees = self.stateful_wallet(node, "fees")
         for burn, inputs in ((0, 18), (0, 20), (247, 12)):
@@ -273,6 +293,8 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         twin = self.stateful_wallet(node, "twin")
         twin_address = twin.pqgetnewaddress()
         twin_coins = self.fund(twin_address, 5)
+        second_address = twin.pqgetnewaddress()
+        second_coins = self.fund(second_address, 2)
         elsewhere_address = twin.pqgetnewaddress()
         self.fund(elsewhere_address, 1)
         self.sync_blocks()
@@ -293,19 +315,27 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(node, from_there)), 0)
         node.sendrawtransaction(from_here)
         other.sendrawtransaction(from_there)
+        # The same at a second address, whose two coins both go
+        second_here = self.spend(twin, second_coins[0])
+        second_there = self.spend(other_twin, second_coins[1])
+        node.sendrawtransaction(second_here)
+        other.sendrawtransaction(second_there)
 
         self.log.info("Each learns of the other from its signature, and moves the coins of that address")
         self.connect_nodes(0, 1)
         other.sendrawtransaction(from_here)
         node.sendrawtransaction(from_there)
+        other.sendrawtransaction(second_here)
+        node.sendrawtransaction(second_there)
         for wallet in (twin, other_twin):
             self.wait_until(lambda: wallet.pqgetwalletinfo()["stateful_allowed"] is False)
             info = wallet.pqgetwalletinfo(True)
             assert "another wallet signs with this seed" in info["stateful_ended"]
             reused = [a["address"] for a in info["addresses"] if a.get("shrincs_reused")]
-            assert_equal(reused, [twin_address])
-            assert_equal(len(info["warnings"]), 2)
+            assert_equal(sorted(reused), sorted([twin_address, second_address]))
+            assert_equal(len(info["warnings"]), 3)
             assert twin_address in info["warnings"][0]
+            assert second_address in info["warnings"][1]
             # The three coins that were left at the address are on their way to a new one
             self.wait_until(lambda: wallet.listunspent(0, 9999999, [twin_address]) == [])
             assert_equal(wallet.pqsweepreused(), [])
@@ -316,7 +346,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             assert_equal(wallet.listunspent(0, 9999999, [twin_address]), [])
             moved = [u for u in wallet.listunspent(1) if u["amount"] > 5]
             assert_equal(len(moved), 1)
-            assert moved[0]["address"] not in (twin_address, elsewhere_address)
+            assert moved[0]["address"] not in (twin_address, second_address, elsewhere_address)
             sweep = wallet.gettransaction(moved[0]["txid"])["hex"]
             assert_equal(len(wallet_node.decoderawtransaction(sweep)["vin"]), 3)
             assert all(state_of(shrincs_signature(wallet_node, sweep, i)) is None for i in range(3))
@@ -329,6 +359,19 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             self.wait_until(lambda: wallet.gettransaction(late["txid"])["confirmations"] > 0)
             self.wait_until(lambda: wallet.listunspent(0, 9999999, [twin_address]) == [])
             assert_equal(wallet.gettxout(late["txid"], late["vout"], True), None)
+        # A coin too small to pay for its own move stays, and does not keep the wallet from
+        # moving what arrives at another reused address afterwards
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        dust = self.fund(twin_address, 1, Decimal("0.00003"))[0]
+        self.sync_blocks()
+        for wallet in (twin, other_twin):
+            self.wait_until(lambda: wallet.gettransaction(dust["txid"])["confirmations"] > 0)
+        late = self.fund(second_address, 1)[0]
+        self.sync_blocks()
+        for wallet in (twin, other_twin):
+            self.wait_until(lambda: wallet.gettransaction(late["txid"])["confirmations"] > 0)
+            self.wait_until(lambda: wallet.listunspent(0, 9999999, [second_address]) == [])
+            assert_equal([u["txid"] for u in wallet.listunspent(0, 9999999, [twin_address])], [dust["txid"]])
 
         self.log.info("The user was told, where a daemon can tell: on its standard error")
         for n in self.nodes:
