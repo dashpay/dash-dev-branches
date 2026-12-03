@@ -18,6 +18,8 @@
 #include <util/time.h>
 #include <validation.h>
 
+#include <algorithm>
+
 namespace llmq {
 ActiveDKGSessionHandler::ActiveDKGSessionHandler(
     CBLSWorker& bls_worker, CDeterministicMNManager& dmnman, CMasternodeMetaMan& mn_metaman,
@@ -106,10 +108,14 @@ bool ActiveDKGSessionHandler::InitNewQuorum(gsl::not_null<const CBlockIndex*> pQ
     // being a member, as its messages would not verify and it could not read its shares.
     uint256 my_pro_tx_hash{m_mn_activeman.GetProTxHash()};
     if (params.bls24 && !my_pro_tx_hash.IsNull()) {
-        const auto dmn{m_dmnman.GetListForBlock(pQuorumBaseBlockIndex).GetMN(my_pro_tx_hash)};
-        if (dmn && dmn->pdmnState->HasBls24OperatorKey() &&
+        // The key the other members hold this masternode to is the one of its entry in the member
+        // list, which is of an earlier block than the quorum's and can differ from the one
+        // registered by now
+        const auto members{utils::GetAllQuorumMembers(params.type, {m_dmnman, m_qsnapman, m_chainman, pQuorumBaseBlockIndex})};
+        const auto me{std::ranges::find_if(members, [&](const auto& dmn) { return dmn->proTxHash == my_pro_tx_hash; })};
+        if (me != members.end() &&
             (!m_mn_activeman.HasBls24OperatorKey() ||
-             m_mn_activeman.GetPubKey(/*bls24=*/true) != dmn->pdmnState->pubKeyOperatorBls24.Get())) {
+             m_mn_activeman.GetPubKey(/*bls24=*/true) != (*me)->pdmnState->QuorumOperatorKey(/*bls24=*/true))) {
             LogPrintf("ActiveDKGSessionHandler::%s -- height[%d] %s: -masternodebls24privkey is not set or is not the "
                       "registered operator key on BLS24-509, not taking part\n",
                       __func__, pQuorumBaseBlockIndex->nHeight, params.name);
