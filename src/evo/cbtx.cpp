@@ -23,41 +23,6 @@
 #include <algorithm>
 
 
-void CCbTx::GetChainLockProof(uint8_t& scheme, std::vector<uint8_t>& proof) const
-{
-    proof.clear();
-    scheme = CL_SCHEME_BLS12_381;
-    if (bestCLSignature.NativeScheme() == BLSScheme::Bls24) {
-        scheme = CL_SCHEME_BLS24_509;
-        VectorWriter{proof, 0, BLSEncoded(bestCLSignature, BLSScheme::Bls24)};
-    }
-}
-
-void CCbTx::SetChainLockProof(uint8_t scheme, const std::vector<uint8_t>& proof)
-{
-    switch (scheme) {
-    case CL_SCHEME_BLS12_381:
-        if (!proof.empty()) throw std::ios_base::failure("ChainLock proof with a scheme that has none");
-        return;
-    case CL_SCHEME_BLS24_509: {
-        if (proof.size() != CBLSSignature::SizeFor(BLSScheme::Bls24)) {
-            throw std::ios_base::failure("ChainLock proof of the wrong size");
-        }
-        if (bestCLSignature != CBLSLazySignature()) {
-            throw std::ios_base::failure("two ChainLocks in one coinbase");
-        }
-        // Zeros would read as no ChainLock, which is what scheme 0 says
-        if (std::ranges::all_of(proof, [](uint8_t b) { return b == 0; })) {
-            throw std::ios_base::failure("empty ChainLock proof");
-        }
-        SpanReader reader{proof};
-        bestCLSignature.Unserialize(reader, BLSScheme::Bls24);
-        return;
-    }
-    }
-    throw std::ios_base::failure("unknown ChainLock scheme");
-}
-
 bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state,
                bool is_bls24_active)
 {
