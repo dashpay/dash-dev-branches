@@ -82,7 +82,9 @@ public:
                 if (obj.nVersion >= Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     READWRITE(obj.merkleRootAssetUnlocks);
                 }
-                if (obj.nVersion >= Version::CLSIG_SCHEME) {
+                // On a network without BLS24-509 there is no version 5: what follows the fields
+                // of version 4 is left unread, which fails the payload as it always did
+                if (bls24::Enabled() && obj.nVersion >= Version::CLSIG_SCHEME) {
                     uint8_t scheme{CL_SCHEME_BLS12_381};
                     std::vector<uint8_t> proof;
                     SER_WRITE(obj, obj.GetChainLockProof(scheme, proof));

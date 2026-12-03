@@ -233,6 +233,11 @@ std::string CInv::ToString() const
     }
 }
 
+bool NetMessageNeedsBls24(const std::string& msg_type)
+{
+    return msg_type == NetMsgType::CLSIGBLS24 || msg_type == NetMsgType::QBSIGSHARESBLS24;
+}
+
 bool NetMessageViolatesBlocksOnly(const std::string& msg_type)
 {
     return netMessageTypesViolateBlocksOnlySet.find(msg_type) != netMessageTypesViolateBlocksOnlySet.end();

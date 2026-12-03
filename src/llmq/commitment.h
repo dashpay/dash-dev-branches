@@ -88,11 +88,19 @@ public:
     bool VerifyNull() const;
     bool VerifySizes(const Consensus::LLMQParams& params) const;
 
+    //! Whether the version is one of the two of BLS24-509, on a network that has the curve. On
+    //! one that has not, those versions are read like any other that is not known.
+    [[nodiscard]] bool IsBls24Version() const
+    {
+        return bls24::Enabled() &&
+               (nVersion == BLS24_NON_INDEXED_QUORUM_VERSION || nVersion == BLS24_INDEXED_QUORUM_VERSION);
+    }
+
     //! Legacy iff nVersion is one of the two legacy-BLS commitment versions, Bls24 iff it is one of
     //! the two of BLS24-509.
-    [[nodiscard]] constexpr BLSScheme GetBLSScheme() const
+    [[nodiscard]] BLSScheme GetBLSScheme() const
     {
-        if (nVersion == BLS24_NON_INDEXED_QUORUM_VERSION || nVersion == BLS24_INDEXED_QUORUM_VERSION) {
+        if (IsBls24Version()) {
             return BLSScheme::Bls24;
         }
         return nVersion == LEGACY_BLS_NON_INDEXED_QUORUM_VERSION || nVersion == LEGACY_BLS_INDEXED_QUORUM_VERSION
@@ -100,10 +108,10 @@ public:
                    : BLSScheme::Basic;
     }
 
-    [[nodiscard]] constexpr bool IsIndexed() const
+    [[nodiscard]] bool IsIndexed() const
     {
         return nVersion == LEGACY_BLS_INDEXED_QUORUM_VERSION || nVersion == BASIC_BLS_INDEXED_QUORUM_VERSION ||
-               nVersion == BLS24_INDEXED_QUORUM_VERSION;
+               (IsBls24Version() && nVersion == BLS24_INDEXED_QUORUM_VERSION);
     }
 
     //! The version of a commitment of a quorum type, which for one on BLS24-509 is that of its curve

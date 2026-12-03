@@ -114,6 +114,7 @@ BASE_SCRIPTS = [
     'feature_bls24_quorums.py', # NOTE: needs dash_hash to pass
     'feature_bls24_roles.py', # NOTE: needs dash_hash to pass
     'feature_bls24_authority.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_dormant.py', # NOTE: needs dash_hash to pass
     'feature_bls24_switch.py', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
     'feature_llmq_is_retroactive.py', # NOTE: needs dash_hash to pass

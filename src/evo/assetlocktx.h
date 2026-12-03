@@ -143,7 +143,8 @@ public:
             obj.requestedHeight,
             obj.quorumHash
         );
-        if (obj.nVersion >= SCHEME_VERSION) {
+        // On a network without BLS24-509 a version above the second is read as it always was
+        if (bls24::Enabled() && obj.nVersion >= SCHEME_VERSION) {
             std::vector<uint8_t> proof;
             SER_WRITE(obj, proof = obj.GetProof());
             READWRITE(obj.scheme, LIMITED_VECTOR(proof, CBLSSignature::SizeFor(BLSScheme::Bls24)));

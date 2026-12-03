@@ -4460,8 +4460,15 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
     }
 
+    // The messages of BLS24-509 are messages only once its deployment is active: until then they
+    // are what any type is that this node does not know
+    const bool unknown_bls24_msg{
+        NetMessageNeedsBls24(msg_type) &&
+        !(DeploymentEnabled(m_chainparams.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+          WITH_LOCK(cs_main, return DeploymentActiveAfter(m_chainman.ActiveChain().Tip(), m_chainman, Consensus::DEPLOYMENT_BLS24)))};
+
     // Stop processing non-block data early in blocks only mode and for block-relay-only peers
-    if (RejectIncomingTxs(pfrom) && NetMessageViolatesBlocksOnly(msg_type)) {
+    if (!unknown_bls24_msg && RejectIncomingTxs(pfrom) && NetMessageViolatesBlocksOnly(msg_type)) {
         LogPrint(BCLog::NET, "%s sent in violation of protocol peer=%d\n", msg_type, pfrom.GetId());
         pfrom.fDisconnect = true;
         return;
@@ -5885,7 +5892,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     const auto& allMessages = ALL_NET_MESSAGE_TYPES;
     for (const std::string& msg : allMessages) {
         if(msg == msg_type) {
-            found = true;
+            found = !unknown_bls24_msg;
             break;
         }
     }

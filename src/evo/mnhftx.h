@@ -84,7 +84,8 @@ public:
 
     [[nodiscard]] BLSScheme GetBLSScheme() const
     {
-        return nVersion >= BLS24_VERSION ? BLSScheme::Bls24 : BLSScheme::Basic;
+        // On a network without BLS24-509 a version above the first is read as it always was
+        return bls24::Enabled() && nVersion >= BLS24_VERSION ? BLSScheme::Bls24 : BLSScheme::Basic;
     }
 
     SERIALIZE_METHODS(MNHFTxPayload, obj)

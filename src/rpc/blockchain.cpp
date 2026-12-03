@@ -258,7 +258,7 @@ static RPCHelpMan getbestchainlock()
                 {RPCResult::Type::STR_HEX, "blockhash", "The block hash hex-encoded"},
                 {RPCResult::Type::NUM, "height", "The block height or index"},
                 {RPCResult::Type::STR_HEX, "signature", "The ChainLock's BLS signature"},
-                {RPCResult::Type::NUM, "scheme", "What signed the ChainLock: 0 for a quorum on BLS12-381 (a 96-byte signature), 1 for a quorum on BLS24-509 (a 64-byte signature)"},
+                {RPCResult::Type::NUM, "scheme", /*optional=*/true, "What signed the ChainLock: 0 for a quorum on BLS12-381 (a 96-byte signature), 1 for a quorum on BLS24-509 (a 64-byte signature). Only with the bls24 deployment active"},
                 {RPCResult::Type::BOOL, "known_block", "True if the block is known by our node"},
                 {RPCResult::Type::STR_HEX, "hex", "The serialized, hex-encoded data for best ChainLock"},
             }},
@@ -281,7 +281,15 @@ static RPCHelpMan getbestchainlock()
     result.pushKV("blockhash", clsig.getBlockHash().GetHex());
     result.pushKV("height", clsig.getHeight());
     result.pushKV("signature", clsig.getSig().ToString());
-    result.pushKV("scheme", clsig.GetScheme());
+    {
+        // Named once there can be more than one: with the bls24 deployment active
+        const ChainstateManager& chainman = EnsureChainman(node);
+        LOCK(cs_main);
+        if (DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+            DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_BLS24)) {
+            result.pushKV("scheme", clsig.GetScheme());
+        }
+    }
 
     {
         const ChainstateManager& chainman = EnsureChainman(node);

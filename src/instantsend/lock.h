@@ -54,7 +54,8 @@ struct InstantSendLock {
 
     [[nodiscard]] BLSScheme GetBLSScheme() const
     {
-        return nVersion == BLS24_VERSION ? BLSScheme::Bls24 : BLSScheme::Basic;
+        // On a network without BLS24-509 a version other than the first is read as it always was
+        return bls24::Enabled() && nVersion == BLS24_VERSION ? BLSScheme::Bls24 : BLSScheme::Basic;
     }
     //! The version of a lock signed by a quorum of this type
     [[nodiscard]] static uint8_t VersionFor(Consensus::LLMQType type)

@@ -7,6 +7,7 @@
 #define BITCOIN_PRIMITIVES_TRANSACTION_H
 
 #include <attributes.h>
+#include <bls24/enabled.h>
 #include <consensus/amount.h>
 #include <crypto/common.h>
 #include <script/script.h>
@@ -417,7 +418,10 @@ inline bool IsAssetUnlockPayload(const TxType& tx)
 {
     if (tx.nVersion < CTransaction::SPECIAL_VERSION || tx.nType != TRANSACTION_ASSET_UNLOCK) return false;
     const size_t size{tx.vExtraPayload.size()};
-    if (size >= ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE && tx.vExtraPayload[0] == ASSET_UNLOCK_SCHEME_VERSION) {
+    // The payload of the version that names a scheme, on a network that has BLS24-509. On one
+    // that has not there is one size of payload, as there always was.
+    if (bls24::Enabled() && size >= ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE &&
+        tx.vExtraPayload[0] == ASSET_UNLOCK_SCHEME_VERSION) {
         return size <= ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE;
     }
     return size == ASSET_UNLOCK_PAYLOAD_SIZE;

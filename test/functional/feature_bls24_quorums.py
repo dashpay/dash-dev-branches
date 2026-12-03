@@ -166,7 +166,8 @@ class Bls24QuorumsTest(DashTestFramework):
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         best = node.getbestchainlock()
-        assert_equal(best["scheme"], SCHEME_BLS12_381)
+        # There is one scheme, and none is named, until the deployment is active
+        assert "scheme" not in best
         assert_equal(len(best["signature"]), 2 * SIG_SIZE_BLS12_381)
         self.generate(node, 1, sync_fun=self.sync_blocks)
         cbtx = self.coinbase_payload(node)

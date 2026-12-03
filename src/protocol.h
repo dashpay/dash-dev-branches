@@ -389,6 +389,11 @@ inline const std::array ALL_NET_MESSAGE_TYPES{std::to_array<std::string>({
 /* Whether the message type violates blocks-relay-only policy */
 bool NetMessageViolatesBlocksOnly(const std::string& msg_type);
 
+/** Whether a message type exists only with the quorums on BLS24-509. A node treats such a type
+ *  as one it does not know until the bls24 deployment is active on its chain, and does not list
+ *  it on a network that has not configured the deployment. */
+bool NetMessageNeedsBls24(const std::string& msg_type);
+
 /** nServices flags */
 enum ServiceFlags : uint64_t {
     // NOTE: When adding here, be sure to update serviceFlagToStr too

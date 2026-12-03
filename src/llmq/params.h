@@ -6,6 +6,7 @@
 #define BITCOIN_LLMQ_PARAMS_H
 
 #include <bls/scheme.h>
+#include <bls24/enabled.h>
 
 #include <algorithm>
 #include <array>
@@ -763,10 +764,12 @@ static constexpr std::array<LLMQParams, 23> available_llmqs = {
 } // namespace Consensus
 
 namespace llmq {
-//! The scheme of the keys and signatures of a quorum type: that of its curve
-[[nodiscard]] constexpr BLSScheme GetBLSScheme(Consensus::LLMQType type)
+//! The scheme of the keys and signatures of a quorum type: that of its curve. On a network
+//! without BLS24-509 the types of that curve are numbers like any other that names no type, and
+//! what comes with one is read as it was before the curve existed.
+[[nodiscard]] inline BLSScheme GetBLSScheme(Consensus::LLMQType type)
 {
-    return Consensus::IsBls24LLMQ(type) ? BLSScheme::Bls24 : BLSScheme::Basic;
+    return bls24::Enabled() && Consensus::IsBls24LLMQ(type) ? BLSScheme::Bls24 : BLSScheme::Basic;
 }
 
 //! DKG intervals beyond its signing-active period during which a Platform quorum is still accepted

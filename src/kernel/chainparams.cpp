@@ -758,16 +758,21 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET);
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM);
-        AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_50_60_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_60_75_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_25_67_BLS24);
-        consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
-        consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24;
-        consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24;
-        consensus.llmqTypeMnhfBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
+        // The quorum types on BLS24-509 are types of this network only if it is given the height
+        // at which their deployment activates: without it no node knows them, runs a thread for
+        // them or reads a message of theirs
+        if (opts.bls24.activation_height) {
+            AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_50_60_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_60_75_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_25_67_BLS24);
+            consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
+            consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24;
+            consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24;
+            consensus.llmqTypeMnhfBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
+        }
         consensus.nBls24SwitchDelay = 144;
         consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_DEVNET;
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_DEVNET_DIP0024;
@@ -927,7 +932,10 @@ private:
         // The quorum on BLS24-509 keeps the shape of the one it takes over from
         for (const auto type : {Consensus::LLMQType::LLMQ_DEVNET, Consensus::LLMQType::LLMQ_DEVNET_BLS24}) {
             auto params = std::ranges::find_if(consensus.llmqs, [type](const auto& llmq) { return llmq.type == type; });
-            assert(params != consensus.llmqs.end());
+            if (params == consensus.llmqs.end()) {
+                assert(type == Consensus::LLMQType::LLMQ_DEVNET_BLS24);
+                continue;
+            }
             params->size = opts.llmq_devnet_parameters->size;
             params->minSize = opts.llmq_devnet_parameters->threshold;
             params->threshold = opts.llmq_devnet_parameters->threshold;
@@ -1106,13 +1114,16 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_V17);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM);
-        AddLLMQ(Consensus::LLMQType::LLMQ_TEST_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24);
-        AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24);
-        consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_TEST_BLS24;
-        consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24;
-        consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24;
-        consensus.llmqTypeMnhfBls24 = Consensus::LLMQType::LLMQ_TEST_BLS24;
+        // As on a devnet: types of this network only with the height of their deployment
+        if (opts.bls24.activation_height) {
+            AddLLMQ(Consensus::LLMQType::LLMQ_TEST_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24);
+            consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_TEST_BLS24;
+            consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24;
+            consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24;
+            consensus.llmqTypeMnhfBls24 = Consensus::LLMQType::LLMQ_TEST_BLS24;
+        }
         consensus.nBls24SwitchDelay = 120;
         consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_TEST;
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_TEST_DIP0024;
