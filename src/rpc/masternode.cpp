@@ -479,7 +479,7 @@ static RPCHelpMan masternode_payments()
             UniValue obj(UniValue::VOBJ);
             CTxDestination dest;
             ExtractDestination(txout.scriptPubKey, dest);
-            obj.pushKV("address", EncodeDestination(dest));
+            obj.pushKV(std::holds_alternative<PQMerkleRoot>(dest) ? "pqAddress" : "address", EncodeDestination(dest));
             obj.pushKV("script", HexStr(txout.scriptPubKey));
             obj.pushKV("amount", txout.nValue);
             payedPerMasternode += txout.nValue;

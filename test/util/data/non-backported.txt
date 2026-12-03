@@ -123,3 +123,6 @@ src/pqsig/*.cpp
 src/pqsig/*.h
 src/test/pq_*.cpp
 src/test/pqsig_*.cpp
+src/rpc/pq.cpp
+src/wallet/pqscriptpubkeyman.*
+src/wallet/rpc/pq.cpp

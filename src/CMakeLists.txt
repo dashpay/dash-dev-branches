@@ -450,6 +450,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   rpc/net.cpp
   rpc/node.cpp
   rpc/output_script.cpp
+  rpc/pq.cpp
   rpc/quorums.cpp
   rpc/rawtransaction.cpp
   rpc/server.cpp

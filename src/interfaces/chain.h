@@ -304,6 +304,17 @@ public:
     //! Check if in IBD.
     virtual bool isInitialBlockDownload() = 0;
 
+    //! What the active chain says about post-quantum outputs for the next block.
+    struct PQState {
+        //! Post-quantum outputs are active.
+        bool active{false};
+        //! A tripwire proof or a miner lockdown has started the retirement of ECDSA.
+        bool retirement_scheduled{false};
+        //! Spends that rest on ECDSA signatures alone are invalid.
+        bool ecdsa_retired{false};
+    };
+    virtual PQState pqState() = 0;
+
     //! Check if shutdown requested.
     virtual bool shutdownRequested() = 0;
 

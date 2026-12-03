@@ -16,6 +16,7 @@
 #include <versionbits.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 
 namespace pqsig {
@@ -41,21 +42,27 @@ const CPubKey& TripwirePubKey()
     return key;
 }
 
-const CScript& TripwireP2PK()
+CPubKey TripwirePubKeyFor(const Consensus::Params& params)
 {
-    static const CScript script{GetScriptForRawPubKey(TripwirePubKey())};
-    return script;
+    if (!params.pqTestTripwirePubKey.empty()) return CPubKey{params.pqTestTripwirePubKey};
+    return TripwirePubKey();
 }
 
-const CScript& TripwireP2PKH()
+CScript TripwireP2PK(const CPubKey& key)
 {
-    static const CScript script{GetScriptForDestination(PKHash(TripwirePubKey()))};
-    return script;
+    return GetScriptForRawPubKey(key);
 }
 
-bool IsTripwireScript(const CScript& script)
+CScript TripwireP2PKH(const CPubKey& key)
 {
-    return script == TripwireP2PK() || script == TripwireP2PKH();
+    return GetScriptForDestination(PKHash(key));
+}
+
+bool IsTripwireScript(const CScript& script, const CPubKey& key)
+{
+    // The sizes of the two scripts, before building them to compare
+    if (script.size() != CPubKey::COMPRESSED_SIZE + 2 && script.size() != 25) return false;
+    return script == TripwireP2PK(key) || script == TripwireP2PKH(key);
 }
 
 RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
@@ -104,5 +111,10 @@ unsigned int PQScriptFlagsMask()
 {
     return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_ECDSA_RETIRED;
 }
+
+static std::atomic<bool> g_lockdown_signal{false};
+
+bool GetLockdownSignal() { return g_lockdown_signal; }
+void SetLockdownSignal(bool signal) { g_lockdown_signal = signal; }
 
 } // namespace pqsig

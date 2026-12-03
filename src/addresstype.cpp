@@ -68,9 +68,19 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
     assert(false);
 }
 
+bool IsLegacyAddressDestination(const CTxDestination& dest)
+{
+    return std::holds_alternative<PKHash>(dest) || std::holds_alternative<ScriptHash>(dest);
+}
+
 bool ExtractLegacyDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
 {
-    if (ExtractDestination(scriptPubKey, addressRet)) return true;
+    if (ExtractDestination(scriptPubKey, addressRet)) {
+        // A post-quantum output is not a legacy destination, with or without its deployment
+        if (IsLegacyAddressDestination(addressRet)) return true;
+        addressRet = CNoDestination(scriptPubKey);
+        return false;
+    }
     const auto* pubkey_dest{std::get_if<PubKeyDestination>(&addressRet)};
     if (pubkey_dest == nullptr) return false;
     addressRet = PKHash(pubkey_dest->GetPubKey());

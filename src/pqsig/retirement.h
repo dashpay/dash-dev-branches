@@ -14,6 +14,9 @@
 
 class CBlockIndex;
 class ChainstateManager;
+namespace Consensus {
+struct Params;
+} // namespace Consensus
 
 extern RecursiveMutex cs_main;
 
@@ -39,10 +42,13 @@ extern const std::string TRIPWIRE_TAG;
 CPubKey DeriveTripwirePubKey();
 const CPubKey& TripwirePubKey();
 
+/** The tripwire key of a chain: TripwirePubKey(), unless the chain is a devnet or regtest that replaced it. */
+CPubKey TripwirePubKeyFor(const Consensus::Params& params);
+
 /** The two scripts whose spending is a tripwire proof: pay-to-pubkey and pay-to-pubkey-hash of the tripwire key. */
-const CScript& TripwireP2PK();
-const CScript& TripwireP2PKH();
-bool IsTripwireScript(const CScript& script);
+CScript TripwireP2PK(const CPubKey& key);
+CScript TripwireP2PKH(const CPubKey& key);
+bool IsTripwireScript(const CScript& script, const CPubKey& key);
 
 struct RetirementState {
     //! Whether post-quantum outputs are active for the next block.
@@ -67,6 +73,10 @@ unsigned int GetPQScriptFlags(const CBlockIndex* pindexPrev, const ChainstateMan
 
 /** Every flag GetPQScriptFlags can return. */
 unsigned int PQScriptFlagsMask();
+
+/** Whether blocks this node creates signal for the miner lockdown. Off unless the miner asks. */
+bool GetLockdownSignal();
+void SetLockdownSignal(bool signal);
 
 } // namespace pqsig
 

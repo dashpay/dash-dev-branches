@@ -188,7 +188,7 @@ bool ValidatePaymentAddress(const UniValue& objJSON, bool fAllowScript, std::str
     }
 
     CTxDestination dest = DecodeDestination(strPaymentAddress);
-    if (!IsValidDestination(dest)) {
+    if (!IsLegacyAddressDestination(dest)) {
         strErrorMessages += "payment_address is invalid;";
         return false;
     }

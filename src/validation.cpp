@@ -2123,8 +2123,7 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
 
 bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
-    PrecomputedTransactionData txdata(*ptxTo);
-    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, txdata, cacheStore), &error);
+    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, *txdata, cacheStore), &error);
 }
 
 static CuckooCache::cache<uint256, SignatureCacheHasher> g_scriptExecutionCache;
@@ -2193,8 +2192,20 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         return true;
     }
 
-    if (!txdata.m_ready) {
-        txdata.Init(tx, {});
+    const bool pq_enforced{(flags & SCRIPT_VERIFY_PQ) != 0};
+    if (!txdata.m_ready || (pq_enforced && txdata.m_spent_outputs.size() != tx.vin.size())) {
+        // The post-quantum signature hash commits to every output the transaction spends
+        std::vector<CTxOut> spent_outputs;
+        if (pq_enforced) {
+            spent_outputs.reserve(tx.vin.size());
+            for (const CTxIn& txin : tx.vin) {
+                const Coin& coin = inputs.AccessCoin(txin.prevout);
+                assert(!coin.IsSpent());
+                spent_outputs.emplace_back(coin.out);
+            }
+        }
+        txdata = PrecomputedTransactionData{};
+        txdata.Init(tx, std::move(spent_outputs));
     }
 
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
@@ -2854,6 +2865,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     const bool fV24Active_context{DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_V24)};
     const bool pq_active{(flags & SCRIPT_VERIFY_PQ) != 0};
+    const CPubKey pq_tripwire_key{pqsig::TripwirePubKeyFor(params.GetConsensus())};
     bool pq_tripwire_spent{false};
     for (unsigned int i = 0; i < block.vtx.size(); i++)
     {
@@ -2864,7 +2876,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         if (pq_active && !pq_tripwire_spent && !tx.IsCoinBase()) {
             // A missing input reads as an empty script here and fails CheckTxInputs below.
             for (const CTxIn& txin : tx.vin) {
-                if (pqsig::IsTripwireScript(view.AccessCoin(txin.prevout).out.scriptPubKey)) {
+                if (pqsig::IsTripwireScript(view.AccessCoin(txin.prevout).out.scriptPubKey, pq_tripwire_key)) {
                     pq_tripwire_spent = true;
                     break;
                 }
@@ -3576,6 +3588,11 @@ void Chainstate::RemoveRetiredEcdsaSpendsFromMempool()
         PrecomputedTransactionData txdata;
         TxValidationState tx_state;
         if (!CheckInputScripts(tx, tx_state, view, flags, /*cacheSigStore=*/true, /*cacheFullScriptStore=*/false, txdata)) {
+            retired.push_back(entry.GetSharedTx());
+        } else if (IsProviderTx(tx) &&
+                   !m_special_tx.CheckSpecialTx(tx, m_chain.Tip(), GetSpecialTxRules(m_chain.Tip(), m_chainman), CoinsTip(),
+                                                /*check_sigs=*/true, tx_state)) {
+            // A provider transaction authorised by an owner or collateral key
             retired.push_back(entry.GetSharedTx());
         }
     }
@@ -7129,6 +7146,9 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
+        .pq_mn_payouts = pindexPrev != nullptr && pindexPrev->nHeight + 1 >= chainman.GetConsensus().PQMasternodePayoutHeight &&
+                         DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQ),
+        .ecdsa_retired = WITH_LOCK(::cs_main, return pqsig::GetRetirementState(pindexPrev, chainman).ecdsa_retired),
     };
 }
 

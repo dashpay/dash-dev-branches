@@ -156,6 +156,7 @@ void CChainParams::ApplyPQOptions(const PQOptions& opts)
     }
     if (opts.retirement_grace) consensus.nPQRetirementGrace = *opts.retirement_grace;
     if (opts.masternode_payout_height) consensus.PQMasternodePayoutHeight = *opts.masternode_payout_height;
+    if (opts.test_tripwire_key) consensus.pqTestTripwirePubKey = *opts.test_tripwire_key;
 }
 
 void CChainParams::AddLLMQ(Consensus::LLMQType llmqType)

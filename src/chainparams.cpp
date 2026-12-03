@@ -18,6 +18,7 @@
 #include <logging.h>
 #include <tinyformat.h>
 #include <util/chaintype.h>
+#include <pubkey.h>
 #include <util/strencodings.h>
 #include <versionbits.h>
 
@@ -161,6 +162,15 @@ static void ReadPQArgs(const ArgsManager& args, CChainParams::PQOptions& options
         }
         options.masternode_payout_height = static_cast<int>(height);
         LogPrintf("Setting pqmnpayoutheight=%d\n", height);
+    }
+    if (args.IsArgSet("-pqtesttripwirekey")) {
+        const std::string hex{args.GetArg("-pqtesttripwirekey", "")};
+        const CPubKey key{ParseHex(hex)};
+        if (!IsHex(hex) || !key.IsCompressed() || !key.IsFullyValid()) {
+            throw std::runtime_error(strprintf("Invalid -pqtesttripwirekey (%s), expecting a compressed secp256k1 public key in hex", hex));
+        }
+        options.test_tripwire_key = std::vector<unsigned char>{key.begin(), key.end()};
+        LogPrintf("Setting pqtesttripwirekey=%s: the post-quantum tripwire of this chain can be tripped by whoever has that key\n", hex);
     }
 }
 
@@ -392,6 +402,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-llmqinstantsenddip0024=<quorum name>", "Override the default LLMQ type used for InstantSendDIP0024. (default: llmq_devnet_dip0024, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqvbparams=<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>", "Set the version bits parameters of a post-quantum deployment, pq or pq_lockdown, which is otherwise never active. Activation is by miner signalling alone. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqretirementgrace=<n>", "Blocks between a tripwire proof or miner lockdown and ECDSA-only spends becoming invalid (default: 576 on devnet, 100 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqtesttripwirekey=<hex>", "Replace the post-quantum tripwire key, whose private key nobody has, with the given compressed secp256k1 public key, to rehearse a break of ECDSA (devnet and regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqmnpayoutheight=<n>", "Height from which masternode payout scripts may be post-quantum outputs (default: never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqplatform=<quorum name>", "Override the default LLMQ type used for Platform. (default: llmq_devnet_platform, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqmnhf=<quorum name>", "Override the default LLMQ type used for EHF. (default: llmq_devnet, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

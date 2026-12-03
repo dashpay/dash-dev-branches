@@ -60,6 +60,7 @@
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pqsig/retirement.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <rpc/protocol.h>
@@ -1715,6 +1716,12 @@ public:
     bool isInitialBlockDownload() override
     {
         return chainman().IsInitialBlockDownload();
+    }
+    PQState pqState() override
+    {
+        LOCK(::cs_main);
+        const pqsig::RetirementState state{pqsig::GetRetirementState(chainman().ActiveChain().Tip(), chainman())};
+        return {.active = state.pq_active, .retirement_scheduled = state.retirement_height.has_value(), .ecdsa_retired = state.ecdsa_retired};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }

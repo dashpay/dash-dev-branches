@@ -196,10 +196,24 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
     BOOST_CHECK(pqsig::DeriveTripwirePubKey() == key);
     BOOST_CHECK_EQUAL(pqsig::TRIPWIRE_TAG, "Dash PQ tripwire: secp256k1 point with unknown discrete logarithm");
 
-    BOOST_CHECK(pqsig::IsTripwireScript(GetScriptForRawPubKey(key)));
-    BOOST_CHECK(pqsig::IsTripwireScript(GetScriptForDestination(PKHash(key))));
-    BOOST_CHECK(!pqsig::IsTripwireScript(GetScriptForDestination(ScriptHash(GetScriptForRawPubKey(key)))));
-    BOOST_CHECK(!pqsig::IsTripwireScript(CScript{}));
+    BOOST_CHECK(pqsig::IsTripwireScript(GetScriptForRawPubKey(key), key));
+    BOOST_CHECK(pqsig::IsTripwireScript(GetScriptForDestination(PKHash(key)), key));
+    BOOST_CHECK(!pqsig::IsTripwireScript(GetScriptForDestination(ScriptHash(GetScriptForRawPubKey(key))), key));
+    BOOST_CHECK(!pqsig::IsTripwireScript(CScript{}, key));
+    BOOST_CHECK(!pqsig::IsTripwireScript(GetScriptForRawPubKey(MakeEcdsaKey(9).GetPubKey()), key));
+
+    // No network replaces the key unless it is told to at startup.
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+        const auto params = CreateChainParams(*m_node.args, chain);
+        BOOST_CHECK(params->GetConsensus().pqTestTripwirePubKey.empty());
+        BOOST_CHECK(pqsig::TripwirePubKeyFor(params->GetConsensus()) == key);
+        BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
+        BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
+        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].bit, 18);
+        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit, 19);
+        BOOST_CHECK(params->GetConsensus().PQMasternodePayoutHeight == std::numeric_limits<int>::max());
+        BOOST_CHECK_GE(params->GetConsensus().nPQRetirementGrace, 1);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(output_type_and_address)

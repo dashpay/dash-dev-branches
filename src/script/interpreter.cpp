@@ -1629,7 +1629,9 @@ void PrecomputedTransactionData::Init(const T& txTo, std::vector<CTxOut>&& spent
 
     // The post-quantum signature hash commits to every spent output, so it can only
     // be computed when all of them are known.
-    if (!m_spent_outputs.empty() && m_spent_outputs.size() == txTo.vin.size()) {
+    const bool spends_pq{std::any_of(m_spent_outputs.begin(), m_spent_outputs.end(),
+                                     [](const CTxOut& out) { return out.scriptPubKey.IsPayToMerkleRoot(); })};
+    if (!m_spent_outputs.empty() && m_spent_outputs.size() == txTo.vin.size() && (force || spends_pq)) {
         m_prevouts_single_hash = GetPrevoutsSHA256(txTo);
         m_sequences_single_hash = GetSequencesSHA256(txTo);
         m_outputs_single_hash = GetOutputsSHA256(txTo);

@@ -1306,6 +1306,10 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-version-disallowed");
     }
 
+    if (!rules.pq_mn_payouts && HasPostQuantumPayout(GetOwnerPayouts(*opt_ptx))) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-payee");
+    }
+
     if (opt_ptx->nType == MnType::Evo && !rules.evo_shares) {
         if (opt_ptx->IsShared()) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shares-evo");
@@ -1345,6 +1349,12 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         if (!keyForPayloadSig) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-collateral-pkh");
         }
+        // The proof of ownership is an ECDSA signature by the collateral key and nothing else.
+        // With ECDSA retired, a collateral must come in with the registration, which the
+        // scripts of its inputs authorise.
+        if (rules.ecdsa_retired) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
+        }
 
         collateralOutpoint = opt_ptx->collateralOutpoint;
     } else {
@@ -1360,7 +1370,10 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
             if (!IsSharedCollateralScript(tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey)) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shares-collateral-script");
             }
-        } else if (!ExtractLegacyDestination(tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey, collateralTxDest)) {
+        } else if (const CScript& collateral_script{tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey};
+                   !ExtractLegacyDestination(collateral_script, collateralTxDest) &&
+                   !(rules.pq_mn_payouts && collateral_script.IsPayToMerkleRoot() &&
+                     ExtractDestination(collateral_script, collateralTxDest))) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-collateral-dest");
         }
 
@@ -1555,7 +1568,8 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
             // don't allow setting operator reward payee in case no operatorReward was set
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-operator-payee");
         }
-        if (!opt_ptx->scriptOperatorPayout.IsPayToPublicKeyHash() && !opt_ptx->scriptOperatorPayout.IsPayToScriptHash()) {
+        if (!opt_ptx->scriptOperatorPayout.IsPayToPublicKeyHash() && !opt_ptx->scriptOperatorPayout.IsPayToScriptHash() &&
+            !(rules.pq_mn_payouts && opt_ptx->scriptOperatorPayout.IsPayToMerkleRoot())) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-operator-payee");
         }
     }
@@ -1593,6 +1607,14 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
     // ProUpSharedRegTx exclusively
     if (dmn->pdmnState->IsShared()) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shared-mn");
+    }
+
+    if (!rules.pq_mn_payouts && HasPostQuantumPayout(GetOwnerPayouts(*opt_ptx))) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-payee");
+    }
+    // The owner key is an ECDSA key, and its signature is all that authorises this transaction.
+    if (rules.ecdsa_retired) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
     }
 
     if (!IsVersionChangeValid(dmn->pdmnState->nVersion, opt_ptx->nVersion, rules.v24, state)) {
@@ -1640,7 +1662,8 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
 
     // don't allow reuse of collateral key for other keys (don't allow people to put the collateral key onto an online server)
     CTxDestination collateralTxDest;
-    if (!ExtractLegacyDestination(coin.out.scriptPubKey, collateralTxDest)) {
+    if (!ExtractLegacyDestination(coin.out.scriptPubKey, collateralTxDest) &&
+        !(coin.out.scriptPubKey.IsPayToMerkleRoot() && ExtractDestination(coin.out.scriptPubKey, collateralTxDest))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-collateral-dest");
     }
     const bool check_payout_collateral_reuse{

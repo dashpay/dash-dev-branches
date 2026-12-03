@@ -1682,6 +1682,8 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
     for (auto ehf_deploy : { /* sorted by activation block */
                              Consensus::DEPLOYMENT_V24,
                              Consensus::DEPLOYMENT_EVO_SHARES,
+                             Consensus::DEPLOYMENT_PQ,
+                             Consensus::DEPLOYMENT_PQ_LOCKDOWN,
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
     }
@@ -1702,6 +1704,14 @@ RPCHelpMan getdeploymentinfo()
                 {RPCResult::Type::NUM, "height", "requested block height (or tip)"},
                 {RPCResult::Type::OBJ_DYN, "deployments", "", {
                     {RPCResult::Type::OBJ, "xxxx", "name of the deployment", RPCHelpForDeployment}
+                }},
+                {RPCResult::Type::OBJ, "pq_retirement", /*optional=*/true, "state of the retirement of ECDSA-only spending for the next block, where post-quantum outputs are scheduled (see getpqinfo)", {
+                    {RPCResult::Type::BOOL, "active", "whether post-quantum outputs are active"},
+                    {RPCResult::Type::NUM, "grace", "blocks between the start of the retirement and its effect"},
+                    {RPCResult::Type::NUM, "tripwire_height", /*optional=*/true, "height of the first block holding a tripwire proof"},
+                    {RPCResult::Type::NUM, "lockdown_height", /*optional=*/true, "height from which the miner lockdown counts"},
+                    {RPCResult::Type::NUM, "retirement_height", /*optional=*/true, "first height at which a spend resting on ECDSA alone is invalid"},
+                    {RPCResult::Type::BOOL, "ecdsa_retired", "whether a spend resting on ECDSA alone is invalid in the next block"},
                 }},
             }
         },
@@ -1737,6 +1747,12 @@ RPCHelpMan getdeploymentinfo()
             deploymentinfo.pushKV("hash", blockindex->GetBlockHash().ToString());
             deploymentinfo.pushKV("height", blockindex->nHeight);
             deploymentinfo.pushKV("deployments", DeploymentInfo(blockindex, ehf_signals, chainman));
+            // The retirement of ECDSA-only spending is no deployment of its own: a tripwire proof
+            // can start it, which no version bit shows. Reported wherever post-quantum outputs
+            // are scheduled at all.
+            if (DeploymentEnabled(chainman, Consensus::DEPLOYMENT_PQ)) {
+                deploymentinfo.pushKV("pq_retirement", PQRetirementToJSON(blockindex, chainman));
+            }
             return deploymentinfo;
         },
     };
