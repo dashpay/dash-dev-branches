@@ -3659,8 +3659,15 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew->pprev);
         m_mempool->removeExpiredAssetUnlock(pindexNew->nHeight);
         disconnectpool.removeForBlock(blockConnecting.vtx);
-        // The quorums on BLS24-509 sign from the next block: what its rules refuse does not wait for it
-        if (bls24::Enabled() && m_chainman.Bls24SwitchHeight(pindexNew) == pindexNew->nHeight + 1) {
+        // The quorums on BLS24-509 sign from the next block: what its rules refuse does not wait for it.
+        // Once they sign, a masternode's key also binds its operator, and a change of the operator
+        // that waited while it had none is refused from then on
+        if (const int switch_height{bls24::Enabled() ? m_chainman.Bls24SwitchHeight(pindexNew) : 0};
+            switch_height == pindexNew->nHeight + 1 ||
+            (switch_height != 0 && switch_height <= pindexNew->nHeight &&
+             std::ranges::any_of(blockConnecting.vtx, [](const CTransactionRef& tx) {
+                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+             }))) {
             RemoveStaleBls24Txs(*pindexNew, /*operator_txs=*/true);
         }
     }

@@ -309,11 +309,22 @@ class Bls24AuthorityTest(Bls24RolesTest):
         assert_equal(state["pubKeyOperatorBls24"], self.bls24_keys[evo_a.proTxHash]["public"])
         assert_equal(state["PoSeBanHeight"], -1)
 
-        # The masternode that has none gets its first key from the owner, and with that an operator
+        # The masternode that has none gets its first key from the owner, and with that an operator.
+        # A change of its operator that waits somewhere the key is not known yet does not wait on
+        # once the key is mined: it would keep the masternode from asking for anything else there
+        apart = evo_a.get_node(self)
+        connected = [n for n in self.nodes if n is not apart]
+        self.isolate_node(evo_a.nodeIdx)
+        change = apart.sendrawtransaction(node_wallet.protx("update_registrar", outsider.proTxHash, new_operator["public"],
+                                                            "", "", fees[21], False))
         first = node_wallet.bls24("generate")
         node_wallet.protx("update_bls24_key", outsider.proTxHash, first["secret"], "", fees[9])
-        self.mine(node, [outsider])
+        self.mine(node, [outsider], nodes=connected)
         assert_equal(self.state(node, outsider)["pubKeyOperatorBls24"], first["public"])
+        assert_equal(apart.getrawmempool(), [change])
+        self.reconnect_isolated_node(evo_a.nodeIdx, 0)
+        self.sync_blocks()
+        assert_equal(apart.getrawmempool(), [])
         service = node_wallet.protx("update_service", outsider.proTxHash, [f"127.0.0.3:{outsider.nodePort}"], first["secret"],
                                     "", fees[10], False)
         node_wallet.sendrawtransaction(service)
