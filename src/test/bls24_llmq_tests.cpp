@@ -1,0 +1,771 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <bls/bls.h>
+#include <bls/bls_ies.h>
+#include <chainlock/chainlock.h>
+#include <consensus/validation.h>
+#include <evo/assetlocktx.h>
+#include <evo/bls24keytx.h>
+#include <evo/cbtx.h>
+#include <evo/dmnstate.h>
+#include <evo/mnhftx.h>
+#include <evo/specialtx.h>
+#include <hash.h>
+#include <instantsend/lock.h>
+#include <llmq/commitment.h>
+#include <llmq/dkgmessages.h>
+#include <llmq/params.h>
+#include <llmq/signing.h>
+#include <llmq/signing_shares.h>
+#include <primitives/transaction.h>
+#include <streams.h>
+#include <test/util/random.h>
+#include <test/util/setup_common.h>
+#include <util/strencodings.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <algorithm>
+#include <vector>
+
+// The structures that carry keys and signatures of the quorums on BLS24-509: what they are
+// written as, that what is written is read back as the same, and what they refuse to read.
+
+namespace {
+constexpr size_t PK{256};
+constexpr size_t SIG{64};
+constexpr size_t SK{52};
+constexpr size_t PK_381{48};
+constexpr size_t SIG_381{96};
+
+CBLSSecretKey NewKey(BLSCurve curve = BLSCurve::Bls24_509)
+{
+    CBLSSecretKey sk;
+    sk.MakeNewKey(curve);
+    return sk;
+}
+
+template <typename T>
+std::vector<uint8_t> Bytes(const T& obj)
+{
+    DataStream ss{};
+    ss << obj;
+    return {UCharCast(ss.data()), UCharCast(ss.data() + ss.size())};
+}
+
+template <typename T>
+T Read(const std::vector<uint8_t>& bytes)
+{
+    DataStream ss{bytes};
+    T obj;
+    ss >> obj;
+    BOOST_CHECK(ss.empty());
+    return obj;
+}
+
+template <typename T>
+bool Reads(const std::vector<uint8_t>& bytes)
+{
+    try {
+        DataStream ss{bytes};
+        T obj;
+        ss >> obj;
+        return ss.empty();
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+}
+
+//! Written, read and written again gives the same bytes, of the size given
+template <typename T>
+std::vector<uint8_t> RoundTrip(const T& obj, size_t expected_size)
+{
+    const std::vector<uint8_t> bytes{Bytes(obj)};
+    BOOST_CHECK_EQUAL(bytes.size(), expected_size);
+    BOOST_CHECK(Bytes(Read<T>(bytes)) == bytes);
+    return bytes;
+}
+
+constexpr Consensus::LLMQType BLS24_TYPE{Consensus::LLMQType::LLMQ_TEST_BLS24};
+constexpr Consensus::LLMQType BLS24_ROTATED_TYPE{Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24};
+constexpr Consensus::LLMQType BASE_TYPE{Consensus::LLMQType::LLMQ_TEST};
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(bls24_llmq_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
+{
+    // 111 is taken by another implementation and stays unused
+    BOOST_CHECK(!Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(111)));
+    size_t count{0};
+    for (const auto& params : Consensus::available_llmqs) {
+        const uint8_t value{static_cast<uint8_t>(params.type)};
+        BOOST_CHECK_EQUAL(params.bls24, value == 110 || (value >= 112 && value <= 119));
+        BOOST_CHECK_EQUAL(Consensus::IsBls24LLMQ(params.type), params.bls24);
+        BOOST_CHECK(llmq::GetBLSScheme(params.type) == (params.bls24 ? BLSScheme::Bls24 : BLSScheme::Basic));
+        if (!params.bls24) continue;
+        count++;
+        // Each has the shape of the type whose name it extends
+        const std::string_view name{params.name};
+        BOOST_REQUIRE(name.ends_with("_bls24"));
+        const auto base{std::ranges::find_if(Consensus::available_llmqs, [&](const auto& other) {
+            return other.name == name.substr(0, name.size() - 6);
+        })};
+        BOOST_REQUIRE(base != Consensus::available_llmqs.end());
+        BOOST_CHECK_EQUAL(base->size, params.size);
+        BOOST_CHECK_EQUAL(base->minSize, params.minSize);
+        BOOST_CHECK_EQUAL(base->threshold, params.threshold);
+        BOOST_CHECK_EQUAL(base->dkgInterval, params.dkgInterval);
+        BOOST_CHECK_EQUAL(base->dkgPhaseBlocks, params.dkgPhaseBlocks);
+        BOOST_CHECK_EQUAL(base->signingActiveQuorumCount, params.signingActiveQuorumCount);
+        BOOST_CHECK_EQUAL(base->useRotation, params.useRotation);
+    }
+    BOOST_CHECK_EQUAL(count, 9U);
+    BOOST_CHECK(!Consensus::IsBls24LLMQ(Consensus::LLMQType::LLMQ_NONE));
+}
+
+BOOST_AUTO_TEST_CASE(dkg_messages)
+{
+    const size_t members{3};
+    const size_t threshold{2};
+    const uint256 quorum_hash{InsecureRand256()};
+    const uint256 pro_tx_hash{InsecureRand256()};
+    const CBLSSecretKey operator_key{NewKey()};
+    const size_t prefix{1 + 32 + 32};
+
+    llmq::CDKGContribution contribution;
+    contribution.llmqType = BLS24_TYPE;
+    contribution.quorumHash = quorum_hash;
+    contribution.proTxHash = pro_tx_hash;
+    std::vector<CBLSPublicKey> vvec;
+    for (size_t i{0}; i < threshold; i++) vvec.push_back(NewKey().GetPublicKey());
+    contribution.vvec = std::make_shared<std::vector<CBLSPublicKey>>(vvec);
+    contribution.contributions = std::make_shared<CBLSIESMultiRecipientObjects<CBLSSecretKey>>();
+    contribution.contributions->curve = BLSCurve::Bls24_509;
+    contribution.contributions->InitEncrypt(members);
+    std::vector<CBLSSecretKey> recipients;
+    std::vector<CBLSSecretKey> shares;
+    for (size_t i{0}; i < members; i++) {
+        recipients.push_back(NewKey());
+        shares.push_back(NewKey());
+        BOOST_REQUIRE(contribution.contributions->Encrypt(i, recipients[i].GetPublicKey(), shares[i]));
+    }
+    contribution.sig = operator_key.Sign(contribution.GetSignHash());
+    // A share of 52 bytes is padded to 64, four blocks of the cipher
+    const size_t blob{1 + 64};
+    const auto contribution_bytes{
+        RoundTrip(contribution, prefix + 1 + threshold * PK + PK + 32 + 1 + members * blob + SIG)};
+    const auto read_contribution{Read<llmq::CDKGContribution>(contribution_bytes)};
+    BOOST_CHECK(read_contribution.sig.VerifyInsecure(operator_key.GetPublicKey(), read_contribution.GetSignHash()));
+    for (size_t i{0}; i < members; i++) {
+        CBLSSecretKey share;
+        BOOST_REQUIRE(read_contribution.contributions->Decrypt(i, recipients[i], share));
+        BOOST_CHECK(share == shares[i]);
+        BOOST_CHECK(share.IsBls24());
+        // Not with the key of another member
+        CBLSSecretKey other;
+        BOOST_CHECK(!read_contribution.contributions->Decrypt(i, recipients[(i + 1) % members], other) || other != shares[i]);
+    }
+    // The same fields of a quorum on BLS12-381 are smaller keys and a larger signature
+    llmq::CDKGContribution contribution_381;
+    contribution_381.llmqType = BASE_TYPE;
+    contribution_381.vvec = std::make_shared<std::vector<CBLSPublicKey>>();
+    for (size_t i{0}; i < threshold; i++) contribution_381.vvec->push_back(NewKey(BLSCurve::Bls12_381).GetPublicKey());
+    contribution_381.contributions = std::make_shared<CBLSIESMultiRecipientObjects<CBLSSecretKey>>();
+    contribution_381.contributions->InitEncrypt(members);
+    for (size_t i{0}; i < members; i++) {
+        BOOST_REQUIRE(contribution_381.contributions->Encrypt(i, NewKey(BLSCurve::Bls12_381).GetPublicKey(),
+                                                              NewKey(BLSCurve::Bls12_381)));
+    }
+    contribution_381.sig = NewKey(BLSCurve::Bls12_381).Sign(contribution_381.GetSignHash());
+    RoundTrip(contribution_381, prefix + 1 + threshold * PK_381 + PK_381 + 32 + 1 + members * (1 + 32) + SIG_381);
+
+    llmq::CDKGComplaint complaint;
+    complaint.llmqType = BLS24_TYPE;
+    complaint.quorumHash = quorum_hash;
+    complaint.proTxHash = pro_tx_hash;
+    complaint.badMembers.assign(members, false);
+    complaint.complainForMembers.assign(members, false);
+    complaint.complainForMembers[1] = true;
+    complaint.sig = operator_key.Sign(complaint.GetSignHash());
+    const auto complaint_bytes{RoundTrip(complaint, prefix + 2 * (1 + 1) + SIG)};
+    const auto read_complaint{Read<llmq::CDKGComplaint>(complaint_bytes)};
+    BOOST_CHECK(read_complaint.sig.VerifyInsecure(operator_key.GetPublicKey(), read_complaint.GetSignHash()));
+
+    llmq::CDKGJustification justification;
+    justification.llmqType = BLS24_TYPE;
+    justification.quorumHash = quorum_hash;
+    justification.proTxHash = pro_tx_hash;
+    justification.contributions.push_back({1, shares[1]});
+    justification.contributions.push_back({2, shares[2]});
+    justification.sig = operator_key.Sign(justification.GetSignHash());
+    const auto justification_bytes{RoundTrip(justification, prefix + 1 + 2 * (4 + SK) + SIG)};
+    const auto read_justification{Read<llmq::CDKGJustification>(justification_bytes)};
+    BOOST_CHECK(read_justification.contributions[1].key == shares[2]);
+    BOOST_CHECK(read_justification.sig.VerifyInsecure(operator_key.GetPublicKey(), read_justification.GetSignHash()));
+
+    llmq::CDKGPrematureCommitment commitment;
+    commitment.llmqType = BLS24_TYPE;
+    commitment.quorumHash = quorum_hash;
+    commitment.proTxHash = pro_tx_hash;
+    commitment.validMembers.assign(members, true);
+    commitment.quorumPublicKey = vvec[0];
+    commitment.quorumVvecHash = InsecureRand256();
+    commitment.quorumSig = shares[0].Sign(commitment.GetSignHash());
+    commitment.sig = operator_key.Sign(commitment.GetSignHash());
+    const auto commitment_bytes{RoundTrip(commitment, prefix + (1 + 1) + PK + 32 + SIG + SIG)};
+    const auto read_commitment{Read<llmq::CDKGPrematureCommitment>(commitment_bytes)};
+    BOOST_CHECK(read_commitment.quorumPublicKey == vvec[0]);
+    BOOST_CHECK(read_commitment.sig.VerifyInsecure(operator_key.GetPublicKey(), read_commitment.GetSignHash()));
+    BOOST_CHECK(read_commitment.quorumSig.VerifyInsecure(shares[0].GetPublicKey(), read_commitment.GetSignHash()));
+
+    // Bytes that are no point of the group fail the read of every one of them
+    for (const auto* bytes : {&contribution_bytes, &complaint_bytes, &justification_bytes, &commitment_bytes}) {
+        std::vector<uint8_t> bad{*bytes};
+        bad[bad.size() - 5] ^= 0x01;
+        const bool reads{bytes == &contribution_bytes   ? Reads<llmq::CDKGContribution>(bad) :
+                         bytes == &complaint_bytes      ? Reads<llmq::CDKGComplaint>(bad) :
+                         bytes == &justification_bytes  ? Reads<llmq::CDKGJustification>(bad) :
+                                                          Reads<llmq::CDKGPrematureCommitment>(bad)};
+        // The byte changed is of the x coordinate of the signature: about half of all values are the
+        // coordinate of a point of the curve, and one in 2^101 of those is in the group
+        BOOST_CHECK(!reads);
+    }
+    // A message of the size of the other curve is not read
+    std::vector<uint8_t> as_other_type{commitment_bytes};
+    as_other_type[0] = static_cast<uint8_t>(BASE_TYPE);
+    BOOST_CHECK(!Reads<llmq::CDKGPrematureCommitment>(as_other_type));
+}
+
+BOOST_AUTO_TEST_CASE(final_commitment_versions)
+{
+    const size_t members{3};
+    const CBLSSecretKey quorum_key{NewKey()};
+    for (const bool indexed : {false, true}) {
+        llmq::CFinalCommitment qc;
+        qc.nVersion = indexed ? llmq::CFinalCommitment::BLS24_INDEXED_QUORUM_VERSION
+                              : llmq::CFinalCommitment::BLS24_NON_INDEXED_QUORUM_VERSION;
+        qc.llmqType = indexed ? BLS24_ROTATED_TYPE : BLS24_TYPE;
+        qc.quorumHash = InsecureRand256();
+        qc.quorumIndex = indexed ? 1 : 0;
+        qc.signers.assign(members, true);
+        qc.validMembers.assign(members, true);
+        qc.quorumPublicKey = quorum_key.GetPublicKey();
+        qc.quorumVvecHash = InsecureRand256();
+        qc.quorumSig = quorum_key.Sign(InsecureRand256());
+        qc.membersSig = quorum_key.Sign(InsecureRand256());
+        BOOST_CHECK(qc.GetBLSScheme() == BLSScheme::Bls24);
+        BOOST_CHECK_EQUAL(qc.IsIndexed(), indexed);
+        const auto bytes{RoundTrip(qc, 2 + 1 + 32 + (indexed ? 2 : 0) + 2 * (1 + 1) + PK + 32 + SIG + SIG)};
+        const auto read{Read<llmq::CFinalCommitment>(bytes)};
+        BOOST_CHECK(read.quorumPublicKey == qc.quorumPublicKey);
+        BOOST_CHECK(read.quorumSig == qc.quorumSig);
+        BOOST_CHECK(read.membersSig == qc.membersSig);
+
+        // The same commitment with a version of BLS12-381 is not read: the sizes differ
+        std::vector<uint8_t> other_version{bytes};
+        other_version[0] = indexed ? llmq::CFinalCommitment::BASIC_BLS_INDEXED_QUORUM_VERSION
+                                   : llmq::CFinalCommitment::BASIC_BLS_NON_INDEXED_QUORUM_VERSION;
+        BOOST_CHECK(!Reads<llmq::CFinalCommitment>(other_version));
+    }
+    const auto& params{*std::ranges::find_if(Consensus::available_llmqs, [](const auto& p) { return p.type == BLS24_TYPE; })};
+    BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, false, true), 5);
+    BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, true, true), 6);
+    BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, false, false), 5);
+}
+
+BOOST_AUTO_TEST_CASE(recovered_signatures_and_signature_shares)
+{
+    const CBLSSecretKey key{NewKey()};
+    const uint256 hash{InsecureRand256()};
+    CBLSLazySignature lazy;
+    lazy.Set(key.Sign(hash));
+    const llmq::CRecoveredSig recovered{BLS24_TYPE, InsecureRand256(), InsecureRand256(), hash, lazy};
+    const auto bytes{Bytes(recovered)};
+    BOOST_CHECK_EQUAL(bytes.size(), 1 + 32 + 32 + 32 + SIG);
+    DataStream ss{bytes};
+    llmq::CRecoveredSig read;
+    ss >> read;
+    BOOST_CHECK(ss.empty());
+    BOOST_CHECK(read.sig.Get() == key.Sign(hash));
+    BOOST_CHECK(read.GetHash() == recovered.GetHash());
+
+    // That of a quorum on BLS12-381 is as it was
+    const CBLSSecretKey key_381{NewKey(BLSCurve::Bls12_381)};
+    CBLSLazySignature lazy_381;
+    lazy_381.Set(key_381.Sign(hash));
+    const llmq::CRecoveredSig recovered_381{BASE_TYPE, InsecureRand256(), InsecureRand256(), hash, lazy_381};
+    BOOST_CHECK_EQUAL(Bytes(recovered_381).size(), 1 + 32 + 32 + 32 + SIG_381);
+
+    // A signature share names its quorum type as a recovered signature does
+    const llmq::CSigShare share{BLS24_TYPE, InsecureRand256(), InsecureRand256(), hash, 2, lazy};
+    const auto share_bytes{Bytes(share)};
+    BOOST_CHECK_EQUAL(share_bytes.size(), 1 + 32 + 2 + 32 + 32 + SIG);
+    BOOST_CHECK(Read<llmq::CSigShare>(share_bytes).sigShare.Get() == key.Sign(hash));
+
+    llmq::CBatchedSigShares batch;
+    batch.scheme = BLSScheme::Bls24;
+    batch.sessionId = 7;
+    for (uint16_t member{0}; member < 3; member++) {
+        CBLSLazySignature share;
+        share.Set(NewKey().Sign(hash));
+        batch.sigShares.emplace_back(member, share);
+    }
+    const auto batch_bytes{Bytes(batch)};
+    BOOST_CHECK_EQUAL(batch_bytes.size(), 1 + 1 + 3 * (2 + SIG));
+    llmq::CBatchedSigShares read_batch;
+    read_batch.scheme = BLSScheme::Bls24;
+    DataStream batch_stream{batch_bytes};
+    batch_stream >> read_batch;
+    BOOST_CHECK(batch_stream.empty());
+    BOOST_CHECK(read_batch.sigShares[2].second.Get() == batch.sigShares[2].second.Get());
+    // Read as shares of BLS12-381 the batch does not end where it should
+    llmq::CBatchedSigShares wrong;
+    DataStream wrong_stream{batch_bytes};
+    BOOST_CHECK_THROW(wrong_stream >> wrong, std::ios_base::failure);
+}
+
+BOOST_AUTO_TEST_CASE(chainlock_message_forms)
+{
+    const uint256 block_hash{InsecureRand256()};
+    const int32_t height{1234};
+
+    // BLS12-381: what the "clsig" message always carried
+    const CBLSSignature sig_381{NewKey(BLSCurve::Bls12_381).Sign(block_hash)};
+    const chainlock::ChainLockSig clsig_381{height, block_hash, sig_381};
+    BOOST_CHECK_EQUAL(clsig_381.GetScheme(), chainlock::ChainLockSig::SCHEME_BLS12_381);
+    const auto bytes_381{Bytes(clsig_381)};
+    BOOST_CHECK_EQUAL(bytes_381.size(), 4 + 32 + SIG_381);
+    BOOST_CHECK(Bytes(Read<chainlock::ChainLockSig>(bytes_381)) == bytes_381);
+
+    // BLS24-509: a scheme id and the proof as a byte string
+    const CBLSSignature sig{NewKey().Sign(block_hash)};
+    const chainlock::ChainLockSig clsig{height, block_hash, sig};
+    BOOST_CHECK_EQUAL(clsig.GetScheme(), chainlock::ChainLockSig::SCHEME_BLS24_509);
+    const auto bytes{Bytes(clsig)};
+    BOOST_CHECK_EQUAL(bytes.size(), 4 + 32 + 1 + 1 + SIG);
+    BOOST_CHECK_EQUAL(bytes[36], 1);
+    BOOST_CHECK_EQUAL(bytes[37], SIG);
+
+    const auto read_with_scheme = [](const std::vector<uint8_t>& data, chainlock::ChainLockSig& out) {
+        try {
+            DataStream ss{data};
+            out.UnserializeWithScheme(ss);
+            return ss.empty();
+        } catch (const std::ios_base::failure&) {
+            return false;
+        }
+    };
+    chainlock::ChainLockSig read;
+    BOOST_REQUIRE(read_with_scheme(bytes, read));
+    BOOST_CHECK(read.getSig() == sig);
+    BOOST_CHECK_EQUAL(read.getHeight(), height);
+    BOOST_CHECK(read.getBlockHash() == block_hash);
+    BOOST_CHECK(Bytes(read) == bytes);
+    BOOST_CHECK(::SerializeHash(read) == ::SerializeHash(clsig));
+    BOOST_CHECK(::SerializeHash(clsig) != ::SerializeHash(clsig_381));
+
+    chainlock::ChainLockSig rejected;
+    std::vector<uint8_t> bad{bytes};
+    bad[36] = 0; // the scheme of BLS12-381 has its own message
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    bad[36] = 2; // a scheme that is not known
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    bad = bytes;
+    bad[37] = SIG - 1; // a proof that is too short
+    bad.pop_back();
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    bad = bytes;
+    bad.back() ^= 1; // not a point of the group
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    bad = bytes;
+    std::fill(bad.begin() + 38, bad.end(), 0); // no signature
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    bad = bytes;
+    bad.push_back(0); // more than the proof
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    // A proof longer than any known is refused before it is read
+    bad.assign(bytes.begin(), bytes.begin() + 37);
+    bad.push_back(97);
+    bad.resize(bad.size() + 97, 1);
+    BOOST_CHECK(!read_with_scheme(bad, rejected));
+    // The form of BLS12-381 is not that of a scheme
+    BOOST_CHECK(!read_with_scheme(bytes_381, rejected));
+    // The other way round the 64 bytes are not the 96 of the old form
+    BOOST_CHECK(!Reads<chainlock::ChainLockSig>(bytes));
+}
+
+BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
+{
+    const uint256 block_hash{InsecureRand256()};
+    CCbTx v4;
+    v4.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS;
+    v4.nHeight = 1000;
+    v4.merkleRootMNList = InsecureRand256();
+    v4.merkleRootQuorums = InsecureRand256();
+    v4.bestCLHeightDiff = 3;
+    v4.bestCLSignature.Set(NewKey(BLSCurve::Bls12_381).Sign(block_hash));
+    v4.creditPoolBalance = 123456789;
+    v4.merkleRootAssetUnlocks = InsecureRand256();
+    const auto v4_bytes{RoundTrip(v4, 2 + 4 + 32 + 32 + 1 + SIG_381 + 8 + 32)};
+
+    // Version 5 with a ChainLock of BLS12-381: the fields of version 4, then scheme 0 and no proof
+    CCbTx v5{v4};
+    v5.nVersion = CCbTx::Version::CLSIG_SCHEME;
+    const auto v5_bytes{RoundTrip(v5, v4_bytes.size() + 1 + 1)};
+    BOOST_CHECK(std::equal(v4_bytes.begin() + 2, v4_bytes.end(), v5_bytes.begin() + 2));
+    BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size()], CCbTx::CL_SCHEME_BLS12_381);
+    BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size() + 1], 0);
+
+    // With one of BLS24-509: the 96 bytes are zero and nothing before the new fields has moved
+    const CBLSSignature sig{NewKey().Sign(block_hash)};
+    CCbTx v5_bls24{v5};
+    v5_bls24.bestCLSignature.Set(sig);
+    const auto v5_bls24_bytes{RoundTrip(v5_bls24, v4_bytes.size() + 1 + 1 + SIG)};
+    const size_t sig_offset{2 + 4 + 32 + 32 + 1};
+    BOOST_CHECK(std::all_of(v5_bls24_bytes.begin() + sig_offset, v5_bls24_bytes.begin() + sig_offset + SIG_381,
+                            [](uint8_t b) { return b == 0; }));
+    // The credit pool balance and the root after it are where version 4 has them
+    BOOST_CHECK(std::equal(v4_bytes.begin() + sig_offset + SIG_381, v4_bytes.end(),
+                           v5_bls24_bytes.begin() + sig_offset + SIG_381));
+    BOOST_CHECK_EQUAL(v5_bls24_bytes[v4_bytes.size()], CCbTx::CL_SCHEME_BLS24_509);
+    BOOST_CHECK_EQUAL(v5_bls24_bytes[v4_bytes.size() + 1], SIG);
+    const CCbTx read{Read<CCbTx>(v5_bls24_bytes)};
+    BOOST_CHECK(read.bestCLSignature.Get() == sig);
+    BOOST_CHECK(read.bestCLSignature.Get().IsBls24());
+    BOOST_CHECK_EQUAL(read.creditPoolBalance, v4.creditPoolBalance);
+    BOOST_CHECK(read.merkleRootAssetUnlocks == v4.merkleRootAssetUnlocks);
+
+    // No ChainLock at all
+    CCbTx v5_null{v5};
+    v5_null.bestCLHeightDiff = 0;
+    v5_null.bestCLSignature = CBLSLazySignature();
+    const auto v5_null_bytes{RoundTrip(v5_null, v4_bytes.size() + 2)};
+    BOOST_CHECK(!Read<CCbTx>(v5_null_bytes).bestCLSignature.Get().IsValid());
+
+    TxValidationState state;
+    BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bls24_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, state));
+    BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, state));
+
+    // What version 5 does not read
+    std::vector<uint8_t> bad{v5_bls24_bytes};
+    bad[v4_bytes.size()] = 2; // a scheme that is not known
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bls24_bytes;
+    bad[v4_bytes.size()] = CCbTx::CL_SCHEME_BLS12_381; // a proof next to the scheme that has none
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bls24_bytes;
+    std::copy(v4_bytes.begin() + sig_offset, v4_bytes.begin() + sig_offset + SIG_381, bad.begin() + sig_offset);
+    BOOST_CHECK(!Reads<CCbTx>(bad)); // two ChainLocks
+    bad = v5_bls24_bytes;
+    std::fill(bad.end() - SIG, bad.end(), 0); // a proof of zeros
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bls24_bytes;
+    bad[v4_bytes.size() + 1] = SIG - 1; // a proof of the wrong size
+    bad.pop_back();
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bytes;
+    bad[v4_bytes.size()] = CCbTx::CL_SCHEME_BLS24_509; // the scheme without its proof
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bytes;
+    bad.pop_back(); // version 5 without the new fields
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    // A proof that is no point of the group is read, as the 96 bytes are, and fails the check
+    bad = v5_bls24_bytes;
+    bad.back() ^= 1;
+    BOOST_REQUIRE(Reads<CCbTx>(bad));
+    TxValidationState bad_state;
+    BOOST_CHECK(!CheckCbTx(Read<CCbTx>(bad), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, bad_state));
+    BOOST_CHECK_EQUAL(bad_state.GetRejectReason(), "bad-cbtx-payload");
+
+    // Earlier versions never write a signature of BLS24-509 into the 96 bytes
+    CCbTx v4_with_bls24{v4};
+    v4_with_bls24.bestCLSignature.Set(sig);
+    const auto v4_with_bls24_bytes{Bytes(v4_with_bls24)};
+    BOOST_CHECK_EQUAL(v4_with_bls24_bytes.size(), v4_bytes.size());
+    BOOST_CHECK(std::all_of(v4_with_bls24_bytes.begin() + sig_offset, v4_with_bls24_bytes.begin() + sig_offset + SIG_381,
+                            [](uint8_t b) { return b == 0; }));
+}
+
+BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
+{
+    instantsend::InstantSendLock lock;
+    lock.inputs = {COutPoint{InsecureRand256(), 0}, COutPoint{InsecureRand256(), 1}};
+    lock.txid = InsecureRand256();
+    lock.cycleHash = InsecureRand256();
+    const size_t without_sig{1 + 1 + 2 * 36 + 32 + 32};
+
+    lock.sig.Set(NewKey(BLSCurve::Bls12_381).Sign(lock.txid));
+    BOOST_CHECK_EQUAL(lock.nVersion, 1);
+    const auto v1_bytes{RoundTrip(lock, without_sig + SIG_381)};
+
+    lock.nVersion = instantsend::InstantSendLock::BLS24_VERSION;
+    const CBLSSignature sig{NewKey().Sign(lock.txid)};
+    lock.sig.Set(sig);
+    const auto v2_bytes{RoundTrip(lock, without_sig + SIG)};
+    BOOST_CHECK_EQUAL(v2_bytes[0], 2);
+    BOOST_CHECK(Read<instantsend::InstantSendLock>(v2_bytes).sig.Get() == sig);
+    // The request a lock is signed for does not depend on its version
+    BOOST_CHECK(Read<instantsend::InstantSendLock>(v1_bytes).GetRequestId() == lock.GetRequestId());
+
+    // A lock that names the other version does not end where it should
+    std::vector<uint8_t> bad{v2_bytes};
+    bad[0] = 1;
+    BOOST_CHECK(!Reads<instantsend::InstantSendLock>(bad));
+    bad = v1_bytes;
+    bad[0] = 2;
+    BOOST_CHECK(!Reads<instantsend::InstantSendLock>(bad));
+
+    BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(BLS24_ROTATED_TYPE), 2);
+    BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024), 1);
+}
+
+BOOST_AUTO_TEST_CASE(ehf_signal_version_2)
+{
+    MNHFTxPayload payload;
+    payload.signal.versionBit = 9;
+    payload.signal.quorumHash = InsecureRand256();
+    const uint256 request_id{payload.GetRequestId()};
+    payload.signal.sig = NewKey(BLSCurve::Bls12_381).Sign(request_id);
+    const auto v1_bytes{RoundTrip(payload, 1 + 1 + 32 + SIG_381)};
+
+    payload.nVersion = MNHFTxPayload::BLS24_VERSION;
+    payload.signal.sig = NewKey().Sign(request_id);
+    const auto v2_bytes{RoundTrip(payload, 1 + 1 + 32 + SIG)};
+    BOOST_CHECK(payload.GetRequestId() == request_id);
+    TxValidationState state;
+    BOOST_CHECK(payload.IsTriviallyValid(state));
+    BOOST_CHECK(payload.GetBLSScheme() == BLSScheme::Bls24);
+
+    // What is signed has the place of the signature, of the size of its version, as zeros
+    MNHFTxPayload unsigned_payload{payload};
+    unsigned_payload.signal.sig = CBLSSignature();
+    const auto unsigned_bytes{Bytes(unsigned_payload)};
+    BOOST_CHECK_EQUAL(unsigned_bytes.size(), v2_bytes.size());
+    BOOST_CHECK(std::all_of(unsigned_bytes.end() - SIG, unsigned_bytes.end(), [](uint8_t b) { return b == 0; }));
+
+    std::vector<uint8_t> bad{v2_bytes};
+    bad[0] = 1;
+    BOOST_CHECK(!Reads<MNHFTxPayload>(bad));
+    bad = v1_bytes;
+    bad[0] = 2;
+    BOOST_CHECK(!Reads<MNHFTxPayload>(bad));
+    payload.nVersion = 3;
+    BOOST_CHECK(!payload.IsTriviallyValid(state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-mnhf-version");
+}
+
+BOOST_AUTO_TEST_CASE(asset_unlock_version_3)
+{
+    const uint256 quorum_hash{InsecureRand256()};
+    const CBLSSecretKey key{NewKey()};
+    const CBLSSignature sig{key.Sign(InsecureRand256())};
+
+    const CAssetUnlockPayload v2{2, 77, 3000, 1500, quorum_hash, NewKey(BLSCurve::Bls12_381).Sign(quorum_hash)};
+    const auto v2_bytes{RoundTrip(v2, ASSET_UNLOCK_PAYLOAD_SIZE)};
+
+    const CAssetUnlockPayload v3{3, 77, 3000, 1500, quorum_hash, sig};
+    const auto v3_bytes{RoundTrip(v3, 1 + 8 + 4 + 4 + 32 + 1 + 1 + SIG)};
+    BOOST_CHECK(v3.IsBls24());
+    BOOST_CHECK(!v2.IsBls24());
+    BOOST_CHECK(std::equal(v2_bytes.begin() + 1, v2_bytes.begin() + 49, v3_bytes.begin() + 1));
+    BOOST_CHECK_EQUAL(v3_bytes[49], CAssetUnlockPayload::SCHEME_BLS24_509);
+    BOOST_CHECK_EQUAL(v3_bytes[50], SIG);
+    BOOST_CHECK(Read<CAssetUnlockPayload>(v3_bytes).getQuorumSig() == sig);
+
+    // What a quorum signs: the payload with its scheme and an empty proof
+    const CAssetUnlockPayload unsigned_v3{3, 77, 3000, 1500, quorum_hash, CBLSSignature{}};
+    const auto unsigned_bytes{RoundTrip(unsigned_v3, 1 + 8 + 4 + 4 + 32 + 1 + 1)};
+    BOOST_CHECK(std::equal(unsigned_bytes.begin(), unsigned_bytes.begin() + 50, v3_bytes.begin()));
+    BOOST_CHECK_EQUAL(unsigned_bytes[50], 0);
+
+    std::vector<uint8_t> bad{v3_bytes};
+    bad[49] = 0; // no scheme
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+    bad[49] = 2; // a scheme that is not known
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+    bad = v3_bytes;
+    bad[50] = SIG - 1;
+    bad.pop_back();
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+    bad = v3_bytes;
+    bad.back() ^= 1; // not a point of the group
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+    bad = v3_bytes;
+    bad.push_back(0);
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+    bad.assign(v3_bytes.begin(), v3_bytes.begin() + 50);
+    bad.push_back(SIG_381); // a signature of BLS12-381 as the proof
+    bad.resize(bad.size() + SIG_381, 1);
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+    bad = v2_bytes;
+    bad[0] = 3; // version 2 renamed
+    BOOST_CHECK(!Reads<CAssetUnlockPayload>(bad));
+
+    // The transaction hash of version 3 leaves the signing info out, as that of version 2 zeroes it:
+    // one withdrawal has one txid whoever signed it and for whichever height
+    const auto unlock_tx = [](const CAssetUnlockPayload& payload) {
+        CMutableTransaction tx;
+        tx.nVersion = 3;
+        tx.nType = TRANSACTION_ASSET_UNLOCK;
+        tx.vout.emplace_back(1000, CScript() << OP_TRUE);
+        SetTxPayload(tx, payload);
+        return tx;
+    };
+    const CMutableTransaction tx_a{unlock_tx(v3)};
+    const CMutableTransaction tx_b{unlock_tx(CAssetUnlockPayload{3, 77, 3000, 1600, InsecureRand256(), NewKey().Sign(quorum_hash)})};
+    const CMutableTransaction tx_unsigned{unlock_tx(unsigned_v3)};
+    const CMutableTransaction tx_other_index{unlock_tx(CAssetUnlockPayload{3, 78, 3000, 1500, quorum_hash, sig})};
+    const CMutableTransaction tx_other_fee{unlock_tx(CAssetUnlockPayload{3, 77, 3001, 1500, quorum_hash, sig})};
+    BOOST_CHECK(IsAssetUnlockPayload(tx_a) && IsAssetUnlockWithStableTxid(tx_a));
+    BOOST_CHECK(IsAssetUnlockPayload(tx_unsigned) && IsAssetUnlockWithStableTxid(tx_unsigned));
+    BOOST_CHECK(tx_a.GetHash() == tx_b.GetHash());
+    BOOST_CHECK(tx_a.GetHash() == tx_unsigned.GetHash());
+    BOOST_CHECK(tx_a.GetHash() != tx_other_index.GetHash());
+    BOOST_CHECK(tx_a.GetHash() != tx_other_fee.GetHash());
+    BOOST_CHECK(CTransaction{tx_a}.GetHash() == tx_a.GetHash());
+    // Each instance still has its own hash for the commitment of the coinbase
+    BOOST_CHECK(CTransaction{tx_a}.GetInstanceHash() != CTransaction{tx_b}.GetInstanceHash());
+    // The outputs are part of the txid as before
+    CMutableTransaction tx_other_output{tx_a};
+    tx_other_output.vout[0].nValue++;
+    BOOST_CHECK(tx_a.GetHash() != tx_other_output.GetHash());
+    // And it is not the txid of the same withdrawal as version 2
+    const CMutableTransaction tx_v2{unlock_tx(v2)};
+    BOOST_CHECK(IsAssetUnlockWithStableTxid(tx_v2));
+    BOOST_CHECK(tx_v2.GetHash() != tx_a.GetHash());
+    BOOST_CHECK_EQUAL(GetAssetUnlockIndex(tx_a), 77U);
+    // Payloads of other sizes are no asset unlock payloads, whatever their version byte
+    CMutableTransaction tx_short{tx_a};
+    tx_short.vExtraPayload.resize(ASSET_UNLOCK_SCHEME_PAYLOAD_MIN_SIZE - 1);
+    BOOST_CHECK(!IsAssetUnlockPayload(tx_short));
+    CMutableTransaction tx_long{tx_a};
+    tx_long.vExtraPayload.resize(ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE + 1);
+    BOOST_CHECK(!IsAssetUnlockPayload(tx_long));
+}
+
+BOOST_AUTO_TEST_CASE(operator_key_transaction)
+{
+    const CBLSSecretKey key{NewKey()};
+    CProUpBls24Tx ptx;
+    ptx.proTxHash = InsecureRand256();
+    ptx.pubKeyOperatorBls24 = key.GetPublicKey();
+    ptx.possession = key.ProvePossession();
+    ptx.inputsHash = InsecureRand256();
+    const size_t without_sig{2 + 32 + 1 + PK + SIG + 32};
+
+    const std::pair<CProUpBls24Tx::Auth, size_t> auths[]{
+        {CProUpBls24Tx::Auth::OPERATOR_BLS12_381, SIG_381},
+        {CProUpBls24Tx::Auth::OPERATOR_BLS24, SIG},
+        {CProUpBls24Tx::Auth::OWNER, 65},
+    };
+    for (const auto& [auth, sig_size] : auths) {
+        ptx.auth = auth;
+        ptx.vchSig.assign(sig_size, 1);
+        const auto bytes{RoundTrip(ptx, without_sig + 1 + sig_size)};
+        TxValidationState state;
+        BOOST_CHECK(ptx.IsTriviallyValid(state, /*check_sigs=*/true));
+        // The signature is not part of what is signed
+        CProUpBls24Tx other{ptx};
+        other.vchSig.assign(sig_size, 2);
+        BOOST_CHECK(::SerializeSigHash(other) == ::SerializeSigHash(ptx));
+        other.inputsHash = InsecureRand256();
+        BOOST_CHECK(::SerializeSigHash(other) != ::SerializeSigHash(ptx));
+        // A signature of the size of another way to authorise
+        for (const auto& [other_auth, other_size] : auths) {
+            if (other_size == sig_size) continue;
+            CProUpBls24Tx wrong{ptx};
+            wrong.vchSig.assign(other_size, 1);
+            TxValidationState wrong_state;
+            BOOST_CHECK(!wrong.IsTriviallyValid(wrong_state, /*check_sigs=*/true));
+            BOOST_CHECK_EQUAL(wrong_state.GetRejectReason(), "bad-protx-bls24-auth");
+        }
+        // A way to authorise that is not known is read and then refused
+        std::vector<uint8_t> unknown_auth{bytes};
+        unknown_auth[34] = 3;
+        BOOST_REQUIRE(Reads<CProUpBls24Tx>(unknown_auth));
+        TxValidationState unknown_state;
+        BOOST_CHECK(!Read<CProUpBls24Tx>(unknown_auth).IsTriviallyValid(unknown_state, /*check_sigs=*/true));
+        BOOST_CHECK_EQUAL(unknown_state.GetRejectReason(), "bad-protx-bls24-auth");
+    }
+
+    TxValidationState state;
+    CProUpBls24Tx bad{ptx};
+    bad.nVersion = 2;
+    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-version");
+
+    // The proof of possession of another key, and a signature that is none
+    bad = ptx;
+    bad.possession = NewKey().ProvePossession();
+    state = TxValidationState{};
+    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
+    BOOST_CHECK(bad.IsTriviallyValid(state, /*check_sigs=*/false));
+    bad.possession = key.Sign(::SerializeHash(key.GetPublicKey()));
+    state = TxValidationState{};
+    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+
+    // No key, and a key of the other curve
+    bad = ptx;
+    bad.pubKeyOperatorBls24 = CBLSPublicKey();
+    state = TxValidationState{};
+    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-key");
+    bad.pubKeyOperatorBls24 = NewKey(BLSCurve::Bls12_381).GetPublicKey();
+    state = TxValidationState{};
+    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-key");
+
+    // A signature longer than any way to authorise has is not read
+    ptx.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381;
+    ptx.vchSig.assign(CProUpBls24Tx::MAX_SIG_SIZE + 1, 1);
+    BOOST_CHECK(!Reads<CProUpBls24Tx>(Bytes(ptx)));
+}
+
+BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
+{
+    CDeterministicMNState state;
+    state.nVersion = ProTxVersion::BasicBLS;
+    state.pubKeyOperator.Set(NewKey(BLSCurve::Bls12_381).GetPublicKey());
+    state.netInfo = NetInfoInterface::MakeNetInfo(state.nVersion);
+    state.keyIDOwner = CKeyID{uint160{std::vector<uint8_t>(20, 7)}};
+    state.keyIDVoting = state.keyIDOwner;
+    BOOST_CHECK(!state.HasBls24OperatorKey());
+    const auto without_key{Bytes(state)};
+    BOOST_CHECK(Bytes(Read<CDeterministicMNState>(without_key)) == without_key);
+
+    const CBLSPublicKey key{NewKey().GetPublicKey()};
+    state.pubKeyOperatorBls24.Set(key);
+    BOOST_CHECK(state.HasBls24OperatorKey());
+    const auto with_key{Bytes(state)};
+    // The key is what is added, after everything a state without one has
+    BOOST_CHECK_EQUAL(with_key.size(), without_key.size() + PK);
+    BOOST_CHECK(std::equal(with_key.end() - PK, with_key.end(), key.ToByteVector(BLSScheme::Bls24).begin()));
+    const auto read{Read<CDeterministicMNState>(with_key)};
+    BOOST_CHECK(read.pubKeyOperatorBls24.Get() == key);
+    BOOST_CHECK(read.pubKeyOperator == state.pubKeyOperator);
+    BOOST_CHECK(read.QuorumOperatorKey(/*bls24=*/true) == key);
+    BOOST_CHECK(read.QuorumOperatorKey(/*bls24=*/false) == state.pubKeyOperator.Get());
+
+    // A change of the key is a field of the diff between two states, and only that
+    CDeterministicMNState changed{state};
+    changed.pubKeyOperatorBls24.Set(NewKey().GetPublicKey());
+    const CDeterministicMNStateDiff diff{state, changed};
+    BOOST_CHECK_EQUAL(diff.fields, static_cast<uint32_t>(CDeterministicMNStateDiff::Field_pubKeyOperatorBls24));
+    const auto diff_bytes{Bytes(diff)};
+    CDeterministicMNStateDiff read_diff{Read<CDeterministicMNStateDiff>(diff_bytes)};
+    CDeterministicMNState applied{state};
+    read_diff.ApplyToState(applied);
+    BOOST_CHECK(applied.pubKeyOperatorBls24 == changed.pubKeyOperatorBls24);
+    BOOST_CHECK(applied.pubKeyOperator == state.pubKeyOperator);
+    BOOST_CHECK(CDeterministicMNStateDiff(state, state).fields == 0);
+
+    // A new operator key on BLS12-381 is a new operator: the key on BLS24-509 goes with the old one
+    changed.ResetOperatorFields();
+    BOOST_CHECK(!changed.HasBls24OperatorKey());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
