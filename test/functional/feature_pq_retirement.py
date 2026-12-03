@@ -178,6 +178,22 @@ class PQRetirementTest(BitcoinTestFramework):
         self.mine()
         tripwire_height = node.getblockcount()
         assert proof_txid not in node.getrawmempool()
+
+        self.log.info("A chain that does not let a retirement open post-quantum payouts keeps them shut")
+        # As the main network and the test network are built: there a payout that Dash Platform
+        # cannot read must not appear because someone spent the tripwire
+        shut = self.nodes[2]
+        with shut.assert_debug_log(expected_msgs=["DisconnectPQUntrackedBlocks: the "]):
+            self.restart_node(2, self.pq_args + ["-pqmnpayoutswithretirement=0"])
+            self.wait_until(lambda: shut.getbestblockhash() == node.getbestblockhash())
+        info = shut.getpqinfo()
+        assert_equal(info["tripwire_height"], tripwire_height)
+        assert_equal(info["instantsend_cutoff"], True)
+        assert_equal(info["masternode_payouts"], False)
+        self.restart_node(2, self.pq_args)
+        self.connect_nodes(1, 2)
+        self.wait_until(lambda: shut.getbestblockhash() == node.getbestblockhash())
+        assert_equal(shut.getpqinfo()["masternode_payouts"], True)
         assert_equal(node.getpqinfo()["tripwire_height"], tripwire_height)
         retirement_height = tripwire_height + GRACE
         assert_equal(node.getpqinfo()["retirement_height"], retirement_height)

@@ -13,7 +13,8 @@ has: with the proof spent while it was away, before it went, on a chain it
 left again while it was away, with the chain state rebuilt, on a pruned node
 that still has those blocks, and on one that has not, which says how to get
 them. A node that is killed before it wrote the block it connected connects
-it again like any node.
+it again like any node. A node that is started with other parameters for the
+retirement connects its blocks again as well, and refuses what they refuse.
 
 --untracking-dashd names a dashd without the tripwire code to run in between.
 With it the test also has a node follow a chain that only such a version
@@ -139,6 +140,7 @@ class PQDowngradeTest(BitcoinTestFramework):
             self.mine()
         bounty = self.fund_script(tripwire_script, 5 * COIN)
         legacy_coin = self.fund_script(legacy_script, 3 * COIN)
+        early_coin = self.fund_script(legacy_script, 2 * COIN)
         self.mine(2)
         for index in self.connected:
             assert_equal(self.nodes[index].getpqinfo()["active"], True)
@@ -214,6 +216,30 @@ class PQDowngradeTest(BitcoinTestFramework):
         self.run_tracking(PRUNED)
         self.assert_as_miner(PRUNED)
         assert_equal(self.nodes[PRUNED].getpqinfo()["tripwire_height"], tripwire_height)
+
+        self.log.info("A node that is started with another grace period connects its blocks again under it")
+        # A spend that rests on ECDSA alone, in a block of the grace period
+        miner.sendrawtransaction(p2pkh_spend(legacy_key, *early_coin, 2 * COIN, CScript(sink)))
+        spend_block = self.mine()[0]
+        spend_height = miner.getblockcount()
+        assert_greater_than(tripwire_height + GRACE, spend_height)
+        self.mine()
+        # With a grace period that ended at that block, the block is one this node refuses.
+        # What it recorded of its blocks was recorded under the other grace period.
+        self.connected.remove(RIVAL)
+        shorter = [arg for arg in self.pq_args if not arg.startswith("-pqretirementgrace")] + [f"-pqretirementgrace={spend_height - tripwire_height}"]
+        with rival.assert_debug_log(expected_msgs=["DisconnectPQUntrackedBlocks: the "]):
+            self.restart_node(RIVAL, shorter)
+            self.wait_until(lambda: rival.getblockcount() == spend_height - 1)
+        assert_equal(rival.getpqinfo()["retirement_height"], spend_height)
+        assert_equal(rival.getblock(spend_block)["confirmations"], -1)
+        # Under the grace period of the others it is their chain again
+        with rival.assert_debug_log(expected_msgs=["DisconnectPQUntrackedBlocks: the "]):
+            self.restart_node(RIVAL, self.pq_args)
+        rival.reconsiderblock(spend_block)
+        self.connect_nodes(MINER, RIVAL)
+        self.connected.append(RIVAL)
+        self.assert_as_miner(RIVAL)
 
         self.log.info("After the grace period every one of them refuses what the others refuse")
         self.mine(GRACE)

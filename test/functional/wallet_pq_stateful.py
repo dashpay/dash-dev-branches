@@ -18,9 +18,11 @@ A state is taken for a signature that is sent, and for nothing else.
 import shutil
 import sqlite3
 import subprocess
+import time
 from decimal import Decimal
 
-from test_framework.messages import COIN, tx_from_hex
+from test_framework.messages import COIN, msg_tx, tx_from_hex
+from test_framework.p2p import P2PInterface
 from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
@@ -207,87 +209,191 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         decoded = node.decoderawtransaction(tx_hex)
         return int((Decimal(input_total) - sum(Decimal(str(o["value"])) for o in decoded["vout"])) * COIN)
 
+    def reused(self, wallet):
+        return sorted(a["address"] for a in wallet.pqgetwalletinfo(True)["addresses"] if a.get("shrincs_reused"))
+
+    def twins(self, name, addresses, coins=1):
+        """A stateful wallet with coins at some addresses, and a copy of its whole data directory on the second node."""
+        node, other = self.nodes[:2]
+        wallet = self.stateful_wallet(node, name)
+        made = [wallet.pqgetnewaddress() for _ in range(addresses)]
+        funded = [self.fund(address, coins) for address in made]
+        self.sync_blocks()
+        node.unloadwallet(name)
+        self.copy_to_other_datadir(name)
+        node.loadwallet(name)
+        other.loadwallet(name)
+        copy = other.get_wallet_rpc(name)
+        assert_equal(wallet.pqgetwalletinfo()["stateful_allowed"], True)
+        assert_equal(copy.pqgetwalletinfo()["stateful_allowed"], True)
+        return wallet, copy, made, funded
+
     def twins_that_spend_the_same_coin(self, node, other):
         self.log.info("Two copies spend the same coin: each node refuses the other's transaction, and hands it to its wallet")
-        pair = self.stateful_wallet(node, "pair")
-        mempool_address, block_address, fee_address, own_address = (pair.pqgetnewaddress() for _ in range(4))
-        mempool_coin = self.fund(mempool_address, 1)[0]
-        block_coin = self.fund(block_address, 1)[0]
-        fee_coin = self.fund(fee_address, 1)[0]
-        own_coin = self.fund(own_address, 1)[0]
-        self.sync_blocks()
-        node.unloadwallet("pair")
-        self.copy_to_other_datadir("pair")
-        node.loadwallet("pair")
-        other.loadwallet("pair")
-        other_pair = other.get_wallet_rpc("pair")
-        assert_equal(pair.pqgetwalletinfo()["stateful_allowed"], True)
-        assert_equal(other_pair.pqgetwalletinfo()["stateful_allowed"], True)
-        self.disconnect_nodes(0, 1)
-        here = {"mempool": self.spend(pair, mempool_coin), "block": self.spend(pair, block_coin), "fee": self.spend(pair, fee_coin)}
-        there = {"mempool": self.spend(other_pair, mempool_coin, fee=Decimal("0.02")), "block": self.spend(other_pair, block_coin, fee=Decimal("0.02")),
-                 "fee": self.spend(other_pair, fee_coin, fee=Decimal("0.00000001"))}
-        for which in ("mempool", "block", "fee"):
-            assert_equal(state_of(shrincs_signature(node, here[which])), 0)
-            assert_equal(state_of(shrincs_signature(node, there[which])), 0)
-            assert here[which] != there[which]
+        # Each way the other copy's transaction can be refused, with a pair of its own: what
+        # one piece of evidence does to a wallet leaves nothing for the next to show
+        for way in ("fee", "block", "mempool"):
+            pair, other_pair, (address, quiet_address), ((coin,), _) = self.twins(f"pair_{way}", 2)
+            self.disconnect_nodes(0, 1)
+            here = self.spend(pair, coin)
+            there = self.spend(other_pair, coin, fee=Decimal("0.00000001") if way == "fee" else Decimal("0.02"))
+            assert_equal(state_of(shrincs_signature(node, here)), 0)
+            assert_equal(state_of(shrincs_signature(node, there)), 0)
+            assert here != there
 
-        def reused(wallet):
-            return sorted(a["address"] for a in wallet.pqgetwalletinfo(True)["addresses"] if a.get("shrincs_reused"))
+            if way == "mempool":
+                # Anyone can have a transaction refused as a double spend of a coin of this
+                # wallet. One that carries no signature is not even shown to the wallet, and
+                # one that carries the wallet's own signature of another transaction shows it
+                # no second signer.
+                node.sendrawtransaction(here)
+                unsigned = node.createrawtransaction([coin], {self.dest: Decimal("1.9")})
+                replayed = tx_from_hex(unsigned)
+                replayed.vin[0].scriptSig = bytes.fromhex(node.decoderawtransaction(here)["vin"][0]["scriptSig"]["hex"])
+                for refused in (unsigned, replayed.serialize().hex()):
+                    assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, refused)
+                pair.syncwithvalidationinterfacequeue()
+                assert_equal(pair.pqgetwalletinfo()["stateful_allowed"], True)
+                assert_equal(self.reused(pair), [])
+                # The other copy's comes while this one's is in the mempool: a conflict
+                assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, there)
+            elif way == "block":
+                # It comes after this one's is in a block: its coin is spent
+                node.sendrawtransaction(here)
+                self.generate(node, 1, sync_fun=self.no_op)
+                assert_raises_rpc_error(-25, "bad-txns-inputs-missingorspent", node.sendrawtransaction, there)
+            else:
+                # It is refused for a reason of its own, before this copy has sent what it
+                # signed with the same state
+                assert_raises_rpc_error(-26, "min relay fee not met", node.sendrawtransaction, there)
+            self.wait_until(lambda: self.reused(pair) == [address])
+            info = pair.pqgetwalletinfo()
+            assert_equal(info["stateful_allowed"], False)
+            assert "another wallet signs with this seed" in info["stateful_ended"]
 
-        # Anyone can have a transaction refused as a double spend of a coin of this wallet. One
-        # that carries no signature is not even shown to the wallet, and one that carries the
-        # wallet's own signature of another transaction shows it no second signer.
-        own = self.spend(pair, own_coin)
-        assert_equal(state_of(shrincs_signature(node, own)), 0)
-        node.sendrawtransaction(own)
-        elsewhere = [{"txid": own_coin["txid"], "vout": own_coin["vout"]}]
-        unsigned = node.createrawtransaction(elsewhere, {self.dest: Decimal("1.9")})
-        replayed = tx_from_hex(unsigned)
-        replayed.vin[0].scriptSig = bytes.fromhex(node.decoderawtransaction(own)["vin"][0]["scriptSig"]["hex"])
-        for refused in (unsigned, replayed.serialize().hex()):
-            assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, refused)
-        pair.syncwithvalidationinterfacequeue()
-        assert_equal(pair.pqgetwalletinfo()["stateful_allowed"], True)
-        assert_equal(reused(pair), [])
+            if way == "mempool":
+                # The other copy is shown this one's transaction the same way, before any block holds it
+                other.sendrawtransaction(there)
+                assert_raises_rpc_error(-26, "txn-mempool-conflict", other.sendrawtransaction, here)
+                self.wait_until(lambda: self.reused(other_pair) == [address])
+                # What is left at the address, and what still arrives, is moved. An address
+                # whose key signed nothing keeps its coins.
+                self.generate(node, 1, sync_fun=self.no_op)
+                late = self.fund(address, 1, sync=False)[0]
+                self.wait_until(lambda: pair.gettransaction(late["txid"])["confirmations"] > 0)
+                self.wait_until(lambda: pair.listunspent(0, 9999999, [address]) == [])
+                self.generate(node, 2, sync_fun=self.no_op)
+                assert_equal(len(pair.listunspent(1, 9999999, [quiet_address])), 1)
+            other_pair.unloadwallet()
+            pair.unloadwallet()
+            self.connect_nodes(0, 1)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
 
-        # The other copy's transaction is refused for a reason of its own, before this copy has
-        # sent what it signed with the same state
-        assert_raises_rpc_error(-26, "min relay fee not met", node.sendrawtransaction, there["fee"])
-        self.wait_until(lambda: reused(pair) == [fee_address])
-        info = pair.pqgetwalletinfo()
-        assert_equal(info["stateful_allowed"], False)
-        assert "another wallet signs with this seed" in info["stateful_ended"]
-        # It comes after this one's is in a block: its coin is spent
-        node.sendrawtransaction(here["block"])
-        self.generate(node, 1, sync_fun=self.no_op)
-        assert_raises_rpc_error(-25, "bad-txns-inputs-missingorspent", node.sendrawtransaction, there["block"])
-        self.wait_until(lambda: reused(pair) == sorted([fee_address, block_address]))
-        # It comes while this one's is in the mempool: a conflict
-        node.sendrawtransaction(here["mempool"])
-        assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, there["mempool"])
-        self.wait_until(lambda: reused(pair) == sorted([fee_address, block_address, mempool_address]))
+    def a_second_signer_seen_at_a_state_of_its_own(self, node, other):
+        self.log.info("A copy whose signature of a state this wallet used is never seen shows itself with a later state, or at another address")
+        for where in ("same address", "another address"):
+            holder, copy, (signed_address, other_address), (signed_coins, other_coins) = self.twins("later_" + where.split()[0], 2, coins=2)
+            self.disconnect_nodes(0, 1)
+            # Both sign for the first coin of the address with state 0. The wallet's payment
+            # confirms. The copy's loses, and this node is never sent it: whoever was has two
+            # signatures of one state.
+            here = self.spend(holder, signed_coins[0])
+            lost = self.spend(copy, signed_coins[0], fee=Decimal("0.02"))
+            assert_equal((state_of(shrincs_signature(node, here)), state_of(shrincs_signature(node, lost))), (0, 0))
+            assert shrincs_signature(node, here) != shrincs_signature(node, lost)
+            node.sendrawtransaction(here)
+            self.generate(node, 1, sync_fun=self.no_op)
+            # Then the copy pays again, and that payment arrives like any other
+            if where == "same address":
+                payment = self.spend(copy, signed_coins[1])
+                assert_equal(state_of(shrincs_signature(node, payment)), 1)
+            else:
+                payment = self.spend(copy, other_coins[0])
+                assert_equal(state_of(shrincs_signature(node, payment)), 0)
+            # The copy is closed first: shown the wallet's block, it would move the coin it is about to pay with
+            copy.unloadwallet()
+            self.connect_nodes(0, 1)
+            self.sync_blocks()
+            other.sendrawtransaction(payment)
+            self.sync_mempools()
+            self.generate(node, 1, sync_fun=self.sync_blocks)
 
-        # The other copy is shown this one's transaction the same way, before any block holds it
-        other.sendrawtransaction(there["mempool"])
-        assert_raises_rpc_error(-26, "txn-mempool-conflict", other.sendrawtransaction, here["mempool"])
-        self.wait_until(lambda: reused(other_pair) == [mempool_address])
-        other_pair.unloadwallet()
+            # The wallet has seen no state used twice. It signed with the key of the first
+            # address, and now knows of a copy that takes states as it does.
+            self.wait_until(lambda: holder.pqgetwalletinfo()["stateful_allowed"] is False)
+            info = holder.pqgetwalletinfo()
+            assert "which this wallet did not use" in info["stateful_ended"]
+            self.wait_until(lambda: self.reused(holder) == [signed_address])
+            assert any(signed_address in warning for warning in holder.pqgetwalletinfo()["warnings"])
+            # What is at that address is moved, and so is what arrives there later
+            self.wait_until(lambda: holder.listunspent(0, 9999999, [signed_address]) == [])
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            late = self.fund(signed_address, 2)
+            for coin in late:
+                self.wait_until(lambda: holder.gettransaction(coin["txid"])["confirmations"] > 0)
+            self.wait_until(lambda: holder.listunspent(0, 9999999, [signed_address]) == [])
+            # The address the wallet never signed for keeps its coins: only the copy uses its states
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            assert_equal(len(holder.listunspent(1, 9999999, [other_address])), 2 if where == "same address" else 1)
+            assert other_address not in self.reused(holder)
+            holder.unloadwallet()
+            self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
 
-        # The other copy is gone for good. What is left at these addresses, and what still arrives, is moved.
-        self.connect_nodes(0, 1)
-        self.generate(node, 1, sync_fun=self.sync_blocks)
-        for address in (mempool_address, block_address, fee_address):
-            late = self.fund(address, 1, sync=False)[0]
-            self.wait_until(lambda: pair.gettransaction(late["txid"])["confirmations"] > 0)
-            self.wait_until(lambda: pair.listunspent(0, 9999999, [address]) == [])
-        # The address whose key signed once keeps its coins
-        change = self.fund(own_address, 1, sync=False)[0]
-        self.wait_until(lambda: pair.gettransaction(change["txid"])["confirmations"] > 0)
-        self.generate(node, 2, sync_fun=self.sync_blocks)
-        assert_equal(len(pair.listunspent(1, 9999999, [own_address])), 1)
-        self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
-        pair.unloadwallet()
+    def a_peer_is_allowed_a_few(self, node):
+        self.log.info("Wallets are shown a few refused transactions of a peer in a minute, and only what may be a second signer's")
+        shown = "Enqueuing PQSpendRefused: txid="
+
+        def refused_spend(prevout, shaped=True):
+            tx = tx_from_hex(node.createrawtransaction([prevout], {self.dest: Decimal("1")}))
+            tx.vin[0].scriptSig = CScript([bytes(64), bytes([0x51]), bytes([0xd1 if shaped else 0x01])])
+            return tx
+
+        def count(txs):
+            before = node.debug_log_path.read_text().count(shown)
+            for tx in txs:
+                peer.send_message(msg_tx(tx))
+            peer.sync_with_ping()
+            node.syncwithvalidationinterfacequeue()
+            return node.debug_log_path.read_text().count(shown) - before
+
+        wallet = node.get_wallet_rpc(self.default_wallet_name)
+        address = wallet.pqgetnewaddress()
+        spent = self.fund(address, 1)[0]
+        wallet.sendrawtransaction(self.spend(wallet, spent))
+        self.generate(node, 1)
+        # A coin of another kind that a transaction in the mempool spends
+        in_mempool = node.getrawtransaction(wallet.sendtoaddress(wallet.getnewaddress(), 1), True)["vin"][0]
+        legacy = {"txid": in_mempool["txid"], "vout": in_mempool["vout"]}
+        assert not node.getrawtransaction(legacy["txid"], True)["vout"][legacy["vout"]]["scriptPubKey"]["hex"].startswith("5220")
+        peer = node.add_p2p_connection(P2PInterface())
+        gone = [{"txid": "%064x" % (0xabc000 + i), "vout": 0} for i in range(30)]
+        # Not shaped like such a spend, or of an output that is there and is of another kind
+        assert_equal(count([refused_spend(gone[0], shaped=False)]), 0)
+        assert_equal(count([refused_spend(legacy)]), 0)
+        # Of an output that is not there, as one that this wallet's own payment spent is not
+        assert_equal(count([refused_spend(spent)]), 1)
+        assert_equal(count([refused_spend(prevout) for prevout in gone[1:]]), 9)
+        assert_equal(count([refused_spend(gone[0])]), 0)
+        # Another peer has an allowance of its own, and a minute later so has the first
+        second = node.add_p2p_connection(P2PInterface())
+        before = node.debug_log_path.read_text().count(shown)
+        another = refused_spend(gone[0])
+        another.nLockTime = 2
+        second.send_and_ping(msg_tx(another))
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.debug_log_path.read_text().count(shown) - before, 1)
+        if self.mocktime:
+            self.bump_mocktime(61)
+        else:
+            node.setmocktime(int(time.time()) + 61)
+        retried = refused_spend(gone[1])
+        retried.nLockTime = 1
+        assert_equal(count([retried]), 1)
+        if not self.mocktime:
+            node.setmocktime(0)
+        node.disconnect_p2ps()
+        self.generate(node, 1)
 
     def a_refused_load_changes_nothing(self, node, pruned):
         self.log.info("A wallet that a node refuses to load is as it was, and so is its permit")
@@ -544,6 +650,8 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.one_state_for_each_signature_sent(node)
         self.stateless_while_behind_the_chain(node, other)
         self.twins_that_spend_the_same_coin(node, other)
+        self.a_second_signer_seen_at_a_state_of_its_own(node, other)
+        self.a_peer_is_allowed_a_few(node)
         self.a_refused_load_changes_nothing(node, pruned)
 
         self.log.info("A copy of the whole data directory is what the wallet cannot see: both sign with state 0")
