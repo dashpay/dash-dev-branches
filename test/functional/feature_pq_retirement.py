@@ -231,8 +231,12 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(node.testmempoolaccept([last_legacy])[0]["reject-reason"], RETIRED)
         assert_raises_rpc_error(-26, RETIRED, legacy_node.sendrawtransaction, last_legacy)
         self.assert_block_rejected(node, last_legacy)
-        # The wallet no longer offers the coins it could not spend
+        # The wallet no longer offers the coins it could not spend, and lists them as such
         assert_raises_rpc_error(-6, "Insufficient funds", legacy_node.sendtoaddress, addresses["shrincs"], 1)
+        frozen = legacy_node.listunspent()
+        assert len(frozen) > 0
+        assert all(not utxo["spendable"] for utxo in frozen)
+        assert all(utxo["spendable"] == (utxo["scriptPubKey"].startswith("5220")) for utxo in node.listunspent())
         assert_equal(node.pqgetwalletinfo()["ecdsa_retired"], True)
 
         self.log.info("Post-quantum and hybrid spends go on, and blocks are found")

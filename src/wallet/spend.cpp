@@ -307,10 +307,9 @@ CoinsResult AvailableCoins(const CWallet& wallet,
                 continue;
             }
 
-            // With ECDSA retired, an output that is not a post-quantum one cannot be spent.
-            if (params.only_spendable && ecdsa_retired && !output.scriptPubKey.IsPayToMerkleRoot()) {
-                continue;
-            }
+            // With ECDSA retired, an output of this wallet that is not a post-quantum one is frozen.
+            const bool frozen{ecdsa_retired && !output.scriptPubKey.IsPayToMerkleRoot()};
+            if (frozen && params.only_spendable) continue;
 
             if (!allow_used_addresses && wallet.IsSpentKey(output.scriptPubKey)) {
                 continue;
@@ -320,7 +319,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
             int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
             bool solvable = provider ? InferDescriptor(output.scriptPubKey, *provider)->IsSolvable() : false;
-            bool spendable = ((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable));
+            bool spendable = !frozen && (((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable)));
 
             // Filter by spendable outputs only
             if (!spendable && params.only_spendable) continue;
