@@ -1291,7 +1291,7 @@ class CAssetLockTx:
 
 
 class CAssetUnlockTx:
-    __slots__ = ("version", "index", "fee", "requestedHeight", "quorumHash", "quorumSig")
+    __slots__ = ("version", "index", "fee", "requestedHeight", "quorumHash", "quorumSig", "scheme")
 
     def __init__(self, version=None, index=None, fee=None, requestedHeight=None, quorumHash = 0, quorumSig = None):
         self.set_null()
@@ -1315,6 +1315,7 @@ class CAssetUnlockTx:
         self.requestedHeight = 0
         self.quorumHash = 0
         self.quorumSig = b'\x00' * 96
+        self.scheme = 1  # BLS24-509, the one scheme of version 3
 
     def deserialize(self, f):
         self.version = int.from_bytes(f.read(1), "little")
@@ -1322,7 +1323,12 @@ class CAssetUnlockTx:
         self.fee = int.from_bytes(f.read(4), "little")
         self.requestedHeight = int.from_bytes(f.read(4), "little")
         self.quorumHash = deser_uint256(f)
-        self.quorumSig = f.read(96)
+        if self.version >= 3:
+            # the scheme of the quorum and its signature as a byte string, which may be empty
+            self.scheme = int.from_bytes(f.read(1), "little")
+            self.quorumSig = deser_string(f)
+        else:
+            self.quorumSig = f.read(96)
 
     def serialize(self):
         r = b""
@@ -1331,7 +1337,11 @@ class CAssetUnlockTx:
         r += self.fee.to_bytes(4, "little")
         r += self.requestedHeight.to_bytes(4, "little")
         r += ser_uint256(self.quorumHash)
-        r += self.quorumSig
+        if self.version >= 3:
+            r += self.scheme.to_bytes(1, "little")
+            r += ser_string(bytes(self.quorumSig))
+        else:
+            r += self.quorumSig
         return r
 
     def __repr__(self):
@@ -1363,7 +1373,8 @@ class CMnEhf:
         self.version = int.from_bytes(f.read(1), "little")
         self.versionBit = int.from_bytes(f.read(1), "little")
         self.quorumHash = deser_uint256(f)
-        self.quorumSig = f.read(96)
+        # version 2 is signed by a quorum on BLS24-509
+        self.quorumSig = f.read(64 if self.version >= 2 else 96)
 
     def serialize(self):
         r = b""

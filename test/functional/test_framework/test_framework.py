@@ -2367,7 +2367,8 @@ class DashTestFramework(BitcoinTestFramework):
                 # one that enters late has missed the messages sent so far, so every member has to be
                 # in before the DKG moves on. A DKG with fewer members than the type's minimum size
                 # never starts.
-                min_size = {"llmq_test_dip0024": self.llmq_size_dip0024, "llmq_test_v17": 2}.get(llmq_type, self.llmq_threshold)
+                min_size = {"llmq_test_dip0024": self.llmq_size_dip0024, "llmq_test_dip0024_bls24": self.llmq_size_dip0024,
+                            "llmq_test_v17": 2}.get(llmq_type, self.llmq_threshold)
                 if len(type_members) >= min_size and len(statuses.get(llmq_type, [])) < len(type_members & online):
                     return False
             if check_received_messages is not None:
