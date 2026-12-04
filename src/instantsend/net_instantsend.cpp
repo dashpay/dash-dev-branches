@@ -349,7 +349,7 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         masternode = pfrom.GetVerifiedProRegTxHash();
     }
     const bool limited{bls24_lock && masternode.IsNull()};
-    if (!bls24_lock && tip != nullptr && !TakesBls12Locks()) {
+    if (!bls24_lock && tip != nullptr && !TakesBls12Locks(tip)) {
         return;
     }
     const Consensus::LLMQType llmqType{bls24::Enabled() ? consensus.InstantSendType(bls24_lock)
@@ -430,13 +430,19 @@ void NetInstantSend::WantLockOf(const uint256& txid)
     m_fetch_lost.try_emplace(txid, 0);
 }
 
-bool NetInstantSend::TakesBls12Locks() const
+bool NetInstantSend::TakesBls12Locks(const CBlockIndex* tip) const
 {
     // A lock of BLS12-381 binds the blocks below the switch. It is taken for as long as one of them can still
-    // change: until a ChainLock at or above the block below the switch is known. Nothing else is asked, and
-    // nothing of what this node alone knows (the headers it was given, how far it has synchronised): two nodes
-    // on the same chain that are offered the same lock both take it, or both hold that ChainLock.
-    return !m_is_manager.Bls12LocksFinal();
+    // change: until a ChainLock at or above the block below the switch is known. Nothing is asked of what this
+    // node alone knows (the headers it was given, whether it has synchronised): two nodes on the same chain that
+    // are offered the same lock both take it, or both hold that ChainLock.
+    if (m_is_manager.Bls12LocksFinal()) return false;
+    // Nor while the next block is one that the release gives: a node that syncs through the blocks below the
+    // switch years later is where a forger of BLS12-381 would send such a lock, as it would a ChainLock
+    const auto& checkpoints{m_chainman.GetParams().Checkpoints().mapCheckpoints};
+    return checkpoints.empty() ||
+           !instantsend::InstantSendLock::IsSupersededByCheckpoint(instantsend::InstantSendLock::CURRENT_VERSION,
+                                                                   tip->nHeight, checkpoints.rbegin()->first);
 }
 
 void NetInstantSend::Start()

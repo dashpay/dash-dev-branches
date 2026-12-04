@@ -105,7 +105,7 @@ private:
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
     //! Whether a lock of BLS12-381 still has a block to bind that can change
-    [[nodiscard]] bool TakesBls12Locks() const;
+    [[nodiscard]] bool TakesBls12Locks(const CBlockIndex* tip) const;
     //! Lists what waits in the mempool without a lock of BLS24-509 once the chain has decided the switch: for the
     //! signer to lock again, and for every node to ask its peers for the locks it has not got
     void ListWaitingForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);

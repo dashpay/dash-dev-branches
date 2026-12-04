@@ -699,6 +699,16 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
         BOOST_CHECK(!Lock::Binds(1, switch_height, height));
         BOOST_CHECK(Lock::Binds(2, switch_height, height));
     }
+    // While the next block is one that the release gives, a lock of the first version is left aside as a ChainLock
+    // of BLS12-381 is: no lock changes a block up to the checkpoint. One of the second version is taken
+    const int checkpoint{1200};
+    for (const int tip : {0, 999, 1000, 1199}) {
+        BOOST_CHECK(Lock::IsSupersededByCheckpoint(1, tip, checkpoint));
+        BOOST_CHECK(!Lock::IsSupersededByCheckpoint(2, tip, checkpoint));
+    }
+    for (const int tip : {1200, 1201}) {
+        BOOST_CHECK(!Lock::IsSupersededByCheckpoint(1, tip, checkpoint));
+    }
     // No other version
     BOOST_CHECK(!Lock::Binds(0, switch_height, 990));
     BOOST_CHECK(!Lock::Binds(3, switch_height, 990));

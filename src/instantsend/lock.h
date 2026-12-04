@@ -80,6 +80,15 @@ struct InstantSendLock {
         return version == CURRENT_VERSION && (switch_height == 0 || block_height < switch_height);
     }
 
+    /** Whether a node of a network with quorums on BLS24-509 leaves a lock of this version aside while its tip is
+     *  at this height: one of BLS12-381 below the last checkpoint of the release. Every block up to the checkpoint
+     *  is given by the release and no lock changes one of them, and a lock of that curve is one that a forger can
+     *  make against a block of that chain. The counterpart of chainlock::ChainLockSig::IsSupersededByCheckpoint. */
+    [[nodiscard]] static bool IsSupersededByCheckpoint(uint8_t version, int tip_height, int checkpoint_height)
+    {
+        return version != BLS24_VERSION && tip_height < checkpoint_height;
+    }
+
     uint256 GetRequestId() const;
     bool TriviallyValid() const;
 };
