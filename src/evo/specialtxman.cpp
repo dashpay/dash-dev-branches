@@ -27,6 +27,7 @@
 #include <coins.h>
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <hash.h>
@@ -1617,6 +1618,14 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
                              opt_ptx->nVersion >= ProTxVersion::ExtAddr, state)) return false;
 
     if (rules.pqmn) {
+        // CheckTransaction() allowed for the lattice section; what is in front of it has the
+        // limit it always had
+        const size_t section_size{opt_ptx->HasPqSection()
+                                      ? ::GetSerializeSize(CProRegTx::PqSection{opt_ptx->pqKeys, opt_ptx->pqMoveAuth})
+                                      : 0};
+        if (tx.vExtraPayload.size() - section_size > MAX_TX_EXTRA_PAYLOAD) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
+        }
         if (!pqmn::AreKeyEntriesWellFormed(opt_ptx->pqKeys)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-key");
         }
