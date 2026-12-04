@@ -221,6 +221,9 @@ public:
         //! "<quorum name>:<height>" for each quorum type on BLS24-509 whose mined commitments penalise
         //! the members they leave out from that height, or not at all if the height is negative
         std::vector<std::string> dkg_pose{};
+        //! Regtest only: the deployment is signalled by miners, as on a network that has no fixed height for it,
+        //! with the times and thresholds of -vbparams. Gives the network its quorum types as the height does.
+        bool signalled{false};
     };
 
     /**

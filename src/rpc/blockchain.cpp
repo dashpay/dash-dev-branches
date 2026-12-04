@@ -1567,6 +1567,13 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
             // Below the base of a snapshot there is no masternode list to count from
         }
     }
+    if (id == Consensus::DEPLOYMENT_BLS24 && chainman.GetConsensus().HasBls24Quorums()) {
+        UniValue dkg_pose(UniValue::VOBJ);
+        for (const auto& llmq : chainman.GetConsensus().llmqs) {
+            if (llmq.bls24) dkg_pose.pushKV(std::string{llmq.name}, chainman.GetConsensus().Bls24DkgPoSeHeight(llmq));
+        }
+        rv.pushKV("dkg_pose", dkg_pose);
+    }
     rv.pushKV("bip9", bip9);
 
     softforks.pushKV(DeploymentName(id), rv);
@@ -1681,6 +1688,10 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
     {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status, once the chain has decided it: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
+    {RPCResult::Type::OBJ_DYN, "dkg_pose", /*optional=*/true, "only for \"bls24\" on a network with quorum types on BLS24-509: the chain parameter this node was started with for each of them, which every node of the network must share",
+    {
+        {RPCResult::Type::NUM, "name", "the height from which a mined commitment of the quorum type PoSe-penalises the members it leaves out, or -1 for never"},
+    }},
     {RPCResult::Type::OBJ, "bls24_switch", /*optional=*/true, "only for \"bls24\" with \"active\" status: what the switch to the quorums on BLS24-509 waits for",
     {
         {RPCResult::Type::NUM, "next_decision_height", /*optional=*/true, "the next height at which a block decides the switch if the conditions hold for its parent (only while it is not decided)"},

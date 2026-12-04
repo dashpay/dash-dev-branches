@@ -230,6 +230,7 @@ static void ReadBls24Args(const ArgsManager& args, CChainParams::Bls24Options& o
         options.llmq_mnhf = args.GetArg("-llmqmnhfbls24", "");
     }
     options.dkg_pose = args.GetArgs("-bls24dkgpose");
+    options.signalled = args.GetBoolArg("-bls24signalled", false);
 }
 
 void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
@@ -367,6 +368,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     SetupChainParamsBaseOptions(argsman);
 
     argsman.AddArg("-bls24activationheight=<n>", "Activate the bls24 deployment, with which quorums on BLS24-509 start to form, at this height, without signalling. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24signalled", "Have miners signal for the bls24 deployment instead of activating it at a height: the states of a deployment that is defined, started and locked in, with the start time, timeout, least activation height, window and threshold of -vbparams=bls24:... (regtest only, for tests)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-bls24switchdelay=<n>", "Least number of blocks between the activation of the bls24 deployment and the first block that may decide the switch of ChainLocks, InstantSend, EHF signals and asset unlocks to the quorums on BLS24-509. The switch is decided at the first multiple of 24 blocks from there at which enough masternodes hold a key on BLS24-509 and every role has its quorums, and takes place 24 blocks later. (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-bls24minkeypercent=<n>", "Share of the valid masternodes, in percent, that must have registered an operator key on BLS24-509 before a quorum on that curve forms and before the switch is decided (default: 80; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-bls24dkgpose=<quorum name>:<height>", "The height from which a mined commitment of this quorum type on BLS24-509 PoSe-penalises the members it leaves out, or a negative height for never. May be given for several types. (default: from the start for the devnet and regtest types, never for the others; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

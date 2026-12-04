@@ -178,6 +178,11 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
         deployment.nStartTime = 0;
         deployment.nFixedActivationHeight = *opts.activation_height;
         LogPrintf("Setting the bls24 deployment to activate at height %d\n", *opts.activation_height);
+    } else if (opts.signalled) {
+        // From the first block, unless -vbparams gave it a start time
+        auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
+        if (deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) deployment.nStartTime = 0;
+        LogPrintf("Setting the bls24 deployment to be signalled by miners\n");
     }
     if (opts.switch_delay) {
         if (*opts.switch_delay < Consensus::Params::MIN_BLS24_SWITCH_DELAY) {
@@ -219,7 +224,12 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
             throw std::runtime_error("Invalid -bls24dkgpose: <name of a quorum on BLS24-509>:<height>, a negative height for never.");
         }
         consensus.bls24DkgPoSeHeights[it->type] = height;
-        LogPrintf("Setting the DKG penalty of %s to height %d\n", it->name, height);
+    }
+    // What this node will apply, given or not: nodes of one network must agree on it
+    for (const auto& llmq : consensus.llmqs) {
+        if (!llmq.bls24) continue;
+        const int height{consensus.Bls24DkgPoSeHeight(llmq)};
+        LogPrintf("DKG penalty of %s: %s\n", llmq.name, height < 0 ? "never" : strprintf("from height %d", height));
     }
 }
 
@@ -1128,7 +1138,7 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM);
         // As on a devnet: types of this network only with the height of their deployment
-        if (opts.bls24.activation_height) {
+        if (opts.bls24.activation_height || opts.bls24.signalled) {
             AddLLMQ(Consensus::LLMQType::LLMQ_TEST_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24);
@@ -1218,7 +1228,7 @@ private:
         }
 
         for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
-            if (deployment_pos == Consensus::DEPLOYMENT_BLS24) {
+            if (deployment_pos == Consensus::DEPLOYMENT_BLS24 && (!opts.bls24.signalled || opts.bls24.activation_height)) {
                 throw std::runtime_error("The bls24 deployment takes no -vbparams: it is set with -bls24activationheight, "
                                          "which gives the network its quorum types on BLS24-509.");
             }

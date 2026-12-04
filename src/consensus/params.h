@@ -264,6 +264,16 @@ struct Params {
         }
         return params.dkgPoSePenalty;
     }
+    //! The height from which that is so, as this node was started: -1 for never. Nodes of one network must agree
+    //! on it, as on any chain parameter, and nothing in the protocol tells them when they do not: it is logged at
+    //! the start and shown by getdeploymentinfo, for an operator or a harness to compare.
+    [[nodiscard]] int Bls24DkgPoSeHeight(const LLMQParams& params) const
+    {
+        if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
+            return it->second >= 0 ? it->second : -1;
+        }
+        return params.dkgPoSePenalty ? 0 : -1;
+    }
     //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
     [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
     {
