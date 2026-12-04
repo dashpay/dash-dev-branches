@@ -1193,6 +1193,7 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
 
     if (fInsertedNew) {
         CheckAndLockDustOutputs(hash, batch);
+        SyncPQSpendWatch(&wtx);
     }
 
     // Mark inactive coinbase transactions and their descendants as abandoned
@@ -4121,6 +4122,9 @@ void CWallet::postInitProcess()
 
     // Update wallet transactions with current mempool transactions.
     WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
+    LOCK(cs_wallet);
+    m_pq_spend_watch_ready = true;
+    SyncPQSpendWatch();
 }
 
 std::vector<fs::path> GetBackupsToDelete(const std::multimap<std::chrono::system_clock::time_point, fs::path>& backups,
@@ -4854,6 +4858,29 @@ bool CWallet::IsTxFinalByInstantSend(const CWalletTx& wtx) const
     return IsTxLockedByInstantSend(wtx) && !MayBeLostToEcdsaRetirement(wtx);
 }
 
+void CWallet::SyncPQSpendWatch(const CWalletTx* added)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_pq_spend_watch_ready || !m_pq_spk_man || !HaveChain() || !m_pq_spk_man->WatchesForSecondSigner()) return;
+    std::vector<std::pair<COutPoint, CTxOut>> outputs;
+    const auto own_outputs{[&](const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+        for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
+            if (IsMine(wtx.tx->vout[n]) != ISMINE_NO) outputs.emplace_back(COutPoint{wtx.GetHash(), n}, wtx.tx->vout[n]);
+        }
+    }};
+    if (!m_pq_spend_watch) {
+        // From here on the node is told of everything. What the wallet holds now, in one go
+        m_pq_spend_watch = chain().pqWatchSpends();
+        m_pq_spend_watch_scripts = 0;
+        for (const auto& [txid, wtx] : mapWallet) own_outputs(wtx);
+    } else if (added != nullptr) {
+        own_outputs(*added);
+    }
+    const std::vector<CScript> scripts{m_pq_spk_man->ScriptsFrom(m_pq_spend_watch_scripts)};
+    m_pq_spend_watch_scripts += scripts.size();
+    if (!scripts.empty() || !outputs.empty()) chain().pqWatchSpendsOf(*m_pq_spend_watch, scripts, outputs);
+}
+
 bool CWallet::IsLostToEcdsaRetirement(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
@@ -5175,6 +5202,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         if (m_last_block_processed_height < state.height) return "the wallet has not yet processed the block at the node's tip";
         return {};
     });
+    m_pq_spk_man->SetWatchChanged([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { SyncPQSpendWatch(); });
     return m_pq_spk_man.get();
 }
 

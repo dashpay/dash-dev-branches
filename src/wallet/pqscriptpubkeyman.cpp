@@ -277,7 +277,10 @@ bool PQScriptPubKeyMan::BuildEntry(Entry& entry, PQAddressType type) const
 
 void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
 {
-    m_scripts[entry.script] = id;
+    if (m_scripts.insert_or_assign(entry.script, id).second) {
+        m_scripts_in_order.push_back(entry.script);
+        if (m_watch_changed) m_watch_changed();
+    }
     if (!entry.record.shrincs.empty()) m_typed_keys[entry.record.shrincs] = id;
     if (!entry.record.slhdsa.empty()) m_typed_keys[entry.record.slhdsa] = id;
     if (!entry.record.ecdsa.empty()) m_ecdsa_keys[CPubKey{entry.record.ecdsa}.GetID()] = id;
@@ -392,6 +395,25 @@ std::string PQScriptPubKeyMan::StatefulWaitingReason() const
     if (!IsStatefulAllowed() || CaughtUp()) return {};
     std::string reason{m_waiting_reason ? m_waiting_reason() : std::string{}};
     return reason.empty() ? "the wallet has not caught up with the chain" : reason;
+}
+
+bool PQScriptPubKeyMan::WatchesForSecondSigner() const
+{
+    LOCK(m_wallet_mutex);
+    return m_permit.has_value() || m_ended.has_value() || !m_used.empty();
+}
+
+std::vector<CScript> PQScriptPubKeyMan::ScriptsFrom(size_t from) const
+{
+    LOCK(m_wallet_mutex);
+    if (from >= m_scripts_in_order.size()) return {};
+    return {m_scripts_in_order.begin() + from, m_scripts_in_order.end()};
+}
+
+void PQScriptPubKeyMan::SetWatchChanged(std::function<void()> watch_changed)
+{
+    LOCK(m_wallet_mutex);
+    m_watch_changed = std::move(watch_changed);
 }
 
 bool PQScriptPubKeyMan::CaughtUp() const
@@ -1158,6 +1180,7 @@ util::Result<void> PQScriptPubKeyMan::EnableStateful(const std::string& promise)
         return util::Error{strprintf(_("Failed to write to %s"), fs::PathToString(m_permit_dir))};
     }
     m_permit = permit;
+    if (m_watch_changed) m_watch_changed();
     m_permit_verified = true;
     LogPrintf("PQScriptPubKeyMan: stateful SHRINCS signing is on for the keys this wallet makes from now on\n");
     return {};

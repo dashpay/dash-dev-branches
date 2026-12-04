@@ -437,6 +437,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   policy/settings.cpp
   pow.cpp
   pqsig/retirement.cpp
+  pqsig/spendwatch.cpp
   rest.cpp
   rpc/blockchain.cpp
   rpc/coinjoin.cpp

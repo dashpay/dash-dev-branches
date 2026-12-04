@@ -1742,38 +1742,71 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 
 } // anon namespace
 
-bool IsRefusedPQSpendToShow(Chainstate& active_chainstate, const CTransaction& tx, const TxValidationState& state)
+RefusedPQSpend CheckRefusedPQSpend(Chainstate& active_chainstate, const CTransaction& tx)
 {
     AssertLockHeld(::cs_main);
-    // Anyone can have a transaction refused, at no cost, and wallets pay for each one they are
-    // shown. A transaction that breaks a consensus rule is not shown: sending one costs a peer
-    // its connection.
-    const TxValidationResult result{state.GetResult()};
-    if (result == TxValidationResult::TX_CONSENSUS || !pqsig::AreOutputsActiveAtTip()) return false;
+    const pqsig::SpendWatch& watch{active_chainstate.m_chainman.m_pq_spend_watch};
+    // Nothing is done unless a wallet asked. Nor for a transaction of a size that no node relays.
+    if (watch.Empty() || !pqsig::AreOutputsActiveAtTip() || tx.IsCoinBase() ||
+        tx.GetTotalSize() > MAX_STANDARD_TX_SIZE) {
+        return RefusedPQSpend::NOT_ONE;
+    }
 
-    // An input counts if it is shaped like a spend of a post-quantum output and spends one.
-    // Of an output that is not there, only a wallet knows what it was: such an input counts
-    // if that is what the transaction was refused for, which is how the transaction of a
-    // second signer looks once the wallet's own is in a block. Coins that are looked up for
-    // this do not stay in the cache.
-    static constexpr unsigned int MAX_INPUTS_LOOKED_UP{8};
     const CTxMemPool* const pool{active_chainstate.GetMempool()};
     CCoinsViewCache& coins{active_chainstate.CoinsTip()};
-    unsigned int looked_up{0};
-    for (const CTxIn& txin : tx.vin) {
-        if (!pqsig::HasPQSpendShape(txin)) continue;
-        if (const CTransactionRef parent{pool ? pool->get(txin.prevout.hash) : nullptr}) {
-            if (txin.prevout.n < parent->vout.size() && parent->vout[txin.prevout.n].scriptPubKey.IsPayToMerkleRoot()) return true;
-        } else {
-            const bool was_cached{coins.HaveCoinInCache(txin.prevout)};
-            const Coin& coin{coins.AccessCoin(txin.prevout)};
-            const bool counts{coin.IsSpent() ? result == TxValidationResult::TX_MISSING_INPUTS : coin.out.scriptPubKey.IsPayToMerkleRoot()};
-            if (!was_cached) coins.Uncache(txin.prevout);
-            if (counts) return true;
+    // An output the transaction spends: one a wallet told of, which may be spent since, one of
+    // a transaction in the mempool, or one in the chain. What is looked up in the chain state
+    // for this does not stay in the cache.
+    const auto spent_output{[&](const COutPoint& prevout) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) -> std::optional<CTxOut> {
+        if (auto txout{watch.Output(prevout)}) return txout;
+        if (const CTransactionRef parent{pool ? pool->get(prevout.hash) : nullptr}) {
+            if (prevout.n < parent->vout.size()) return parent->vout[prevout.n];
+            return std::nullopt;
         }
-        if (++looked_up == MAX_INPUTS_LOOKED_UP) break;
+        const bool was_cached{coins.HaveCoinInCache(prevout)};
+        std::optional<CTxOut> txout;
+        if (const Coin& coin{coins.AccessCoin(prevout)}; !coin.IsSpent()) txout = coin.out;
+        if (!was_cached) coins.Uncache(prevout);
+        return txout;
+    }};
+
+    // Is an input that is shaped like a spend of a post-quantum output the spend of a watched
+    // one? Of a few such inputs: a transaction that names none of a wallet's outputs costs
+    // the node no more than this.
+    static constexpr unsigned int MAX_INPUTS_LOOKED_UP{8};
+    static constexpr size_t MAX_INPUTS_CHECKED{4};
+    std::vector<unsigned int> watched;
+    unsigned int looked_up{0};
+    for (unsigned int i = 0; i < tx.vin.size() && watched.size() < MAX_INPUTS_CHECKED && looked_up < MAX_INPUTS_LOOKED_UP; ++i) {
+        if (!pqsig::HasPQSpendShape(tx.vin[i])) continue;
+        ++looked_up;
+        if (const auto txout{spent_output(tx.vin[i].prevout)}; txout && watch.IsWatched(txout->scriptPubKey)) watched.push_back(i);
     }
-    return false;
+    if (watched.empty()) return RefusedPQSpend::NOT_ONE;
+
+    // The message a post-quantum signature signs commits to every output the transaction
+    // spends. If one of them is not known, there is nothing to check the spend against.
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(tx.vin.size());
+    for (const CTxIn& txin : tx.vin) {
+        auto txout{spent_output(txin.prevout)};
+        if (!txout) return RefusedPQSpend::NOT_ONE;
+        spent_outputs.push_back(std::move(*txout));
+    }
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
+    // By the rules of the chain, but for the retirement of ECDSA: a spend through an ECDSA
+    // leaf is the key holder's as well, and whether ECDSA is retired differs between this
+    // node and one that is a block behind.
+    const unsigned int flags{GetNextBlockScriptFlags(active_chainstate.m_chain.Tip(), active_chainstate.m_chainman) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
+    for (const unsigned int i : watched) {
+        const CTxOut& txout{txdata.m_spent_outputs[i]};
+        if (VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
+                         TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL))) {
+            return RefusedPQSpend::SIGNED;
+        }
+    }
+    return RefusedPQSpend::FORGED;
 }
 
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
@@ -1801,13 +1834,12 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
     if (result.m_result_type != MempoolAcceptResult::ResultType::VALID || test_accept) {
         if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
             LogPrint(BCLog::MEMPOOL, "%s: %s %s (%s)\n", __func__, tx->GetHash().ToString(), result.m_state.GetRejectReason(), result.m_state.GetDebugMessage());
-            // A refused transaction that may be the spend of a second signer is shown to
-            // wallets, also when it was only being tried: it may carry a signature by one of
-            // their keys that they did not make. That is how a wallet learns of a second signer
-            // whose transaction lost against its own, which is in no mempool and no block the
-            // wallet is ever shown. For a transaction of a peer, the caller decides: a peer is
-            // allowed a number of them.
-            if (show_refused_pq_spend && IsRefusedPQSpendToShow(active_chainstate, *tx, result.m_state)) {
+            // A refused transaction that spends an output a wallet asked the node to watch,
+            // and does so validly, is shown to wallets, also when it was only being tried: a
+            // holder of the wallet's key made it, and if the wallet did not, that is a second
+            // signer. Its transaction lost against the wallet's own and is in no mempool and no
+            // block the wallet is ever shown. For a transaction of a peer the caller does this.
+            if (show_refused_pq_spend && CheckRefusedPQSpend(active_chainstate, *tx) == RefusedPQSpend::SIGNED) {
                 GetMainSignals().PQSpendRefused(tx);
             }
         }
@@ -2563,7 +2595,6 @@ static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev,
 }
 
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman)
-    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     return (GetBlockScriptFlags(tip, chainman) & ~pqsig::PQScriptFlagsMask()) | pqsig::ScriptFlagsFor(GetPQRetirementState(tip, chainman));
 }

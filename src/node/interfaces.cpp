@@ -1646,11 +1646,20 @@ public:
     {
         if (!m_node.mempool) return false;
         LOCK(::cs_main);
-        // Without the fee limits, which come before the scripts
-        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true)};
+        // Without the fee limits, which come before the scripts. The wallet asks about a
+        // transaction of its own: there is nothing in it to show wallets.
+        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true,
+                                                                       /*show_refused_pq_spend=*/false)};
         return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
                result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
     }
+    uint64_t pqWatchSpends() override { return chainman().m_pq_spend_watch.Open(); }
+    void pqWatchSpendsOf(uint64_t watcher, const std::vector<CScript>& scripts,
+                         const std::vector<std::pair<COutPoint, CTxOut>>& outputs) override
+    {
+        chainman().m_pq_spend_watch.Add(watcher, scripts, outputs);
+    }
+    void pqStopWatchingSpends(uint64_t watcher) override { chainman().m_pq_spend_watch.Close(watcher); }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;

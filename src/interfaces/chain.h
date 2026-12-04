@@ -253,6 +253,14 @@ public:
     //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
     virtual bool refusedForEcdsaRetirement(const CTransactionRef& tx) = 0;
 
+    //! A wallet that signs with a state asks the node to watch what it refuses for spends of
+    //! the wallet's outputs (pqsig::SpendWatch). The value names the wallet in the two calls below.
+    virtual uint64_t pqWatchSpends() = 0;
+    //! Scripts of the wallet's post-quantum addresses, and outputs of its transactions that are its own.
+    virtual void pqWatchSpendsOf(uint64_t watcher, const std::vector<CScript>& scripts,
+                                 const std::vector<std::pair<COutPoint, CTxOut>>& outputs) = 0;
+    virtual void pqStopWatchingSpends(uint64_t watcher) = 0;
+
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;
 

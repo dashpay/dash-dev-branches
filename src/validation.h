@@ -22,6 +22,7 @@
 #include <policy/packages.h>
 #include <policy/policy.h>
 #include <pqsig/retirement.h>
+#include <pqsig/spendwatch.h>
 #include <script/script_error.h>
 #include <serialize.h>
 #include <sync.h>
@@ -255,8 +256,8 @@ struct PackageMempoolAcceptResult
  * @param[in]  bypass_limits      When true, don't enforce mempool fee and capacity limits,
  *                                and set entry_sequence to zero.
  * @param[in]  test_accept        When true, run validation checks but don't submit to mempool.
- * @param[in]  show_refused_pq_spend  When false, the caller decides whether wallets are shown a
- *                                transaction that is refused (see IsRefusedPQSpendToShow).
+ * @param[in]  show_refused_pq_spend  When false, the caller sees to it that wallets are shown a
+ *                                transaction that is refused (see CheckRefusedPQSpend).
  *
  * @returns a MempoolAcceptResult indicating whether the transaction was accepted/rejected with reason.
  */
@@ -265,14 +266,20 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
                                        bool show_refused_pq_spend = true)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
+/** What a transaction that the mempool refused is to the wallets that asked the node to watch (pqsig::SpendWatch). */
+enum class RefusedPQSpend {
+    NOT_ONE, //!< It spends no watched output, or an output it spends is not known: nothing to check
+    SIGNED,  //!< An input is a valid spend of a watched output. Only a holder of its key can make one
+    FORGED,  //!< Inputs name watched outputs and none of them is a valid spend. No honest node relays that
+};
+
 /**
- * Whether wallets are to be shown a transaction that the mempool refused with this state,
- * because it may carry a signature that a second signer made with one of their keys. That is
- * so if an input that is shaped like a spend of a post-quantum output spends such an output,
- * or one that is not there if the transaction was refused for that. Not for a transaction that
- * breaks a consensus rule.
+ * Looks in a transaction that the mempool refused for a spend of an output that a wallet asked
+ * the node to watch, and checks it. What the transaction was refused for plays no part, and
+ * neither does what else is wrong with it: a valid spend of the output is evidence of a holder
+ * of the key by itself.
  */
-bool IsRefusedPQSpendToShow(Chainstate& active_chainstate, const CTransaction& tx, const TxValidationState& state)
+RefusedPQSpend CheckRefusedPQSpend(Chainstate& active_chainstate, const CTransaction& tx)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
@@ -1121,6 +1128,8 @@ public:
     /** Best header we've seen so far (used for getheaders queries' starting points). */
     CBlockIndex* m_best_header GUARDED_BY(::cs_main){nullptr};
 
+    //! What wallets that sign with a state asked the node to watch in what it refuses
+    pqsig::SpendWatch m_pq_spend_watch;
     //! Since this node started, a peer it connected to has shown a block with at least the work
     //! of the tip. A node that was put back from a copy has nothing else to tell it that the
     //! chain it has is the chain there is.

@@ -548,6 +548,12 @@ private:
     // The keys of the post-quantum addresses. Kept apart from m_spk_managers, whose members
     // are all descriptors in a descriptor wallet, and reached through m_cached_spks like them.
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
+    //! What names this wallet to the node's pqsig::SpendWatch, once it watches (SyncPQSpendWatch)
+    std::optional<uint64_t> m_pq_spend_watch GUARDED_BY(cs_wallet);
+    //! How many of the post-quantum key manager's scripts the node has been told of
+    size_t m_pq_spend_watch_scripts GUARDED_BY(cs_wallet){0};
+    //! The wallet's transactions are loaded: what it tells the node from here on is all of them
+    bool m_pq_spend_watch_ready GUARDED_BY(cs_wallet){false};
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
     //! The seed this wallet generated in this session, if it did
@@ -658,6 +664,7 @@ public:
     {
         // Should not have slots connected at this point.
         assert(NotifyUnload.empty());
+        if (m_pq_spend_watch && m_chain) m_chain->pqStopWatchingSpends(*m_pq_spend_watch);
     }
 
     /** Interface to assert chain access */
@@ -739,6 +746,12 @@ public:
      * any number of confirmations, zero included, and no lock is reported for it.
      */
     bool IsLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * A wallet that signs with a state, or did, has the node watch what it refuses for spends
+     * of the wallet's outputs: tells the node of the scripts and outputs it has not been told
+     * of yet, among them those of `added`. Nothing for any other wallet.
+     */
+    void SyncPQSpendWatch(const CWalletTx* added = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA is retired, and what spends from it. */
     void AbandonLostToEcdsaRetirement(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */

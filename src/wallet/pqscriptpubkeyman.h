@@ -212,6 +212,16 @@ public:
     /** Why stateful signing waits although it is allowed, or empty. */
     std::string StatefulWaitingReason() const;
     /**
+     * Whether a signature by one of this wallet's keys that the wallet did not make means
+     * something to it: it signs with a state, or did. Such a wallet asks the node to watch
+     * what it refuses (pqsig::SpendWatch).
+     */
+    bool WatchesForSecondSigner() const;
+    /** The scripts of this wallet's addresses in the order they came to be, from position `from` on. */
+    std::vector<CScript> ScriptsFrom(size_t from) const;
+    /** Called, with the wallet's lock held, when there are more scripts than before or when WatchesForSecondSigner() may have changed. */
+    void SetWatchChanged(std::function<void()> watch_changed);
+    /**
      * The seed of this wallet was generated in this session, by this wallet, which is the only
      * time it is known not to exist anywhere else. Not recorded: a wallet loaded from a file
      * cannot be given the permission to sign statefully.
@@ -335,6 +345,7 @@ private:
     mutable std::map<KeyId, PQKeyState> m_states;
     std::map<PQAddressType, uint32_t> m_next_index;
     std::map<CScript, KeyId> m_scripts;
+    std::vector<CScript> m_scripts_in_order;
     std::map<pqsig::TypedPubKey, KeyId> m_typed_keys;
     std::map<CKeyID, KeyId> m_ecdsa_keys;
     mutable std::map<KeyId, std::map<uint64_t, PQUsedState>> m_used;
@@ -355,6 +366,7 @@ private:
     PQChainState m_chain_state;
     std::function<bool()> m_caught_up;
     std::function<std::string()> m_waiting_reason;
+    std::function<void()> m_watch_changed;
     //! What FinishLoad() decided and CommitLoad() has yet to record.
     bool m_load_is_copy{false};
     //! The keys this wallet signed statefully with are marked as reused. None is added after that.
