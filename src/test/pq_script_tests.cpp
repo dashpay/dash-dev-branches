@@ -202,10 +202,11 @@ struct PQOutputsKnownSetup : BasicTestingSetup {
 
 BOOST_FIXTURE_TEST_SUITE(pq_script_tests, PQOutputsKnownSetup)
 
-BOOST_AUTO_TEST_CASE(unknown_without_a_schedule)
+BOOST_AUTO_TEST_CASE(unknown_until_active)
 {
-    // On a chain whose rules do not schedule post-quantum outputs, the script is one of the many
-    // that mean nothing and the address is not one: mainnet, testnet and regtest as they are.
+    // Until post-quantum outputs are active at the tip of the chain, the script is one of the
+    // many that mean nothing and the address is not one, as for a version without this code:
+    // on mainnet, testnet and regtest as they are, and where the outputs are scheduled.
     const CScript spk{pqsig::ScriptForMerkleRoot(uint256::ONE)};
     const std::string address{EncodeDestination(PQMerkleRoot{uint256::ONE})};
     for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
@@ -221,8 +222,14 @@ BOOST_AUTO_TEST_CASE(unknown_without_a_schedule)
     }
     SelectParams(ChainType::MAIN);
     BOOST_CHECK(!IsValidDestination(DecodeDestination(address)));
-    SetPQOutputsKnown(true);
+    // The tip of a chain says when
+    pqsig::SetOutputsActiveAtTip(true);
     BOOST_CHECK(IsValidDestination(DecodeDestination(address)));
+    std::vector<valtype> solutions;
+    BOOST_CHECK(Solver(spk, solutions) == TxoutType::PQ_MERKLEROOT);
+    pqsig::SetOutputsActiveAtTip(false);
+    BOOST_CHECK(Solver(spk, solutions) == TxoutType::NONSTANDARD);
+    SetPQOutputsKnown(true);
 }
 
 BOOST_AUTO_TEST_CASE(tripwire_key_derivation)

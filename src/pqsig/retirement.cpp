@@ -138,13 +138,19 @@ static std::atomic<bool> g_instantsend_cutoff_at_tip{false};
 static std::atomic<bool> g_ecdsa_retired_at_tip{false};
 
 bool AreOutputsActiveAtTip() { return g_outputs_active_at_tip; }
-void SetOutputsActiveAtTip(bool active) { g_outputs_active_at_tip = active; }
+void SetOutputsActiveAtTip(bool active)
+{
+    g_outputs_active_at_tip = active;
+    // Until then such a script is what it is to a version without this code: one of the many
+    // that mean nothing, with no address, also where the outputs are scheduled
+    SetPQOutputsKnown(active);
+}
 bool IsInstantSendCutoffAtTip() { return g_instantsend_cutoff_at_tip; }
 bool IsEcdsaRetiredAtTip() { return g_ecdsa_retired_at_tip; }
 
 void SetStateAtTip(const RetirementState& state)
 {
-    g_outputs_active_at_tip = state.pq_active;
+    SetOutputsActiveAtTip(state.pq_active);
     g_instantsend_cutoff_at_tip = state.retirement_foreseen;
     g_ecdsa_retired_at_tip = state.ecdsa_retired;
 }
