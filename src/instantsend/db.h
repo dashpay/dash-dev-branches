@@ -95,6 +95,14 @@ public:
      */
     void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
+     * Removes the locks of BLS12-381 on the transaction and on the inputs of a lock of BLS24-509, which takes their
+     * place: where both were signed, the one of the curve that is still relied on stands.
+     * @param nHeight The height the removed locks are archived at, so that they stay known for a while
+     * @return The hashes of the locks removed
+     */
+    std::vector<uint256> RemoveLocksSupersededBy(const uint256& hash, const InstantSendLock& islock, int nHeight)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /**
      * This method updates a DB entry for an InstantSend Lock from being not included in a block to being included in a block
      * @param hash The hash of the InstantSend Lock
      * @param nHeight The height that the transaction was included at

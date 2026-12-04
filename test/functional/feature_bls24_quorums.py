@@ -382,49 +382,217 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(status["quorums"]["llmq_test_bls24"], {"mined": 2, "needed": 2})
         assert_equal(status["masternodes_registered"], len(self.mninfo))
         assert_equal(status["ready"], False)
-        # InstantSend passes to the rotating llmq_test_dip0024_bls24
-        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        # InstantSend passes to the rotating llmq_test_dip0024_bls24, which signs with the two quorums of a cycle
         self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
         status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
         assert_equal(status["quorums"]["llmq_test_dip0024_bls24"], {"mined": 2, "needed": 2})
         assert_equal(status["ready"], True)
-        # Still every role is with BLS12-381 until the height a block decides
-        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
-        self.wait_for_chainlocked_block_all_nodes(tip)
-        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
-        self.switch_height = self.decide_bls24_switch(node)
+        self.test_locks_around_the_decision()
         assert_greater_than(self.switch_height, ACTIVATION_HEIGHT + SWITCH_DELAY)
         assert_equal(self.switch_height % DKG_INTERVAL, 0)
         for n in self.nodes:
             assert_equal(n.getdeploymentinfo()["deployments"]["bls24"]["signing_height"], self.switch_height)
 
+    def node_apart(self):
+        """A node that syncs to here and is then kept apart from the others: it has the blocks and the locks it is given"""
+        index = len(self.nodes)
+        datadir = initialize_datadir(self.options.tmpdir, index, self.chain, self.disable_autoconnect)
+        self.append_dip3_config(datadir)
+        self.add_dynamically_node(self.extra_args[0])
+        self.start_node(index)
+        apart = self.nodes[index]
+        self.connect_nodes(index, 0)
+        self.sync_blocks([self.nodes[0], apart])
+        force_finish_mnsync(apart)
+        self.disconnect_nodes(index, 0)
+        return apart
+
+    def give_blocks(self, apart, height):
+        """Gives a node that is kept apart the blocks of the others up to a height"""
+        node = self.nodes[0]
+        for h in range(apart.getblockcount() + 1, height + 1):
+            apart.submitblock(node.getblock(node.getblockhash(h), 0))
+        assert_equal(apart.getbestblockhash(), node.getblockhash(height))
+
+    def offer_lock(self, apart, lock):
+        message = msg_isdlock()
+        message.deserialize(BytesIO(bytes.fromhex(lock["hex"])))
+        peer = apart.add_p2p_connection(P2PInterface())
+        with apart.assert_debug_log([], unexpected_msgs=["Misbehaving: peer="]):
+            peer.send_and_ping(message)
+            self.bump_mocktime(1)
+        apart.disconnect_p2ps()
+
+    def wait_for_lock(self, apart, lock, binds):
+        """The node has the lock, and counts its transaction as locked for the next block or does not"""
+        def has_it():
+            self.bump_mocktime(1)
+            locks = apart.getislocks([lock["txid"]])
+            return locks != ["None"] and locks[0]["signature"] == lock["signature"]
+        self.wait_until(has_it)
+        assert_equal(self.is_locked(apart, lock["txid"]), binds)
+
+    @staticmethod
+    def is_locked(n, txid):
+        return n.getrawtransaction(txid, True)["instantlock"]
+
+    def pay_from_confirmed(self, address, amount):
+        """A payment of the controller's wallet that spends one confirmed output and nothing that waits in the mempool"""
+        node = self.nodes[0]
+        utxo = next(u for u in node.listunspent(7) if u["amount"] > amount + 1)
+        node.lockunspent(False, [{"txid": utxo["txid"], "vout": utxo["vout"]}])
+        change = utxo["amount"] - amount - Decimal("0.001")
+        raw = node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}],
+                                        {address: str(amount), node.getrawchangeaddress(): str(change)})
+        return node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
+
+    def double_spend(self, txid):
+        """Another transaction of the controller's wallet that spends what this one spends"""
+        node = self.nodes[0]
+        decoded = node.decoderawtransaction(node.getrawtransaction(txid))
+        inputs = [{"txid": txin["txid"], "vout": txin["vout"]} for txin in decoded["vin"]]
+        total = sum(node.getrawtransaction(txin["txid"], True)["vout"][txin["vout"]]["value"] for txin in inputs)
+        # Without a fee: it is mined with generateblock, whose coinbase does not count one
+        raw = node.createrawtransaction(inputs, {node.getnewaddress(): str(total)})
+        return node.signrawtransactionwithwallet(raw)["hex"]
+
+    def refuses_block_with(self, n, raw_tx):
+        tip = n.getbestblockhash()
+        assert_raises_rpc_error(None, "conflict-tx-lock", self.generateblock, n, self.nodes[0].getnewaddress(), [raw_tx],
+                                sync_fun=self.no_op)
+        assert_equal(n.getbestblockhash(), tip)
+
+    def test_locks_around_the_decision(self):
+        """The quorums on BLS24-509 sign InstantSend locks from the block that decides the switch.
+        What a lock binds is a rule of block heights, the same on every node whenever the lock
+        reached it: two nodes one block apart at the deciding block end up with the same locks."""
+        node = self.nodes[0]
+        connected = list(self.nodes)
+        self.connected = connected
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        decision_height = info["bls24_switch"]["next_decision_height"]
+        assert_greater_than(decision_height, node.getblockcount())
+        while node.getblockcount() < decision_height - 1:
+            self.bump_mocktime(1)
+            self.generate(node, min(10, decision_height - 1 - node.getblockcount()), sync_fun=self.sync_blocks)
+        # Still every role is with BLS12-381 until the height a block decides
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
+        assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
+
+        self.log.info("Locks of BLS12-381 signed below the deciding block, for transactions that are then kept out of the blocks")
+        self.ahead, self.behind = self.node_apart(), self.node_apart()
+        self.ahead.createwallet("apart")
+        self.payment = Decimal("1.5")
+        txids = [self.pay_from_confirmed(self.ahead.getnewaddress(), self.payment)] + [self.pay_from_confirmed(node.getnewaddress(), 1) for _ in range(2)]
+        self.wait_for_instantlock(*txids, nodes=connected)
+        self.bls12_locks = [node.getislocks([txid])[0] for txid in txids]
+        for lock in self.bls12_locks:
+            assert_equal(lock["hex"][:2], "01")
+            node.prioritisetransaction(lock["txid"], -COIN)
+            for apart in (self.ahead, self.behind):
+                apart.sendrawtransaction(node.getrawtransaction(lock["txid"]))
+                assert not self.is_locked(apart, lock["txid"])
+        assert_equal(node.getblockcount(), decision_height - 1)
+        assert node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]["ready"]
+
+        self.log.info("From the deciding block the locks are of BLS24-509")
+        self.generate(node, 1, sync_fun=lambda: self.sync_blocks(connected))
+        self.switch_height = node.getdeploymentinfo()["deployments"]["bls24"]["signing_height"]
+        assert_equal(self.switch_height, decision_height + DKG_INTERVAL)
+        txid = self.pay_from_confirmed(node.getnewaddress(), 1)
+        self.wait_for_instantlock(txid, nodes=connected)
+        lock = node.getislocks([txid])[0]
+        assert_equal(lock["hex"][:2], "02")
+        assert_equal(len(lock["signature"]), 2 * SIG_SIZE_BLS24_509)
+        node.prioritisetransaction(txid, -COIN)
+        self.first_bls24_lock = lock
+        for apart in (self.ahead, self.behind):
+            apart.sendrawtransaction(node.getrawtransaction(txid))
+        # One node has the deciding block when the lock comes, and takes it at once
+        self.give_blocks(self.ahead, decision_height)
+        self.offer_lock(self.ahead, lock)
+        self.wait_for_lock(self.ahead, lock, binds=True)
+        # The other is a block behind: on its chain no switch is decided. It keeps the lock without
+        # a score for the peer, and takes it when the deciding block comes
+        assert "signing_height" not in self.behind.getdeploymentinfo()["deployments"]["bls24"]
+        self.offer_lock(self.behind, lock)
+        assert_equal(self.behind.getislocks([txid]), ["None"])
+        assert not self.is_locked(self.behind, txid)
+        self.give_blocks(self.behind, decision_height)
+        self.wait_for_lock(self.behind, lock, binds=True)
+        # So that both refuse the same block
+        spend = self.double_spend(txid)
+        for n in (self.ahead, self.behind, node):
+            self.refuses_block_with(n, spend)
+
+        self.log.info("A reorganisation across the deciding block: the lock of BLS24-509 binds on the chain that decided, and again when it is back")
+        decision_block = self.behind.getbestblockhash()
+        self.behind.invalidateblock(decision_block)
+        assert_equal(self.behind.getblockcount(), decision_height - 1)
+        assert not self.is_locked(self.behind, txid)
+        for bls12_lock in self.bls12_locks[1:]:
+            assert not self.is_locked(self.behind, bls12_lock["txid"])
+        self.behind.reconsiderblock(decision_block)
+        assert_equal(self.behind.getbestblockhash(), decision_block)
+        assert self.is_locked(self.behind, txid)
+        self.refuses_block_with(self.behind, spend)
+
+        self.log.info("What waits with a lock of BLS12-381 is locked again by the quorums on BLS24-509")
+        def locked_again():
+            self.bump_mocktime(1)
+            return all(n.getislocks([lock["txid"]])[0]["hex"][:2] == "02" for n in connected for lock in self.bls12_locks)
+        self.wait_until(locked_again)
+        for n in connected:
+            for bls12_lock in self.bls12_locks:
+                assert self.is_locked(n, bls12_lock["txid"])
+
     def test_switch(self, quorum_hash):
         node = self.nodes[0]
+        connected = self.connected
+        ahead, behind = self.ahead, self.behind
+        S = self.switch_height
         self.log.info("From the switch height on, what is signed is signed by the quorums on BLS24-509")
         # A block is locked when it is the tip, by the quorum type in force for the block after it:
         # the last ChainLock of BLS12-381 is that of the block two below the switch height
-        while node.getblockcount() < self.switch_height - 3:
+        while node.getblockcount() < S - 3:
             self.bump_mocktime(1)
-            self.generate(node, min(10, self.switch_height - 3 - node.getblockcount()), sync_fun=self.sync_blocks)
-        # Locks that the quorums of BLS12-381 sign now, the last time they may, for a node that
-        # hears of them later: at every tip around the switch one
-        connected = list(self.nodes)
-        apart, held_locks = self.hold_locks_of_bls12_381(4)
+            self.generate(node, min(10, S - 3 - node.getblockcount()), sync_fun=lambda: self.sync_blocks(connected))
         last_before = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(connected))[0]
-        assert_equal(node.getblockcount(), self.switch_height - 2)
+        assert_equal(node.getblockcount(), S - 2)
         for n in connected:
             self.wait_for_chainlocked_block(n, last_before)
         assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
         self.last_bls12_381_chainlock = node.getbestchainlock()
-        # The next block is still one of the quorums of BLS12-381: their lock is taken
-        self.offer_lock(apart, last_before, held_locks[0], taken=True)
+
+        self.log.info("A lock of BLS12-381 reaches one node two blocks below the switch and another a block later: both keep it")
+        # The two nodes kept apart have heard of none of the locks signed below the deciding block
+        # and of none that took their place. The first lock pays the wallet of one of them.
+        payment, held, _ = self.bls12_locks
+        for apart in (ahead, behind):
+            self.give_blocks(apart, S - 2)
+            assert_equal(apart.getislocks([payment["txid"]]), ["None"])
+        self.offer_lock(ahead, payment)
+        self.wait_for_lock(ahead, payment, binds=True)
+        # A payment with a lock that binds is one the wallet trusts
+        assert_equal(ahead.getbalances()["mine"]["trusted"], self.payment)
+        spend = self.double_spend(payment["txid"])
+        # The lock binds the block below the switch, also for a miner that kept that block back
+        # until the lock was out
+        self.refuses_block_with(ahead, spend)
 
         first_after = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(connected))[0]
-        assert_equal(node.getblockcount(), self.switch_height - 1)
-        # From this tip the signers are the quorums on BLS24-509. A lock of BLS12-381 is one a
-        # forger of that curve can make, at this tip and at every later one, and is not taken:
-        # not even the genuine one that was signed a block earlier
-        self.offer_lock(apart, first_after, held_locks[1], taken=False)
+        assert_equal(node.getblockcount(), S - 1)
+        # The other node is at the block below the switch when the lock comes. It keeps the lock:
+        # which blocks the lock binds does not depend on when it arrived. It binds none from here.
+        self.give_blocks(behind, S - 1)
+        self.offer_lock(behind, payment)
+        self.wait_for_lock(behind, payment, binds=False)
+        self.give_blocks(ahead, S - 1)
+        assert not self.is_locked(ahead, payment["txid"])
+        # For the wallet the payment is one without a lock from here
+        balances = ahead.getbalances()["mine"]
+        assert_equal((balances["trusted"], balances["untrusted_pending"]), (0, self.payment))
+
         for n in connected:
             self.wait_for_chainlocked_block(n, first_after)
         for n in connected:
@@ -435,15 +603,36 @@ class Bls24QuorumsTest(DashTestFramework):
         best = node.getbestchainlock()
         # height, block hash, scheme id, length of the proof and the proof
         assert_equal(len(best["hex"]), 2 * (4 + 32 + 1 + 1 + SIG_SIZE_BLS24_509))
-        assert node.verifychainlock(first_after, best["signature"], self.switch_height - 1)
+        assert node.verifychainlock(first_after, best["signature"], S - 1)
         # The same request signed by the quorum of BLS12-381 would be none: neither does the last
         # signature of that quorum lock this block
-        assert not node.verifychainlock(first_after, self.last_bls12_381_chainlock["signature"], self.switch_height - 1)
-        assert node.verifychainlock(last_before, self.last_bls12_381_chainlock["signature"], self.switch_height - 2)
+        assert not node.verifychainlock(first_after, self.last_bls12_381_chainlock["signature"], S - 1)
+        assert node.verifychainlock(last_before, self.last_bls12_381_chainlock["signature"], S - 2)
+
+        self.log.info("A block at the switch height that spends what only a lock of BLS12-381 holds is valid for both nodes")
+        self.bump_mocktime(1)
+        block_with_spend = self.generateblock(behind, node.getnewaddress(), [spend], sync_fun=self.no_op)["hash"]
+        assert_equal(behind.getblockcount(), S)
+        assert_equal(ahead.submitblock(behind.getblock(block_with_spend, 0)), None)
+        assert_equal(ahead.getbestblockhash(), block_with_spend)
+        # The others hold the lock of BLS24-509 that took the place of that lock: for them the
+        # payment is locked across the switch and the block is none
+        for n in connected:
+            assert self.is_locked(n, payment["txid"])
+        assert_equal(node.submitblock(behind.getblock(block_with_spend, 0)), "conflict-tx-lock")
+
+        self.log.info("A reorganisation to below the switch: the lock of BLS12-381 binds again, on both nodes")
+        for apart in (ahead, behind):
+            apart.invalidateblock(first_after)
+            assert_equal(apart.getblockcount(), S - 2)
+            assert_equal(apart.getislocks([payment["txid"]])[0]["signature"], payment["signature"])
+            assert node.decoderawtransaction(spend)["txid"] not in apart.getrawmempool()
+            self.refuses_block_with(apart, spend)
+            apart.reconsiderblock(first_after)
+            assert_equal(apart.getbestblockhash(), block_with_spend)
 
         self.log.info("The coinbase of the next block carries it after the fields of version 4")
         next_block = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(connected))[0]
-        self.offer_lock(apart, next_block, held_locks[2], taken=False)
         cbtx = self.coinbase_payload(node, next_block)
         assert_equal(cbtx["version"], 5)
         assert_equal(cbtx["bestCLHeightDiff"], 0)
@@ -453,67 +642,33 @@ class Bls24QuorumsTest(DashTestFramework):
         for n in connected:
             self.wait_for_chainlocked_block(n, next_block)
 
-        # The transactions that were locked and held back are mined now, and the node that was
-        # kept apart has done its part
-        for lock in held_locks:
+        self.log.info("With the ChainLock at the switch a lock of BLS12-381 is taken no more, and all nodes are on one chain")
+        with node.assert_debug_log([], unexpected_msgs=["Misbehaving: peer=", "ISDLOCK txid="]):
+            self.offer_lock(node, held)
+        for apart in (ahead, behind):
+            self.connect_nodes(self.nodes.index(apart), 0)
+        tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+        self.wait_for_chainlocked_block_all_nodes(tip)
+        for apart in (ahead, behind):
+            # A lock of BLS12-381 that was not offered before is none now
+            self.offer_lock(apart, self.bls12_locks[2])
+            assert self.bls12_locks[2]["signature"] not in [
+                known if known == "None" else known["signature"] for known in apart.getislocks([self.bls12_locks[2]["txid"]])]
+
+        # The transactions that were locked and held back are mined now
+        for lock in self.bls12_locks + [self.first_bls24_lock]:
             node.prioritisetransaction(lock["txid"], COIN)
-        after_switch = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(connected))[0]
+        self.generate(node, 1, sync_fun=self.sync_blocks)
         assert_equal(node.getrawmempool(), [])
-        self.offer_lock(apart, after_switch, held_locks[3], taken=False)
-        self.stop_node(len(connected))
-        self.nodes.pop()
-        shutil.rmtree(get_datadir_path(self.options.tmpdir, len(connected)))
+        for _ in range(2):
+            index = len(self.nodes) - 1
+            self.stop_node(index)
+            self.nodes.pop()
+            shutil.rmtree(get_datadir_path(self.options.tmpdir, index))
 
         self.log.info("The quorums whose roles moved run no further DKG")
         listed = node.quorum("list")
         assert_greater_than(len(listed["llmq_test_bls24"]), 0)
-
-    def hold_locks_of_bls12_381(self, count):
-        """A node that syncs to here and is then kept apart from the others, and locks it has not
-        heard of, for transactions it is given. The transactions are left out of the blocks."""
-        node = self.nodes[0]
-        index = len(self.nodes)
-        datadir = initialize_datadir(self.options.tmpdir, index, self.chain, self.disable_autoconnect)
-        self.append_dip3_config(datadir)
-        self.add_dynamically_node(self.extra_args[0])
-        self.start_node(index)
-        apart = self.nodes[index]
-        self.connect_nodes(index, 0)
-        self.sync_blocks([node, apart])
-        force_finish_mnsync(apart)
-        self.disconnect_nodes(index, 0)
-
-        others = self.nodes[:index]
-        txids = [node.sendtoaddress(node.getnewaddress(), 1) for _ in range(count)]
-        self.wait_for_instantlock(*txids, nodes=others)
-        locks = [node.getislocks([txid])[0] for txid in txids]
-        for lock in locks:
-            assert_equal(lock["hex"][:2], "01")
-            assert_equal(len(lock["signature"]), 2 * SIG_SIZE_BLS12_381)
-            node.prioritisetransaction(lock["txid"], -COIN)
-            apart.sendrawtransaction(node.getrawtransaction(lock["txid"]))
-            assert not apart.getrawtransaction(lock["txid"], True)["instantlock"]
-        return apart, locks
-
-    def offer_lock(self, apart, block_hash, lock, taken):
-        """Gives the node that is kept apart the block, and at that tip the lock"""
-        apart.submitblock(self.nodes[0].getblock(block_hash, 0))
-        assert_equal(apart.getbestblockhash(), block_hash)
-        message = msg_isdlock()
-        message.deserialize(BytesIO(bytes.fromhex(lock["hex"])))
-        peer = apart.add_p2p_connection(P2PInterface())
-        if taken:
-            peer.send_and_ping(message)
-            self.bump_mocktime(1)
-            self.wait_until(lambda: apart.getrawtransaction(lock["txid"], True)["instantlock"])
-            assert_equal(apart.getislocks([lock["txid"]])[0]["signature"], lock["signature"])
-        else:
-            with apart.assert_debug_log([], unexpected_msgs=["Misbehaving: peer=", "ISDLOCK txid="]):
-                peer.send_and_ping(message)
-                self.bump_mocktime(1)
-            assert_equal(apart.getislocks([lock["txid"]]), ["None"])
-            assert not apart.getrawtransaction(lock["txid"], True)["instantlock"]
-        apart.disconnect_p2ps()
 
     def test_commitment_from_a_peer(self):
         node = self.nodes[0]
@@ -655,6 +810,12 @@ class Bls24QuorumsTest(DashTestFramework):
     def test_invalid_instantsend_locks(self):
         node = self.nodes[0]
         self.log.info("InstantSend locks of the old version and locks with a bad signature lock nothing")
+        # A second cycle of the rotating type, and a lock of it: a lock that fails is scored only
+        # if it fails against the quorums of the cycle before as well
+        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        self.locked_txid = node.sendtoaddress(node.getnewaddress(), 1)
+        self.wait_for_instantlock(self.locked_txid)
+        self.generate(node, 1, sync_fun=self.sync_blocks)
         # A transaction that only this node knows, so that no quorum locks it
         for i in range(1, len(self.nodes)):
             self.disconnect_nodes(0, i)

@@ -302,8 +302,15 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     // it. A version this network has no quorums for is dropped here, without a score, as a version
     // that is not known is: peers that predate this check accept and relay such locks.
     const auto& consensus{Params().GetConsensus()};
-    const bool bls24_lock{bls24::Enabled() && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION};
+    const CBlockIndex* tip{bls24::Enabled() ? WITH_LOCK(::cs_main, return m_chainman.ActiveTip()) : nullptr};
+    // Until the deployment is active a lock of version 2 is the unknown version it is without the deployment
+    const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && tip != nullptr &&
+                          llmq::GetBls24State(m_chainman, tip).enabled};
     if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock) {
+        return;
+    }
+    if (!bls24_lock && m_is_manager.Bls12LocksFinal()) {
+        // Nothing below the switch can change any more, and a lock of BLS12-381 binds nothing from it
         return;
     }
     const Consensus::LLMQType llmqType{bls24::Enabled() ? consensus.InstantSendType(bls24_lock)
@@ -329,17 +336,15 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         return;
     }
 
-    if (bls24::Enabled()) {
-        // Which curve signs is a matter of the switch height the chain decided a window of blocks
-        // ahead: at the switch this node's tip is a block ahead of the signers' or behind. A lock
-        // of the other side is dropped without a score.
-        const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
-        const int switch_height{consensus.llmqTypeDIP0024InstantSendBls24 != Consensus::LLMQType::LLMQ_NONE
-                                    ? m_chainman.Bls24SwitchHeight(tip)
-                                    : 0};
-        if (tip == nullptr || !instantsend::InstantSendLock::VersionInForce(islock->nVersion, switch_height, tip->nHeight)) {
-            return;
+    if (bls24_lock && llmq::GetInstantSendSwitchHeight(m_chainman, tip) == 0) {
+        // The quorums on BLS24-509 sign from the block that decides the switch, and this node may be
+        // a block behind them. What a lock binds is a rule of block heights, never of the tip at
+        // which it arrived, so the lock is not dropped: it is kept and judged again when the tip
+        // changes. A lock of BLS12-381 is taken at any tip, for the blocks it binds.
+        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash}) && m_is_manager.HoldLock(from, hash, std::move(islock))) {
+            WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
         }
+        return;
     }
 
     if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash})) {
@@ -483,14 +488,19 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         m_is_manager.AddPendingISLock(hash, islock, from);
     }
 
-    // This will also add children TXs to pendingRetryTxs
-    m_is_manager.RemoveNonLockedTx(islock->txid, true);
+    // A lock that does not bind the next block (one of BLS12-381 from the block below the switch)
+    // is kept for the blocks it does bind and changes nothing else: its transaction is not locked
+    const bool binds_next_block{m_is_manager.BindsNextBlock(islock->nVersion)};
+    if (binds_next_block) {
+        // This will also add children TXs to pendingRetryTxs
+        m_is_manager.RemoveNonLockedTx(islock->txid, true);
+    }
     // We don't need the recovered sigs for the inputs anymore. This prevents unnecessary propagation of these sigs.
     // We only need the ISLOCK from now on to detect conflicts
     TruncateRecoveredSigsForInputs(*islock);
     ResolveBlockConflicts(hash, *islock);
 
-    if (found_transaction) {
+    if (found_transaction && binds_next_block) {
         RemoveMempoolConflictsForLock(hash, *islock);
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- notify about lock %s for tx %s\n", __func__,
                  hash.ToString(), tx->GetHash().ToString());
@@ -537,7 +547,7 @@ void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_
     }
 
     instantsend::InstantSendLockPtr islock = m_is_manager.AttachISLockToTx(tx);
-    if (islock == nullptr) {
+    if (islock == nullptr || !m_is_manager.BindsNextBlock(islock->nVersion)) {
         if (m_signer) {
             m_signer->ProcessTx(*tx, false, Params().GetConsensus());
         }
@@ -594,6 +604,9 @@ void NetInstantSend::SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, co
                                                 bool fInitialDownload)
 {
     m_is_manager.CacheTipHeight(pindexNew);
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindexNew)};
+    m_is_manager.UpdateView(pindexNew, switch_height,
+                            switch_height != 0 && m_chainlocks.GetBestChainLockHeight() >= switch_height - 1);
 }
 
 void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload)
@@ -629,12 +642,13 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
 
     if (m_mn_sync.IsBlockchainSynced()) {
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex->pprev)};
         for (const auto& tx : pblock->vtx) {
             if (!instantsend::HasLockInputs(*tx)) {
                 continue;
             }
 
-            if (!m_is_manager.IsLocked(tx->GetHash()) && !has_chainlock) {
+            if (!m_is_manager.IsLocked(tx->GetHash(), switch_height, pindex->nHeight) && !has_chainlock) {
                 // A mined asset unlock is not locked retroactively: its lock exists to make
                 // pending withdrawals spendable, and ChainLocks do not wait for it. It is still
                 // tracked so a lock binding its withdrawal index to another txid is detected.
@@ -651,8 +665,25 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         // The new tip may have moved a pending withdrawal into its height window or freed
         // enough of the credit pool limit for every pending withdrawal to fit
         m_is_manager.RetryUnminedAssetUnlocks();
+        RelockForBls24(pindex);
     }
     m_is_manager.WriteBlockISLocks(pblock, pindex);
+}
+
+void NetInstantSend::RelockForBls24(const CBlockIndex* pindex)
+{
+    // Between the block that decides the switch and the switch, the quorums on BLS24-509 lock again
+    // every transaction that waits with a lock of BLS12-381 alone, so that it is still locked when
+    // that lock stops binding. Tried at each block: a vote that was cast is not cast again.
+    if (m_signer == nullptr) return;
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
+    if (switch_height == 0 || pindex->nHeight + 1 >= switch_height) return;
+    for (const auto& info : m_mempool.infoAll()) {
+        const auto islock{m_is_manager.GetInstantSendLockByTxid(info.tx->GetHash())};
+        if (islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) {
+            m_signer->ProcessTx(*info.tx, /*fRetroactive=*/false, Params().GetConsensus());
+        }
+    }
 }
 
 void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected)
@@ -664,12 +695,22 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
 
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)
 {
+    if (const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
+        switch_height != 0 && pindex->nHeight >= switch_height - 1) {
+        m_is_manager.SetBls12LocksFinal();
+    }
     HandleFullyConfirmedBlock(pindex);
 }
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
+    // Only the blocks that the lock binds: a rule of each block's height, as in ConnectBlock
+    std::erase_if(conflicts, [&](const auto& conflict) {
+        const CBlockIndex* pindex{conflict.first};
+        return !instantsend::InstantSendLock::Binds(islock.nVersion, llmq::GetInstantSendSwitchHeight(m_chainman, pindex->pprev),
+                                                    pindex->nHeight);
+    });
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block
     bool hasChainLockedConflict = false;

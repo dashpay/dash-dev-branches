@@ -85,9 +85,16 @@ int GetBls24SwitchHeight(const ChainstateManager& chainman, const CBlockIndex* k
  *  those quorums sign. `known` is a block of the chain in question, at or past the height or not. */
 Consensus::LLMQType GetChainLockQuorumType(const ChainstateManager& chainman, const CBlockIndex* known, int height);
 
+/** The switch height that a chain through `known` has decided, as InstantSend sees it: 0 too on a
+ *  network where InstantSend has no quorums on BLS24-509. */
+int GetInstantSendSwitchHeight(const ChainstateManager& chainman, const CBlockIndex* known);
+/** The quorum type that signs InstantSend locks at this tip. The one on BLS24-509 signs from the
+ *  block that decides the switch, a window of blocks ahead of it, so that by the switch every lock
+ *  of BLS12-381 is at least that old (instantsend::InstantSendLock::Binds). */
+Consensus::LLMQType GetInstantSendType(const ChainstateManager& chainman, const CBlockIndex* tip);
+
 /** The quorum type that has a role in the block after pindexPrev. */
 Consensus::LLMQType GetChainLocksType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
-Consensus::LLMQType GetInstantSendType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 Consensus::LLMQType GetPlatformType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 Consensus::LLMQType GetMnhfType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
 std::vector<std::reference_wrapper<const Consensus::LLMQParams>> GetEnabledQuorumParams(

@@ -63,24 +63,21 @@ struct InstantSendLock {
         return Consensus::IsBls24LLMQ(type) ? BLS24_VERSION : CURRENT_VERSION;
     }
 
-    /** Whether a lock of this version is taken by a node at this tip, on a chain that has decided
-     *  the switch at switch_height (0: not decided, or InstantSend has no quorums on BLS24-509).
+    /** Whether a lock of this version binds a block at block_height: whether a transaction that
+     *  conflicts with the lock makes that block invalid, and whether the locked transaction
+     *  counts as locked for whoever builds on or waits for that block. switch_height is the
+     *  switch that the chain below the block has decided (0: none, or InstantSend has no quorums
+     *  on BLS24-509).
      *
-     *  The quorums of BLS12-381 sign while their tip is below switch_height - 1, when the next
-     *  block is still theirs, and a node takes a lock of theirs under the same condition. A lock
-     *  signed at the last such tip that reaches a node a block later is lost; its transaction is
-     *  mined as any other. No block of grace is given: a lock of BLS12-381 that is taken after
-     *  the switch is one a forger of that curve can make for any transaction.
-     *
-     *  The quorums on BLS24-509 sign from that tip on and formed in cycles below the switch, so
-     *  the cycle a lock names says nothing here. Their locks are taken from the block that
-     *  decides the switch, a window of blocks ahead of it: a node whose tip trails the signers'
-     *  by a few blocks takes them. */
-    [[nodiscard]] static bool VersionInForce(uint8_t version, int switch_height, int tip_height)
+     *  It is a rule of the block and its chain alone, so that every node gives one answer for one
+     *  block whenever the lock reached it. A lock of BLS12-381 binds the blocks below the switch
+     *  and none from it: from there a forger of that curve can make one for any transaction. A
+     *  lock of BLS24-509 binds the blocks above the one that decides the switch, from which the
+     *  quorums on BLS24-509 sign. Between the two heights both bind. */
+    [[nodiscard]] static bool Binds(uint8_t version, int switch_height, int block_height)
     {
         if (version == BLS24_VERSION) return switch_height != 0;
-        if (version != CURRENT_VERSION) return false;
-        return switch_height == 0 || tip_height + 1 < switch_height;
+        return version == CURRENT_VERSION && (switch_height == 0 || block_height < switch_height);
     }
 
     uint256 GetRequestId() const;

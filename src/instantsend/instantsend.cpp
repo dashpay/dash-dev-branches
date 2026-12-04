@@ -4,11 +4,15 @@
 
 #include <instantsend/instantsend.h>
 
+#include <bls24/enabled.h>
 #include <chainparams.h>
 #include <consensus/validation.h>
 #include <node/blockstorage.h>
 #include <spork.h>
 #include <stats/client.h>
+
+#include <algorithm>
+#include <cstdlib>
 
 using node::fImporting;
 using node::fReindex;
@@ -98,8 +102,12 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
     }
 
     if (const auto sameTxIsLock = db.GetInstantSendLockByTxid(islock->txid)) {
-        // can happen, nothing to do
-        return false;
+        // can happen, nothing to do, unless this is the lock of BLS24-509 that takes the place of
+        // the one of BLS12-381 on the transaction
+        if (islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION ||
+            sameTxIsLock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) {
+            return false;
+        }
     }
     for (const auto& in : islock->inputs) {
         const auto sameOutpointIsLock = db.GetInstantSendLockByInput(in);
@@ -114,6 +122,12 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
 void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
                                          std::optional<int> minedHeight)
 {
+    if (islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) {
+        for (const auto& superseded : db.RemoveLocksSupersededBy(hash, *islock, GetTipHeight())) {
+            LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: takes the place of the lock of BLS12-381 %s\n",
+                      __func__, islock->txid.ToString(), hash.ToString(), superseded.ToString());
+        }
+    }
     db.WriteNewInstantSendLock(hash, islock);
     if (minedHeight.has_value()) {
         db.WriteInstantSendLockMined(hash, *minedHeight);
@@ -146,6 +160,13 @@ void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
 
     if (islock == nullptr) {
         RemoveNonLockedTx(tx->GetHash(), false, /*keepMined=*/!tx->IsPlatformTransfer());
+        return;
+    }
+
+    if (!BindsNextBlock(islock->nVersion) && !m_bls12_locks_final) {
+        // A lock that does not bind the next block lost nothing with the transaction, and it binds
+        // again if the chain is reorganised to below the switch. Every node keeps it until then,
+        // whatever this node's mempool did, so that all judge such a block alike.
         return;
     }
 
@@ -367,7 +388,8 @@ bool CInstantSendManager::AlreadyHave(const CInv& inv) const
     }
 
     return WITH_LOCK(cs_pendingLocks, return pendingInstantSendLocks.count(inv.hash) != 0 ||
-                                             pendingNoTxInstantSendLocks.count(inv.hash) != 0) ||
+                                             pendingNoTxInstantSendLocks.count(inv.hash) != 0 ||
+                                             m_held_locks.count(inv.hash) != 0) ||
            db.KnownInstantSendLock(inv.hash);
 }
 
@@ -406,13 +428,67 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetInstantSendLockByTxid(co
     return db.GetInstantSendLockByTxid(txid);
 }
 
+bool CInstantSendManager::BindsNextBlock(uint8_t version) const
+{
+    return instantsend::InstantSendLock::Binds(version, m_view_switch_height, m_view_tip_height + 1);
+}
+
 bool CInstantSendManager::IsLocked(const uint256& txHash) const
+{
+    return IsLocked(txHash, m_view_switch_height, m_view_tip_height + 1);
+}
+
+bool CInstantSendManager::IsLocked(const uint256& txHash, int switch_height, int block_height) const
 {
     if (!IsInstantSendEnabled()) {
         return false;
     }
 
-    return db.KnownInstantSendLock(db.GetInstantSendLockHashByTxid(txHash));
+    const uint256 islock_hash{db.GetInstantSendLockHashByTxid(txHash)};
+    if (!db.KnownInstantSendLock(islock_hash)) return false;
+    if (!bls24::Enabled()) return true;
+    // A lock that is known and no longer kept was removed with its transaction in a ChainLocked block
+    const auto islock{db.GetInstantSendLockByHash(islock_hash)};
+    return islock == nullptr || instantsend::InstantSendLock::Binds(islock->nVersion, switch_height, block_height);
+}
+
+void CInstantSendManager::UpdateView(const CBlockIndex* tip, int switch_height, bool bls12_locks_final)
+{
+    m_view_tip_height = tip != nullptr ? tip->nHeight : -1;
+    m_view_switch_height = switch_height;
+    m_bls12_locks_final = bls12_locks_final;
+
+    LOCK(cs_pendingLocks);
+    for (auto it = m_held_locks.begin(); it != m_held_locks.end();) {
+        const bool in_force{switch_height != 0};
+        if (!in_force && tip != nullptr && std::abs(tip->nHeight - it->second.held_at_height) < HELD_LOCK_BLOCKS) {
+            ++it;
+            continue;
+        }
+        if (in_force && pendingInstantSendLocks.size() < MAX_PENDING_INSTANTSEND_LOCKS) {
+            pendingInstantSendLocks.try_emplace(it->first, std::move(it->second.pending));
+        }
+        m_held_lock_inputs -= std::min(m_held_lock_inputs, it->second.pending.islock ? it->second.pending.islock->inputs.size() : 0);
+        it = m_held_locks.erase(it);
+    }
+    if (m_held_locks.empty()) m_held_lock_inputs = 0;
+}
+
+bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock)
+{
+    LOCK(cs_pendingLocks);
+    if (m_held_locks.count(hash) != 0) return true;
+    const size_t from_peer{static_cast<size_t>(
+        std::ranges::count_if(m_held_locks, [&](const auto& held) { return held.second.pending.node_id == from; }))};
+    if (from_peer >= MAX_HELD_LOCKS_PER_PEER || m_held_locks.size() >= MAX_PENDING_INSTANTSEND_LOCKS ||
+        m_held_lock_inputs + islock->inputs.size() > MAX_HELD_LOCK_INPUTS) {
+        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- no room to hold islock=%s, peer=%d\n", __func__,
+                 hash.ToString(), from);
+        return false;
+    }
+    m_held_lock_inputs += islock->inputs.size();
+    m_held_locks.emplace(hash, HeldLock{{from, std::move(islock)}, m_view_tip_height});
+    return true;
 }
 
 bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
@@ -424,7 +500,7 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
     LOCK(cs_pendingLocks);
     auto it = pendingNoTxInstantSendLocks.begin();
     while (it != pendingNoTxInstantSendLocks.end()) {
-        if (it->second.islock->txid == txHash) {
+        if (it->second.islock->txid == txHash && BindsNextBlock(it->second.islock->nVersion)) {
             LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s\n", __func__, txHash.ToString(),
                      it->first.ToString());
             return true;
@@ -436,6 +512,12 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
 
 instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx) const
 {
+    return GetConflictingLock(tx, m_view_switch_height, m_view_tip_height + 1);
+}
+
+instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, int switch_height,
+                                                                        int block_height) const
+{
     if (!IsInstantSendEnabled()) {
         return nullptr;
     }
@@ -446,7 +528,8 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
             continue;
         }
 
-        if (otherIsLock->txid != tx.GetHash()) {
+        if (otherIsLock->txid != tx.GetHash() &&
+            instantsend::InstantSendLock::Binds(otherIsLock->nVersion, switch_height, block_height)) {
             return otherIsLock;
         }
     }
@@ -456,7 +539,13 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
     const CTransaction& tx) const
 {
-    const auto islock = GetConflictingLock(tx);
+    return ConflictingISLockIfAny(tx, m_view_switch_height, m_view_tip_height + 1);
+}
+
+std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
+    const CTransaction& tx, int switch_height, int block_height) const
+{
+    const auto islock = GetConflictingLock(tx, switch_height, block_height);
     if (!islock) return std::nullopt;
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }

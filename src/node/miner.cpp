@@ -492,7 +492,9 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         }
 
         const auto& txid = it->GetTx().GetHash();
-        if (auto* isman{m_chainstate.m_isman}; isman == nullptr || !isman->IsInstantSendEnabled() || isman->IsLocked(txid)) {
+        if (auto* isman{m_chainstate.m_isman};
+            isman == nullptr || !isman->IsInstantSendEnabled() ||
+            isman->IsLocked(txid, llmq::GetInstantSendSwitchHeight(m_chainstate.m_chainman, m_chainstate.m_chain.Tip()), nHeight)) {
             continue;
         }
 

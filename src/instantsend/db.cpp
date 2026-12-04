@@ -86,6 +86,32 @@ void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantS
     }
 }
 
+std::vector<uint256> CInstantSendDb::RemoveLocksSupersededBy(const uint256& hash, const InstantSendLock& islock, int nHeight)
+{
+    LOCK(cs_db);
+    std::vector<uint256> superseded;
+    const auto consider = [&](const uint256& other) {
+        if (!other.IsNull() && other != hash && std::ranges::find(superseded, other) == superseded.end()) {
+            superseded.push_back(other);
+        }
+    };
+    consider(GetInstantSendLockHashByTxidInternal(islock.txid));
+    for (const auto& in : islock.inputs) {
+        uint256 other;
+        if (outpointCache.get(in, other) || db->Read(std::make_tuple(DB_HASH_BY_OUTPOINT, in), other)) consider(other);
+    }
+    CDBBatch batch(*db);
+    std::erase_if(superseded, [&](const uint256& other) {
+        const auto lock{GetInstantSendLockByHashInternal(other, /*use_cache=*/false)};
+        if (lock == nullptr || lock->nVersion == InstantSendLock::BLS24_VERSION) return true;
+        RemoveInstantSendLock(batch, other, *lock, /*keep_cache=*/false);
+        WriteInstantSendLockArchived(batch, other, nHeight);
+        return false;
+    });
+    if (!superseded.empty()) db->WriteBatch(batch);
+    return superseded;
+}
+
 void CInstantSendDb::RemoveInstantSendLock(CDBBatch& batch, const uint256& hash, const InstantSendLock& islock,
                                            bool keep_cache)
 {

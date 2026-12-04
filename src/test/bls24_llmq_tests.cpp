@@ -669,26 +669,29 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
     bad[0] = 2;
     BOOST_CHECK(!Reads<instantsend::InstantSendLock>(bad));
 
-    // Which version of a lock is taken around a switch at height 1000
+    // Which blocks a lock binds around a switch at height 1000, decided 24 blocks below it. The
+    // rule is of the block alone: it does not ask at which tip the lock arrived.
     using Lock = instantsend::InstantSendLock;
     const int switch_height{1000};
-    // No switch decided: the first version only
-    BOOST_CHECK(Lock::VersionInForce(1, 0, 990));
-    BOOST_CHECK(!Lock::VersionInForce(2, 0, 990));
-    // Decided, and the next block is one of the quorums of BLS12-381: both. The quorum on
-    // BLS24-509 that signs at the switch formed in a cycle below it, so no cycle is asked for
-    for (const int tip : {976, 997, 998}) {
-        BOOST_CHECK(Lock::VersionInForce(1, switch_height, tip));
-        BOOST_CHECK(Lock::VersionInForce(2, switch_height, tip));
+    // On a chain that has decided no switch the first version binds every block, the second none
+    for (const int height : {1, 976, 999, 1000, 1001}) {
+        BOOST_CHECK(Lock::Binds(1, 0, height));
+        BOOST_CHECK(!Lock::Binds(2, 0, height));
     }
-    // From the tip at which the signers pass to BLS24-509: the second version only, at once
-    for (const int tip : {999, 1000, 1001, 1008, 1100}) {
-        BOOST_CHECK(!Lock::VersionInForce(1, switch_height, tip));
-        BOOST_CHECK(Lock::VersionInForce(2, switch_height, tip));
+    // Decided: both bind the blocks below the switch
+    for (const int height : {977, 998, 999}) {
+        BOOST_CHECK(Lock::Binds(1, switch_height, height));
+        BOOST_CHECK(Lock::Binds(2, switch_height, height));
+    }
+    // From the switch the first version binds nothing, whenever it was signed or taken
+    for (const int height : {1000, 1001, 1008, 1100}) {
+        BOOST_CHECK(!Lock::Binds(1, switch_height, height));
+        BOOST_CHECK(Lock::Binds(2, switch_height, height));
     }
     // No other version
-    BOOST_CHECK(!Lock::VersionInForce(0, switch_height, 990));
-    BOOST_CHECK(!Lock::VersionInForce(3, switch_height, 990));
+    BOOST_CHECK(!Lock::Binds(0, switch_height, 990));
+    BOOST_CHECK(!Lock::Binds(3, switch_height, 990));
+    BOOST_CHECK(!Lock::Binds(0, 0, 990));
 
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(BLS24_ROTATED_TYPE), 2);
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024), 1);

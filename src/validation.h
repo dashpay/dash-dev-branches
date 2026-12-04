@@ -819,6 +819,8 @@ private:
      *  between transactions removes what they make invalid; left alone it is never mined and
      *  keeps its place in the mempool. */
     void RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    //! After a reorganisation: removes from the mempool what conflicts with an InstantSend lock that binds the next block
+    void RemoveTxsConflictingWithLocks(const CBlockIndex& tip) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
     /** Check warning conditions and do some notifications on new chain tip set. */
     void UpdateTip(const CBlockIndex* pindexNew)
@@ -1372,6 +1374,9 @@ public:
     //! not. Known for every chain whose deciding block this node has connected or holds a
     //! snapshot above.
     int Bls24SwitchHeight(const CBlockIndex* known) const;
+    //! The same as InstantSend sees it: 0 too on a network where InstantSend has no quorums on
+    //! BLS24-509. The locks of BLS12-381 bind the blocks below it (instantsend::InstantSendLock::Binds).
+    int InstantSendSwitchHeight(const CBlockIndex* known) const;
     //! Remembers that the coinbase of a block names a switch height, if the block is the one
     //! that decided it: every block built on it has that switch height.
     //! Both are false only if the record could not be written, which is a fault of this node

@@ -424,6 +424,30 @@ void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
     });
 }
 
+void Chainstate::RemoveTxsConflictingWithLocks(const CBlockIndex& tip)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_mempool->cs);
+    if (m_isman == nullptr || !DeploymentActiveAfter(&tip, m_chainman, Consensus::DEPLOYMENT_BLS24)) return;
+    // Which locks bind the next block changes with its height. A transaction that was taken where a
+    // lock on another spend of its inputs did not bind must not wait where the lock does: a block
+    // with it is invalid there.
+    const int switch_height{m_chainman.InstantSendSwitchHeight(&tip)};
+    std::vector<CTransactionRef> to_remove;
+    for (const auto& entry : m_mempool->mapTx) {
+        if (instantsend::HasLockInputs(entry.GetTx()) &&
+            m_isman->ConflictingISLockIfAny(entry.GetTx(), switch_height, tip.nHeight + 1)) {
+            to_remove.push_back(entry.GetSharedTx());
+        }
+    }
+    for (const CTransactionRef& tx : to_remove) {
+        if (!m_mempool->exists(tx->GetHash())) continue;
+        LogPrint(BCLog::MEMPOOL, "removing %s from the mempool: it conflicts with a lock that binds block %d\n",
+                 tx->GetHash().ToString(), tip.nHeight + 1);
+        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+    }
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool)
@@ -532,7 +556,10 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
     // The filter above has checked the provider transactions, with their signatures
-    if (bls24::Enabled() && m_chain.Tip()) RemoveStaleBls24Txs(*m_chain.Tip(), /*operator_txs=*/false);
+    if (bls24::Enabled() && m_chain.Tip()) {
+        RemoveStaleBls24Txs(*m_chain.Tip(), /*operator_txs=*/false);
+        RemoveTxsConflictingWithLocks(*m_chain.Tip());
+    }
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -916,7 +943,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx) : std::nullopt; conflictLockOpt.has_value()) {
+    // A lock binds by the height of the block the transaction would be mined in, the next one
+    const CBlockIndex* const lock_tip{m_active_chainstate.m_chain.Tip()};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, m_active_chainstate.m_chainman.InstantSendSwitchHeight(lock_tip),
+                                                                         lock_tip ? lock_tip->nHeight + 1 : 0)
+                                       : std::nullopt;
+        conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -3004,9 +3036,12 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        // Which locks bind this block is a rule of its height and of the switch its chain decided,
+        // the same on every node, whenever a lock reached it (instantsend::InstantSendLock::Binds)
+        const int lock_switch_height{m_chainman.InstantSendSwitchHeight(pindex->pprev)};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, lock_switch_height, pindex->nHeight)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
@@ -7062,6 +7097,12 @@ int ChainstateManager::Bls24SwitchHeight(const CBlockIndex* known) const
 {
     if (known == nullptr || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return 0;
     return m_bls24_decisions.SwitchHeight(*known);
+}
+
+int ChainstateManager::InstantSendSwitchHeight(const CBlockIndex* known) const
+{
+    if (GetConsensus().llmqTypeDIP0024InstantSendBls24 == Consensus::LLMQType::LLMQ_NONE) return 0;
+    return Bls24SwitchHeight(known);
 }
 
 static const std::string DB_BLS24_DECISION{"bls24_decision"};
