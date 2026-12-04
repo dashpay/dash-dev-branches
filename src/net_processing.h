@@ -106,8 +106,10 @@ public:
      *  Requires ::cs_main (see the PeerManagerImpl override). */
     virtual bool PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv) = 0;
     /** An object of this peer failed a verification on BLS24-509, which costs fifteen times what
-     *  one on BLS12-381 costs: nothing more of the peer is verified on that curve. Its score is
-     *  what the object's handler gives, as before. */
+     *  one on BLS12-381 costs: for BLS24_DISCREDIT_TIME nothing more of the peer is verified on
+     *  that curve. Its score is what the object's handler gives, as before. Not for the life of
+     *  the connection: an honest peer's object fails at a node that is behind, or that sees
+     *  other quorums for a block, and that node must take the peer's next one. */
     virtual void PeerDiscreditBls24(NodeId nodeid) = 0;
     virtual bool PeerDiscreditedBls24(NodeId nodeid) = 0;
     /** Consume this peer's in-flight GETDATA for the inv and report how the object was authorised.

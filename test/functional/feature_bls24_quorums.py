@@ -450,6 +450,9 @@ class Bls24QuorumsTest(DashTestFramework):
         for h in range(apart.getblockcount() + 1, height + 1):
             apart.submitblock(node.getblock(node.getblockhash(h), 0))
         assert_equal(apart.getbestblockhash(), node.getblockhash(height))
+        # A node without peers whose tip is a quarter of an hour old takes itself for one that has to sync
+        # again when a peer leaves; it has caught up with all there is
+        force_finish_mnsync(apart)
 
     def offer_locks(self, apart, locks):
         peer = apart.add_p2p_connection(P2PInterface())
@@ -658,6 +661,12 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(miner.getbestblockhash(), last_before)
 
         self.log.info("A lock of BLS12-381 reaches one node two blocks below the switch and another a block later: both keep it")
+        # Not while the node does not know whether it has caught up with its peers: the chain may be past the switch
+        ahead.mnsync("reset")
+        with ahead.assert_debug_log([], unexpected_msgs=["ISDLOCK txid="]):
+            self.offer_locks(ahead, [payment])
+        assert not self.has_lock(ahead, payment)
+        force_finish_mnsync(ahead)
         self.offer_locks(ahead, [payment])
         # It binds the block below the switch, and its transaction is not InstantSend-final: once the
         # switch is decided only a lock that still binds at the switch makes a transaction that
@@ -970,6 +979,12 @@ class Bls24QuorumsTest(DashTestFramework):
                                  self.reference().encode(self.reference().sign(0x4242, b"\x11" * 32), SIG_SIZE_BLS24_509))
         with node.assert_debug_log([], unexpected_msgs=["invalid CLSIG"]):
             asked.announce_clsig(another)
+        # For a minute, not for the life of the connection: an honest peer's ChainLock fails at a node that is behind
+        self.bump_mocktime(61)
+        later = msg_clsigbls24(height, int(block_hash, 16),
+                               self.reference().encode(self.reference().sign(0x4243, b"\x11" * 32), SIG_SIZE_BLS24_509))
+        with node.assert_debug_log(["invalid CLSIG"]):
+            asked.announce_clsig(later)
         assert not node.getblock(block_hash)["chainlock"]
         assert_equal(node.getbestchainlock()["height"], tip_height)
 

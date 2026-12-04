@@ -127,6 +127,9 @@ static constexpr auto HEADERS_RESPONSE_TIME{2min};
 static constexpr int32_t MAX_OUTBOUND_PEERS_TO_PROTECT_FROM_DISCONNECT = 4;
 /** Timeout for (unprotected) outbound peers to sync to our chainwork */
 static constexpr auto CHAIN_SYNC_TIMEOUT{20min};
+/** How long nothing on BLS24-509 is verified for a peer after an object of it failed a verification on that
+ *  curve, which costs what fifteen on BLS12-381 cost. Short against the time between two ChainLocks. */
+static constexpr auto BLS24_DISCREDIT_TIME{1min};
 /** How frequently to check for stale tips */
 static constexpr auto STALE_CHECK_INTERVAL{150s}; // 2.5 minutes (~block interval)
 /** How frequently to check for extra outbound peers and disconnect */
@@ -250,8 +253,11 @@ struct Peer {
     /** Same id as the CNode object for this peer */
     const NodeId m_id{0};
 
-    /** An object of this peer failed a verification on BLS24-509 (PeerManagerInternal::PeerDiscreditBls24) */
-    std::atomic<bool> m_bls24_discredited{false};
+    /** An object of this peer failed a verification on BLS24-509: until this time nothing more of it is
+     *  verified on that curve (PeerManagerInternal::PeerDiscreditBls24) */
+    std::atomic<std::chrono::seconds> m_bls24_discredited_until{0s};
+    void DiscreditBls24() { m_bls24_discredited_until = GetTime<std::chrono::seconds>() + BLS24_DISCREDIT_TIME; }
+    bool DiscreditedBls24() const { return GetTime<std::chrono::seconds>() < m_bls24_discredited_until.load(); }
 
     /** Services we offered to this peer.
      *
@@ -5961,13 +5967,13 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     return;
                 }
                 const bool bls24_clsig{clsig.getSig().IsBls24()};
-                if (bls24_clsig && peer->m_bls24_discredited) {
-                    // One invalid ChainLock on BLS24-509 was checked for this peer; the others are learnt from another
+                if (bls24_clsig && peer->DiscreditedBls24()) {
+                    // A ChainLock on BLS24-509 of this peer just failed; for a while they are learnt from another
                     return;
                 }
                 auto clsig_result{m_clhandler.ProcessNewChainLock(pfrom.GetId(), clsig, *m_chainman.ActiveEvo().qman,
                                                                   clsig_inv.hash)};
-                if (bls24_clsig && clsig_result.m_error.has_value()) peer->m_bls24_discredited = true;
+                if (bls24_clsig && clsig_result.m_error.has_value()) peer->DiscreditBls24();
                 PostProcessMessage(std::move(clsig_result), pfrom.GetId());
             }
             return; // CLSIG
@@ -7077,13 +7083,13 @@ void PeerManagerImpl::PeerEraseObjectRequest(const NodeId nodeid, const CInv& in
 
 void PeerManagerImpl::PeerDiscreditBls24(NodeId nodeid)
 {
-    if (const PeerRef peer{GetPeerRef(nodeid)}) peer->m_bls24_discredited = true;
+    if (const PeerRef peer{GetPeerRef(nodeid)}) peer->DiscreditBls24();
 }
 
 bool PeerManagerImpl::PeerDiscreditedBls24(NodeId nodeid)
 {
     const PeerRef peer{GetPeerRef(nodeid)};
-    return peer != nullptr && peer->m_bls24_discredited;
+    return peer != nullptr && peer->DiscreditedBls24();
 }
 
 bool PeerManagerImpl::PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv)
