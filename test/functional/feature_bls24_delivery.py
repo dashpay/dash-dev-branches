@@ -11,6 +11,8 @@ BLS12-381 alone, one peer that has their locks of BLS24-509, and peers that:
 
 - have been refused once and then name thousands of transactions that do not exist;
 - fill what the node holds before its chain has decided, and leave;
+- fill it from four connections with worthless locks on the node's own transactions, so that a genuine lock
+  finds no room;
 - come, send a batch of worthless locks and leave, for as long as the node is looked at;
 - fill the queue of unverified locks from sixteen connections;
 - connect fifty times and answer nothing, where the node has eight peers of its own choice that do.
@@ -32,11 +34,14 @@ from feature_bls24_quorums import (
     DKG_INTERVAL,
     LLMQ_TEST_BLS24,
     LLMQ_TEST_DIP0024_BLS24,
+    SIG_SIZE_BLS24_509,
 )
 
 # Transactions that do not exist, named by one peer at a time
 JUNK = 4096
 OWN = 4
+# What a node holds of one connection before its chain has decided, of four times as many in all
+HELD_PER_PEER = 4096
 
 
 class Bls24DeliveryTest(Bls24OverlapTest):
@@ -136,7 +141,7 @@ class Bls24DeliveryTest(Bls24OverlapTest):
         S = D + DKG_INTERVAL
         self.mine_to(D - 2)
 
-        names = ["named", "held", "hit_and_run", "queue", "silent"]
+        names = ["named", "held", "store", "hit_and_run", "queue", "silent"]
         victims = {name: self.node_apart() for name in names}
         own = {name: [self.pay_from_deep(node.getnewaddress()) for _ in range(OWN)] for name in names}
         other = self.pay_from_deep(node.getnewaddress())
@@ -177,6 +182,26 @@ class Bls24DeliveryTest(Bls24OverlapTest):
         honest = self.honest_peer(n, mine)
         self.give_main(n, D)
         self.check("held", n, mine, self.seconds_to_locks(n, mine), [honest])
+        n.disconnect_p2ps()
+
+        self.log.info(f"Four connections fill what a node holds, {HELD_PER_PEER} worthless locks each on the transactions that the node has: a genuine lock finds no room")
+        n, mine = victims["store"], own["store"]
+        assert not self.decided(n)
+        fillers = [n.add_p2p_connection(P2PInterface()) for _ in range(4)]
+        force_finish_mnsync(n)
+        for filler in fillers:
+            self.send_many(filler, [lock_message(self.lock2[mine[i % OWN]], signature=self.rng.randbytes(SIG_SIZE_BLS24_509))
+                                    for i in range(HELD_PER_PEER)])
+        honest = self.honest_peer(n, mine)
+        force_finish_mnsync(n)
+        with n.assert_debug_log(["no room to hold"]):
+            honest.send_message(lock_message(self.lock2[mine[0]]))
+            honest.sync_with_ping()
+        for filler in fillers:
+            filler.peer_disconnect()
+            filler.wait_for_disconnect()
+        self.give_main(n, D)
+        self.check("full store", n, mine, self.seconds_to_locks(n, mine), [honest])
         n.disconnect_p2ps()
 
         self.log.info(f"A peer that has been refused once names {JUNK} transactions that do not exist")
