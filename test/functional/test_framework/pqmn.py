@@ -221,18 +221,24 @@ class PqMasternode:
                                              self.fee_address, pq_keys)
         test.bury_tx(test.nodes[0], self.pro_tx_hash)
 
-    def pq_register(self, keys, lock_address="", owner_seed="", submit=True):
+    # With `fee_address` the transaction is not sent and is paid for from there, so that it
+    # stays valid while the masternode's other transactions spend its fee coin
+
+    def pq_register(self, keys, lock_address="", owner_seed="", fee_address=None):
         """Set lattice keys, signed by the ECDSA owner key in the wallet or by the lattice owner key"""
-        return self.wallet.protx("pq_register", self.pro_tx_hash, keys, lock_address, owner_seed, self.fee_address, submit)
+        return self.wallet.protx("pq_register", self.pro_tx_hash, keys, lock_address, owner_seed,
+                                 fee_address or self.fee_address, fee_address is None)
 
-    def pq_register_operator(self, seed, current_seed="", submit=True):
-        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed, self.fee_address, submit)
+    def pq_register_operator(self, seed, current_seed="", fee_address=None):
+        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed,
+                                 fee_address or self.fee_address, fee_address is None)
 
-    def pq_lock(self, owner_seed, lock_address, submit=True):
-        return self.wallet.protx("pq_lock", self.pro_tx_hash, owner_seed, lock_address, self.fee_address, submit)
+    def pq_lock(self, owner_seed, lock_address, fee_address=None):
+        return self.wallet.protx("pq_lock", self.pro_tx_hash, owner_seed, lock_address,
+                                 fee_address or self.fee_address, fee_address is None)
 
-    def pq_unlock(self, owner_seed, submit=True):
-        return self.wallet.protx("pq_unlock", self.pro_tx_hash, owner_seed, self.fee_address, submit)
+    def pq_unlock(self, owner_seed, fee_address=None):
+        return self.wallet.protx("pq_unlock", self.pro_tx_hash, owner_seed, fee_address or self.fee_address, fee_address is None)
 
     def state(self, node):
         return node.protx("info", self.pro_tx_hash)["state"]
@@ -254,3 +260,28 @@ def setup_wallets(test, node):
     """(bank, owner): the wallet the node's coins are in, and a new one for a masternode owner"""
     node.createwallet(wallet_name="owner", descriptors=test.options.descriptors)
     return node.get_wallet_rpc(test.default_wallet_name), node.get_wallet_rpc("owner")
+
+
+def fund_fee_addresses(test, bank, wallet, count):
+    """Addresses of `wallet` with one coin each, for transactions that are made and kept"""
+    addresses = [wallet.getnewaddress() for _ in range(count)]
+    test.bury_tx(test.nodes[0], bank.sendmany("", {address: 1 for address in addresses}))
+    return addresses
+
+
+PQ_AUTH_SIZE = {role: 3 + params[1] + 3 + params[2] for role, params in ROLE_PARAMS.items()}
+
+
+def rewrite_payload(wallet, raw_tx, rewrite):
+    """The transaction with rewrite(payload) for its payload, signed again by the wallet"""
+    tx = tx_from_hex(raw_tx)
+    tx.vExtraPayload = rewrite(tx.vExtraPayload)
+    for txin in tx.vin:
+        txin.scriptSig = b""
+    signed = wallet.signrawtransactionwithwallet(tx.serialize().hex())
+    assert signed["complete"]
+    return signed["hex"]
+
+
+def flip_last_byte(payload):
+    return payload[:-1] + bytes([payload[-1] ^ 1])

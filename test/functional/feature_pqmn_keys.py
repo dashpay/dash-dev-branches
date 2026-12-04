@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Lattice owner, voting and operator keys of a masternode: how they are set, what they
+sign from then on, what the keys they stand next to still sign, and what a node keeps of them."""
+
+from test_framework.blocktools import create_block, create_coinbase
+from test_framework.messages import CTxOut, tx_from_hex
+from test_framework.pqmn import (
+    ANCHOR_PROTX,
+    AUTH_PQ_OWNER,
+    CProUpPqTx,
+    PQ_AUTH_SIZE,
+    PqKey,
+    PqMasternode,
+    ROLE_OPERATOR,
+    ROLE_OWNER,
+    ROLE_VOTING,
+    TX_TYPE_PROUPPQ,
+    flip_last_byte,
+    fund_fee_addresses,
+    hash_to_bytes,
+    inputs_hash,
+    make_special_tx,
+    rewrite_payload,
+    setup_wallets,
+)
+from test_framework.address import address_to_scriptpubkey
+from test_framework.script import CScript
+from test_framework.test_framework import DashTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+
+V24_ACTIVATION_THRESHOLD = 200
+PQMN_HEIGHT = 300
+
+
+def without_payments(state):
+    """A masternode's state without what every block that pays it changes"""
+    return {k: v for k, v in state.items() if k not in ("lastPaidHeight", "consecutivePayments")}
+
+
+class PqmnKeysTest(DashTestFramework):
+    def add_options(self, parser):
+        self.add_wallet_options(parser)
+
+    def set_test_params(self):
+        self.set_dash_test_params(2, 0, extra_args=[[
+            f"-vbparams=v24:{self.mocktime}:999999999999:{V24_ACTIVATION_THRESHOLD}:10:8:6:5:0",
+            f"-pqmnactivationheight={PQMN_HEIGHT}",
+        ]] * 2)
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def block_with(self, *raw_txs):
+        """A block on the tip with the transactions in it, as a miner who ignores the rules makes it"""
+        node = self.nodes[0]
+        bt = node.getblocktemplate()
+        coinbase = create_coinbase(bt["height"])
+        coinbase.vout = []
+        mn_total = 0
+        for payee in bt["masternode"]:
+            coinbase.vout.append(CTxOut(payee["amount"], CScript(bytes.fromhex(payee["script"]))))
+            mn_total += payee["amount"]
+        miner_script = address_to_scriptpubkey(node.get_deterministic_priv_key().address)
+        coinbase.vout.append(CTxOut(bt["coinbasevalue"] - mn_total, miner_script))
+        coinbase.nVersion = 3
+        coinbase.nType = 5
+        coinbase.vExtraPayload = bytes.fromhex(bt["coinbase_payload"])
+        coinbase.rehash()
+        block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"], version=bt["version"])
+        for tx_obj in bt["transactions"]:
+            tx = tx_from_hex(tx_obj["data"])
+            if tx.nType == 6:
+                block.vtx.append(tx)
+        block.vtx.extend(tx_from_hex(raw_tx) for raw_tx in raw_txs)
+        block.hashMerkleRoot = block.calc_merkle_root()
+        block.solve()
+        return block.serialize().hex()
+
+    def assert_rejected(self, raw_tx, reason):
+        """By the mempool and in a block"""
+        node = self.nodes[0]
+        assert_raises_rpc_error(-26, reason, node.sendrawtransaction, raw_tx)
+        assert_equal(node.submitblock(self.block_with(raw_tx)), reason)
+
+    def bury(self, txid):
+        self.bury_tx(self.nodes[0], txid)
+
+    def run_test(self):
+        node = self.nodes[0]
+        bank, wallet = setup_wallets(self, node)
+        self.activate_by_name("v24")
+        assert node.getblockcount() < PQMN_HEIGHT - 20
+
+        self.log.info("Before the deployment is active nothing of it is valid")
+        info = node.getdeploymentinfo()["deployments"]["pqmn"]
+        assert_equal((info["type"], info["height"], info["active"]), ("buried", PQMN_HEIGHT, False))
+        mn = PqMasternode(self, bank, wallet, 21001)
+        fees = fund_fee_addresses(self, bank, wallet, 12)
+        owner_key = PqKey(node, ROLE_OWNER)
+        voting_key = PqKey(node, ROLE_VOTING)
+        operator_key = PqKey(node, ROLE_OPERATOR)
+        assert_raises_rpc_error(None, "bad-tx-type-check", mn.pq_register, {"owner": owner_key.seed})
+        early = PqMasternode.__new__(PqMasternode)
+        assert_raises_rpc_error(None, "bad-protx-payload", PqMasternode.__init__, early, self, bank, wallet, 21009,
+                                {"owner": owner_key.seed})
+        assert_equal(node.protx("pq_status")["active"], False)
+
+        self.generate(node, PQMN_HEIGHT - node.getblockcount() - 2)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], False)
+        self.generate(node, 1)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], True)
+        state_before = mn.state(node)
+        assert "pq" not in state_before
+
+        self.log.info("What the keys the masternode always had sign today, kept for later")
+        new_voting_address = wallet.getnewaddress()
+        stale_registrar = wallet.protx("update_registrar", mn.pro_tx_hash, "", new_voting_address, "", fees[0], False)
+        stale_service = wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21011"], mn.bls["secret"], "", fees[1], False)
+        other_owner_key = PqKey(node, ROLE_OWNER)
+        stale_bootstrap = mn.pq_register({"owner": other_owner_key.seed}, fee_address=fees[2])
+        stale_operator_key = mn.pq_register_operator(PqKey(node, ROLE_OPERATOR).seed, fee_address=fees[10])
+
+        self.log.info("The first lattice owner key: the one thing the ECDSA owner key does about lattice keys")
+        assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", mn.pq_register, {"voting": voting_key.seed})
+        assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", wallet.protx, "pq_register", mn.pro_tx_hash,
+                                {"voting": voting_key.seed}, wallet.getnewaddress(), "", fees[3])
+        bootstrap = mn.pq_register({"owner": owner_key.seed, "voting": voting_key.seed})
+        self.bury(bootstrap)
+        state = mn.state(node)
+        assert_equal(state["pq"]["ownerKeyId"], owner_key.key_id_hex)
+        assert_equal(state["pq"]["votingKeyId"], voting_key.key_id_hex)
+        assert "operatorKeyId" not in state["pq"]
+        assert_equal(state["pq"]["collateralLocked"], False)
+        self.log.info("... and nothing the masternode had is different for it")
+        state.pop("pq")
+        assert_equal(without_payments(state), without_payments(state_before))
+        self.sync_all()
+        for n in self.nodes:
+            assert_equal(n.protx("pq_key", owner_key.key_id_hex)["publicKey"], owner_key.pubkey.hex())
+            assert_equal(n.protx("pq_key", voting_key.key_id_hex)["publicKey"], voting_key.pubkey.hex())
+        raw = node.getrawtransaction(bootstrap, 1)
+        assert_equal(raw["type"], 19)
+        assert_equal([k["keyId"] for k in raw["proUpPqTx"]["pqKeys"]], [owner_key.key_id_hex, voting_key.key_id_hex])
+
+        self.log.info("From that block the ECDSA owner key signs nothing for the masternode")
+        self.assert_rejected(stale_registrar, "bad-protx-pq-ecdsa-retired")
+        self.assert_rejected(stale_bootstrap, "bad-protx-pq-auth")
+        assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_registrar", mn.pro_tx_hash, "",
+                                new_voting_address, "", fees[3])
+        assert_raises_rpc_error(-8, "its seed is needed to sign", mn.pq_register, {"owner": other_owner_key.seed})
+
+        self.log.info("The lattice owner key signs what the owner signs")
+        signed = wallet.protx("update_registrar", mn.pro_tx_hash, "", new_voting_address, "", fees[3], False, owner_key.seed)
+        size = PQ_AUTH_SIZE[ROLE_OWNER]
+        self.assert_rejected(rewrite_payload(wallet, signed, lambda p: p[:-size]), "bad-protx-pq-auth")
+        self.assert_rejected(rewrite_payload(wallet, signed, flip_last_byte), "bad-protx-pq-sig")
+        another_key = lambda p: p[:-size + 3] + flip_last_byte(p[-size + 3:-size + 4]) + p[-size + 4:]  # noqa: E731
+        self.assert_rejected(rewrite_payload(wallet, signed, another_key), "bad-protx-pq-auth")
+        self.bury(node.sendrawtransaction(signed))
+        assert_equal(mn.state(node)["votingAddress"], new_voting_address)
+        assert_equal(mn.state(node)["pq"]["votingKeyId"], voting_key.key_id_hex)
+
+        self.log.info("... and replaces itself; the key it replaced signs nothing more")
+        by_old_key = mn.pq_register({"voting": PqKey(node, ROLE_VOTING).seed}, "", owner_key.seed, fee_address=fees[4])
+        new_owner_key = PqKey(node, ROLE_OWNER)
+        self.bury(mn.pq_register({"owner": new_owner_key.seed}, "", owner_key.seed))
+        assert_equal(mn.state(node)["pq"]["ownerKeyId"], new_owner_key.key_id_hex)
+        self.assert_rejected(by_old_key, "bad-protx-pq-auth")
+        assert_raises_rpc_error(-8, "does not belong to the registered key id", mn.pq_register,
+                                {"voting": voting_key.seed}, "", owner_key.seed)
+        owner_key = new_owner_key
+
+        self.log.info("The operator's first lattice key: set by the lattice owner key once the masternode has one")
+        self.assert_rejected(stale_operator_key, "bad-protx-pq-auth")
+        assert_raises_rpc_error(-8, "the owner registers the operator's first lattice key", mn.pq_register_operator, operator_key.seed)
+        operator_pop = node.protx("pq_pop", "operator", operator_key.seed, mn.pro_tx_hash)
+        assert_equal(operator_pop["publicKey"], operator_key.pubkey.hex())
+        self.bury(mn.pq_register({"operator": {"publicKey": operator_pop["publicKey"], "pop": operator_pop["pop"]}}, "", owner_key.seed))
+        assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
+        self.log.info("From then on the operator signs with both its keys")
+        self.assert_rejected(stale_service, "bad-protx-pq-auth")
+        assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_service", mn.pro_tx_hash,
+                                ["127.0.0.1:21011"], mn.bls["secret"], "", fees[5])
+        signed = wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21011"], mn.bls["secret"], "", fees[5], False,
+                              operator_key.seed)
+        size = PQ_AUTH_SIZE[ROLE_OPERATOR]
+        self.assert_rejected(rewrite_payload(wallet, signed, lambda p: p[:-size]), "bad-protx-pq-auth")
+        self.assert_rejected(rewrite_payload(wallet, signed, flip_last_byte), "bad-protx-pq-sig")
+        self.bury(node.sendrawtransaction(signed))
+        assert_equal(mn.state(node)["addresses"]["core_p2p"], ["127.0.0.1:21011"])
+
+        self.log.info("It replaces its key with the two it has; its BLS key alone does not")
+        new_operator_key = PqKey(node, ROLE_OPERATOR)
+        assert_raises_rpc_error(-8, "its seed is needed to sign", mn.pq_register_operator, new_operator_key.seed)
+        by_old_key = mn.pq_register_operator(PqKey(node, ROLE_OPERATOR).seed, operator_key.seed, fee_address=fees[9])
+        self.bury(mn.pq_register_operator(new_operator_key.seed, operator_key.seed))
+        assert_equal(mn.state(node)["pq"]["operatorKeyId"], new_operator_key.key_id_hex)
+        self.assert_rejected(by_old_key, "bad-protx-pq-auth")
+        operator_key = new_operator_key
+
+        self.log.info("The owner can set the operator's key as well")
+        owner_set_key = PqKey(node, ROLE_OPERATOR)
+        self.bury(mn.pq_register({"operator": owner_set_key.seed}, "", owner_key.seed))
+        assert_equal(mn.state(node)["pq"]["operatorKeyId"], owner_set_key.key_id_hex)
+        operator_key = owner_set_key
+
+        self.log.info("A revocation is signed with both keys and takes the operator's lattice key with it")
+        assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "revoke", mn.pro_tx_hash, mn.bls["secret"], 1, fees[6])
+        self.bury(wallet.protx("revoke", mn.pro_tx_hash, mn.bls["secret"], 1, fees[6], True, operator_key.seed))
+        assert "operatorKeyId" not in mn.state(node)["pq"]
+        assert_equal(mn.state(node)["pq"]["ownerKeyId"], owner_key.key_id_hex)
+        assert mn.state(node)["PoSeBanHeight"] > 0
+
+        self.log.info("The operator the owner appoints next starts without one")
+        mn.bls = wallet.bls("generate")
+        self.bury(wallet.protx("update_registrar", mn.pro_tx_hash, mn.bls["public"], "", "", fees[7], True, owner_key.seed))
+        assert "operatorKeyId" not in mn.state(node)["pq"]
+        self.bury(wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21012"], mn.bls["secret"], "", fees[8]))
+        assert_equal(mn.state(node)["PoSeBanHeight"], -1)
+        assert_raises_rpc_error(-8, "the owner registers the operator's first lattice key", mn.pq_register_operator, operator_key.seed)
+        self.bury(mn.pq_register({"operator": operator_key.seed}, "", owner_key.seed))
+        self.log.info("... and an operator the owner replaces loses the key it had")
+        mn.bls = wallet.bls("generate")
+        self.bury(wallet.protx("update_registrar", mn.pro_tx_hash, mn.bls["public"], "", "", fees[7], True, owner_key.seed))
+        assert "operatorKeyId" not in mn.state(node)["pq"]
+
+        self.log.info("While a masternode has no lattice owner key, its operator sets its first lattice key with its BLS key")
+        legacy = PqMasternode(self, bank, wallet, 21004)
+        legacy_operator_key = PqKey(node, ROLE_OPERATOR)
+        self.log.info("... but not in a block that has given the masternode a lattice owner key before")
+        by_operator = legacy.pq_register_operator(legacy_operator_key.seed, fee_address=fees[11])
+        by_owner = legacy.pq_register({"owner": PqKey(node, ROLE_OWNER).seed}, fee_address=fees[10])
+        assert_equal(node.submitblock(self.block_with(by_owner, by_operator)), "bad-protx-pq-auth")
+        self.log.info("... and the mempool holds one such transaction for a masternode at a time")
+        node.sendrawtransaction(by_operator)
+        assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_owner)
+        self.bury(tx_from_hex(by_operator).rehash())
+        assert_equal(legacy.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "collateralLocked": False})
+        assert_raises_rpc_error(-8, "its seed is needed to sign", legacy.pq_register_operator, operator_key.seed)
+        self.log.info("... which its owner's first lattice key does not undo")
+        legacy_owner_key = PqKey(node, ROLE_OWNER)
+        self.bury(legacy.pq_register({"owner": legacy_owner_key.seed}))
+        assert_equal(legacy.state(node)["pq"]["operatorKeyId"], legacy_operator_key.key_id_hex)
+
+        self.log.info("A registration can carry the keys: then no ECDSA owner key ever signs for the masternode")
+        keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
+        born = PqMasternode(self, bank, wallet, 21002, {role: key.seed for role, key in keys.items()})
+        born_state = born.state(node)
+        assert_equal([born_state["pq"][f"{role}KeyId"] for role in keys], [key.key_id_hex for key in keys.values()])
+        raw = node.getrawtransaction(born.pro_tx_hash, 1)
+        assert_equal([k["keyId"] for k in raw["proRegTx"]["pqKeys"]], [key.key_id_hex for key in keys.values()])
+        assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_registrar", born.pro_tx_hash, "",
+                                new_voting_address, "", born.fee_address)
+        assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_service", born.pro_tx_hash,
+                                ["127.0.0.1:21013"], born.bls["secret"], "", born.fee_address)
+        self.bury(wallet.protx("update_service", born.pro_tx_hash, ["127.0.0.1:21013"], born.bls["secret"], "", born.fee_address,
+                               True, keys["operator"].seed))
+
+        self.log.info("A proof of possession is for one masternode")
+        other = PqMasternode.__new__(PqMasternode)
+        assert_raises_rpc_error(-8, "the proof of possession is not valid for this masternode", PqMasternode.__init__, other,
+                                self, bank, wallet, 21003,
+                                {"owner": {"publicKey": keys["owner"].pubkey.hex(),
+                                           "pop": node.protx("pq_pop", "owner", keys["owner"].seed, born.pro_tx_hash)["pop"]}})
+        for anchor, reason in ((born.pro_tx_hash, "bad-protx-pq-pop"), (mn.pro_tx_hash, None)):
+            payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys=[voting_key.entry(node, ANCHOR_PROTX, hash_to_bytes(anchor))])
+
+            def signed_payload(tx, payload=payload):
+                payload.inputsHash = inputs_hash(tx)
+                payload.sign_pq(node, owner_key)
+                return payload.serialize()
+
+            raw = make_special_tx(bank, TX_TYPE_PROUPPQ, signed_payload)
+            if reason:
+                self.assert_rejected(raw, reason)
+            else:
+                assert_equal(node.testmempoolaccept([raw])[0]["allowed"], True)
+        status = node.protx("pq_status")
+        assert_equal((status["active"], status["total"], status["ownerKey"], status["votingKey"], status["operatorKey"]),
+                     (True, 3, 3, 2, 2))
+        assert_equal((status["fullSet"], status["locked"], status["registrationHeight"], status["deadlineHeight"]), (1, 0, -1, -1))
+
+        self.log.info("A block that is disconnected takes its keys with it; connected again it brings them back")
+        tip_state = mn.state(node)
+        bootstrap_block = node.getrawtransaction(bootstrap, 1)["blockhash"]
+        node.invalidateblock(bootstrap_block)
+        assert "pq" not in mn.state(node)
+        assert_equal(without_payments(mn.state(node)), without_payments(state_before))
+        assert not born.listed(node)
+        node.reconsiderblock(bootstrap_block)
+        assert_equal(mn.state(node), tip_state)
+        assert_equal(born.state(node), node.protx("info", born.pro_tx_hash)["state"])
+
+        self.log.info("A node has the same list and keys after a restart, and when it validates the chain anew")
+        self.sync_all()
+        def listing(n):
+            return {entry["proTxHash"]: entry["state"] for entry in n.protx("list", "registered", True)}
+
+        expected = listing(node)
+        assert_equal(sorted(expected), sorted([mn.pro_tx_hash, born.pro_tx_hash, legacy.pro_tx_hash]))
+        assert_equal(listing(self.nodes[1]), expected)
+        self.restart_node(0)
+        self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+        for n in self.nodes:
+            assert_equal(listing(n), expected)
+            for key in list(keys.values()) + [owner_key, voting_key, legacy_operator_key, legacy_owner_key]:
+                assert_equal(n.protx("pq_key", key.key_id_hex)["publicKey"], key.pubkey.hex())
+
+
+if __name__ == '__main__':
+    PqmnKeysTest().main()
