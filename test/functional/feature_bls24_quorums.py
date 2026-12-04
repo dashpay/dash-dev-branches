@@ -456,6 +456,8 @@ class Bls24QuorumsTest(DashTestFramework):
 
     def offer_locks(self, apart, locks):
         peer = apart.add_p2p_connection(P2PInterface())
+        # A node whose only peer has just come, and whose tip is a quarter of an hour old, starts its sync again
+        force_finish_mnsync(apart)
         with apart.assert_debug_log([], unexpected_msgs=["Misbehaving: peer="]):
             for lock in locks:
                 message = msg_isdlock()
@@ -490,6 +492,44 @@ class Bls24QuorumsTest(DashTestFramework):
         raw = node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}],
                                         {address: str(amount), node.getrawchangeaddress(): str(change)})
         return node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
+
+    def chain_with_children_first(self):
+        """A transaction and twelve that spend it, each with a hash below its parent's: what waits is locked again
+        in the order of the hashes, and none of these can be before its parent is. Twelve of one input are as many
+        signing sessions as are kept open at a time."""
+        node = self.nodes[0]
+        utxo = next(u for u in node.listunspent(7) if u["amount"] > 2)
+        node.lockunspent(False, [{"txid": utxo["txid"], "vout": utxo["vout"]}])
+        def signed(inputs, outputs):
+            tx = node.signrawtransactionwithwallet(node.createrawtransaction(inputs, outputs))["hex"]
+            return tx, node.decoderawtransaction(tx)["txid"]
+        addresses = [node.getnewaddress() for _ in range(12)]
+        # The order of hashes in the node: by their bytes as they are stored, the reverse of how they are shown
+        def order(txid):
+            return bytes.fromhex(txid)[::-1]
+        fee = 1000
+        while True:
+            # A hash in the upper half, so that a child's is below it at the second try on average
+            outputs = {address: "0.1" for address in addresses}
+            outputs[node.getrawchangeaddress()] = str(utxo["amount"] - Decimal("1.2") - Decimal(fee) / COIN)
+            parent, parent_txid = signed([{"txid": utxo["txid"], "vout": utxo["vout"]}], outputs)
+            if order(parent_txid)[0] >= 0x80:
+                break
+            fee += 1
+        node.sendrawtransaction(parent)
+        self.wait_for_instantlock(parent_txid, nodes=self.connected)
+        vouts = {vout["scriptPubKey"]["address"]: vout["n"] for vout in node.decoderawtransaction(parent)["vout"]}
+        children = []
+        for address in addresses:
+            fee = 1000
+            while True:
+                child, child_txid = signed([{"txid": parent_txid, "vout": vouts[address]}],
+                                           {node.getnewaddress(): str(Decimal("0.1") - Decimal(fee) / COIN)})
+                if order(child_txid) < order(parent_txid):
+                    break
+                fee += 1
+            children.append(node.sendrawtransaction(child))
+        return [parent_txid] + children
 
     def double_spend(self, txid):
         """Another transaction of the controller's wallet that spends what this one spends"""
@@ -554,6 +594,9 @@ class Bls24QuorumsTest(DashTestFramework):
                 batch.append(node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"]))
             self.wait_for_instantlock(*batch, nodes=connected)
             many += batch
+        chain = self.chain_with_children_first()
+        self.wait_for_instantlock(*chain, nodes=connected)
+        many = chain + many
         self.bls12_locks = [node.getislocks([txid])[0] for txid in txids]
         self.many_txids = many
         for txid in txids + many:
@@ -661,12 +704,6 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(miner.getbestblockhash(), last_before)
 
         self.log.info("A lock of BLS12-381 reaches one node two blocks below the switch and another a block later: both keep it")
-        # Not while the node does not know whether it has caught up with its peers: the chain may be past the switch
-        ahead.mnsync("reset")
-        with ahead.assert_debug_log([], unexpected_msgs=["ISDLOCK txid="]):
-            self.offer_locks(ahead, [payment])
-        assert not self.has_lock(ahead, payment)
-        force_finish_mnsync(ahead)
         self.offer_locks(ahead, [payment])
         # It binds the block below the switch, and its transaction is not InstantSend-final: once the
         # switch is decided only a lock that still binds at the switch makes a transaction that
@@ -988,6 +1025,15 @@ class Bls24QuorumsTest(DashTestFramework):
         assert not node.getblock(block_hash)["chainlock"]
         assert_equal(node.getbestchainlock()["height"], tip_height)
 
+        # A ChainLock for a height this node has no quorum for yet, as an honest peer relays one to a node that is
+        # behind, costs no verification: the peer's next is looked at
+        ahead_of_us = node.add_p2p_connection(ChainLockPeer())
+        with node.assert_debug_log(["invalid CLSIG"]):
+            ahead_of_us.announce_clsig(msg_clsigbls24(height + 40, 0x7777, bytes.fromhex(best["signature"])))
+        with node.assert_debug_log(["invalid CLSIG"]):
+            ahead_of_us.announce_clsig(msg_clsigbls24(height, int(block_hash, 16),
+                                                      self.reference().encode(self.reference().sign(0x4244, b"\x11" * 32), SIG_SIZE_BLS24_509)))
+
         # submitchainlock refuses them too
         assert_raises_rpc_error(-8, "invalid signature", node.submitchainlock, block_hash, best["signature"], height)
         assert_raises_rpc_error(-8, "invalid signature", node.submitchainlock, block_hash,
@@ -1077,23 +1123,30 @@ class Bls24QuorumsTest(DashTestFramework):
         # Thirty-two locks that carry a signature, from a peer that proved no masternode key, all there
         # before any is checked: two are verified, against the quorums of the cycle and of the one
         # before, and when they fail the peer's others are not
-        peer = node.add_p2p_connection(P2PInterface())
-        node.setinstantsendworkeractive(False)
-        for i in range(32):
-            peer.send_message(msg_isdlock(2, [COutPoint(0xb1524 + i, 0)], 0xfa4e + i, cycle_hash, bytes.fromhex(valid_lock["signature"])))
-        peer.sync_with_ping()
-        log_before = os.path.getsize(node.debug_log_path)
-        with node.assert_debug_log(["Misbehaving: peer="], timeout=30):
-            node.setinstantsendworkeractive(True)
-            self.bump_mocktime(1)
-        peer.sync_with_ping()
-        self.wait_until(lambda: node.getislocks([txid]) == ["None"] and self.pending_locks_drained(node, log_before))
-        with open(node.debug_log_path, encoding="utf8") as log:
-            log.seek(log_before)
-            verified = [int(line.split("count=")[1].split(",")[0]) for line in log if "verified locks. count=" in line]
-        assert_greater_than(sum(verified), 0)
-        assert_greater_than(2 * 2 + 1, sum(verified))
-        node.disconnect_p2ps()
+        # With the peer still there, and with the peer gone before any is checked: its being gone frees it of nothing
+        for peer_stays in (True, False):
+            peer = node.add_p2p_connection(P2PInterface())
+            node.setinstantsendworkeractive(False)
+            for i in range(32):
+                peer.send_message(msg_isdlock(2, [COutPoint(0xb1524 + i + 100 * peer_stays, 0)], 0xfa4e + i + 100 * peer_stays, cycle_hash,
+                                              bytes.fromhex(valid_lock["signature"])))
+            peer.sync_with_ping()
+            if not peer_stays:
+                node.disconnect_p2ps()
+            log_before = os.path.getsize(node.debug_log_path)
+            with node.assert_debug_log(["verification failed"], timeout=30):
+                node.setinstantsendworkeractive(True)
+                self.bump_mocktime(1)
+            # What is left of the 32 would be checked within a few rounds of the worker, which sleeps 100 ms between them
+            for _ in range(5):
+                time.sleep(0.2)
+                self.bump_mocktime(1)
+            with open(node.debug_log_path, encoding="utf8") as log:
+                log.seek(log_before)
+                verified = [int(line.split("count=")[1].split(",")[0]) for line in log if "verified locks. count=" in line]
+            assert_greater_than(sum(verified), 0)
+            assert_greater_than(2 * 2 + 1, sum(verified))
+            node.disconnect_p2ps()
 
         for i in range(1, len(self.nodes)):
             self.connect_nodes(i, 0)
@@ -1144,12 +1197,6 @@ class Bls24QuorumsTest(DashTestFramework):
             self.reference_module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.reference_module)
         return self.reference_module
-
-    def pending_locks_drained(self, node, log_before):
-        """Whether every lock that waited has been through a batch: 32 of them, checked or left unchecked"""
-        with open(node.debug_log_path, encoding="utf8") as log:
-            log.seek(log_before)
-            return sum("verification failed" in line for line in log) >= 32
 
     def chainlock_quorum_members(self, height):
         """The masternodes of the quorum that signs the ChainLock of a block at this height"""
