@@ -7,7 +7,6 @@ that has a lattice owner key: replace it, spend its collateral, eject it."""
 
 from decimal import Decimal
 
-from test_framework.blocktools import create_block, create_coinbase
 from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
 from test_framework.pqmn import (
     AUTH_PQ_OWNER,
@@ -19,6 +18,7 @@ from test_framework.pqmn import (
     ROLE_OWNER,
     TX_TYPE_PROREG,
     TX_TYPE_PROUPPQ,
+    block_with,
     hash_to_bytes,
     inputs_hash,
     make_special_tx,
@@ -27,9 +27,11 @@ from test_framework.pqmn import (
     setup_wallets,
     ser_proregtx_pq_section,
     sig_hash_proregtx,
+    spend_collaterals,
+    take_coin,
 )
 from test_framework.address import address_to_scriptpubkey
-from test_framework.script import CScript, hash160
+from test_framework.script import hash160
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -54,28 +56,11 @@ class PqmnAttackerTest(DashTestFramework):
         return (mn.collateral_txid, mn.collateral_vout, mn.collateral_wif, mn.service, bank.getnewaddress(),
                 bank.bls("generate")["public"], bank.getnewaddress(), bank.getnewaddress(), fee_address)
 
-    def spend_collateral(self, mn, outputs, fee_input=True):
-        """A transaction signed with the key of the collateral and, for what it adds, by the attacker's wallet"""
-        node = self.bank
-        inputs = [{"txid": mn.collateral_txid, "vout": mn.collateral_vout}]
-        outputs = dict(outputs)
-        if fee_input:
-            coin = next(u for u in node.listunspent() if Decimal("1") < u["amount"] < Decimal("900"))
-            inputs.append({"txid": coin["txid"], "vout": coin["vout"]})
-            outputs[node.getrawchangeaddress()] = coin["amount"] - Decimal("0.001")
-        raw = node.createrawtransaction(inputs, outputs)
-        raw = node.signrawtransactionwithkey(raw, [mn.collateral_wif])["hex"]
-        if fee_input:
-            signed = node.signrawtransactionwithwallet(raw)
-            assert signed["complete"]
-            raw = signed["hex"]
-        return raw
-
     def registration_on_collateral(self, mn, destination, sign_move=None):
         """A registration that spends the collateral of `mn` into its own collateral output at
         `destination`. sign_move(sig_hash) returns the move authorisation (key, signature)."""
         node = self.bank
-        coin = next(u for u in node.listunspent() if Decimal("1") < u["amount"] < Decimal("900"))
+        coin = take_coin(node)
         inputs = [{"txid": mn.collateral_txid, "vout": mn.collateral_vout}, {"txid": coin["txid"], "vout": coin["vout"]}]
         tx = tx_from_hex(node.createrawtransaction(inputs, {destination: 1000}))
         tx.vout.append(CTxOut(int(coin["amount"] * COIN) - 100000, address_to_scriptpubkey(node.getrawchangeaddress())))
@@ -94,32 +79,6 @@ class PqmnAttackerTest(DashTestFramework):
         signed = node.signrawtransactionwithwallet(raw)
         assert signed["complete"]
         return signed["hex"]
-
-    def block_with(self, raw_tx):
-        """A block on the tip with the transaction in it, as a miner who ignores the rules makes it"""
-        node = self.nodes[0]
-        bt = node.getblocktemplate()
-        coinbase = create_coinbase(bt["height"])
-        coinbase.vout = []
-        mn_total = 0
-        for payee in bt["masternode"]:
-            coinbase.vout.append(CTxOut(payee["amount"], CScript(bytes.fromhex(payee["script"]))))
-            mn_total += payee["amount"]
-        miner_script = address_to_scriptpubkey(node.get_deterministic_priv_key().address)
-        coinbase.vout.append(CTxOut(bt["coinbasevalue"] - mn_total, miner_script))
-        coinbase.nVersion = 3
-        coinbase.nType = 5
-        coinbase.vExtraPayload = bytes.fromhex(bt["coinbase_payload"])
-        coinbase.rehash()
-        block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"], version=bt["version"])
-        for tx_obj in bt["transactions"]:
-            tx = tx_from_hex(tx_obj["data"])
-            if tx.nType == 6:
-                block.vtx.append(tx)
-        block.vtx.append(tx_from_hex(raw_tx))
-        block.hashMerkleRoot = block.calc_merkle_root()
-        block.solve()
-        return block.serialize().hex()
 
     def run_test(self):
         node = self.nodes[0]
@@ -165,9 +124,9 @@ class PqmnAttackerTest(DashTestFramework):
             ({lock_address: Decimal("999.999")}, False),
             ({lock_address: Decimal("999.9"), attacker_address: Decimal("0.1")}, True),
         ):
-            raw = self.spend_collateral(locked, outputs, fee_input)
+            raw = spend_collaterals(bank, [locked], outputs, fee_input)
             assert_raises_rpc_error(-26, "bad-collateral-lock-dest", node.sendrawtransaction, raw)
-            assert_equal(node.submitblock(self.block_with(raw)), "bad-collateral-lock-dest")
+            assert_equal(node.submitblock(block_with(node, raw)), "bad-collateral-lock-dest")
         assert locked.listed(node)
 
         self.log.info("Eject: a masternode of the attacker on the locked coins, at the committed address or not")
@@ -179,10 +138,10 @@ class PqmnAttackerTest(DashTestFramework):
 
         raw = self.registration_on_collateral(locked, lock_address)
         assert_raises_rpc_error(-26, "bad-protx-pq-move-auth", node.sendrawtransaction, raw)
-        assert_equal(node.submitblock(self.block_with(raw)), "bad-protx-pq-move-auth")
+        assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-move-auth")
         raw = self.registration_on_collateral(locked, lock_address, by_attacker)
         assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, raw)
-        assert_equal(node.submitblock(self.block_with(raw)), "bad-protx-pq-auth")
+        assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
         raw = self.registration_on_collateral(locked, attacker_address, by_attacker)
         assert_raises_rpc_error(-26, "bad-collateral-lock-dest", node.sendrawtransaction, raw)
         assert locked.listed(node)
@@ -198,7 +157,7 @@ class PqmnAttackerTest(DashTestFramework):
 
             raw = make_special_tx(bank, TX_TYPE_PROUPPQ, signed_payload)
             assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, raw)
-            assert_equal(node.submitblock(self.block_with(raw)), "bad-protx-pq-auth")
+            assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
         self.log.info("... or, having the owner's wallet with the ECDSA owner key as well, without the lattice key")
         assert_raises_rpc_error(-8, "its seed is needed to sign", locked.pq_register, {"owner": attacker_key.seed}, attacker_address)
         assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_lock, attacker_key.seed, attacker_address)
@@ -206,11 +165,11 @@ class PqmnAttackerTest(DashTestFramework):
         assert_equal(locked.state(node)["pq"]["lockAddress"], lock_address)
 
         self.log.info("What is left to the attacker: the coins of a masternode without a lock, as it always was ...")
-        self.bury_tx(node, node.sendrawtransaction(self.spend_collateral(owned, {attacker_address: 1000})))
+        self.bury_tx(node, node.sendrawtransaction(spend_collaterals(bank, [owned], {attacker_address: 1000})))
         assert not owned.listed(node)
 
         self.log.info("... and to send a locked collateral whole to the address its owner chose, which ends the masternode")
-        txid = node.sendrawtransaction(self.spend_collateral(locked, {lock_address: 1000}))
+        txid = node.sendrawtransaction(spend_collaterals(bank, [locked], {lock_address: 1000}))
         self.bury_tx(node, txid)
         assert not locked.listed(node)
         assert_equal(node.gettxout(txid, 0)["scriptPubKey"]["address"], lock_address)

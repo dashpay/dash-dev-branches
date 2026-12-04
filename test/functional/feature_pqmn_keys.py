@@ -5,8 +5,7 @@
 """Lattice owner, voting and operator keys of a masternode: how they are set, what they
 sign from then on, what the keys they stand next to still sign, and what a node keeps of them."""
 
-from test_framework.blocktools import create_block, create_coinbase
-from test_framework.messages import CTxOut, tx_from_hex
+from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
     ANCHOR_PROTX,
     AUTH_PQ_OWNER,
@@ -18,6 +17,8 @@ from test_framework.pqmn import (
     ROLE_OWNER,
     ROLE_VOTING,
     TX_TYPE_PROUPPQ,
+    assert_rejected,
+    block_with,
     flip_last_byte,
     fund_fee_addresses,
     hash_to_bytes,
@@ -26,8 +27,6 @@ from test_framework.pqmn import (
     rewrite_payload,
     setup_wallets,
 )
-from test_framework.address import address_to_scriptpubkey
-from test_framework.script import CScript
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -52,38 +51,6 @@ class PqmnKeysTest(DashTestFramework):
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
-
-    def block_with(self, *raw_txs):
-        """A block on the tip with the transactions in it, as a miner who ignores the rules makes it"""
-        node = self.nodes[0]
-        bt = node.getblocktemplate()
-        coinbase = create_coinbase(bt["height"])
-        coinbase.vout = []
-        mn_total = 0
-        for payee in bt["masternode"]:
-            coinbase.vout.append(CTxOut(payee["amount"], CScript(bytes.fromhex(payee["script"]))))
-            mn_total += payee["amount"]
-        miner_script = address_to_scriptpubkey(node.get_deterministic_priv_key().address)
-        coinbase.vout.append(CTxOut(bt["coinbasevalue"] - mn_total, miner_script))
-        coinbase.nVersion = 3
-        coinbase.nType = 5
-        coinbase.vExtraPayload = bytes.fromhex(bt["coinbase_payload"])
-        coinbase.rehash()
-        block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"], version=bt["version"])
-        for tx_obj in bt["transactions"]:
-            tx = tx_from_hex(tx_obj["data"])
-            if tx.nType == 6:
-                block.vtx.append(tx)
-        block.vtx.extend(tx_from_hex(raw_tx) for raw_tx in raw_txs)
-        block.hashMerkleRoot = block.calc_merkle_root()
-        block.solve()
-        return block.serialize().hex()
-
-    def assert_rejected(self, raw_tx, reason):
-        """By the mempool and in a block"""
-        node = self.nodes[0]
-        assert_raises_rpc_error(-26, reason, node.sendrawtransaction, raw_tx)
-        assert_equal(node.submitblock(self.block_with(raw_tx)), reason)
 
     def bury(self, txid):
         self.bury_tx(self.nodes[0], txid)
@@ -146,8 +113,8 @@ class PqmnKeysTest(DashTestFramework):
         assert_equal([k["keyId"] for k in raw["proUpPqTx"]["pqKeys"]], [owner_key.key_id_hex, voting_key.key_id_hex])
 
         self.log.info("From that block the ECDSA owner key signs nothing for the masternode")
-        self.assert_rejected(stale_registrar, "bad-protx-pq-ecdsa-retired")
-        self.assert_rejected(stale_bootstrap, "bad-protx-pq-auth")
+        assert_rejected(node, stale_registrar, "bad-protx-pq-ecdsa-retired")
+        assert_rejected(node, stale_bootstrap, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_registrar", mn.pro_tx_hash, "",
                                 new_voting_address, "", fees[3])
         assert_raises_rpc_error(-8, "its seed is needed to sign", mn.pq_register, {"owner": other_owner_key.seed})
@@ -155,10 +122,10 @@ class PqmnKeysTest(DashTestFramework):
         self.log.info("The lattice owner key signs what the owner signs")
         signed = wallet.protx("update_registrar", mn.pro_tx_hash, "", new_voting_address, "", fees[3], False, owner_key.seed)
         size = PQ_AUTH_SIZE[ROLE_OWNER]
-        self.assert_rejected(rewrite_payload(wallet, signed, lambda p: p[:-size]), "bad-protx-pq-auth")
-        self.assert_rejected(rewrite_payload(wallet, signed, flip_last_byte), "bad-protx-pq-sig")
+        assert_rejected(node, rewrite_payload(wallet, signed, lambda p: p[:-size]), "bad-protx-pq-auth")
+        assert_rejected(node, rewrite_payload(wallet, signed, flip_last_byte), "bad-protx-pq-sig")
         another_key = lambda p: p[:-size + 3] + flip_last_byte(p[-size + 3:-size + 4]) + p[-size + 4:]  # noqa: E731
-        self.assert_rejected(rewrite_payload(wallet, signed, another_key), "bad-protx-pq-auth")
+        assert_rejected(node, rewrite_payload(wallet, signed, another_key), "bad-protx-pq-auth")
         self.bury(node.sendrawtransaction(signed))
         assert_equal(mn.state(node)["votingAddress"], new_voting_address)
         assert_equal(mn.state(node)["pq"]["votingKeyId"], voting_key.key_id_hex)
@@ -168,27 +135,27 @@ class PqmnKeysTest(DashTestFramework):
         new_owner_key = PqKey(node, ROLE_OWNER)
         self.bury(mn.pq_register({"owner": new_owner_key.seed}, "", owner_key.seed))
         assert_equal(mn.state(node)["pq"]["ownerKeyId"], new_owner_key.key_id_hex)
-        self.assert_rejected(by_old_key, "bad-protx-pq-auth")
+        assert_rejected(node, by_old_key, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "does not belong to the registered key id", mn.pq_register,
                                 {"voting": voting_key.seed}, "", owner_key.seed)
         owner_key = new_owner_key
 
         self.log.info("The operator's first lattice key: set by the lattice owner key once the masternode has one")
-        self.assert_rejected(stale_operator_key, "bad-protx-pq-auth")
+        assert_rejected(node, stale_operator_key, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "the owner registers the operator's first lattice key", mn.pq_register_operator, operator_key.seed)
         operator_pop = node.protx("pq_pop", "operator", operator_key.seed, mn.pro_tx_hash)
         assert_equal(operator_pop["publicKey"], operator_key.pubkey.hex())
         self.bury(mn.pq_register({"operator": {"publicKey": operator_pop["publicKey"], "pop": operator_pop["pop"]}}, "", owner_key.seed))
         assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
         self.log.info("From then on the operator signs with both its keys")
-        self.assert_rejected(stale_service, "bad-protx-pq-auth")
+        assert_rejected(node, stale_service, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_service", mn.pro_tx_hash,
                                 ["127.0.0.1:21011"], mn.bls["secret"], "", fees[5])
         signed = wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21011"], mn.bls["secret"], "", fees[5], False,
                               operator_key.seed)
         size = PQ_AUTH_SIZE[ROLE_OPERATOR]
-        self.assert_rejected(rewrite_payload(wallet, signed, lambda p: p[:-size]), "bad-protx-pq-auth")
-        self.assert_rejected(rewrite_payload(wallet, signed, flip_last_byte), "bad-protx-pq-sig")
+        assert_rejected(node, rewrite_payload(wallet, signed, lambda p: p[:-size]), "bad-protx-pq-auth")
+        assert_rejected(node, rewrite_payload(wallet, signed, flip_last_byte), "bad-protx-pq-sig")
         self.bury(node.sendrawtransaction(signed))
         assert_equal(mn.state(node)["addresses"]["core_p2p"], ["127.0.0.1:21011"])
 
@@ -198,7 +165,7 @@ class PqmnKeysTest(DashTestFramework):
         by_old_key = mn.pq_register_operator(PqKey(node, ROLE_OPERATOR).seed, operator_key.seed, fee_address=fees[9])
         self.bury(mn.pq_register_operator(new_operator_key.seed, operator_key.seed))
         assert_equal(mn.state(node)["pq"]["operatorKeyId"], new_operator_key.key_id_hex)
-        self.assert_rejected(by_old_key, "bad-protx-pq-auth")
+        assert_rejected(node, by_old_key, "bad-protx-pq-auth")
         operator_key = new_operator_key
 
         self.log.info("The owner can set the operator's key as well")
@@ -233,7 +200,7 @@ class PqmnKeysTest(DashTestFramework):
         self.log.info("... but not in a block that has given the masternode a lattice owner key before")
         by_operator = legacy.pq_register_operator(legacy_operator_key.seed, fee_address=fees[11])
         by_owner = legacy.pq_register({"owner": PqKey(node, ROLE_OWNER).seed}, fee_address=fees[10])
-        assert_equal(node.submitblock(self.block_with(by_owner, by_operator)), "bad-protx-pq-auth")
+        assert_equal(node.submitblock(block_with(node, by_owner, by_operator)), "bad-protx-pq-auth")
         self.log.info("... and the mempool holds one such transaction for a masternode at a time")
         node.sendrawtransaction(by_operator)
         assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_owner)
@@ -275,7 +242,7 @@ class PqmnKeysTest(DashTestFramework):
 
             raw = make_special_tx(bank, TX_TYPE_PROUPPQ, signed_payload)
             if reason:
-                self.assert_rejected(raw, reason)
+                assert_rejected(node, raw, reason)
             else:
                 assert_equal(node.testmempoolaccept([raw])[0]["allowed"], True)
         status = node.protx("pq_status")

@@ -7,7 +7,12 @@ provider transactions itself. Keys and signatures come from the node (protx pq_k
 protx pq_sign); everything that is hashed is hashed here, so that a test checks the node
 against the specification and not against itself."""
 
-from .messages import hash256, ser_compact_size, ser_string, tx_from_hex
+from decimal import Decimal
+
+from .address import address_to_scriptpubkey
+from .blocktools import create_block, create_coinbase
+from .messages import CTxOut, hash256, ser_string, tx_from_hex
+from .script import CScript
 
 ROLE_OWNER = 1
 ROLE_VOTING = 2
@@ -160,11 +165,19 @@ class CProUpPqTx:
         self.pqAuthSig = key.sign(node, protx_message(chain_id, key.role, TX_TYPE_PROUPPQ, self.proTxHash, self.sig_hash()))
 
 
+def take_coin(wallet):
+    """A coin of the wallet that no transaction made here uses yet: transactions that are made
+    and kept must not spend each other's inputs"""
+    coin = next(u for u in wallet.listunspent() if 1 < u["amount"] < 900 and u["spendable"])
+    wallet.lockunspent(False, [{"txid": coin["txid"], "vout": coin["vout"]}])
+    return coin
+
+
 def make_special_tx(node, tx_type, payload_fn, fee=50000, utxo=None, extra_inputs=None, extra_outputs=None):
     """A special transaction funded by one wallet coin of the node. payload_fn(tx) returns the
     payload bytes once the inputs are known. Returns the signed transaction in hex."""
     if utxo is None:
-        utxo = next(u for u in node.listunspent() if 1 < u["amount"] < 900 and u["spendable"])
+        utxo = take_coin(node)
     inputs = [{"txid": utxo["txid"], "vout": utxo["vout"]}] + (extra_inputs or [])
     outputs = dict(extra_outputs or {})
     change = int(utxo["amount"] * 100000000) - fee
@@ -285,3 +298,71 @@ def rewrite_payload(wallet, raw_tx, rewrite):
 
 def flip_last_byte(payload):
     return payload[:-1] + bytes([payload[-1] ^ 1])
+
+
+def block_with(node, *raw_txs):
+    """A block on the tip with the transactions in it, as a miner who ignores the rules makes it"""
+    bt = node.getblocktemplate()
+    coinbase = create_coinbase(bt["height"])
+    coinbase.vout = []
+    mn_total = 0
+    for payee in bt["masternode"]:
+        coinbase.vout.append(CTxOut(payee["amount"], CScript(bytes.fromhex(payee["script"]))))
+        mn_total += payee["amount"]
+    miner_script = address_to_scriptpubkey(node.get_deterministic_priv_key().address)
+    coinbase.vout.append(CTxOut(bt["coinbasevalue"] - mn_total, miner_script))
+    coinbase.nVersion = 3
+    coinbase.nType = 5
+    coinbase.vExtraPayload = bytes.fromhex(bt["coinbase_payload"])
+    coinbase.rehash()
+    block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"], version=bt["version"])
+    for tx_obj in bt["transactions"]:
+        tx = tx_from_hex(tx_obj["data"])
+        if tx.nType == 6:
+            block.vtx.append(tx)
+    block.vtx.extend(tx_from_hex(raw_tx) for raw_tx in raw_txs)
+    block.hashMerkleRoot = block.calc_merkle_root()
+    block.solve()
+    return block.serialize().hex()
+
+
+def assert_rejected(node, raw_tx, reason):
+    """By the mempool and in a block"""
+    from .util import assert_equal, assert_raises_rpc_error
+    assert_raises_rpc_error(-26, reason, node.sendrawtransaction, raw_tx)
+    assert_equal(node.submitblock(block_with(node, raw_tx)), reason)
+
+
+def spend_collaterals(wallet, masternodes, outputs, fee_input=True):
+    """A transaction that spends the collaterals of the masternodes, signed with their keys
+    and, for the coin that pays the fee, by `wallet`"""
+    inputs = [{"txid": mn.collateral_txid, "vout": mn.collateral_vout} for mn in masternodes]
+    outputs = dict(outputs)
+    if fee_input:
+        coin = take_coin(wallet)
+        inputs.append({"txid": coin["txid"], "vout": coin["vout"]})
+        spent = sum(Decimal(str(amount)) for amount in outputs.values())
+        outputs[wallet.getrawchangeaddress()] = 1000 * len(masternodes) + coin["amount"] - spent - Decimal("0.001")
+    raw = wallet.createrawtransaction(inputs, outputs)
+    raw = wallet.signrawtransactionwithkey(raw, [mn.collateral_wif for mn in masternodes])["hex"]
+    if fee_input:
+        signed = wallet.signrawtransactionwithwallet(raw)
+        assert signed["complete"]
+        raw = signed["hex"]
+    return raw
+
+
+def owner_update_raw(node, wallet, mn, owner_key, keys=None, lock_address=None, clear_lock=False, fee=0):
+    """A ProUpPqTx of a masternode's lattice owner key, made here and paid for by a coin of
+    `wallet`. Without a fee it can be put into a block built on a template as it is."""
+    if lock_address is not None:
+        payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_SET, address_to_scriptpubkey(lock_address))
+    else:
+        payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_CLEAR if clear_lock else LOCK_NONE)
+
+    def signed_payload(tx):
+        payload.inputsHash = inputs_hash(tx)
+        payload.sign_pq(node, owner_key)
+        return payload.serialize()
+
+    return make_special_tx(wallet, TX_TYPE_PROUPPQ, signed_payload, fee=fee)
