@@ -315,8 +315,12 @@ public:
     template<typename Stream>
     void Unserialize(Stream& s) EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
-        s >> m_obj;
         const GovernanceSerParams& params = s.template GetParams<GovernanceSerParams>();
+        if (params.fmt == GovernanceSerParams::Format::Disk || params.lattice) {
+            m_obj.UnserializeWithLatticeSignature(s);
+        } else {
+            s >> m_obj;
+        }
         if (params.fmt == GovernanceSerParams::Format::Disk) {
             // Only include these for the disk file format
             LOCK(cs);

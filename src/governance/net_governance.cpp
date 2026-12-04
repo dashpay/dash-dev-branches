@@ -168,12 +168,13 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
     else if (msg_type == NetMsgType::MNGOVERNANCEOBJECT) {
         // MAKE SURE WE HAVE A VALID REFERENCE TO THE TIP BEFORE CONTINUING
         CGovernanceObject govobj;
-        vRecv >> GOVERNANCE_NETWORK(govobj);
+        // A signature of both operator keys is read on a chain that can have lattice keys, and is
+        // the malformed object it always was on one that cannot
+        vRecv >> (m_gov_manager.CanHaveLatticeSignatures() ? GOVERNANCE_NETWORK_LATTICE : GOVERNANCE_NETWORK)(govobj);
         if (govobj.GetSignatureSize() > Governance::Object::MAX_SIGNATURE_SIZE && !m_gov_manager.AcceptsLatticeSignatures()) {
-            // Not valid until a masternode can have a lattice operator key: malformed as it
-            // always was on a chain that never has them, and ahead of its time on one that will
-            if (m_gov_manager.CanHaveLatticeSignatures()) return;
-            throw std::ios_base::failure("bad governance object signature size");
+            // Ahead of its time: nodes do not agree to the block about when the deployment is
+            // active, and the peer may be one block further
+            return;
         }
 
         uint256 nHash = govobj.GetHash();
