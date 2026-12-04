@@ -6,6 +6,7 @@
 
 #include <bls/bls.h>
 #include <bls/bls_batchverifier.h>
+#include <bls/bls_worker.h>
 #include <bls24/fr.h>
 #include <random.h>
 #include <streams.h>
@@ -1258,6 +1259,53 @@ BOOST_AUTO_TEST_CASE(proof_of_possession)
     // A proof is no signature of the key's bytes as a message, and the other way round
     const uint256 hash{rng.rand256()};
     BOOST_CHECK(!(bls24::HashToG1(hash, bls24::SIG_DST) == bls24::HashToG1(hash, bls24::POP_DST)));
+}
+
+BOOST_AUTO_TEST_CASE(worker_cache_replaced_while_its_shares_are_queued)
+{
+    // A DKG session starts the public key shares of its members on the worker pool and is replaced by the next
+    // session, or ends, while most of them wait and one or two run. The shares that wait are not computed, the
+    // ones that run finish on what they hold themselves, and the next session's shares are what they are
+    // computed to be without a pool.
+    constexpr size_t THRESHOLD{5}, MEMBERS{24};
+    auto vvec{std::make_shared<std::vector<CBLSPublicKey>>()};
+    for (size_t i{0}; i < THRESHOLD; i++) {
+        CBLSSecretKey coefficient;
+        coefficient.MakeNewKey(BLSCurve::Bls24_509);
+        vvec->push_back(coefficient.GetPublicKey());
+    }
+    std::vector<CBLSId> ids;
+    for (size_t i{0}; i < MEMBERS; i++)
+        ids.emplace_back(InsecureRand256());
+
+    CBLSWorker worker;
+    worker.Start(2);
+    for (int round{0}; round < 6; round++) {
+        auto session{std::make_unique<CBLSWorkerCache>(worker)};
+        for (const CBLSId& id : ids)
+            session->PrecomputePubKeyShare(id.GetHash(), vvec, id);
+        if (round % 2 == 1) {
+            // One share is done and others run when the session goes
+            BOOST_CHECK(session->BuildPubKeyShare(ids[0].GetHash(), vvec, ids[0]) ==
+                        CBLSWorker::BuildPubKeyShare(vvec, ids[0]));
+        }
+        // Replaced at once: the next session queues its own shares behind what is left of this one's
+        auto next{std::make_unique<CBLSWorkerCache>(worker)};
+        session.reset();
+        for (const CBLSId& id : ids)
+            next->PrecomputePubKeyShare(id.GetHash(), vvec, id);
+        for (const size_t member : {size_t{1}, MEMBERS / 2, MEMBERS - 1}) {
+            BOOST_CHECK(next->BuildPubKeyShare(ids[member].GetHash(), vvec, ids[member]) ==
+                        CBLSWorker::BuildPubKeyShare(vvec, ids[member]));
+        }
+    }
+    // The last session goes with shares in the queue, and the pool stops with them there
+    {
+        CBLSWorkerCache last{worker};
+        for (const CBLSId& id : ids)
+            last.PrecomputePubKeyShare(id.GetHash(), vvec, id);
+    }
+    worker.Stop();
 }
 
 BOOST_AUTO_TEST_CASE(every_thread_can_use_the_curve)
