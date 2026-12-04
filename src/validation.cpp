@@ -1745,7 +1745,7 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 RefusedPQSpend CheckRefusedPQSpend(Chainstate& active_chainstate, const CTransaction& tx)
 {
     AssertLockHeld(::cs_main);
-    const pqsig::SpendWatch& watch{active_chainstate.m_chainman.m_pq_spend_watch};
+    pqsig::SpendWatch& watch{active_chainstate.m_chainman.m_pq_spend_watch};
     // Nothing is done unless a wallet asked. Nor for a transaction of a size that no node relays.
     if (watch.Empty() || !pqsig::AreOutputsActiveAtTip() || tx.IsCoinBase() ||
         tx.GetTotalSize() > MAX_STANDARD_TX_SIZE) {
@@ -1799,14 +1799,22 @@ RefusedPQSpend CheckRefusedPQSpend(Chainstate& active_chainstate, const CTransac
     // leaf is the key holder's as well, and whether ECDSA is retired differs between this
     // node and one that is a block behind.
     const unsigned int flags{GetNextBlockScriptFlags(active_chainstate.m_chain.Tip(), active_chainstate.m_chainman) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
+    bool shown_before{false};
     for (const unsigned int i : watched) {
         const CTxOut& txout{txdata.m_spent_outputs[i]};
-        if (VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
-                         TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL))) {
+        // A valid spend is told of once. Whoever has one can make any number of transactions
+        // around it without the key: nothing of what a post-quantum signature signs is in the
+        // script of another input.
+        const uint256 spend{(HashWriter{} << tx.vin[i].prevout << tx.vin[i].scriptSig).GetHash()};
+        if (watch.WasShown(spend)) {
+            shown_before = true;
+        } else if (VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
+                                TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL))) {
+            watch.NoteShown(spend);
             return RefusedPQSpend::SIGNED;
         }
     }
-    return RefusedPQSpend::FORGED;
+    return shown_before ? RefusedPQSpend::NOT_ONE : RefusedPQSpend::FORGED;
 }
 
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,

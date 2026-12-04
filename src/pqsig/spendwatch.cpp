@@ -11,6 +11,9 @@ uint64_t SpendWatch::Open()
     LOCK(m_mutex);
     m_watchers[++m_last_watcher];
     ++m_watchers_open;
+    // A wallet that starts watching was shown nothing yet
+    m_shown.clear();
+    m_shown_in_order.clear();
     return m_last_watcher;
 }
 
@@ -45,6 +48,24 @@ std::optional<CTxOut> SpendWatch::Output(const COutPoint& outpoint) const
         if (const auto it{watcher.outputs.find(outpoint)}; it != watcher.outputs.end()) return it->second;
     }
     return std::nullopt;
+}
+
+bool SpendWatch::WasShown(const uint256& spend) const
+{
+    LOCK(m_mutex);
+    return m_shown.count(spend) > 0;
+}
+
+void SpendWatch::NoteShown(const uint256& spend)
+{
+    static constexpr size_t MAX_SHOWN{10000};
+    LOCK(m_mutex);
+    if (!m_shown.insert(spend).second) return;
+    m_shown_in_order.push_back(spend);
+    if (m_shown_in_order.size() > MAX_SHOWN) {
+        m_shown.erase(m_shown_in_order.front());
+        m_shown_in_order.pop_front();
+    }
 }
 
 } // namespace pqsig

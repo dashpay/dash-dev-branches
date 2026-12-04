@@ -8,9 +8,11 @@
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <sync.h>
+#include <uint256.h>
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -46,6 +48,9 @@ public:
     bool IsWatched(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     //! An output a wallet has told of, which the chain may have spent since
     std::optional<CTxOut> Output(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    //! Valid spends of watched outputs that the wallets watching now were shown: an input, by its outpoint and script
+    bool WasShown(const uint256& spend) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    void NoteShown(const uint256& spend) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:
     struct Watcher {
@@ -55,6 +60,9 @@ private:
     mutable Mutex m_mutex;
     std::map<uint64_t, Watcher> m_watchers GUARDED_BY(m_mutex);
     uint64_t m_last_watcher GUARDED_BY(m_mutex){0};
+    //! Only a holder of a key adds to these: each entry is a signature that verified
+    std::set<uint256> m_shown GUARDED_BY(m_mutex);
+    std::deque<uint256> m_shown_in_order GUARDED_BY(m_mutex);
     std::atomic<unsigned int> m_watchers_open{0};
 };
 

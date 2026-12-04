@@ -485,6 +485,41 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.generate(node, 1, sync_fun=self.sync_blocks)
         self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
 
+    def a_valid_spend_is_told_of_once(self, node):
+        self.log.info("Around a valid spend anyone can make any number of transactions: wallets are told of the spend once")
+        shown = "Enqueuing PQSpendRefused: txid="
+        wallet = self.stateful_wallet(node, "varied")
+        pq_address, legacy_address = wallet.pqgetnewaddress(), wallet.getnewaddress()
+        (legacy_coin,), (pq_coin,) = self.fund(legacy_address, 1), self.fund(pq_address, 1)
+        signed = wallet.signrawtransactionwithwallet(wallet.createrawtransaction([legacy_coin, pq_coin], {self.dest: Decimal("3.99")}))
+        assert signed["complete"]
+        node.sendrawtransaction(signed["hex"])
+        peer = node.add_p2p_connection(P2PInterface())
+
+        def variants(numbers):
+            """The payment with something put in front of the script of its legacy input. What the
+            post-quantum signature of the other input signs has nothing of that script in it, so
+            each is another transaction with the same valid spend of the wallet's output."""
+            before = node.debug_log_path.read_text().count(shown)
+            for number in numbers:
+                variant = tx_from_hex(signed["hex"])
+                variant.vin[0].scriptSig = bytes(CScript([number.to_bytes(2, "big")])) + variant.vin[0].scriptSig
+                peer.send_message(msg_tx(variant))
+            peer.sync_with_ping()
+            node.syncwithvalidationinterfacequeue()
+            return node.debug_log_path.read_text().count(shown) - before
+
+        # Refused as conflicts with the payment in the mempool, and then as spends of what a block has spent
+        assert_equal(variants(range(1000, 1040)), 1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        assert_equal(variants(range(2000, 2040)), 0)
+        assert peer.is_connected
+        info = wallet.pqgetwalletinfo()
+        assert_equal((info["stateful_allowed"], self.reused(wallet)), (True, []))
+        node.disconnect_p2ps()
+        wallet.unloadwallet()
+        self.sync_blocks()
+
     def a_second_signer_seen_only_in_a_block(self, node, other):
         self.log.info("A copy's transaction that no peer ever relayed here is seen in the block that holds it")
         for case in ("the state this wallet used", "a state this wallet did not use"):
@@ -831,6 +866,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.twins_that_spend_the_same_coin(node, other)
         self.a_second_signer_seen_at_a_state_of_its_own(node, other)
         self.nothing_a_peer_sends_keeps_a_second_signer_from_the_wallet(node, other)
+        self.a_valid_spend_is_told_of_once(node)
         self.a_second_signer_seen_only_in_a_block(node, other)
         self.stateless_until_a_peer_has_shown_the_tip(node, other)
         self.a_refused_load_changes_nothing(node, pruned)

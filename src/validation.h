@@ -268,8 +268,8 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
 
 /** What a transaction that the mempool refused is to the wallets that asked the node to watch (pqsig::SpendWatch). */
 enum class RefusedPQSpend {
-    NOT_ONE, //!< It spends no watched output, or an output it spends is not known: nothing to check
-    SIGNED,  //!< An input is a valid spend of a watched output. Only a holder of its key can make one
+    NOT_ONE, //!< It spends no watched output, an output it spends is not known, or wallets were shown its spend before
+    SIGNED,  //!< An input is a valid spend of a watched output that wallets were not shown yet. Only a holder of its key can make one
     FORGED,  //!< Inputs name watched outputs and none of them is a valid spend. No honest node relays that
 };
 
