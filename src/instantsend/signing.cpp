@@ -396,6 +396,12 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
     TrySignInstantSendLock(tx);
 }
 
+void InstantSendSigner::Relock(const CTransaction& tx, bool retry)
+{
+    if (!IsInstantSendMempoolSigningEnabled()) return;
+    ProcessTx(tx, /*fRetroactive=*/retry, Params().GetConsensus());
+}
+
 bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroactive, Consensus::LLMQType llmqType,
                                           const Consensus::Params& params)
 {

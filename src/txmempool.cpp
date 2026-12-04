@@ -2186,7 +2186,7 @@ int CTxMemPool::Expire(std::chrono::seconds time)
     setEntries toremove;
     while (it != mapTx.get<entry_time>().end() && it->GetTime() < time) {
         // locked txes do not expire until mined and have sufficient confirmations
-        if (m_isman.IsLocked(it->GetTx().GetHash())) {
+        if (m_isman.HasBindingLock(it->GetTx().GetHash())) {
             it++;
             continue;
         }

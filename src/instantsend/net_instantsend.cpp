@@ -489,9 +489,12 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     }
 
     // A lock that does not bind the next block (one of BLS12-381 from the block below the switch)
-    // is kept for the blocks it does bind and changes nothing else: its transaction is not locked
+    // is kept for the blocks it does bind and changes nothing else. One of BLS12-381 that binds
+    // while the switch is decided keeps conflicts out, and its transaction is not yet final: it
+    // waits for the lock of BLS24-509 (CInstantSendManager::IsLocked).
     const bool binds_next_block{m_is_manager.BindsNextBlock(islock->nVersion)};
-    if (binds_next_block) {
+    const bool is_final{binds_next_block && m_is_manager.IsFinalVersion(islock->nVersion)};
+    if (is_final) {
         // This will also add children TXs to pendingRetryTxs
         m_is_manager.RemoveNonLockedTx(islock->txid, true);
     }
@@ -502,6 +505,8 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
 
     if (found_transaction && binds_next_block) {
         RemoveMempoolConflictsForLock(hash, *islock);
+    }
+    if (found_transaction && is_final) {
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- notify about lock %s for tx %s\n", __func__,
                  hash.ToString(), tx->GetHash().ToString());
         GetMainSignals().NotifyTransactionLock(tx, islock);
@@ -531,6 +536,7 @@ void NetInstantSend::WorkThreadMain()
             if (m_signer) {
                 m_signer->ProcessPendingRetryLockTxs(m_is_manager.PrepareTxToRetry());
             }
+            RelockStep();
             return more_work;
         }();
 
@@ -547,13 +553,15 @@ void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_
     }
 
     instantsend::InstantSendLockPtr islock = m_is_manager.AttachISLockToTx(tx);
-    if (islock == nullptr || !m_is_manager.BindsNextBlock(islock->nVersion)) {
+    const bool binds_next_block{islock != nullptr && m_is_manager.BindsNextBlock(islock->nVersion)};
+    if (!binds_next_block || !m_is_manager.IsFinalVersion(islock->nVersion)) {
         if (m_signer) {
             m_signer->ProcessTx(*tx, false, Params().GetConsensus());
         }
         // TX is not locked, so make sure it is tracked
         m_is_manager.AddNonLockedTx(tx, nullptr);
-    } else {
+    }
+    if (binds_next_block) {
         RemoveMempoolConflictsForLock(::SerializeHash(*islock), *islock);
     }
 }
@@ -605,8 +613,10 @@ void NetInstantSend::SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, co
 {
     m_is_manager.CacheTipHeight(pindexNew);
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindexNew)};
+    const auto& consensus{Params().GetConsensus()};
     m_is_manager.UpdateView(pindexNew, switch_height,
-                            switch_height != 0 && m_chainlocks.GetBestChainLockHeight() >= switch_height - 1);
+                            switch_height != 0 && m_chainlocks.GetBestChainLockHeight() >= switch_height - 1,
+                            consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
 }
 
 void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload)
@@ -673,16 +683,68 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
 void NetInstantSend::RelockForBls24(const CBlockIndex* pindex)
 {
     // Between the block that decides the switch and the switch, the quorums on BLS24-509 lock again
-    // every transaction that waits with a lock of BLS12-381 alone, so that it is still locked when
-    // that lock stops binding. Tried at each block: a vote that was cast is not cast again.
+    // every transaction that waits with a lock of BLS12-381 alone, so that the lock that still
+    // binds at the switch exists long before it. Which those are is listed here at each block, in
+    // the order of their hashes, the same on every member; the work thread takes them in that
+    // order, a few at a time (RelockStep).
     if (m_signer == nullptr) return;
+    std::vector<uint256> queue;
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
-    if (switch_height == 0 || pindex->nHeight + 1 >= switch_height) return;
-    for (const auto& info : m_mempool.infoAll()) {
-        const auto islock{m_is_manager.GetInstantSendLockByTxid(info.tx->GetHash())};
-        if (islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) {
-            m_signer->ProcessTx(*info.tx, /*fRetroactive=*/false, Params().GetConsensus());
+    if (switch_height != 0 && pindex->nHeight + 1 < switch_height) {
+        for (const auto& info : m_mempool.infoAll()) {
+            const auto islock{m_is_manager.GetInstantSendLockByTxid(info.tx->GetHash())};
+            if (islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) {
+                queue.push_back(info.tx->GetHash());
+            }
         }
+        std::sort(queue.begin(), queue.end());
+    }
+    LOCK(cs_relock);
+    m_relock_queue = std::move(queue);
+    m_relock_next = 0;
+    if (m_relock_queue.empty()) m_relock_in_flight.clear();
+}
+
+void NetInstantSend::RelockStep()
+{
+    if (m_signer == nullptr) return;
+    LOCK(cs_relock);
+    if (m_relock_queue.empty() && m_relock_in_flight.empty()) return;
+
+    const int64_t now{GetTime<std::chrono::seconds>().count()};
+    const auto waits_for_bls24 = [&](const uint256& txid) {
+        const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
+        return islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION;
+    };
+    size_t sessions{0};
+    for (auto it = m_relock_in_flight.begin(); it != m_relock_in_flight.end();) {
+        const CTransactionRef tx{waits_for_bls24(it->first) ? m_mempool.get(it->first) : nullptr};
+        if (tx == nullptr) {
+            // Locked again, or gone
+            it = m_relock_in_flight.erase(it);
+            continue;
+        }
+        if (now - it->second.started >= RELOCK_RETRY_SECONDS && sessions + it->second.sessions <= RELOCK_SESSION_BUDGET) {
+            // Its signing sessions ran out (a member was not there, an announcement was dropped): once more
+            m_signer->Relock(*tx, /*retry=*/true);
+            it->second.started = now;
+        }
+        sessions += it->second.sessions;
+        ++it;
+    }
+    // New ones while there is room. A signing session is counted per peer and quorum type by the
+    // members (GetMaxSessionsForPeer in llmq/signing_shares.cpp, at least 100): what is started
+    // here stays a fraction of that, and leaves the rest to the transactions that arrive.
+    while (m_relock_next < m_relock_queue.size() && sessions < RELOCK_SESSION_BUDGET) {
+        const uint256& txid{m_relock_queue[m_relock_next++]};
+        if (m_relock_in_flight.count(txid) != 0 || !waits_for_bls24(txid)) continue;
+        const CTransactionRef tx{m_mempool.get(txid)};
+        if (tx == nullptr) continue;
+        // An input lock for each input and the lock itself
+        const size_t tx_sessions{instantsend::GetLockInputs(*tx).size() + 1};
+        m_signer->Relock(*tx, /*retry=*/false);
+        m_relock_in_flight.emplace(txid, RelockInFlight{now, tx_sessions});
+        sessions += tx_sessions;
     }
 }
 

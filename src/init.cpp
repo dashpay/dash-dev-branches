@@ -2588,8 +2588,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             const CBlockIndex* const is_tip{WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip())};
             node.isman->CacheTipHeight(is_tip);
             const int switch_height{llmq::GetInstantSendSwitchHeight(chainman, is_tip)};
+            const auto& consensus{chainman.GetConsensus()};
             node.isman->UpdateView(is_tip, switch_height,
-                                   switch_height != 0 && node.chainlocks->GetBestChainLockHeight() >= switch_height - 1);
+                                   switch_height != 0 && node.chainlocks->GetBestChainLockHeight() >= switch_height - 1,
+                                   consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
         }
 
         if (skip_evodb_repair_on_reindex) {

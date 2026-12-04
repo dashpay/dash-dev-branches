@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <map>
 #include <vector>
 
 class ChainstateManager;
@@ -99,8 +100,24 @@ private:
     void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
-    //! Has the signer lock again, on BLS24-509, what waits in the mempool with a lock of BLS12-381
-    void RelockForBls24(const CBlockIndex* pindex);
+    //! Lists what waits in the mempool with a lock of BLS12-381 alone, for the signer to lock again on BLS24-509
+    void RelockForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Starts the next of them, as many as fit the budget of signing sessions, and tries again those that ran out
+    void RelockStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+
+    struct RelockInFlight {
+        int64_t started{0};
+        size_t sessions{0};
+    };
+    //! Signing sessions that the re-lock keeps open at a time, of the at least 100 that a member
+    //! takes from a peer for a quorum type
+    static constexpr size_t RELOCK_SESSION_BUDGET{24};
+    //! A session that has not given a signature after this long has run out (CSigSharesManager::SESSION_NEW_SHARES_TIMEOUT)
+    static constexpr int64_t RELOCK_RETRY_SECONDS{65};
+    mutable Mutex cs_relock;
+    std::vector<uint256> m_relock_queue GUARDED_BY(cs_relock);
+    size_t m_relock_next GUARDED_BY(cs_relock){0};
+    std::map<uint256, RelockInFlight> m_relock_in_flight GUARDED_BY(cs_relock);
 
     Uint256HashSet ProcessPendingInstantSendLocks(
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
