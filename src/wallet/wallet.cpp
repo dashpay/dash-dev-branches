@@ -1501,9 +1501,9 @@ void CWallet::AbandonLostToEcdsaRetirement(const uint256& txid)
     AssertLockHeld(cs_wallet);
     RecursiveUpdateTxState(txid, [this](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
         if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || wtx.isAbandoned()) return TxUpdate::UNCHANGED;
-        // An InstantSend lock goes on binding what the transaction spends: nodes refuse any
-        // other spend of it. The transaction stays as it is, and so does what it spends.
-        if (IsTxLockedByInstantSend(wtx)) return TxUpdate::UNCHANGED;
+        // An InstantSend lock it had binds nothing from here on: no node holds an input for a
+        // transaction that no block can hold. What it spent is the wallet's again.
+        wtx.fIsInstantSendLocked = false;
         wtx.m_state = TxStateInactive{/*abandoned=*/true};
         return TxUpdate::NOTIFY_CHANGED;
     });
@@ -1715,8 +1715,7 @@ void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRe
     if (reason == MemPoolRemovalReason::PQ_RULES) {
         // With ECDSA retired, a transaction that left the mempool for it can never be in a
         // block. Whatever was promised for it, an InstantSend lock included, it is not money
-        // received. Without a lock its inputs are not spent either, and it is put aside as an
-        // abandoned one is.
+        // received, and its inputs are not spent: it is put aside as an abandoned one is.
         LOCK(cs_wallet);
         RefreshPQChainState();
         if (m_pq_chain_state.ecdsa_retired && mapWallet.count(tx->GetHash())) AbandonLostToEcdsaRetirement(tx->GetHash());
@@ -4835,6 +4834,12 @@ int CWallet::GetTxDepthInMainChain(const CWalletTx& wtx) const
 bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
+    if (IsLostToEcdsaRetirement(wtx)) {
+        // Whatever lock it had binds nothing: see CInstantSendManager::IsVoidAtEcdsaRetirement.
+        // One that is only missing from this node's mempool has its lock again when it is back.
+        wtx.fIsInstantSendLocked = false;
+        return false;
+    }
     if (wtx.fIsChainlocked) {
         wtx.fIsInstantSendLocked = false;
     } else if (!wtx.fIsInstantSendLocked) {
@@ -4847,6 +4852,12 @@ bool CWallet::IsTxFinalByInstantSend(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
     return IsTxLockedByInstantSend(wtx) && !MayBeLostToEcdsaRetirement(wtx);
+}
+
+bool CWallet::IsLostToEcdsaRetirement(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    return m_pq_chain_state.ecdsa_retired && MayBeLostToEcdsaRetirement(wtx);
 }
 
 bool CWallet::MayBeLostToEcdsaRetirement(const CWalletTx& wtx) const

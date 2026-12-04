@@ -722,8 +722,9 @@ public:
     /**
      * Whether the transaction has an InstantSend lock that says what a lock is relied on for:
      * that the transaction will be mined. The lock of a transaction that the retirement of
-     * ECDSA takes with it does not say that. It still binds the inputs, which is what
-     * IsTxLockedByInstantSend() is asked for.
+     * ECDSA takes with it does not say that. Until the retirement it still binds the inputs,
+     * which is what IsTxLockedByInstantSend() is asked for; from the retirement it binds
+     * nothing, and IsTxLockedByInstantSend() says so.
      */
     bool IsTxFinalByInstantSend(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /**
@@ -732,6 +733,12 @@ public:
      * being mined holds then: not an InstantSend lock, and not that its change is our own.
      */
     bool MayBeLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * Whether ECDSA is retired and this transaction is in no block and not in the node's
+     * mempool: no block can hold it, or the node does not have it. It is not money received at
+     * any number of confirmations, zero included, and no lock is reported for it.
+     */
+    bool IsLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA is retired, and what spends from it. */
     void AbandonLostToEcdsaRetirement(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */

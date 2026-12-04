@@ -882,7 +882,21 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx) : std::nullopt; conflictLockOpt.has_value()) {
+    // With ECDSA retired, the lock of a transaction that can no longer be in a block binds nothing
+    const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+        if (!pqsig::IsEcdsaRetiredAtTip()) return false;
+        CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
+        const auto have_coin{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            const bool was_cached{coins.HaveCoinInCache(which)};
+            const bool have{coins.HaveCoin(which)};
+            if (!was_cached) coins.Uncache(which);
+            return have;
+        }};
+        const CTransactionRef parent{m_pool.get(outpoint.hash)};
+        if (!(parent ? outpoint.n < parent->vout.size() : have_coin(outpoint))) return false;
+        return m_isman->IsVoidAtEcdsaRetirement(islock, have_coin);
+    }};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -3078,9 +3092,19 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        // Where ECDSA is retired for this block, the lock of a transaction that can no longer be
+        // in a block binds nothing. Whether a lock is one of those is the same for every node
+        // that holds it, and a node that does not hold it accepts the block as well: no block
+        // is valid for one and invalid for the other because of a lock that only one of them
+        // can ever have. Asked only for an output that this block can spend.
+        const bool ecdsa_retired{GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired};
+        const auto have_coin{[&](const COutPoint& outpoint) { return view.HaveCoin(outpoint); }};
+        const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) {
+            return ecdsa_retired && have_coin(outpoint) && m_isman->IsVoidAtEcdsaRetirement(islock, have_coin);
+        }};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, disregard_lock)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());

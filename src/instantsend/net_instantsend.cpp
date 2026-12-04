@@ -13,6 +13,7 @@
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
 #include <instantsend/signing.h>
+#include <pqsig/retirement.h>
 #include <llmq/commitment.h>
 #include <llmq/quorumsman.h>
 #include <llmq/signhash.h>
@@ -430,6 +431,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             return;
         }
         m_is_manager.WriteNewISLock(hash, islock, minedHeight);
+        NoteRestsOnEcdsaAlone(islock->txid);
     } else {
         m_is_manager.AddPendingISLock(hash, islock, from);
     }
@@ -481,9 +483,22 @@ void NetInstantSend::WorkThreadMain()
     }
 }
 
+void NetInstantSend::NoteRestsOnEcdsaAlone(const uint256& txid)
+{
+    // What a transaction rests on is known from its scripts, which the node has run if the
+    // transaction is in its mempool. It is recorded with the lock, which outlives the mempool.
+    if (WITH_LOCK(m_mempool.cs, return m_mempool.RestsOnEcdsaAlone(txid))) m_is_manager.NoteRestsOnEcdsaAlone(txid);
+}
+
 void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_t, uint64_t mempool_sequence)
 {
-    if (!m_is_manager.IsInstantSendEnabled() || !m_mn_sync.IsBlockchainSynced() || !instantsend::HasLockInputs(*tx)) {
+    if (!m_is_manager.IsInstantSendEnabled() || !instantsend::HasLockInputs(*tx)) {
+        return;
+    }
+    // One that had its lock before it was in the mempool this time: after a restart, or when
+    // the block it was in is no longer in the chain
+    NoteRestsOnEcdsaAlone(tx->GetHash());
+    if (!m_mn_sync.IsBlockchainSynced()) {
         return;
     }
 
@@ -567,7 +582,7 @@ void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockI
 void NetInstantSend::TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason,
                                                    uint64_t mempool_sequence)
 {
-    m_is_manager.TransactionIsRemoved(tx, /*keep_lock=*/reason == MemPoolRemovalReason::PQ_RULES);
+    m_is_manager.TransactionIsRemoved(tx);
 }
 
 void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex)
@@ -584,6 +599,10 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
             if (!instantsend::HasLockInputs(*tx)) {
                 continue;
             }
+            // With ECDSA retired, a lock that names an input of a transaction in a block of the
+            // chain binds nothing (CInstantSendManager::IsVoidAtEcdsaRetirement), or the block
+            // would not be in the chain. It is of no further use.
+            if (pqsig::IsEcdsaRetiredAtTip()) m_is_manager.RemoveConflictingISLocksByTx(*tx);
 
             if (!m_is_manager.IsLocked(tx->GetHash()) && !has_chainlock) {
                 // A mined asset unlock is not locked retroactively: its lock exists to make

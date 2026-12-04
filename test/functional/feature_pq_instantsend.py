@@ -9,14 +9,15 @@ with an input that rests on ECDSA alone, which is not in a block when the
 retirement comes, can never be in one. So from the block that makes a
 retirement foreseeable masternodes lock no such payment and nothing that
 spends from one, and wallets count none of them as final, their own
-included. A payment of that kind that was locked before stays out of the
-chain if nobody mines it: at the retirement it leaves the mempools, and its
-lock stays. The lock goes on binding every input, the post-quantum ones too,
-so whoever paid cannot spend them again. A withdrawal from Platform that a
-quorum signed and that is still waiting leaves the same way. Payments from
-post-quantum outputs are locked throughout. Where the chain says so, a
-masternode may be paid at a post-quantum address from the same block,
-whatever height was set for that.
+included. A payment of that kind that was locked before is put in the next
+block by a miner, ahead of what pays more. If no miner does that for the
+whole grace period, it leaves the mempools at the retirement, and from that
+block its lock binds nothing, on any node: what it spent can be spent again,
+the wallets put it aside, and nobody counts it as received. A withdrawal
+from Platform that a quorum signed and that is still waiting leaves the same
+way. Payments from post-quantum outputs are locked throughout. Where the
+chain says so, a masternode may be paid at a post-quantum address from the
+same block, whatever height was set for that.
 """
 
 import time
@@ -37,7 +38,6 @@ GRACE = 12
 RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone after ECDSA was retired)"
 QUORUM_RETIRED = "bad-assetunlocktx-retired"
 NOT_LOCKED = "not locked, a retirement of ECDSA-only spending is foreseen"
-LOCK_STAYS = "with ECDSA retired, its lock stays"
 
 
 class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
@@ -61,9 +61,13 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             self.generateblock(node, node.getnewaddress(), [], sync_fun=self.sync_blocks)
 
     def keep_out_of_blocks(self, *txids):
-        """What whoever paid does with fees: the miner of this test takes other transactions first, for ever."""
+        """A miner that will not have them in its blocks: prioritisetransaction is how a miner says so."""
         for txid in txids:
             self.nodes[0].prioritisetransaction(txid, -COIN)
+
+    def let_into_blocks(self, *txids):
+        for txid in txids:
+            self.nodes[0].prioritisetransaction(txid, COIN)
 
     def pay(self, coins, address, amount, wallet=None):
         """A payment from exactly these coins of a wallet, with change to the kind of address the wallet uses now."""
@@ -141,6 +145,9 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         assert_equal((len(away_legacy_coins), len(away_pq_coins)), (2, 3))
         pool = self.credit_pool()
         assert pool >= 15
+        # A copy of the wallet from before the payments, to be put back after the retirement
+        payer_backup = str(self.nodes[1].datadir_path / "payer-before.dat")
+        node.backupwallet(payer_backup)
 
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
         self.wait_for_sporks_same()
@@ -255,105 +262,157 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         assert_equal(node.testmempoolaccept([node.gettransaction(late)["hex"]])[0]["reject-reason"], "txn-already-in-mempool")
         self.nodes[1].unloadwallet("away")
 
-        self.log.info("At the retirement what no block took leaves the mempools. A lock that was given stays")
+        self.log.info("A miner puts a locked payment that the retirement will remove ahead of what pays more")
+        # A miner that has said nothing about them has them first in its block template, before
+        # one that pays a hundred times the fee. The miner that said it will not have them has none.
+        assert not any(tx["hash"] in locked_before for tx in node.getblocktemplate()["transactions"])
+        self.let_into_blocks(early, mixed, early_child, away_locked)
+        rich = node.sendtoaddress(address=node.pqgetnewaddress(), amount=1, fee_rate=100)
+        self.bump_mocktime(10 * 60 + 1)
+        template = [tx["hash"] for tx in node.getblocktemplate()["transactions"]]
+        first = template[:len(locked_before) + 1]
+        assert_equal(sorted(first), sorted(locked_before + (away_locked,)))
+        assert template.index(early) < template.index(early_child)
+        assert rich in template[len(first):]
+        rate = {txid: entry["fees"]["base"] / entry["vsize"] for txid, entry in ((txid, node.getmempoolentry(txid)) for txid in (rich, mixed))}
+        assert rate[rich] > 10 * rate[mixed]
+        self.keep_out_of_blocks(early, mixed, early_child, away_locked)
+
+        self.log.info("If no miner does so until the retirement, what no block took leaves the mempools, and no lock goes on binding")
+        self.mine_empty(retirement - 1 - node.getblockcount())
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        gone = locked_before + not_locked + (withdrawal_txid, away_locked)
+        for n in self.nodes:
+            self.wait_until(lambda: not any(txid in n.getrawmempool() for txid in gone))
+            assert late_pq in n.getrawmempool() and later_pq in n.getrawmempool()
+        for n in self.nodes:
+            n.syncwithvalidationinterfacequeue()
         holders = [self.nodes[0], self.nodes[1], signer]
-        with signer.assert_debug_log(expected_msgs=[LOCK_STAYS]):
-            self.mine_empty(retirement - 1 - node.getblockcount())
-            assert_equal(node.getpqinfo()["ecdsa_retired"], True)
-            gone = locked_before + not_locked + (withdrawal_txid, away_locked)
-            for n in self.nodes:
-                self.wait_until(lambda: not any(txid in n.getrawmempool() for txid in gone))
-                assert late_pq in n.getrawmempool() and later_pq in n.getrawmempool()
-            for n in self.nodes:
-                n.syncwithvalidationinterfacequeue()
         for n in holders:
-            assert_equal([self.has_lock(n, txid) for txid in locked_before + (away_locked,)], [True] * 4)
-            assert_equal([self.has_lock(n, txid) for txid in not_locked], [False] * 5)
+            assert_equal([self.has_lock(n, txid) for txid in gone], [False] * len(gone))
+            assert_equal([self.has_lock(n, txid) for txid in (late_pq, later_pq)], [True] * 2)
         for txid in (late, late_mixed):
             assert_equal(node.testmempoolaccept([node.gettransaction(txid)["hex"]])[0]["reject-reason"], RETIRED)
 
-        self.log.info("What the wallets show: a payment without a lock is put aside, one with a lock stays as it is, and counts for nothing")
-        for txid in (late, late_mixed, child):
+        self.log.info("What the wallets show: such a payment is put aside, with a lock or without, and is money received at no depth")
+        for txid in locked_before + (late, late_mixed, child):
             assert_equal(self.view(receiver, txid), {"confirmations": 0, "instantlock": False, "trusted": False})
+            assert_equal(self.view(node, txid), {"confirmations": 0, "instantlock": False, "trusted": False})
             assert_equal(node.gettransaction(txid)["details"][0]["abandoned"], True)
-        for txid in locked_before:
-            assert_equal(self.view(receiver, txid), {"confirmations": 0, "instantlock": True, "trusted": False})
-            assert_equal(self.view(node, txid), {"confirmations": 0, "instantlock": True, "trusted": False})
-            assert_equal(node.gettransaction(txid)["details"][0]["abandoned"], False)
-            assert_raises_rpc_error(-5, "Transaction not eligible for abandonment", node.abandontransaction, txid)
         balances = receiver.getbalances()["mine"]
         assert_equal(balances["trusted"], had + Decimal(2))
         assert_equal(balances["untrusted_pending"], 0)
-        spendable = {(u["txid"], u["vout"]) for u in node.listunspent(0)}
-        assert (late_mixed_pq_coin["txid"], late_mixed_pq_coin["vout"]) in spendable
-        for coin in (mixed_pq_coin, grandchild_pq_coin):
-            assert (coin["txid"], coin["vout"]) not in spendable
+        # Not at zero confirmations either, where a payment that is on its way counts
+        assert_equal(receiver.getreceivedbyaddress(receiver_address, 0), Decimal(2))
+        assert_equal(receiver.getreceivedbyaddress(receiver_address, 0, True), Decimal(2))
+        assert_equal(receiver.getreceivedbyaddress(receiver_address, 1), 0)
+        assert_equal([entry["amount"] for entry in receiver.listreceivedbyaddress(0, True, False, False, receiver_address)], [Decimal(2)])
+        receiver.rescanblockchain()
+        assert_equal(self.view(receiver, mixed), {"confirmations": 0, "instantlock": False, "trusted": False})
+        assert_equal(receiver.getreceivedbyaddress(receiver_address, 0), Decimal(2))
+        # Whoever paid has every coin back that the payments spent, the post-quantum ones to spend
+        spendable = {(u["txid"], u["vout"]): u for u in node.listunspent(0)}
+        freed = (mixed_pq_coin, grandchild_pq_coin, late_mixed_pq_coin)
+        for coin in freed:
+            unspent = spendable[(coin["txid"], coin["vout"])]
+            assert_equal((unspent["safe"], unspent["spendable"]), (True, True))
+        assert not any(txid in gone for txid, _ in spendable)
 
-        self.log.info("The post-quantum coins a locked payment spent cannot be spent again: not in a mempool, not in a block")
-        for coin in (mixed_pq_coin, grandchild_pq_coin):
-            respend = self.spend_again(node, coin, receiver_address, Decimal(2))
-            for n in holders:
-                assert_raises_rpc_error(-26, "tx-txlock-conflict", n.sendrawtransaction, respend)
-            free_of_fee = self.spend_again(node, coin, receiver_address, Decimal(3), fee=0)
-            tip = node.getbestblockhash()
-            assert_raises_rpc_error(None, "conflict-tx-lock", node.generateblock, node.getnewaddress(), [free_of_fee], invalid_call=False)
-            assert_equal(node.getbestblockhash(), tip)
-
-        self.log.info("Nor does sending the payments round again take the locks off them, whatever a node refuses them for")
-        # The miner of this test refuses them for their fee, before it comes to their scripts
-        assert_equal(node.testmempoolaccept([raw[mixed]])[0]["reject-reason"], "min relay fee not met")
-        assert_equal(signer.testmempoolaccept([raw[mixed]])[0]["reject-reason"], RETIRED)
+        self.log.info("The post-quantum coin of a payment that had a lock is spent again: every node takes it, and a block with it")
+        respend = self.spend_again(node, mixed_pq_coin, receiver_address, Decimal(2))
+        for n in holders:
+            assert_equal(n.testmempoolaccept([respend])[0]["allowed"], True)
+        respent = node.sendrawtransaction(respend)
+        self.sync_mempools()
+        # Sending the old payments round again changes nothing: they are refused, and nothing is locked by them
         for n in (self.nodes[0], signer):
             peer = n.add_p2p_connection(P2PInterface())
-            with n.assert_debug_log(expected_msgs=[LOCK_STAYS]):
-                for txid in (mixed, early, early_child):
-                    peer.send_and_ping(msg_tx(tx_from_hex(raw[txid])))
-            assert_equal([self.has_lock(n, txid) for txid in locked_before], [True] * 3)
-            respend = self.spend_again(node, grandchild_pq_coin, receiver_address, Decimal(1))
-            assert_raises_rpc_error(-26, "tx-txlock-conflict", n.sendrawtransaction, respend)
+            for txid in (mixed, early, early_child):
+                peer.send_and_ping(msg_tx(tx_from_hex(raw[txid])))
+            assert_equal([self.has_lock(n, txid) for txid in locked_before], [False] * 3)
+            assert respent in n.getrawmempool()
             peer.peer_disconnect()
-
-        self.log.info("The post-quantum coin of a payment that got no lock is spent again")
-        again = self.pay([late_mixed_pq_coin], receiver_address, 2)
+        # A quorum signs for an input once. The coin that was in a locked payment is spent without
+        # a lock, and is in a block when it has waited like any payment without one; a coin of a
+        # payment that never had a lock is locked as ever.
+        again = self.pay([late_mixed_pq_coin], receiver_address, 1)
         self.sync_mempools()
         self.wait_for_instantlock(again)
+        assert_equal([n.getrawtransaction(respent, True)["instantlock"] for n in holders], [False] * 3)
 
-        self.log.info("A wallet that was not there finds out when it is loaded, and has the post-quantum coins of what had no lock back")
+        self.log.info("A wallet that was not there finds out when it is loaded, and has its post-quantum coins back")
         self.nodes[1].loadwallet("away")
         away = self.nodes[1].get_wallet_rpc("away")
-        self.wait_until(lambda: away.gettransaction(away_tx)["details"][0]["abandoned"])
-        # What spends from its locked payment is refused for what it spends, which is not there
+        for txid in (away_tx, away_locked):
+            self.wait_until(lambda: away.gettransaction(txid)["details"][0]["abandoned"])
+        # What spends from one of them is refused for what it spends, which is not there
         assert_equal(self.nodes[1].testmempoolaccept([away.gettransaction(away_child)["hex"]])[0]["reject-reason"], "missing-inputs")
         self.wait_until(lambda: away.gettransaction(away_child)["details"][0]["abandoned"])
-        assert_equal(away.gettransaction(away_locked)["details"][0]["abandoned"], False)
-        assert_equal(self.view(away, away_locked), {"confirmations": 0, "instantlock": True, "trusted": False})
+        assert_equal(self.view(away, away_locked), {"confirmations": 0, "instantlock": False, "trusted": False})
         back = [{"txid": u["txid"], "vout": u["vout"]} for u in away.listunspent(1, 9999999, [away_pq])]
-        assert_equal(len(back), 2)
-        returned = self.pay(back, receiver_address, 3, wallet=away)
+        assert_equal(len(back), 3)
+        returned = self.pay(back, receiver_address, 5, wallet=away)
         self.sync_mempools()
-        self.wait_for_instantlock(returned)
         self.nodes[1].unloadwallet("away")
+
+        self.log.info("A copy of the paying wallet from before the payments, put back now, offers the same coins and can spend them")
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, 1)
+        for txid in (respent, again, late_pq, later_pq, returned):
+            assert_equal(receiver.gettransaction(txid)["confirmations"], 1)
+        self.nodes[1].restorewallet("restored", payer_backup)
+        restored = self.nodes[1].get_wallet_rpc("restored")
+        listed = {(u["txid"], u["vout"]): u for u in restored.listunspent(0)}
+        # It knows of no payment that spent them, and there is none that counts
+        untouched = pq_coins.pop()
+        for coin in (untouched, self.change_of(node, respent, receiver_address)):
+            unspent = listed[(coin["txid"], coin["vout"])]
+            assert_equal((unspent["safe"], unspent["spendable"]), (True, True))
+        assert (mixed_pq_coin["txid"], mixed_pq_coin["vout"]) not in listed
+        sent = restored.send(outputs={receiver_address: 1}, options={"inputs": [untouched], "add_inputs": False})
+        assert sent["complete"]
+        self.sync_mempools()
+        self.wait_for_instantlock(sent["txid"])
+        self.generate(node, 1)
+        assert_equal(restored.gettransaction(sent["txid"])["confirmations"], 1)
+        self.nodes[1].unloadwallet("restored")
 
         self.log.info("The withdrawal was not paid and cannot be: the credits stay where they are")
         assert_equal(node.getassetunlockstatuses(["501"])[0]["status"], "unknown")
         assert_equal(signer.testmempoolaccept([withdrawal.serialize().hex()])[0]["reject-reason"], QUORUM_RETIRED)
-        self.bump_mocktime(10 * 60 + 1)
         self.generate(node, 2)
         # The pool grows with every block and was not paid out of
         assert self.credit_pool() > pool
         assert_equal(node.getassetunlockstatuses(["501"])[0]["status"], "unknown")
-        for txid in (again, late_pq, later_pq, returned):
-            assert_equal(receiver.gettransaction(txid)["confirmations"], 2)
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), node.getbestblockhash())
             assert_equal(n.getpqinfo(), node.getpqinfo())
 
-        self.log.info("A restart changes nothing for the locks that stayed")
+        self.log.info("The chain is reorganised from below the retirement: every node follows, and no block is refused for a lock")
+        before = node.getblockcount()
+        fork = node.getblockhash(retirement - 2)
+        for n in self.nodes:
+            n.invalidateblock(fork)
+        assert_equal(node.getpqinfo()["ecdsa_retired"], False)
+        # What the blocks held is back in the mempools; the payments that the retirement took are not
+        self.wait_until(lambda: respent in node.getrawmempool())
+        assert not any(txid in node.getrawmempool() for txid in gone)
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, before - node.getblockcount() + 1)
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        for n in self.nodes:
+            assert_equal(n.getbestblockhash(), node.getbestblockhash())
+            assert_equal(n.getpqinfo(), node.getpqinfo())
+            assert_equal([t["status"] for t in n.getchaintips() if t["status"] not in ("active", "invalid", "headers-only", "valid-fork", "valid-headers")], [])
+        assert node.gettransaction(respent)["confirmations"] > 0
+        # The payment that had the lock is now one that conflicts with what a block holds
+        assert node.gettransaction(mixed)["confirmations"] < 0
+
+        self.log.info("A restart changes nothing")
         self.restart_node(0)
         self.connect_nodes(0, 1)
-        assert_equal([self.has_lock(node, txid) for txid in locked_before], [True] * 3)
-        respend = self.spend_again(node, mixed_pq_coin, receiver_address, Decimal(2))
-        assert_raises_rpc_error(-26, "tx-txlock-conflict", node.sendrawtransaction, respend)
+        assert_equal([self.has_lock(node, txid) for txid in locked_before], [False] * 3)
+        assert node.gettransaction(respent)["confirmations"] > 0
 
 
 if __name__ == '__main__':

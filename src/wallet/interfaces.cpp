@@ -138,7 +138,8 @@ WalletTxStatus MakeWalletTxStatus(const CWallet& wallet, const CWalletTx& wtx)
     result.is_coinbase = wtx.IsCoinBase();
     result.is_in_main_chain = wtx.isConfirmed();
     result.is_chainlocked = wallet.IsTxChainLocked(wtx);
-    result.is_islocked = wallet.IsTxLockedByInstantSend(wtx);
+    // What is shown as locked is what a lock is relied on for: see IsTxFinalByInstantSend()
+    result.is_islocked = wallet.IsTxFinalByInstantSend(wtx);
     return result;
 }
 

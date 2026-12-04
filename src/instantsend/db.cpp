@@ -15,6 +15,7 @@ static constexpr std::string_view DB_HASH_BY_OUTPOINT{"is_in"};
 static constexpr std::string_view DB_HASH_BY_TXID{"is_tx"};
 static constexpr std::string_view DB_ISLOCK_BY_HASH{"is_i"};
 static constexpr std::string_view DB_MINED_BY_HEIGHT_AND_HASH{"is_m"};
+static constexpr std::string_view DB_RESTS_ON_ECDSA_BY_HASH{"is_pq"};
 static constexpr std::string_view DB_VERSION{"is_v"};
 
 namespace instantsend {
@@ -96,10 +97,24 @@ void CInstantSendDb::RemoveInstantSendLock(CDBBatch& batch, const uint256& hash,
     for (auto& in : islock.inputs) {
         batch.Erase(std::make_tuple(DB_HASH_BY_OUTPOINT, in));
     }
+    batch.Erase(std::make_tuple(DB_RESTS_ON_ECDSA_BY_HASH, hash));
 
     if (!keep_cache) {
         EraseInstantSendLockCache(hash, islock);
     }
+}
+
+void CInstantSendDb::WriteRestsOnEcdsaAlone(const uint256& islock_hash)
+{
+    LOCK(cs_db);
+    if (GetInstantSendLockByHashInternal(islock_hash) == nullptr) return;
+    db->Write(std::make_tuple(DB_RESTS_ON_ECDSA_BY_HASH, islock_hash), true);
+}
+
+bool CInstantSendDb::RestsOnEcdsaAlone(const uint256& islock_hash) const
+{
+    LOCK(cs_db);
+    return db->Exists(std::make_tuple(DB_RESTS_ON_ECDSA_BY_HASH, islock_hash));
 }
 
 void CInstantSendDb::EraseInstantSendLockCache(const uint256& hash, const InstantSendLock& islock)

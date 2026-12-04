@@ -5136,9 +5136,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 // parents so avoid re-requesting it from other peers.
                 m_recent_rejects.insert(tx.GetHash().ToUint256());
                 ForgetTx(tx.GetHash());
-                // With ECDSA retired, a lock is not given up because its transaction is
-                // refused: see below
-                m_isman.TransactionIsRemoved(ptx, /*keep_lock=*/pqsig::IsEcdsaRetiredAtTip());
+                m_isman.TransactionIsRemoved(ptx);
             }
         } else {
             if (!state.IsError()) m_recent_rejects.insert(relay_hash);
@@ -5155,12 +5153,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             MaybePunishNodeForTx(pfrom.GetId(), state);
             // A rejected instance of a version 2 asset unlock says nothing about another instance
             // sharing its txid, which may be held in the mempool and locked
-            // Nor does any transaction lose its lock for being refused once ECDSA is retired.
-            // One that was locked before and that the retirement made invalid is refused by
-            // every node from then on, and whoever paid with it can send it round again. Its
-            // lock goes on binding the inputs it locked, whatever this node refuses it for:
-            // the fee check comes before the scripts.
-            if (!is_stable_unlock) m_isman.TransactionIsRemoved(ptx, /*keep_lock=*/pqsig::IsEcdsaRetiredAtTip());
+            if (!is_stable_unlock) m_isman.TransactionIsRemoved(ptx);
         }
         return;
     }

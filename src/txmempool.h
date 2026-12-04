@@ -587,6 +587,8 @@ public:
      * or is an asset unlock.
      */
     bool LeavesAtEcdsaRetirement(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Whether an input of this mempool transaction is authorised by ECDSA signatures and nothing else. */
+    bool RestsOnEcdsaAlone(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /** Translate a set of hashes into a set of pool iterators to avoid repeated lookups */
     setEntries GetIterSet(const std::set<uint256>& hashes) const EXCLUSIVE_LOCKS_REQUIRED(cs);

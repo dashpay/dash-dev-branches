@@ -107,6 +107,7 @@ static UniValue ListReceived(const CWallet& wallet, const UniValue& params, cons
         int nDepth = wallet.GetTxDepthInMainChain(wtx);
         if ((nDepth < nMinDepth) && !(fAddLocked && wallet.IsTxFinalByInstantSend(wtx)))
             continue;
+        if (wallet.IsLostToEcdsaRetirement(wtx)) continue;
 
         // Coinbase with less than 1 confirmation is no longer in the main chain
         if ((wtx.IsCoinBase() && (nDepth < 1))

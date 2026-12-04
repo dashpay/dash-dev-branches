@@ -135,7 +135,7 @@ void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsen
     pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock});
 }
 
-void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx, bool keep_lock)
+void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
 {
     if (!instantsend::HasLockInputs(*tx)) {
         return;
@@ -149,11 +149,6 @@ void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx, bool k
         return;
     }
 
-    if (keep_lock) {
-        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- transaction %s is gone or refused with ECDSA retired, its lock stays\n",
-                 __func__, tx->GetHash().ToString());
-        return;
-    }
     LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- transaction %s was removed from mempool\n", __func__,
              tx->GetHash().ToString());
     RemoveConflictingLock(::SerializeHash(*islock), *islock);
@@ -439,7 +434,7 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
     return false;
 }
 
-instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx) const
+instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard) const
 {
     if (!IsInstantSendEnabled()) {
         return nullptr;
@@ -451,17 +446,41 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
             continue;
         }
 
-        if (otherIsLock->txid != tx.GetHash()) {
+        if (otherIsLock->txid != tx.GetHash() && !(disregard && disregard(outpoint, *otherIsLock))) {
             return otherIsLock;
         }
     }
     return nullptr;
 }
 
-std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
-    const CTransaction& tx) const
+bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock,
+                                                  const std::function<bool(const COutPoint&)>& have_coin, int depth) const
 {
-    const auto islock = GetConflictingLock(tx);
+    // No chain of transactions that are not in a block is longer than a mempool allows
+    static constexpr int MAX_DEPTH{25};
+    if (db.RestsOnEcdsaAlone(::SerializeHash(islock))) return true;
+    for (const COutPoint& outpoint : islock.inputs) {
+        if (have_coin(outpoint)) continue;
+        // An output of a transaction that is not in the chain: this one can be in a block only
+        // if that one can. A lock is given to a transaction only if what it spends is locked or
+        // in the chain, so the parent's lock is here, unless the parent is gone for good.
+        const auto parent{db.GetInstantSendLockByTxid(outpoint.hash)};
+        if (parent == nullptr || depth >= MAX_DEPTH || IsVoidAtEcdsaRetirement(*parent, have_coin, depth + 1)) return true;
+    }
+    return false;
+}
+
+void CInstantSendManager::NoteRestsOnEcdsaAlone(const uint256& txid)
+{
+    if (const uint256 islock_hash{db.GetInstantSendLockHashByTxid(txid)}; !islock_hash.IsNull()) {
+        db.WriteRestsOnEcdsaAlone(islock_hash);
+    }
+}
+
+std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
+    const CTransaction& tx, const DisregardLock& disregard) const
+{
+    const auto islock = GetConflictingLock(tx, disregard);
     if (!islock) return std::nullopt;
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }

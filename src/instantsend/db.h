@@ -95,6 +95,14 @@ public:
      */
     void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
+     * Records for a lock that is stored that its transaction rests on ECDSA alone in one of
+     * its inputs, which a node knows only while it has the transaction. Such a transaction can
+     * not be in a block once ECDSA is retired, and its lock then binds nothing: see
+     * CInstantSendManager::IsVoidAtEcdsaRetirement. The record goes with the lock.
+     */
+    void WriteRestsOnEcdsaAlone(const uint256& islock_hash) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    bool RestsOnEcdsaAlone(const uint256& islock_hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /**
      * This method updates a DB entry for an InstantSend Lock from being not included in a block to being included in a block
      * @param hash The hash of the InstantSend Lock
      * @param nHeight The height that the transaction was included at
