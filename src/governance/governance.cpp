@@ -311,6 +311,12 @@ bool CGovernanceManager::ProcessObject(const std::string& peer_str, const uint25
         return true;
     }
 
+    if (!fIsValid && govobj.LacksLatticeKey(tip_mn_list, m_dmnman)) {
+        LogPrint(BCLog::GOBJECT, "MNGOVERNANCEOBJECT -- lattice operator key of the masternode of %s not known, strError = %s\n",
+                 strHash, strError);
+        return true;
+    }
+
     if (!fIsValid) {
         if (fMissingConfirmations) {
             AddPostponedObjectInternal(govobj);
@@ -889,7 +895,8 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
             std::string msg{strprintf("CGovernanceManager::%s -- Invalid vote for unknown parent object %s, MN outpoint = %s, vote hash = %s",
                 __func__, nHashGovobj.ToString(), vote.GetMasternodeOutpoint().ToStringShort(), nHashVote.ToString())};
             LogPrint(BCLog::GOBJECT, "%s\n", msg);
-            exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, 20);
+            exception = vote.LacksLatticeKey(tip_mn_list, &m_dmnman) ? CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING)
+                                                                    : CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, 20);
             return false;
         }
         std::string msg{strprintf("CGovernanceManager::%s -- Unknown parent object %s, MN outpoint = %s", __func__,
@@ -1158,6 +1165,8 @@ UniValue CGovernanceManager::ToJson() const
     jsonObj.pushKV("votes", cmapVoteToObject.GetSize());
     return jsonObj;
 }
+
+bool CGovernanceManager::CanHaveLatticeSignatures() const { return m_chainman.GetConsensus().PqmnCanActivate(); }
 
 void CGovernanceManager::UpdatedBlockTip(const CBlockIndex* pindex)
 {

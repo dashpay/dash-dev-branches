@@ -119,7 +119,11 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         try {
             vRecv >> LIMITED_VECTOR(pq_sig, pqmn::RoleSigSize(pqmn::Role::OPERATOR));
         } catch (const std::ios_base::failure&) {
-            return MisbehavingError{10, "mnauth without the lattice signature of the operator"};
+            // The masternode may be a block behind the one that named its key, or its operator
+            // has not given it the key yet: not authenticated, and nothing to punish
+            LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- mnauth without the lattice signature of the operator of %s, peer=%d\n",
+                     __func__, mnauth.proRegTxHash.ToString(), peer.GetId());
+            return {};
         }
         const auto pq_key{pq_keys != nullptr ? pq_keys->GetPqKey(pq.operatorKeyId) : nullptr};
         if (pq_key == nullptr) {

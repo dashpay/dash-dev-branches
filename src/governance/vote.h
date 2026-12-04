@@ -186,6 +186,10 @@ public:
      * re-checked against the operator-key requirement when its parent arrives.
      */
     bool IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, CDeterministicMNManager* pq_keys = nullptr) const;
+    /** Whether the masternode of this vote has a lattice key that this node does not have (its
+     *  chainstate came from a snapshot and the block with the key is not read yet). Such a vote
+     *  cannot be judged here: it is dropped, and whoever sent it did nothing wrong. */
+    bool LacksLatticeKey(const CDeterministicMNList& tip_mn_list, CDeterministicMNManager* pq_keys) const;
 
     /** The memoised verdict for this key, or nullopt if the next CheckSignature
      *  with it would have to run the cryptography. */

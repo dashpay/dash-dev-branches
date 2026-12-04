@@ -303,6 +303,9 @@ public:
     /** Whether votes and objects with the signatures of lattice keys are read from the network.
      *  Until masternodes can have such keys they are malformed, as they always were. */
     bool AcceptsLatticeSignatures() const { return m_lattice_signatures; }
+    /** Whether this chain can ever have them. Where it can, nodes disagree for a moment at the
+     *  activation about whether they are valid yet, and a peer is not penalised for one. */
+    bool CanHaveLatticeSignatures() const;
     int64_t GetLastDiffTime() const { return nTimeLastDiff; }
     std::vector<CGovernanceVote> GetCurrentVotes(const uint256& nParentHash, const COutPoint& mnCollateralOutpointFilter) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_store);

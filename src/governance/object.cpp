@@ -464,7 +464,9 @@ bool CGovernanceObject::ProcessVote(CMasternodeMetaMan& mn_metaman, bool fRateCh
                                   "vote hash = %s",
             __func__, vote.GetMasternodeOutpoint().ToStringShort(), GetHash().ToString(), vote.GetHash().ToString())};
         LogPrint(BCLog::GOBJECT, "%s\n", msg);
-        exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, 20);
+        // Without the key a vote cannot be judged, and its sender is not to blame
+        exception = vote.LacksLatticeKey(tip_mn_list, pq_keys) ? CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING)
+                                                               : CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, 20);
         return false;
     }
 
@@ -547,6 +549,13 @@ void CGovernanceObject::SetMasternodeOutpoint(const COutPoint& outpoint)
 void CGovernanceObject::SetSignature(Span<const uint8_t> sig)
 {
     m_obj.vchSig.assign(sig.begin(), sig.end());
+}
+
+bool CGovernanceObject::LacksLatticeKey(const CDeterministicMNList& tip_mn_list, CDeterministicMNManager& pq_keys) const
+{
+    if (m_obj.type != GovernanceObject::TRIGGER) return false;
+    const auto dmn{tip_mn_list.GetMNByCollateral(m_obj.masternodeOutpoint)};
+    return dmn && dmn->pdmnState->pq.HasOperatorKey() && pq_keys.GetPqKey(dmn->pdmnState->pq.operatorKeyId) == nullptr;
 }
 
 bool CGovernanceObject::CheckLatticeSignature(const CDeterministicMN& dmn, CDeterministicMNManager& pq_keys) const

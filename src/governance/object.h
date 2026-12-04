@@ -232,6 +232,9 @@ public:
     /** For a masternode whose entry names a lattice operator key: the signature of its BLS
      *  key followed by the one of that key */
     bool CheckLatticeSignature(const CDeterministicMN& dmn, CDeterministicMNManager& pq_keys) const;
+    /** Whether this is a trigger of a masternode whose lattice operator key this node does not
+     *  have: it cannot be judged here, and whoever sent it did nothing wrong */
+    bool LacksLatticeKey(const CDeterministicMNList& tip_mn_list, CDeterministicMNManager& pq_keys) const;
     uint256 GetSignatureHash() const;
 
     // CORE OBJECT FUNCTIONS

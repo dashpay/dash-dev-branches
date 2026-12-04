@@ -285,6 +285,15 @@ bool CGovernanceVote::CheckLatticeSignature(const CDeterministicMN& dmn, pqmn::R
     return valid;
 }
 
+bool CGovernanceVote::LacksLatticeKey(const CDeterministicMNList& tip_mn_list, CDeterministicMNManager* pq_keys) const
+{
+    const auto dmn{tip_mn_list.GetMNByCollateral(masternodeOutpoint)};
+    if (!dmn || pq_keys == nullptr) return false;
+    const pqmn::CMnState& pq{dmn->pdmnState->pq};
+    return (pq.HasVotingKey() && pq_keys->GetPqKey(pq.votingKeyId) == nullptr) ||
+           (pq.HasOperatorKey() && pq_keys->GetPqKey(pq.operatorKeyId) == nullptr);
+}
+
 bool CGovernanceVote::IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, CDeterministicMNManager* pq_keys) const
 {
     if (nVoteSignal == VOTE_SIGNAL_FUNDING && IsValid(tip_mn_list, /*useVotingKey=*/true, pq_keys)) {
