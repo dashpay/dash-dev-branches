@@ -10,6 +10,7 @@
 #include <llmq/utils.h>
 #include <masternode/meta.h>
 #include <masternode/sync.h>
+#include <pqmn/keys.h>
 
 #include <chainparams.h>
 #include <common/args.h>
@@ -47,12 +48,21 @@ void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternode
     mnauth.sig = mn_activeman.Sign(signHash);
 
     LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- Sending MNAUTH, peer=%d\n", __func__, peer.GetId());
+    // A masternode whose entry names a lattice operator key signs with that key as well. The
+    // signature follows the message a peer always read, which reads it if the entry asks for it.
+    if (const auto pq_sig{mn_activeman.SignPq(
+            pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, signHash))};
+        !pq_sig.empty()) {
+        connman.PushMessage(&peer, NetMsg::Make(NetMsgType::MNAUTH, mnauth, pq_sig));
+        return;
+    }
     connman.PushMessage(&peer, NetMsg::Make(NetMsgType::MNAUTH, mnauth));
 }
 
 MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_services, CConnman& connman, CMasternodeMetaMan& mn_metaman,
                                                 const CActiveMasternodeManager* const mn_activeman, const CMasternodeSync& mn_sync,
-                                                const CDeterministicMNList& tip_mn_list, std::string_view msg_type, DataStream& vRecv)
+                                                const CDeterministicMNList& tip_mn_list, std::string_view msg_type, DataStream& vRecv,
+                                                CDeterministicMNManager* pq_keys)
 {
     assert(mn_metaman.IsValid());
 
@@ -101,6 +111,28 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         // Same as above, MN seems to not know its fate yet, so give it a chance to update. If this is a
         // malicious node (DoSing us), it'll get banned soon.
         return MisbehavingError{10, "mnauth signature verification failed"};
+    }
+
+    if (const pqmn::CMnState& pq{dmn->pdmnState->pq}; pq.HasOperatorKey()) {
+        // The operator of this masternode authenticates with both its keys
+        std::vector<uint8_t> pq_sig;
+        try {
+            vRecv >> LIMITED_VECTOR(pq_sig, pqmn::RoleSigSize(pqmn::Role::OPERATOR));
+        } catch (const std::ios_base::failure&) {
+            return MisbehavingError{10, "mnauth without the lattice signature of the operator"};
+        }
+        const auto pq_key{pq_keys != nullptr ? pq_keys->GetPqKey(pq.operatorKeyId) : nullptr};
+        if (pq_key == nullptr) {
+            // The key is in a block this node has not read (a chainstate from a snapshot): the
+            // peer may be who it says, and stays an ordinary peer
+            LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- lattice operator key %s of %s not known, peer=%d\n", __func__,
+                     pq.operatorKeyId.ToString(), mnauth.proRegTxHash.ToString(), peer.GetId());
+            return {};
+        }
+        if (!pqmn::Verify(pqmn::Role::OPERATOR, *pq_key,
+                          pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, signHash), pq_sig)) {
+            return MisbehavingError{10, "mnauth lattice signature verification failed"};
+        }
     }
 
     if (!peer.IsInboundConn()) {
@@ -199,6 +231,12 @@ void CMNAuth::NotifyMasternodeListChanged(bool undo, const CDeterministicMNList&
         } else if (const auto it = diff.updatedMNs.find(verifiedDmn->GetInternalId()); it != diff.updatedMNs.end()) {
             if ((it->second.fields & CDeterministicMNStateDiff::Field_pubKeyOperator) &&
                 it->second.state.OperatorKey().GetHash() != pnode->GetVerifiedPubKeyHash()) {
+                doRemove = true;
+            }
+            // The peer authenticated as the operator the entry named: with another lattice
+            // operator key in the entry it does so again
+            if ((it->second.fields & CDeterministicMNStateDiff::Field_pq) &&
+                it->second.state.pq.operatorKeyId != verifiedDmn->pdmnState->pq.operatorKeyId) {
                 doRemove = true;
             }
         }

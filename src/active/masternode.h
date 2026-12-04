@@ -5,7 +5,9 @@
 #ifndef BITCOIN_ACTIVE_MASTERNODE_H
 #define BITCOIN_ACTIVE_MASTERNODE_H
 
+#include <memory>
 #include <bls/bls.h>
+
 
 #include <netaddress.h>
 #include <primitives/transaction.h>
@@ -14,6 +16,9 @@
 
 class CConnman;
 class CDeterministicMNManager;
+namespace pqmn {
+class CSecretKey;
+} // namespace pqmn
 
 class CActiveMasternodeManager
 {
@@ -22,6 +27,8 @@ private:
     CDeterministicMNManager& m_dmnman;
     const CBLSPublicKey m_operator_pk;
     const CBLSSecretKey m_operator_sk;
+    //! The operator's lattice key (-masternodepqkey). Set once, before the node acts as a masternode.
+    std::shared_ptr<const pqmn::CSecretKey> m_pq_operator_key;
 
 private:
     enum class MasternodeState {
@@ -63,6 +70,12 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] CBLSSignature Sign(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] std::vector<uint8_t> SignBasic(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+
+    void SetPqOperatorKey(pqmn::CSecretKey key);
+    /** The signature of the operator's lattice key over `message`, if the list at the chain tip
+     *  names that key as this masternode's. Empty otherwise: nobody expects a lattice signature
+     *  of a masternode whose entry has no such key, and one by another key verifies nowhere. */
+    [[nodiscard]] std::vector<uint8_t> SignPq(const uint256& message) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     [[nodiscard]] COutPoint GetOutPoint() const { READ_LOCK(cs); return m_outpoint; }
     [[nodiscard]] uint256 GetProTxHash() const { READ_LOCK(cs); return m_protx_hash; }
