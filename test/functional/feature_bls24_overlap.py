@@ -39,6 +39,7 @@ from test_framework.messages import (
     msg_getdata,
     msg_inv,
     msg_isdlock,
+    msg_notfound,
     uint256_from_str,
 )
 from test_framework.p2p import P2PInterface
@@ -78,27 +79,35 @@ def lock_hash(lock):
 
 
 class LockPeer(P2PInterface):
-    """Records which locks it is asked for, by their hash or by their transaction, sends those it was given,
-    and records the locks it is sent"""
-    def __init__(self):
+    """Records which locks it is asked for, by their hash or by their transaction, sends those it was given and
+    says that it has none of the others, as a node does, and records the locks it is sent"""
+    def __init__(self, answers=True):
         super().__init__()
+        self.answers = answers
         self.asked = []
         self.locks = {}
         self.received = {}
+        self.received_all = []
 
     def give(self, lock):
         self.locks[lock_hash(lock)] = lock_message(lock)
         self.locks[int(lock["txid"], 16)] = lock_message(lock)
 
     def on_getdata(self, message):
-        for inv in message.inv:
-            if inv.type == MSG_ISDLOCK:
-                self.asked.append(inv.hash)
-                if inv.hash in self.locks:
-                    self.send_message(self.locks[inv.hash])
+        asked = [inv for inv in message.inv if inv.type == MSG_ISDLOCK]
+        self.asked.extend(inv.hash for inv in asked)
+        if not self.answers:
+            return
+        for inv in asked:
+            if inv.hash in self.locks:
+                self.send_message(self.locks[inv.hash])
+        missing = [inv for inv in asked if inv.hash not in self.locks]
+        if missing:
+            self.send_message(msg_notfound(missing))
 
     def on_isdlock(self, message):
         self.received[message.txid] = message
+        self.received_all.append(message)
 
 
 class Bls24OverlapTest(Bls24QuorumsTest):
@@ -190,6 +199,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
 
     def run_test(self):
         node = self.nodes[0]
+        self.window_over = False
         node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
@@ -234,7 +244,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         stayed = apart["stayed"]
 
         tx_names = ["relayed0", "relayed1", "relayed2", "relayed3", "first_come", "restarted", "killed", "reindexed",
-                    "branch", "header", "late", "bls12_only", "both", "capped", "from_masternode"]
+                    "branch", "header", "late", "bls12_only", "both", "capped", "from_masternode", "undecodable"]
         # Transactions whose locks of both curves reach a node before they do
         locks_first = [f"locks_first{i}" for i in range(LOCKS_FIRST)]
         tx = {name: self.pay_from_deep(node.getnewaddress()) for name in tx_names + locks_first}
@@ -303,12 +313,13 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.test_share_of_the_queue(notified, tx["capped"], lock2)
         if self.runs("masternode"):
             self.test_masternode_peer(notified, tx["from_masternode"], lock2)
+            self.test_undecodable_from_a_masternode(notified, tx["undecodable"], lock2)
         if self.runs("first"):
             self.test_worthless_lock_first(apart["first_come"], D, tx["first_come"], lock2, worthless)
         if self.runs("restart"):
             self.test_restart_while_holding(apart["restarted"], D, tx["restarted"], lock2)
         if self.runs("served"):
-            self.test_served_by_transaction(tx["restarted"], lock2)
+            self.test_served_by_transaction(tx["restarted"], lock1, lock2)
         if self.runs("notify"):
             self.test_notified_again(notified, D, tx["notified"], lock2, notify_file)
         if self.runs("kill"):
@@ -334,8 +345,10 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.test_reindex_inside_the_overlap(apart["reindexed"], apart["reindexed_chainstate"], stayed, D + 1,
                                                  tx["reindexed"], lock1, lock2)
         if self.runs("branch"):
+            # The nodes that lost their locks to a reindex have them again from a node, the kept one with them
+            late = [apart["reindexed"], apart["reindexed_chainstate"]] if self.runs("reindex") else []
             self.test_branch_that_does_not_decide(lone_miner, apart, commitment_height, D, tx["branch"],
-                                                  [tx[name] for name in locks_first], lock1, lock2)
+                                                  [tx[name] for name in locks_first], lock1, lock2, late, tx["reindexed"])
 
         self.set_chainlocks(True)
         self.mine_to(D + 2)
@@ -389,12 +402,27 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         if self.runs("window"):
             self.test_after_the_window(stayed, S, lock2, worthless)
 
+    def wait_until_asked(self, honest, txid, lock2):
+        """A lock that the node did not take from one peer is asked for from another that has it: by its
+        transaction while the node lists its mempool, and after that when the other peer announces it, as
+        every peer that has a lock does"""
+        wanted = int(txid, 16)
+        if self.window_over:
+            wanted = lock_hash(lock2[txid])
+            honest.send_message(msg_inv([CInv(MSG_ISDLOCK, wanted)]))
+
+        def asked():
+            self.bump_mocktime(5)
+            return wanted in honest.asked
+        self.wait_until(asked, timeout=60)
+
     def test_after_the_window(self, victim, S, lock2, worthless):
-        self.log.info("A window after the switch a node no longer lists its mempool to ask for locks: what is dropped for a peer, or not taken from it, is asked for all the same")
+        self.log.info("A window after the switch a node no longer lists its mempool to ask for locks: what it dropped unverified with a peer is asked for all the same, and what it did not take is taken from the next peer that announces it")
         node = self.nodes[0]
         height = S + DKG_INTERVAL + 1
         self.mine_to(height)
         self.give_main(victim, height)
+        self.window_over = True
         new = [self.pay_from_deep(node.getnewaddress()) for _ in range(8)]
         self.wait_for_instantlock(*new, nodes=self.connected, timeout=120)
         for txid in new:
@@ -407,6 +435,34 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         self.test_relayed_locks(victim, new[:4], new[4:6], lock2, worthless)
         self.test_share_of_the_queue(victim, new[6], lock2)
         self.test_masternode_peer(victim, new[7], lock2)
+        self.test_banned_masternode_peer(victim, new[7], lock2)
+
+    def test_banned_masternode_peer(self, victim, txid, lock2):
+        self.log.info("A masternode that is banned is a peer without a key: two of its locks are verified to a batch, where a valid masternode has eight")
+        node = self.nodes[0]
+        mn = self.mninfo[2]
+        fee_source = node.getnewaddress()
+        node.sendtoaddress(fee_source, 1)
+        for _ in range(2):
+            # A transaction without a lock is mined once it is ten minutes old
+            self.bump_mocktime(10 * 60 + 1)
+            self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.connected))
+            if node.protx("info", mn.proTxHash)["state"]["PoSeBanHeight"] == -1:
+                node.protx("revoke", mn.proTxHash, self.bls24_keys[mn.proTxHash]["secret"], 1, fee_source)
+        assert_greater_than(node.protx("info", mn.proTxHash)["state"]["PoSeBanHeight"], 0)
+        self.give_main(victim, node.getblockcount())
+        peer = self.as_masternode(victim, mn)
+        victim.setinstantsendworkeractive(False)
+        for message in self.unsigned_locks(lock2[txid], 20, 7):
+            peer.send_message(message)
+        peer.sync_with_ping()
+        offset = os.path.getsize(victim.debug_log_path)
+        with victim.assert_debug_log(["verification failed"], timeout=30):
+            victim.setinstantsendworkeractive(True)
+            self.bump_mocktime(1)
+        self.let_work(6)
+        assert_equal(self.verified_since(victim, offset), 2)
+        victim.disconnect_p2ps()
 
     def test_relayed_locks(self, victim, group, later, lock2, worthless):
         self.log.info("A peer without a masternode key relays genuine locks of BLS24-509 and then worthless ones: the genuine ones are taken")
@@ -473,8 +529,9 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             assert_equal(self.lock_version(victim, txid), None)
             second.send_message(lock_message(lock2[txid]))
         second.sync_with_ping()
+        for txid in later:
+            self.wait_until_asked(honest, txid, lock2)
         self.wait_until(has(later), timeout=60)
-        assert all(int(txid, 16) in honest.asked for txid in later)
         victim.disconnect_p2ps()
 
     def unsigned_locks(self, lock, count, salt):
@@ -497,13 +554,45 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             filler.send_message(lock_message(lock2[txid]))
             filler.sync_with_ping()
         # While the peer's others still wait, unverified
-
-        def asked():
-            self.bump_mocktime(5)
-            return int(txid, 16) in honest.asked
-        self.wait_until(asked, timeout=60)
+        self.wait_until_asked(honest, txid, lock2)
         victim.setinstantsendworkeractive(True)
         self.wait_for_lock(victim, lock2[txid], final=True)
+        victim.disconnect_p2ps()
+
+    def as_masternode(self, victim, mn):
+        """A connection to the node that has proved the operator key of the masternode"""
+        peer = victim.add_p2p_connection(LockPeer())
+        force_finish_mnsync(victim)
+        peer_id = [p for p in victim.getpeerinfo() if p["subver"] == peer.strSubVer][-1]["id"]
+        assert victim.mnauth(peer_id, mn.proTxHash, mn.pubKeyOperator)
+        return peer
+
+    @staticmethod
+    def verified_since(victim, offset):
+        with open(victim.debug_log_path, encoding="utf8") as log:
+            log.seek(offset)
+            return sum(int(line.split("count=")[1].split(",")[0]) for line in log if "verified locks. count=" in line)
+
+    def test_undecodable_from_a_masternode(self, victim, txid, lock2):
+        self.log.info("A lock whose signature is no point of the group says of its source what one that is refused says: nothing of that masternode is verified for a minute, on whatever connection")
+        mn = self.mninfo[1]
+        cycle_hash = int(lock2[txid]["cycleHash"], 16)
+        peer = self.as_masternode(victim, mn)
+        with victim.assert_debug_log(["Misbehaving: peer="], timeout=30):
+            peer.send_message(msg_isdlock(2, [COutPoint(0xdead01, 0)], 0xbeef01, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509))
+            peer.wait_for_disconnect()
+        victim.disconnect_p2ps()
+        honest = victim.add_p2p_connection(LockPeer())
+        honest.give(lock2[txid])
+        peer = self.as_masternode(victim, mn)
+        offset = os.path.getsize(victim.debug_log_path)
+        assert_equal(self.lock_version(victim, txid) in (None, 1), True)
+        peer.send_message(lock_message(lock2[txid]))
+        peer.sync_with_ping()
+        self.wait_until_asked(honest, txid, lock2)
+        self.wait_for_lock(victim, lock2[txid], final=True)
+        # The one that the other peer sent, and none of the masternode's
+        assert_equal(self.verified_since(victim, offset), 1)
         victim.disconnect_p2ps()
 
     def test_masternode_peer(self, victim, txid, lock2):
@@ -511,16 +600,10 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         mn = self.mninfo[0]
 
         def as_masternode():
-            peer = victim.add_p2p_connection(LockPeer())
-            force_finish_mnsync(victim)
-            peer_id = [p for p in victim.getpeerinfo() if p["subver"] == peer.strSubVer][-1]["id"]
-            assert victim.mnauth(peer_id, mn.proTxHash, mn.pubKeyOperator)
-            return peer
+            return self.as_masternode(victim, mn)
 
         def verified_since(offset):
-            with open(victim.debug_log_path, encoding="utf8") as log:
-                log.seek(offset)
-                return sum(int(line.split("count=")[1].split(",")[0]) for line in log if "verified locks. count=" in line)
+            return self.verified_since(victim, offset)
         peer = as_masternode()
         victim.setinstantsendworkeractive(False)
         for message in self.unsigned_locks(lock2[txid], 20, 2):
@@ -543,11 +626,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             peer.send_message(message)
         peer.send_message(lock_message(lock2[txid]))
         peer.sync_with_ping()
-
-        def asked():
-            self.bump_mocktime(5)
-            return int(txid, 16) in honest.asked
-        self.wait_until(asked, timeout=60)
+        self.wait_until_asked(honest, txid, lock2)
         self.wait_for_lock(victim, lock2[txid], final=True)
         # The one that the other peer sent, and none of the masternode's
         assert_equal(verified_since(offset), 1)
@@ -570,7 +649,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         self.refuses_block_with(n, self.spends[txid])
 
     def test_restart_while_holding(self, n, D, txid, lock2):
-        self.log.info("A node is restarted while it holds a lock of BLS24-509: when its chain decides it asks a peer for the lock, by the transaction")
+        self.log.info("A node is restarted while it holds a lock of BLS24-509, and a peer names transactions that do not exist: when its chain decides it asks for the lock of what it has, and for nothing else")
         assert not self.decided(n)
         self.offer_locks(n, [lock2[txid]])
         assert_equal(self.lock_version(n, txid), 1)
@@ -578,10 +657,26 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         force_finish_mnsync(n)
         assert_equal(self.lock_version(n, txid), 1)
         assert txid in n.getrawmempool()
+        # The first peer of the node, which it asks first: it names transactions, and answers nothing
+        junk = n.add_p2p_connection(LockPeer(answers=False))
         peer = n.add_p2p_connection(LockPeer())
         peer.give(lock2[txid])
         force_finish_mnsync(n)
+        named = self.unsigned_locks(lock2[txid], 200, 4)
+        for message in named:
+            junk.send_message(message)
+        for _ in range(len(named) // 100 + 1):
+            junk.sync_with_ping()
         self.give_main(n, D)
+        # Once the chain has decided: a lock of it is verified and refused, and it names more
+        with n.assert_debug_log(["verification failed"], timeout=30):
+            junk.send_message(self.unsigned_locks(lock2[txid], 1, 5)[0])
+            junk.sync_with_ping()
+            self.bump_mocktime(1)
+        for message in self.unsigned_locks(lock2[txid], 100, 6):
+            junk.send_message(message)
+        junk.sync_with_ping()
+        junk.sync_with_ping()
 
         def asked():
             self.bump_mocktime(5)
@@ -589,15 +684,21 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         self.wait_until(asked, timeout=60)
         self.wait_for_lock(n, lock2[txid], final=True)
         self.refuses_block_with(n, self.spends[txid])
+        # No peer was asked for anything but the locks of what the node has itself
+        own = {int(t, 16) for t in n.getrawmempool()}
+        for _ in range(6):
+            self.bump_mocktime(5)
+            time.sleep(0.2)
+        assert set(junk.asked) | set(peer.asked) <= own, "asked for the lock of a transaction that only a peer named"
         n.disconnect_p2ps()
 
-    def test_served_by_transaction(self, txid, lock2):
-        self.log.info("A node answers a request for the lock of BLS24-509 of a transaction from its database")
+    def test_served_by_transaction(self, txid, lock1, lock2):
+        self.log.info("A node answers a request for the lock of BLS24-509 of a transaction from its database, and sends the lock of BLS12-381 that it keeps beside it")
         node = self.nodes[0]
         peer = node.add_p2p_connection(LockPeer())
         peer.send_message(msg_getdata([CInv(MSG_ISDLOCK, int(txid, 16))]))
-        peer.wait_until(lambda: int(txid, 16) in peer.received)
-        assert_equal(peer.received[int(txid, 16)].serialize().hex(), lock2[txid]["hex"])
+        peer.wait_until(lambda: len(peer.received_all) == 2)
+        assert_equal([message.serialize().hex() for message in peer.received_all], [lock2[txid]["hex"], lock1[txid]["hex"]])
         # Of a transaction that has none it has nothing to send
         peer.send_message(msg_getdata([CInv(MSG_ISDLOCK, 0x1234)]))
         peer.sync_with_ping()
@@ -631,6 +732,17 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         self.wait_until(asked, timeout=60)
         self.wait_for_lock(n, lock2[txid], final=True)
         n.disconnect_p2ps()
+
+    def recover_from_node(self, n, source, txid, lock2):
+        """Connected to a node that has the lock of BLS24-509, the node asks it for the lock by the transaction and has it"""
+        self.connect_nodes(n.index, source.index)
+        force_finish_mnsync(n)
+
+        def has_it():
+            self.bump_mocktime(5)
+            return self.has_lock(n, lock2[txid])
+        self.wait_until(has_it, timeout=60)
+        self.disconnect_nodes(n.index, source.index)
 
     def test_killed_at_the_deciding_block(self, killed, stayed, D, txid, lock2):
         self.log.info("A node is killed below the deciding block with a lock of BLS12-381 stored and one of BLS24-509 held: it ends as the node that stayed up")
@@ -699,13 +811,15 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             if txid not in n.getrawmempool():
                 n.sendrawtransaction(self.nodes[0].getrawtransaction(txid))
             if self.lock_version(n, txid) != 2:
-                self.recover_from_peer(n, txid, lock2)
+                # From a node that has both locks, which sends the one of BLS12-381 that it keeps with the other
+                self.recover_from_node(n, stayed, txid, lock2)
             assert_equal(n.getislocks([txid]), stayed.getislocks([txid]))
             assert self.is_locked(n, txid)
             self.refuses_block_with(n, self.spends[txid])
         self.refuses_block_with(stayed, self.spends[txid])
 
-    def test_branch_that_does_not_decide(self, lone_miner, apart, commitment_height, D, txid, locks_first, lock1, lock2):
+    def test_branch_that_does_not_decide(self, lone_miner, apart, commitment_height, D, txid, locks_first, lock1, lock2,
+                                         late, late_txid):
         self.log.info("A branch without the commitments of the cycle's quorums does not decide the switch: the lock of BLS12-381 binds it on every node that had one")
         node = self.nodes[0]
         both, both_reversed, bls12_only, builder = (apart[name] for name in ("both", "both_reversed", "bls12_only", "builder"))
@@ -737,7 +851,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.generate(lone_miner, 1, sync_fun=self.no_op)
         assert not self.decided(lone_miner)
         branch = [lone_miner.getblock(lone_miner.getblockhash(h), 0) for h in range(commitment_height, D + 4)]
-        for n in (both, both_reversed, bls12_only, builder):
+        for n in (both, both_reversed, bls12_only, builder, *late):
             for raw in branch:
                 n.submitblock(raw)
             assert_equal(n.getbestblockhash(), lone_miner.getbestblockhash())
@@ -757,6 +871,11 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             assert early in both_reversed.getrawmempool()
             self.refuses_block_with(both_reversed, self.spends[early])
             assert self.is_locked(both_reversed, early)
+        # A node that came by its locks late, by asking a node for them, has the one that binds this branch too
+        for n in late:
+            assert_equal(self.lock_version(n, late_txid), 2)
+            self.refuses_block_with(n, self.spends[late_txid])
+            assert self.is_locked(n, late_txid)
 
     def test_header_at_the_switch(self, apart, header_miner, commitment_height, S, txid, lock1):
         self.log.info("A lock of BLS12-381 two blocks below the switch: taken by a node that knows a header at the switch as by one that knows none")
