@@ -15,12 +15,14 @@
 #include <threadsafety.h>
 #include <unordered_lru_cache.h>
 
+#include <deque>
 #include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
 
 class CBlockIndex;
+class CBlockUndo;
 class DataStream;
 class CSporkManager;
 namespace Consensus {
@@ -38,6 +40,8 @@ struct PendingISLockFromPeer {
     InstantSendLockPtr islock;
     //! Verified and announced while it waited for its transaction, so peers may still request it
     bool verified{false};
+    //! The height of the tip when the lock began to wait for its transaction
+    int parked_height{-1};
 };
 
 struct PendingISLockEntry : PendingISLockFromPeer {
@@ -71,6 +75,11 @@ private:
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingInstantSendLocks GUARDED_BY(cs_pendingLocks);
     // Tried to verify but there is no tx yet
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingNoTxInstantSendLocks GUARDED_BY(cs_pendingLocks);
+    // The locks that RemoveLocksThatWaitedSince dropped, the newest of them: with ECDSA
+    // retired they are not looked at again
+    Uint256HashSet m_waited_out GUARDED_BY(cs_pendingLocks);
+    std::deque<uint256> m_waited_out_order GUARDED_BY(cs_pendingLocks);
+    static constexpr size_t MAX_WAITED_OUT{4 * MAX_PENDING_INSTANTSEND_LOCKS};
     // Regtest-only: when false, FetchPendingLocks() hands out nothing so tests can queue a deterministic batch
     bool m_fetch_pending_active GUARDED_BY(cs_pendingLocks){true};
 
@@ -140,6 +149,14 @@ public:
     };
     using ChainOutput = std::function<LockedOutput(const COutPoint&)>;
     static LockedOutput KindOfLockedOutput(const CScript& script_pub_key);
+    /**
+     * What the chain held at an outpoint before a block that is being connected. The view of
+     * the block has what the block makes and has lost what it spends, so: an output of a
+     * transaction of the block was in no block; what the block spends is taken from its undo
+     * data, which is those coins; anything else is as the view has it (view_after). It decides
+     * which blocks are valid once ECDSA is retired, and is part of the digest of the rules.
+     */
+    static ChainOutput ChainOutputBeforeBlock(const CBlock& block, const CBlockUndo& blockundo, ChainOutput view_after);
     /**
      * Whether this lock binds nothing on a chain on which ECDSA is retired. Two tests, the
      * first of which every node makes alike:
@@ -213,7 +230,18 @@ public:
     void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, std::optional<int> minedHeight,
                         std::optional<bool> rests_on_ecdsa_alone = std::nullopt);
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks, !cs_height_cache);
+    /**
+     * With ECDSA retired, a lock that came without its transaction cannot be asked what every
+     * lock is asked then (IsVoidAtEcdsaRetirement): what its transaction rests on is not known.
+     * It acts on nothing while it waits. One that is for a transaction no block can hold
+     * would wait for good, in a queue that takes no new lock when it is full. So such a lock
+     * waits for a bounded number of blocks: this drops the ones that began to wait at height
+     * or before, and they count as known (AlreadyHave) until ForgetLocksThatWaitedOut().
+     */
+    size_t RemoveLocksThatWaitedSince(int height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /** On a chain where ECDSA is not retired, a lock that was dropped for waiting may bind: it is looked at when it comes again. */
+    void ForgetLocksThatWaitedOut() EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
 

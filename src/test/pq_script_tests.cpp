@@ -16,6 +16,7 @@
 #include <pqsig/pqscript.h>
 #include <pqsig/pqsig.h>
 #include <pqsig/retirement.h>
+#include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <script/script.h>
@@ -25,6 +26,7 @@
 #include <script/signingprovider.h>
 #include <script/solver.h>
 #include <test/util/setup_common.h>
+#include <undo.h>
 #include <util/strencodings.h>
 #include <validation.h>
 #include <versionbits.h>
@@ -37,6 +39,7 @@
 #include <array>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <vector>
@@ -349,8 +352,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 4);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "8c69377e6b0bf0a42aadb871b850275cb6b33846362d8aad3885230c8a491baa");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 5);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "9fb2854577aac0a9c54a061f989b28bf9394dbf760f5f7337449309151096a0d");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -1376,6 +1379,69 @@ struct LockCases {
         return verdicts;
     }
 
+    /**
+     * What the chain held at an outpoint before a block, as a block is asked when it is
+     * connected: the block spends a key-hash output, a post-quantum one and a script-hash one,
+     * and in a second transaction an output of the first.
+     */
+    static std::vector<std::pair<std::string, int>> OutputsBeforeABlock()
+    {
+        using LockedOutput = llmq::CInstantSendManager::LockedOutput;
+        const std::vector<unsigned char> root(32, 0x42), key_hash(20, 0x42);
+        const CScript post_quantum{CScript{} << OP_2 << root};
+        const CScript to_key_hash{CScript{} << OP_DUP << OP_HASH160 << key_hash << OP_EQUALVERIFY << OP_CHECKSIG};
+        const CScript to_script_hash{CScript{} << OP_HASH160 << key_hash << OP_EQUAL};
+        const COutPoint spent_key_hash{TxidOf(9001), 0}, spent_post_quantum{TxidOf(9002), 1}, spent_script_hash{TxidOf(9003), 2};
+        const COutPoint left_key_hash{TxidOf(9004), 0}, left_post_quantum{TxidOf(9005), 0}, nowhere{TxidOf(9006), 0};
+
+        CBlock block;
+        CMutableTransaction coinbase;
+        coinbase.vin.emplace_back(COutPoint{});
+        coinbase.vout.emplace_back(COIN, post_quantum);
+        CMutableTransaction first;
+        for (const COutPoint& outpoint : {spent_key_hash, spent_post_quantum, spent_script_hash}) first.vin.emplace_back(outpoint);
+        first.vout.emplace_back(COIN, post_quantum);
+        first.vout.emplace_back(COIN, to_key_hash);
+        CMutableTransaction second;
+        second.vin.emplace_back(COutPoint{first.GetHash(), 0});
+        second.vout.emplace_back(COIN, post_quantum);
+        for (const auto& tx : {coinbase, first, second}) block.vtx.push_back(MakeTransactionRef(tx));
+
+        CBlockUndo undo;
+        undo.vtxundo.resize(2);
+        for (const CScript& script : {to_key_hash, post_quantum, to_script_hash}) undo.vtxundo[0].vprevout.emplace_back(CTxOut{COIN, script}, 1, false);
+        undo.vtxundo[1].vprevout.emplace_back(CTxOut{COIN, post_quantum}, 2, false);
+
+        // The view after the block: what the block made, and what it left alone
+        const std::map<COutPoint, LockedOutput> after{
+            {COutPoint{block.vtx[0]->GetHash(), 0}, LockedOutput::POST_QUANTUM},
+            {COutPoint{first.GetHash(), 1}, LockedOutput::OTHER},
+            {COutPoint{second.GetHash(), 0}, LockedOutput::POST_QUANTUM},
+            {left_key_hash, LockedOutput::OTHER},
+            {left_post_quantum, LockedOutput::POST_QUANTUM},
+        };
+        const auto before{llmq::CInstantSendManager::ChainOutputBeforeBlock(block, undo, [&](const COutPoint& outpoint) {
+            const auto it{after.find(outpoint)};
+            return it == after.end() ? LockedOutput::NOT_IN_CHAIN : it->second;
+        })};
+        const std::vector<std::pair<std::string, COutPoint>> asked{
+            {"a key-hash output the block spends", spent_key_hash},
+            {"a post-quantum output the block spends", spent_post_quantum},
+            {"a script-hash output the block spends", spent_script_hash},
+            {"another output of a transaction the block spends from", COutPoint{spent_key_hash.hash, 1}},
+            {"an output the block makes and spends", COutPoint{first.GetHash(), 0}},
+            {"an output the block makes", COutPoint{first.GetHash(), 1}},
+            {"an output of the block's last transaction", COutPoint{second.GetHash(), 0}},
+            {"the block's reward", COutPoint{block.vtx[0]->GetHash(), 0}},
+            {"a key-hash output the block leaves alone", left_key_hash},
+            {"a post-quantum output the block leaves alone", left_post_quantum},
+            {"an output that is nowhere", nowhere},
+        };
+        std::vector<std::pair<std::string, int>> kinds;
+        for (const auto& [name, outpoint] : asked) kinds.emplace_back(name, static_cast<int>(before(outpoint)));
+        return kinds;
+    }
+
     /** What kind of output a script is, for the test of the chain. */
     static std::vector<std::pair<std::string, int>> KindsOfOutput()
     {
@@ -1413,6 +1479,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {2, "c9057bb03e7be65b373a23e0aa65f4af65e7563894b2d3a7032ba9d0db77fd47"},
     {3, "e3cb1553d471394416f5a24127d38256af34cd6b64247b8040605eb6f5083ec1"},
     {4, "f1dc4b674c812314ff9b93ba5b134f23d3fc541e9802f43884bd17e4268a4458"},
+    {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1517,6 +1584,8 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     // lock names for another transaction is invalid until a ChainLock says otherwise
     for (const auto& [name, is_void] : LockCases{*Assert(m_node.isman)}.Verdicts()) verdicts << name << is_void;
     for (const auto& [name, kind] : LockCases::KindsOfOutput()) verdicts << name << kind;
+    // and what the chain held of the outputs a lock names before the block that is asked
+    for (const auto& [name, kind] : LockCases::OutputsBeforeABlock()) verdicts << name << kind;
 
     const std::string digest{HexStr(verdicts.GetSHA256())};
     BOOST_REQUIRE(!PQ_RULES_DIGESTS.empty());
@@ -1679,6 +1748,28 @@ BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
         BOOST_CHECK_MESSAGE(is_void == expected.at(name), name << ": void " << is_void);
     }
     auto& isman{*Assert(m_node.isman)};
+
+    // Before a block: what the block spends is what its undo data has, what it makes was in no
+    // block, and the rest is as the view has it
+    {
+        using LockedOutput = llmq::CInstantSendManager::LockedOutput;
+        const std::map<std::string, LockedOutput> expected{
+            {"a key-hash output the block spends", LockedOutput::OTHER},
+            {"a post-quantum output the block spends", LockedOutput::POST_QUANTUM},
+            {"a script-hash output the block spends", LockedOutput::OTHER},
+            {"another output of a transaction the block spends from", LockedOutput::NOT_IN_CHAIN},
+            {"an output the block makes and spends", LockedOutput::NOT_IN_CHAIN},
+            {"an output the block makes", LockedOutput::NOT_IN_CHAIN},
+            {"an output of the block's last transaction", LockedOutput::NOT_IN_CHAIN},
+            {"the block's reward", LockedOutput::NOT_IN_CHAIN},
+            {"a key-hash output the block leaves alone", LockedOutput::OTHER},
+            {"a post-quantum output the block leaves alone", LockedOutput::POST_QUANTUM},
+            {"an output that is nowhere", LockedOutput::NOT_IN_CHAIN},
+        };
+        const auto before{LockCases::OutputsBeforeABlock()};
+        BOOST_CHECK_EQUAL(before.size(), expected.size());
+        for (const auto& [name, kind] : before) BOOST_CHECK_MESSAGE(kind == static_cast<int>(expected.at(name)), name);
+    }
 
     // Only OP_2 and 32 bytes, with nothing after them, is a post-quantum output
     for (const auto& [name, kind] : LockCases::KindsOfOutput()) {

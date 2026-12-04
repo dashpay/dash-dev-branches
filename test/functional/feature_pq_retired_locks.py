@@ -29,8 +29,8 @@ from decimal import Decimal
 from test_framework.authproxy import JSONRPCException
 from test_framework.key import ECKey, TaggedHash
 from test_framework.p2p import P2PInterface
-from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, from_hex, msg_isdlock, msg_tx, tx_from_hex
-from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
+from test_framework.messages import CInv, COIN, COutPoint, CTransaction, CTxIn, CTxOut, from_hex, hash256, msg_getdata, msg_isdlock, msg_tx, tx_from_hex, uint256_from_str
+from test_framework.script import CScript, LegacySignatureHash, OP_RETURN, SIGHASH_ALL
 from test_framework.script_util import key_to_p2pkh_script
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, get_datadir_path
@@ -41,6 +41,9 @@ GRACE = 12
 ANYONE_SCRIPT = bytes([0x52, 0x20]) + TaggedHash("DashPQ/leaf", bytes([0xd0, 1, 0x51]))
 ANYONE_SPEND = bytes(CScript([bytes([0x51]), bytes([0xd1])]))
 REBUILT = 1
+MSG_ISDLOCK = 31
+# How many blocks a lock waits for its transaction once ECDSA is retired
+LOCK_WAITS = 24
 # The most transactions a mempool holds on top of each other, and inputs for each of them so that
 # together they are more than 2000
 PACKAGE = 25
@@ -60,6 +63,8 @@ class PQRetiredLocksTest(DashTestFramework):
                             help="A third part: the locks of payments that the retirement removed are sent to nodes again, at once and 150 blocks later")
         parser.add_argument("--latelock", action="store_true",
                             help="A fourth part: after the retirement a node gets a valid payment in a block and its lock afterwards, and is offered a branch without that block")
+        parser.add_argument("--package", action="store_true",
+                            help="A fifth part: after the retirement a package holds a payment that a lock waits for, between what conflicts with it and what spends from both")
 
     def set_test_params(self):
         self.tripwire_key = ECKey()
@@ -80,6 +85,20 @@ class PQRetiredLocksTest(DashTestFramework):
 
     def has_lock(self, n, txid):
         return n.getislocks([txid])[0] != "None"
+
+    def lock_processed(self, n, txid):
+        """How often the node has taken up a lock for this transaction: what it says of every lock, before it decides anything."""
+        return sum(1 for line in n.debug_log_path.read_text(encoding="utf-8").splitlines()
+                   if f"ProcessInstantSendLock -- txid={txid}" in line and "processing islock" in line)
+
+    def serves_lock(self, n, lock_hex):
+        """Whether the node gives a peer this lock when asked: it does for a lock it keeps, also for one that waits for its transaction."""
+        peer = n.add_p2p_connection(P2PInterface())
+        peer.send_and_ping(msg_getdata([CInv(MSG_ISDLOCK, uint256_from_str(hash256(from_hex(msg_isdlock(), lock_hex).serialize())))]))
+        served = "isdlock" in peer.last_message
+        peer.peer_disconnect()
+        peer.wait_for_disconnect()
+        return served
 
     def mine(self, node, count=1):
         for _ in range(count):
@@ -132,6 +151,8 @@ class PQRetiredLocksTest(DashTestFramework):
             self.locks_of_removed_payments_sent_again(coins)
         elif self.options.latelock:
             self.a_lock_that_comes_after_its_block(coins)
+        elif self.options.package:
+            self.a_package_with_a_payment_that_a_lock_waits_for(coins)
         else:
             self.one_chain_after_the_retirement(coins)
 
@@ -463,9 +484,8 @@ class PQRetiredLocksTest(DashTestFramework):
             peer = target.add_p2p_connection(P2PInterface())
             for lock in r["locks"]:
                 peer.send_and_ping(from_hex(msg_isdlock(), lock))
-            # The lock that names a legacy output binds nothing by what the chain shows: dropped
-            self.wait_until(lambda: f"txid={r['payments'][0]}" in target.debug_log_path.read_text(encoding="utf-8") and
-                            "names an output that is not post-quantum and binds nothing with ECDSA retired: dropped" in target.debug_log_path.read_text(encoding="utf-8"))
+            # The node has taken up both locks
+            self.wait_until(lambda: all(self.lock_processed(target, txid) > 0 for txid in r["payments"]))
             target.syncwithvalidationinterfacequeue()
             self.bump_mocktime(1)
             time.sleep(1)
@@ -473,6 +493,11 @@ class PQRetiredLocksTest(DashTestFramework):
             reasons = [target.testmempoolaccept([raw])[0]["reject-reason"] for raw in r["raw"]]
             assert_equal(reasons, ["txn-mempool-conflict", RETIRED])
             assert all(txid in target.getrawmempool() for txid in respent)
+            # The lock that names a legacy output binds nothing by what the chain shows: it was
+            # dropped. The one that names a post-quantum output waits for its transaction.
+            log = target.debug_log_path.read_text(encoding="utf-8")
+            assert f"txid={r['payments'][0]}" in log and "names an output that is not post-quantum and binds nothing with ECDSA retired: dropped" in log
+            assert_equal([self.serves_lock(target, lock) for lock in r["locks"]], [False, True])
             for raw in r["raw"]:
                 peer.send_and_ping(msg_tx(tx_from_hex(raw)))
             assert peer.is_connected
@@ -515,10 +540,119 @@ class PQRetiredLocksTest(DashTestFramework):
             force_finish_mnsync(self.nodes[index])
         sent_again(rounds[0], by_peer_of=2, with_block_from=REBUILT, label="a rebuilt node")
 
+        self.log.info("A lock that waits for a payment that can never come does not wait for good")
+        waiting = rounds[0]["locks"][1]
+        assert_equal([self.serves_lock(self.nodes[index], waiting) for index in (2, REBUILT)], [True, True])
+        self.mine(node, LOCK_WAITS + 1)
+        for index in (2, REBUILT):
+            self.nodes[index].syncwithvalidationinterfacequeue()
+            assert_equal(self.serves_lock(self.nodes[index], waiting), False)
+            # and is not taken up when it is sent again
+            taken_up = self.lock_processed(self.nodes[index], rounds[0]["payments"][1])
+            peer = self.nodes[index].add_p2p_connection(P2PInterface())
+            peer.send_and_ping(from_hex(msg_isdlock(), waiting))
+            self.bump_mocktime(1)
+            time.sleep(1)
+            assert_equal(self.lock_processed(self.nodes[index], rounds[0]["payments"][1]), taken_up)
+            assert_equal(self.serves_lock(self.nodes[index], waiting), False)
+            self.nodes[index].disconnect_p2ps()
+
         self.log.info("150 blocks later no node remembers them: they are sent to nodes that were never rebuilt, and nothing follows")
-        self.mine(node, 150)
+        self.mine(node, 150 - LOCK_WAITS - 1)
         self.one_chain()
         sent_again(rounds[1], by_peer_of=3, with_block_from=4, label="150 blocks later")
+
+    def a_package_with_a_payment_that_a_lock_waits_for(self, coins):
+        node, target = self.nodes[0], self.nodes[2]
+        others = [n for n in self.nodes if n is not target]
+        self.log.info("ECDSA is retired")
+        self.spend_tripwire()
+        self.mine(node)
+        self.mine(node, node.getpqinfo()["retirement_height"] - 1 - node.getblockcount())
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        self.one_chain()
+
+        self.log.info("A node with a full mempool has a spend of a post-quantum output and a child of it; a lock waits for another spend of that output")
+        self.restart_node(2, extra_args=self.pq_args + ["-maxmempool=5", "-datacarriersize=100000"])
+        self.reconnect(2)
+        force_finish_mnsync(target)
+        self.sync_blocks()
+        self.cut_off(2)
+        # Filled with transactions that anyone can make: what the node asks of a transaction
+        # is then more than the relay minimum
+        relay_fee = target.getmempoolinfo()["minrelaytxfee"]
+        small = iter(self.small_vouts)
+        while target.getmempoolinfo()["mempoolminfee"] <= relay_fee * 3:
+            filler = CTransaction()
+            filler.nVersion = 2
+            filler.vin = [CTxIn(COutPoint(int(self.small_root, 16), next(small)), ANYONE_SPEND) for _ in range(14)]
+            filler.vout = [CTxOut(0, CScript([OP_RETURN, bytes(67000)]))]
+            try:
+                target.sendrawtransaction(filler.serialize().hex(), 0)
+            except JSONRPCException as refused:
+                assert "mempool min fee not met" in refused.error["message"] or "mempool full" in refused.error["message"], refused.error
+
+        def signed(inputs, fee, parents=()):
+            spent = [{"txid": i, "vout": 0} if isinstance(i, str) else i for i in inputs]
+            raw = node.createrawtransaction(spent, {node.pqgetnewaddress(): Decimal(3) * len(spent) - fee})
+            prevtxs = [{"txid": parent["txid"], "vout": 0, "scriptPubKey": parent["vout"][0]["scriptPubKey"]["hex"], "amount": parent["vout"][0]["value"]} for parent in parents]
+            result = node.signrawtransactionwithwallet(raw, prevtxs)
+            assert result["complete"], result
+            return result["hex"], node.decoderawtransaction(result["hex"])
+
+        pq_coin = coins[0][1]
+        conflict_hex, conflict = signed([pq_coin], Decimal("0.01"))
+        child_hex, child = signed([conflict["txid"]], Decimal("0.02"), [conflict])
+        for tx_hex in (conflict_hex, child_hex):
+            target.sendrawtransaction(tx_hex)
+        # Another spend of that output, which pays what the others ask and less than this node does
+        locked_hex, locked = signed([pq_coin], Decimal("0.0001"))
+        node.sendrawtransaction(locked_hex)
+        self.wait_for_lock_on(others, locked["txid"])
+        peer = target.add_p2p_connection(P2PInterface())
+        peer.send_and_ping(from_hex(msg_isdlock(), node.getislocks([locked["txid"]])[0]["hex"]))
+        self.wait_until(lambda: self.lock_processed(target, locked["txid"]) > 0)
+        time.sleep(1)
+        assert_equal(target.testmempoolaccept([locked_hex])[0]["reject-reason"], "mempool min fee not met")
+        # (trying it has removed nothing)
+        mempool = target.getrawmempool()
+        assert conflict["txid"] in mempool and child["txid"] in mempool
+
+        self.log.info("The package: the child, the locked payment, and a payment that spends from both")
+        # Together with the last one the locked payment pays enough. When it is added, what
+        # conflicts with it gives way, the child included: the last payment's input is gone,
+        # and the node does not look at it against a view that still has it.
+        value = child["vout"][0]["value"] + locked["vout"][0]["value"] - Decimal("0.05")
+        raw = node.createrawtransaction([{"txid": child["txid"], "vout": 0}, {"txid": locked["txid"], "vout": 0}], {node.pqgetnewaddress(): value})
+        last = node.signrawtransactionwithwallet(raw, [{"txid": parent["txid"], "vout": 0, "scriptPubKey": parent["vout"][0]["scriptPubKey"]["hex"],
+                                                         "amount": parent["vout"][0]["value"]} for parent in (child, locked)])
+        assert last["complete"], last
+        last_txid = node.decoderawtransaction(last["hex"])["txid"]
+        try:
+            target.submitpackage([child_hex, locked_hex, last["hex"]])
+            raise AssertionError("the package was taken whole")
+        except JSONRPCException as refused:
+            assert_equal(refused.error["message"], f"{last_txid} failed: bad-txns-inputs-missingorspent")
+        mempool = target.getrawmempool()
+        assert locked["txid"] in mempool
+        assert not any(txid in mempool for txid in (conflict["txid"], child["txid"], last_txid))
+        # Everything the mempool holds spends what is there
+        for txid in mempool:
+            for vin in target.getrawtransaction(txid, True)["vin"]:
+                assert vin["txid"] in mempool or target.gettxout(vin["txid"], vin["vout"], False) is not None
+        self.wait_until(lambda: self.has_lock(target, locked["txid"]), timeout=30)
+        # What spends from the locked payment alone is taken after it
+        after_hex, after = signed([locked["txid"]], Decimal("0.05"), [locked])
+        assert_equal(target.sendrawtransaction(after_hex), after["txid"])
+        target.disconnect_p2ps()
+
+        self.log.info("The node joins the others again and a block takes the locked payment")
+        self.restart_node(2, extra_args=self.pq_args)
+        self.reconnect(2)
+        force_finish_mnsync(target)
+        self.mine(node)
+        assert locked["txid"] in node.getblock(node.getbestblockhash())["tx"]
+        self.one_chain()
 
     def a_lock_that_comes_after_its_block(self, coins):
         node, miner_without, late = self.nodes[0], self.nodes[REBUILT], self.nodes[2]

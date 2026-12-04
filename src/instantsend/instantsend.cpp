@@ -10,6 +10,7 @@
 #include <policy/policy.h>
 #include <spork.h>
 #include <stats/client.h>
+#include <undo.h>
 
 using node::fImporting;
 using node::fReindex;
@@ -121,6 +122,7 @@ void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend:
 void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
 {
     // put it in a separate pending map and try again later
+    const int tip_height{GetTipHeight()};
     LOCK(cs_pendingLocks);
     if (pendingNoTxInstantSendLocks.size() >= MAX_PENDING_INSTANTSEND_LOCKS) {
         // Bound this queue too: a malicious quorum could otherwise mint valid islocks
@@ -130,7 +132,38 @@ void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsen
                  __func__, pendingNoTxInstantSendLocks.size(), hash.ToString(), from);
         return;
     }
-    pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock});
+    pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock, /*verified=*/false, tip_height});
+}
+
+size_t CInstantSendManager::RemoveLocksThatWaitedSince(int height)
+{
+    LOCK(cs_pendingLocks);
+    size_t removed{0};
+    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
+        if (it->second.parked_height > height) {
+            ++it;
+            continue;
+        }
+        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s: waited for its transaction since block %d with ECDSA retired: dropped\n",
+                 __func__, it->second.islock->txid.ToString(), it->first.ToString(), it->second.parked_height);
+        if (m_waited_out.insert(it->first).second) {
+            m_waited_out_order.push_back(it->first);
+            if (m_waited_out_order.size() > MAX_WAITED_OUT) {
+                m_waited_out.erase(m_waited_out_order.front());
+                m_waited_out_order.pop_front();
+            }
+        }
+        it = pendingNoTxInstantSendLocks.erase(it);
+        ++removed;
+    }
+    return removed;
+}
+
+void CInstantSendManager::ForgetLocksThatWaitedOut()
+{
+    LOCK(cs_pendingLocks);
+    m_waited_out.clear();
+    m_waited_out_order.clear();
 }
 
 void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
@@ -374,7 +407,8 @@ bool CInstantSendManager::AlreadyHave(const CInv& inv) const
     }
 
     return WITH_LOCK(cs_pendingLocks, return pendingInstantSendLocks.count(inv.hash) != 0 ||
-                                             pendingNoTxInstantSendLocks.count(inv.hash) != 0) ||
+                                             pendingNoTxInstantSendLocks.count(inv.hash) != 0 ||
+                                             m_waited_out.count(inv.hash) != 0) ||
            db.KnownInstantSendLock(inv.hash);
 }
 
@@ -463,6 +497,31 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
 CInstantSendManager::LockedOutput CInstantSendManager::KindOfLockedOutput(const CScript& script_pub_key)
 {
     return script_pub_key.IsPayToMerkleRoot() ? LockedOutput::POST_QUANTUM : LockedOutput::OTHER;
+}
+
+CInstantSendManager::ChainOutput CInstantSendManager::ChainOutputBeforeBlock(const CBlock& block, const CBlockUndo& blockundo, ChainOutput view_after)
+{
+    struct Before {
+        std::map<COutPoint, LockedOutput> spent;
+        std::set<uint256> made;
+    };
+    // Built when the first lock asks: most blocks conflict with no lock
+    return [&block, &blockundo, view_after = std::move(view_after), before = std::shared_ptr<Before>{}](const COutPoint& outpoint) mutable {
+        if (!before) {
+            before = std::make_shared<Before>();
+            for (size_t i = 0; i < block.vtx.size(); ++i) {
+                const CTransaction& tx{*block.vtx[i]};
+                before->made.insert(tx.GetHash());
+                if (i == 0 || i > blockundo.vtxundo.size() || blockundo.vtxundo[i - 1].vprevout.size() != tx.vin.size()) continue;
+                for (size_t j = 0; j < tx.vin.size(); ++j) {
+                    before->spent.emplace(tx.vin[j].prevout, KindOfLockedOutput(blockundo.vtxundo[i - 1].vprevout[j].out.scriptPubKey));
+                }
+            }
+        }
+        if (before->made.count(outpoint.hash) > 0) return LockedOutput::NOT_IN_CHAIN;
+        if (const auto it{before->spent.find(outpoint)}; it != before->spent.end()) return it->second;
+        return view_after(outpoint);
+    };
 }
 
 bool CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output)
