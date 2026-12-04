@@ -13,6 +13,7 @@
 #include <chainparams.h>
 #include <common/system.h>
 #include <dbwrapper.h>
+#include <evo/deterministicmns.h>
 #include <evo/evochainstate.h>
 #include <streams.h>
 #include <validation.h>
@@ -476,7 +477,31 @@ bool CSigningManager::IsBls24Active() const
     return GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled;
 }
 
-void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recoveredSig, bool limited)
+uint256 CSigningManager::Bls24MasternodeOf(const uint256& verified_pro_tx_hash) const
+{
+    if (verified_pro_tx_hash.IsNull() ||
+        m_chainman.ActiveEvo().dmnman->GetListAtChainTip().GetValidMN(verified_pro_tx_hash) == nullptr) {
+        // A masternode that is banned is no such peer: its key costs nothing to keep
+        return {};
+    }
+    LOCK(cs_pending);
+    const auto it{m_discredited_until.find(verified_pro_tx_hash)};
+    if (it != m_discredited_until.end() && GetTime<std::chrono::seconds>().count() < it->second) return {};
+    return verified_pro_tx_hash;
+}
+
+void CSigningManager::DiscreditSourceOf(NodeId node_id)
+{
+    LOCK(cs_pending);
+    const auto it{m_masternode_of.find(node_id)};
+    if (it == m_masternode_of.end()) return;
+    const int64_t now{GetTime<std::chrono::seconds>().count()};
+    std::erase_if(m_discredited_until, [&](const auto& entry) { return entry.second <= now; });
+    m_discredited_until[it->second] = now + BLS24_DISCREDIT_SECONDS;
+}
+
+void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recoveredSig,
+                                                   bool limited, const uint256& masternode)
 {
     auto llmq_type = recoveredSig->getLlmqType();
     const uint256& quorum_hash = recoveredSig->getQuorumHash();
@@ -521,8 +546,7 @@ void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<
         return;
     }
     if (auto it = pendingRecoveredSigs.find(from);
-        it != pendingRecoveredSigs.end() &&
-        it->second.size() >= (limited ? MAX_PENDING_BLS24_RECSIGS_OUTSIDER : MAX_PENDING_RECSIGS_PER_NODE)) {
+        it != pendingRecoveredSigs.end() && it->second.size() >= MAX_PENDING_RECSIGS_PER_NODE) {
         LogPrint(BCLog::LLMQ, "CSigningManager::%s -- per-node pending recovered sigs cap reached (%d), dropping sig from node=%d\n",
                  __func__, MAX_PENDING_RECSIGS_PER_NODE, from);
         return;
@@ -530,6 +554,8 @@ void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<
 
     pendingRecoveredSigs[from].emplace_back(std::move(recoveredSig));
     ++pendingRecoveredSigsCount;
+    if (limited) m_paced_nodes.insert(from);
+    if (!masternode.IsNull()) m_masternode_of[from] = masternode;
 }
 
 void CSigningManager::RemoveNode(NodeId node_id)
@@ -541,6 +567,8 @@ void CSigningManager::RemoveNode(NodeId node_id)
     }
     pendingRecoveredSigsCount -= it->second.size();
     pendingRecoveredSigs.erase(it);
+    m_paced_nodes.erase(node_id);
+    m_masternode_of.erase(node_id);
 }
 
 bool CSigningManager::CollectPendingRecoveredSigsToVerify(
@@ -558,10 +586,18 @@ bool CSigningManager::CollectPendingRecoveredSigsToVerify(
         // TODO: refactor it to remove duplicated code with `CSigSharesManager::CollectPendingSigSharesToVerify`
         std::unordered_set<std::pair<NodeId, uint256>, StaticSaltedHasher> uniqueSignHashes;
         size_t erasedCount{0};
+        std::unordered_map<NodeId, size_t> taken_of_paced;
+        // Read here, where the lock is held: the callbacks below are not seen to hold it
+        const auto paced_nodes{m_paced_nodes};
         IterateNodesRandom(pendingRecoveredSigs, [&]() {
             return uniqueSignHashes.size() < maxUniqueSessions;
         }, [&](NodeId nodeId, std::list<std::shared_ptr<const CRecoveredSig>>& ns) {
             if (ns.empty()) {
+                return false;
+            }
+            const bool paced{paced_nodes.count(nodeId) != 0};
+            if (paced && taken_of_paced[nodeId] >= MAX_BLS24_RECSIGS_OF_OUTSIDER_IN_BATCH) {
+                // The others of this peer with the batches that follow
                 return false;
             }
             auto& recSig = *ns.begin();
@@ -570,6 +606,7 @@ bool CSigningManager::CollectPendingRecoveredSigsToVerify(
             if (!alreadyHave) {
                 uniqueSignHashes.emplace(nodeId, recSig->buildSignHash().Get());
                 retSigShares[nodeId].emplace_back(recSig);
+                if (paced) ++taken_of_paced[nodeId];
             }
             ns.erase(ns.begin());
             ++erasedCount;
@@ -581,6 +618,9 @@ bool CSigningManager::CollectPendingRecoveredSigsToVerify(
         // This keeps VerifyAndProcessRecoveredSig's global-cap check cheap and reclaims the queues
         // of disconnected nodes once drained, without waiting for them to be banned.
         std::erase_if(pendingRecoveredSigs, [](const auto& entry) { return entry.second.empty(); });
+        std::erase_if(m_paced_nodes, [&](NodeId node_id) EXCLUSIVE_LOCKS_REQUIRED(cs_pending) {
+            return pendingRecoveredSigs.count(node_id) == 0;
+        });
 
         if (retSigShares.empty()) {
             return false;

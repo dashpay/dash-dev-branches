@@ -79,8 +79,11 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
         // A recovered signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse, and a
         // batch of them is refused together. Members send theirs unasked, over connections that
         // proved a masternode key. From a peer that proved none it is taken only if this node
-        // asked the peer for it, and two of that peer wait to be verified at a time.
-        const bool outsider{bls24_sig && pfrom.GetVerifiedProRegTxHash().IsNull()};
+        // asked the peer for it, and a batch takes two of that peer: its others wait, none is dropped.
+        // A masternode that is banned is such a peer too, and so is one of which a recovered signature on this
+        // curve was just refused, on whatever connection it has come back.
+        const uint256 masternode{bls24_sig ? m_sig_manager.Bls24MasternodeOf(pfrom.GetVerifiedProRegTxHash()) : uint256{}};
+        const bool outsider{bls24_sig && masternode.IsNull()};
         if (outsider && !requested) {
             LogPrint(BCLog::LLMQ,
                      "NetSigning::%s -- recovered signature on BLS24-509 that was not asked for, from a peer without "
@@ -88,7 +91,8 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
                      __func__, pfrom.GetId());
             return;
         }
-        m_sig_manager.VerifyAndProcessRecoveredSig(pfrom.GetId(), std::move(recoveredSig), /*limited=*/outsider);
+        m_sig_manager.VerifyAndProcessRecoveredSig(pfrom.GetId(), std::move(recoveredSig), /*limited=*/outsider,
+                                                   masternode);
     }
 
     if (m_shares_manager == nullptr) return;
@@ -341,6 +345,7 @@ void NetSigning::BanNode(NodeId nodeId, bool mark_shares_banned)
     if (nodeId == -1) return;
 
     m_peer_manager->PeerMisbehaving(nodeId, 100);
+    m_sig_manager.DiscreditSourceOf(nodeId);
     // Drop any not-yet-verified recovered sigs still queued for this peer so a flood's backlog
     // does not keep burning the single recsig worker after we have already decided to ban. A
     // QSIGREC processed concurrently with a ban issued from a worker thread can still re-queue
