@@ -13,7 +13,7 @@ import struct
 from test_framework.governance import prepare_object
 from test_framework.messages import hash256, uint256_to_string
 from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, vote_message
-from test_framework.test_framework import DashTestFramework, p2p_port
+from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, satoshi_round
 
 PQMN_HEIGHT = 140
@@ -44,6 +44,13 @@ class PqmnGovernanceTest(DashTestFramework):
         self.restart_node(mn.nodeIdx, extra_args=self._masternode_start_args(mn, extra_args=pq_args))
         force_finish_mnsync(self.nodes[mn.nodeIdx])
 
+    def connect_masternodes(self):
+        for mn in self.mninfo:
+            self.connect_nodes(mn.nodeIdx, 0)
+            for other in self.mninfo:
+                if other.nodeIdx < mn.nodeIdx:
+                    self.connect_nodes(mn.nodeIdx, other.nodeIdx)
+
     def verified_by_controller(self, mn):
         return any(peer.get("verified_proregtx_hash") == mn.proTxHash for peer in self.nodes[0].getpeerinfo())
 
@@ -63,7 +70,7 @@ class PqmnGovernanceTest(DashTestFramework):
         prepared = prepare_object(node, 1, uint256_to_string(0), proposal_time, 1, "Proposal_pq", satoshi_round("1.1"), payout_address)
         self.mine(6)
         proposal = node.gobject("submit", "0", 1, proposal_time, prepared["hex"], prepared["collateralHash"])
-        fees = [node.getnewaddress() for _ in range(12)]
+        fees = [node.getnewaddress() for _ in range(13)]
         node.sendmany("", {address: 1 for address in fees})
         self.mine()
         fees = iter(fees)
@@ -75,13 +82,9 @@ class PqmnGovernanceTest(DashTestFramework):
             node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, "", next(fees))
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.no_op)
-        self.log.info("... a peer that authenticated for the entry as it was is disconnected")
-        self.wait_until(lambda: node.getconnectioncount() == 0)
-        controller = f"127.0.0.1:{p2p_port(0)}"
-        self.wait_until(lambda: not any(peer["addr"] == controller for n in self.nodes[1:] for peer in n.getpeerinfo()))
-        for mn in self.mninfo:
-            self.connect_nodes(mn.nodeIdx, 0)
         self.sync_blocks()
+        self.log.info("... a peer that authenticated for the entry before it named a key stays connected")
+        assert all(self.verified_by_controller(mn) for mn in self.mninfo)
         first, second, third = self.mninfo
         with node.assert_debug_log(["mnauth without the lattice signature of the operator"], timeout=30):
             self.restart_masternode(first)
@@ -89,11 +92,23 @@ class PqmnGovernanceTest(DashTestFramework):
         assert not self.verified_by_controller(first)
         for mn in self.mninfo:
             self.restart_masternode(mn, mn.pq_operator.seed)
-        for mn in self.mninfo:
-            self.connect_nodes(mn.nodeIdx, 0)
-            for other in self.mninfo:
-                if other.nodeIdx < mn.nodeIdx:
-                    self.connect_nodes(mn.nodeIdx, other.nodeIdx)
+        self.connect_masternodes()
+        self.wait_until(lambda: all(self.verified_by_controller(mn) for mn in self.mninfo))
+        self.sync_blocks()
+
+        self.log.info("... and one that authenticated with a lattice key the entry no longer names is disconnected")
+        rotated = PqKey(node, ROLE_OPERATOR)
+        node.protx("pq_register_operator", third.proTxHash, third.keyOperator, rotated.seed, third.pq_operator.seed, next(fees))
+        self.bump_mocktime(1)
+        self.generate(node, 1, sync_fun=self.no_op)
+        self.wait_until(lambda: not self.verified_by_controller(third))
+        assert self.verified_by_controller(first) and self.verified_by_controller(second)
+        third.pq_operator = rotated
+        # it signs with the key its own tip names, so it has the block before it connects anew
+        self.connect_nodes(third.nodeIdx, 0)
+        self.sync_blocks()
+        self.restart_masternode(third, rotated.seed)
+        self.connect_masternodes()
         self.wait_until(lambda: all(self.verified_by_controller(mn) for mn in self.mninfo))
         self.sync_blocks()
 

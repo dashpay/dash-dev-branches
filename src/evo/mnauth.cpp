@@ -237,9 +237,11 @@ void CMNAuth::NotifyMasternodeListChanged(bool undo, const CDeterministicMNList&
                 it->second.state.OperatorKey().GetHash() != pnode->GetVerifiedPubKeyHash()) {
                 doRemove = true;
             }
-            // The peer authenticated as the operator the entry named: with another lattice
-            // operator key in the entry it does so again
-            if ((it->second.fields & CDeterministicMNStateDiff::Field_pq) &&
+            // The peer authenticated with the lattice operator key the entry named: with
+            // another one in the entry it does so again. A peer of an entry that named none
+            // stays: its BLS key is the entry's as before, and dropping every masternode's
+            // connections in the block that registers its first key stalls its quorums.
+            if ((it->second.fields & CDeterministicMNStateDiff::Field_pq) && verifiedDmn->pdmnState->pq.HasOperatorKey() &&
                 it->second.state.pq.operatorKeyId != verifiedDmn->pdmnState->pq.operatorKeyId) {
                 doRemove = true;
             }
