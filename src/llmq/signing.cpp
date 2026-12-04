@@ -595,12 +595,13 @@ bool CSigningManager::CollectPendingRecoveredSigsToVerify(
             if (ns.empty()) {
                 return false;
             }
-            const bool paced{paced_nodes.count(nodeId) != 0};
+            auto& recSig = *ns.begin();
+            // The pace is of the recovered signatures on BLS24-509: one of BLS12-381 is taken as it always was
+            const bool paced{paced_nodes.count(nodeId) != 0 && Consensus::IsBls24LLMQ(recSig->getLlmqType())};
             if (paced && taken_of_paced[nodeId] >= MAX_BLS24_RECSIGS_OF_OUTSIDER_IN_BATCH) {
                 // The others of this peer with the batches that follow
                 return false;
             }
-            auto& recSig = *ns.begin();
 
             bool alreadyHave = db.HasRecoveredSigForHash(recSig->GetHash());
             if (!alreadyHave) {
