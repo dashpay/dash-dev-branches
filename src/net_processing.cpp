@@ -562,7 +562,6 @@ struct CNodeState {
     //! what tells it from the other peers that count (PeerManagerImpl::PQTipWitness)
     const std::optional<std::pair<bool, uint64_t>> m_pq_tip_witness;
 
-
     //! The GETDATA-only objects (see IsGetDataOnlyObject) we have recently asked this peer for. The
     //! tracker cannot answer "did we ever ask?" on its own: an announcement is erased once it
     //! expires as the sole one for its hash, or once the object is accepted from anywhere.
@@ -753,16 +752,6 @@ private:
                                  bool via_compact_block, const std::string& message = "")
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
 
-    /**
-     * For the wallets that asked the node to watch (pqsig::SpendWatch): a transaction of this
-     * peer that the mempool refused is shown to them if it validly spends a watched output,
-     * which only a holder of the key can make it do. One that names watched outputs and spends
-     * none of them validly is what no honest node relays, and is held against the peer like any
-     * transaction with an invalid script. Nothing here changes what the node does with the
-     * transaction, and nothing a peer sends keeps a valid one from the wallets.
-     */
-    void ShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx)
-        EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /**
      * Potentially ban a node based on the contents of a TxValidationState object
      *
@@ -2145,20 +2134,6 @@ bool PeerManagerImpl::MaybePunishNodeForBlock(NodeId nodeid, const BlockValidati
     return false;
 }
 
-void PeerManagerImpl::ShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx)
-{
-    switch (CheckRefusedPQSpend(m_chainman.ActiveChainstate(), *tx)) {
-    case RefusedPQSpend::NOT_ONE:
-        return;
-    case RefusedPQSpend::SIGNED:
-        GetMainSignals().PQSpendRefused(tx);
-        return;
-    case RefusedPQSpend::FORGED:
-        if (const PeerRef peer{GetPeerRef(nodeid)}) Misbehaving(*peer, 100, "invalid spend of a watched post-quantum output");
-        return;
-    }
-}
-
 bool PeerManagerImpl::MaybePunishNodeForTx(NodeId nodeid, const TxValidationState& state)
 {
     PeerRef peer{GetPeerRef(nodeid)};
@@ -3506,8 +3481,7 @@ bool PeerManagerImpl::ProcessOrphanTx(NodeId node_id)
     CTransactionRef porphanTx = nullptr;
 
     while (CTransactionRef porphanTx = m_orphanage.GetTxToReconsider(node_id)) {
-        const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx, /*test_accept=*/false, /*bypass_limits=*/false,
-                                                                         /*show_refused_pq_spend=*/false);
+        const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx);
         const TxValidationState& state = result.m_state;
         const Txid& orphanHash = porphanTx->GetHash();
 
@@ -3538,7 +3512,6 @@ bool PeerManagerImpl::ProcessOrphanTx(NodeId node_id)
             // Has inputs but not accepted to mempool
             // Probably non-standard or insufficient fee
             LogPrint(BCLog::TXPACKAGES, "   removed orphan tx %s\n", orphanHash.ToString());
-            ShowRefusedPQSpend(node_id, porphanTx);
             if (!state.IsError()) m_recent_rejects.insert(orphanHash.ToUint256());
             m_orphanage.EraseTx(orphanHash);
             ForgetTx(orphanHash);
@@ -5086,10 +5059,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
-        const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx, /*test_accept=*/false, /*bypass_limits=*/false,
-                                                                         /*show_refused_pq_spend=*/false);
+        const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
-        if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) ShowRefusedPQSpend(pfrom.GetId(), ptx);
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
             // Process custom txes, this changes AlreadyHave to "true"

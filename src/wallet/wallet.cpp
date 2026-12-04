@@ -1198,7 +1198,6 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
 
     if (fInsertedNew) {
         CheckAndLockDustOutputs(hash, batch);
-        SyncPQSpendWatch(&wtx);
     }
 
     // Mark inactive coinbase transactions and their descendants as abandoned
@@ -1714,35 +1713,63 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx)
     // came first: it spends an output of ours, was refused, perhaps before anything in it was
     // checked, and will never be in the mempool or in a block where the wallet would see its
     // signature. Anyone can make a transaction that is refused, so nothing here is evidence
-    // but a signature that the wallet verifies itself.
-    LOCK(cs_wallet);
-    if (!m_pq_spk_man || mapWallet.count(tx->GetHash())) return;
-    // The message a post-quantum signature signs commits to every output the transaction
-    // spends, so each has to be known, and here that means known to the wallet: a second
-    // signer spends what this wallet holds. Nothing is asked of the chain state for a
-    // transaction that anyone can have refused at no cost, and what is verified in one is
-    // bounded: a number of inputs that a payment of a second signer does not reach, each once.
-    static constexpr size_t MAX_INPUTS_VERIFIED{32};
+    // but a signature that the wallet verifies itself. This runs on the thread that brings the
+    // wallet its notifications, in their order: what the node knew of the wallet's outputs
+    // when it refused the transaction, the wallet knows by now.
     std::vector<unsigned int> ours;
-    std::set<COutPoint> ours_seen;
-    std::vector<CTxOut> spent_outputs;
-    spent_outputs.reserve(tx->vin.size());
-    for (unsigned int i = 0; i < tx->vin.size(); ++i) {
-        const COutPoint& prevout{tx->vin[i].prevout};
-        const auto prev_it = mapWallet.find(prevout.hash);
-        if (prev_it == mapWallet.end() || prevout.n >= prev_it->second.tx->vout.size()) return;
-        const CTxOut& txout{spent_outputs.emplace_back(prev_it->second.tx->vout[prevout.n])};
-        if (ours.size() < MAX_INPUTS_VERIFIED && m_pq_spk_man->IsMine(txout.scriptPubKey) == ISMINE_SPENDABLE && ours_seen.insert(prevout).second) {
-            ours.push_back(i);
+    std::vector<std::optional<CTxOut>> spent(tx->vin.size());
+    {
+        LOCK(cs_wallet);
+        if (!m_pq_listens_for_refused || !m_pq_spk_man || mapWallet.count(tx->GetHash())) return;
+        std::set<COutPoint> ours_seen;
+        for (unsigned int i = 0; i < tx->vin.size(); ++i) {
+            const COutPoint& prevout{tx->vin[i].prevout};
+            const auto prev_it = mapWallet.find(prevout.hash);
+            if (prev_it == mapWallet.end() || prevout.n >= prev_it->second.tx->vout.size()) continue;
+            spent[i] = prev_it->second.tx->vout[prevout.n];
+            // What the wallet acts on is a signature made with a state by one of its keys, and
+            // only an input that may carry one is looked at further. Every such input is: a
+            // second signer's payment has as many as it has, in any order.
+            if (m_pq_spk_man->WantsUnvalidatedSpend(spent[i]->scriptPubKey, tx->vin[i]) && ours_seen.insert(prevout).second) {
+                ours.push_back(i);
+            }
         }
     }
     if (ours.empty()) return;
+    // The message a post-quantum signature signs commits to every output the transaction
+    // spends. A second signer also spends what this wallet never saw, a coin at an address
+    // beyond the ones it has made, and the node knows such an output from its mempool or the
+    // chain. What the node says is not trusted and need not be: a signature that verifies
+    // under the wallet's key over any set of outputs was made by a holder of that key. The
+    // node's lock is taken for one output at a time, so that no peer can tell from what it
+    // waits for which node has such a wallet.
+    for (unsigned int i = 0; i < tx->vin.size(); ++i) {
+        if (!spent[i]) spent[i] = chain().pqFindOutput(tx->vin[i].prevout);
+        // An output nobody knows: its transaction has not arrived, or it is spent in the
+        // chain and was never this wallet's. There is nothing to check a signature against,
+        // and nothing is remembered of the transaction: it is looked at again when it comes
+        // again.
+        if (!spent[i]) {
+            LogPrint(BCLog::VALIDATION, "[%s] refused transaction %s names outputs of this wallet and spends %s, which neither the wallet nor the node knows: nothing in it can be checked\n",
+                     GetName(), tx->GetHash().ToString(), tx->vin[i].prevout.ToStringShort());
+            return;
+        }
+    }
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(spent.size());
+    for (auto& txout : spent) spent_outputs.push_back(std::move(*txout));
     PrecomputedTransactionData txdata;
     txdata.Init(*tx, std::move(spent_outputs), /*force=*/true);
+
+    LOCK(cs_wallet);
+    if (!m_pq_spk_man) return;
     WalletBatch batch(GetDatabase());
+    unsigned int signed_with_key{0};
     for (const unsigned int i : ours) {
-        m_pq_spk_man->ObserveUnvalidatedSpend(batch, txdata.m_spent_outputs[i].scriptPubKey, *tx, i, txdata);
+        if (m_pq_spk_man->ObserveUnvalidatedSpend(batch, txdata.m_spent_outputs[i].scriptPubKey, *tx, i, txdata)) ++signed_with_key;
     }
+    LogPrint(BCLog::VALIDATION, "[%s] refused transaction %s: looked at %u spends of this wallet's outputs, %u signed with their keys\n",
+             GetName(), tx->GetHash().ToString(), ours.size(), signed_with_key);
 }
 
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {
@@ -4180,8 +4207,8 @@ void CWallet::postInitProcess()
     // Update wallet transactions with current mempool transactions.
     WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
     LOCK(cs_wallet);
-    m_pq_spend_watch_ready = true;
-    SyncPQSpendWatch();
+    m_pq_may_listen_for_refused = true;
+    ListenForRefusedPQSpends();
 }
 
 std::vector<fs::path> GetBackupsToDelete(const std::multimap<std::chrono::system_clock::time_point, fs::path>& backups,
@@ -4915,27 +4942,12 @@ bool CWallet::IsTxFinalByInstantSend(const CWalletTx& wtx) const
     return IsTxLockedByInstantSend(wtx) && !MayBeLostToEcdsaRetirement(wtx);
 }
 
-void CWallet::SyncPQSpendWatch(const CWalletTx* added)
+void CWallet::ListenForRefusedPQSpends()
 {
     AssertLockHeld(cs_wallet);
-    if (!m_pq_spend_watch_ready || !m_pq_spk_man || !HaveChain() || !m_pq_spk_man->WatchesForSecondSigner()) return;
-    std::vector<std::pair<COutPoint, CTxOut>> outputs;
-    const auto own_outputs{[&](const CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
-        for (unsigned int n = 0; n < wtx.tx->vout.size(); ++n) {
-            if (IsMine(wtx.tx->vout[n]) != ISMINE_NO) outputs.emplace_back(COutPoint{wtx.GetHash(), n}, wtx.tx->vout[n]);
-        }
-    }};
-    if (!m_pq_spend_watch) {
-        // From here on the node is told of everything. What the wallet holds now, in one go
-        m_pq_spend_watch = chain().pqWatchSpends();
-        m_pq_spend_watch_scripts = 0;
-        for (const auto& [txid, wtx] : mapWallet) own_outputs(wtx);
-    } else if (added != nullptr) {
-        own_outputs(*added);
-    }
-    const std::vector<CScript> scripts{m_pq_spk_man->ScriptsFrom(m_pq_spend_watch_scripts)};
-    m_pq_spend_watch_scripts += scripts.size();
-    if (!scripts.empty() || !outputs.empty()) chain().pqWatchSpendsOf(*m_pq_spend_watch, scripts, outputs);
+    if (m_pq_listens_for_refused || !m_pq_may_listen_for_refused || !m_pq_spk_man || !HaveChain() || !m_pq_spk_man->WatchesForSecondSigner()) return;
+    m_pq_listens_for_refused = true;
+    chain().pqListenForRefusedSpends(true);
 }
 
 bool CWallet::IsLostToEcdsaRetirement(const CWalletTx& wtx) const
@@ -5263,7 +5275,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         if (m_last_block_processed_height < state.height) return "the wallet has not yet processed the block at the node's tip";
         return {};
     });
-    m_pq_spk_man->SetWatchChanged([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { SyncPQSpendWatch(); });
+    m_pq_spk_man->SetWatchChanged([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { ListenForRefusedPQSpends(); });
     return m_pq_spk_man.get();
 }
 

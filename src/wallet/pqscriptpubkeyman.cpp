@@ -277,10 +277,7 @@ bool PQScriptPubKeyMan::BuildEntry(Entry& entry, PQAddressType type) const
 
 void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
 {
-    if (m_scripts.insert_or_assign(entry.script, id).second) {
-        m_scripts_in_order.push_back(entry.script);
-        if (m_watch_changed) m_watch_changed();
-    }
+    m_scripts.insert_or_assign(entry.script, id);
     if (!entry.record.shrincs.empty()) m_typed_keys[entry.record.shrincs] = id;
     if (!entry.record.slhdsa.empty()) m_typed_keys[entry.record.slhdsa] = id;
     if (!entry.record.ecdsa.empty()) m_ecdsa_keys[CPubKey{entry.record.ecdsa}.GetID()] = id;
@@ -401,13 +398,6 @@ bool PQScriptPubKeyMan::WatchesForSecondSigner() const
 {
     LOCK(m_wallet_mutex);
     return m_permit.has_value() || m_ended.has_value() || !m_used.empty();
-}
-
-std::vector<CScript> PQScriptPubKeyMan::ScriptsFrom(size_t from) const
-{
-    LOCK(m_wallet_mutex);
-    if (from >= m_scripts_in_order.size()) return {};
-    return {m_scripts_in_order.begin() + from, m_scripts_in_order.end()};
 }
 
 void PQScriptPubKeyMan::SetWatchChanged(std::function<void()> watch_changed)
@@ -972,6 +962,7 @@ void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint6
         const PQUsedState seen{PQUsedState::SEEN, SignatureId(signature)};
         known[state] = seen;
         batch.WritePQUsedState(static_cast<uint8_t>(id.first), id.second, state, seen);
+        if (m_watch_changed) m_watch_changed();
         LogPrintf("PQScriptPubKeyMan: a spend of %s address %u is signed with SHRINCS state %u, which this wallet did not use\n",
                   FormatPQAddressType(id.first), id.second, state);
         // For a file that holds the permission, or held it until stateful signing ended in it,
@@ -996,47 +987,105 @@ void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint6
     }
 }
 
-void PQScriptPubKeyMan::ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
+namespace {
+/** A script element that has the size of a SHRINCS signature made with a state, with a hash type after it, and names a state. */
+std::optional<uint64_t> StateOfSignatureElement(const std::vector<unsigned char>& element)
+{
+    if (element.size() < shrincs::STATEFUL_SIG_SIZE_MIN + 1 || element.size() > shrincs::STATEFUL_SIG_SIZE_MAX + 1) return std::nullopt;
+    return shrincs::StateCounterFromSignature(Span{element}.first(element.size() - 1), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
+}
+
+uint256 UnvalidatedSpendId(const CTxIn& txin)
+{
+    return (HashWriter{} << uint8_t{0} << txin.prevout << txin.scriptSig).GetHash();
+}
+} // namespace
+
+void PQScriptPubKeyMan::NoteUnvalidatedKnown(const uint256& id)
+{
+    static constexpr size_t MAX_UNVALIDATED_KNOWN{10000};
+    if (!m_unvalidated_known.insert(id).second) return;
+    m_unvalidated_known_in_order.push_back(id);
+    if (m_unvalidated_known_in_order.size() > MAX_UNVALIDATED_KNOWN) {
+        m_unvalidated_known.erase(m_unvalidated_known_in_order.front());
+        m_unvalidated_known_in_order.pop_front();
+    }
+}
+
+bool PQScriptPubKeyMan::WantsUnvalidatedSpend(const CScript& spent_script, const CTxIn& txin) const
+{
+    LOCK(m_wallet_mutex);
+    const auto it = m_scripts.find(spent_script);
+    if (it == m_scripts.end()) return false;
+    const Entry& entry{m_entries.at(it->second)};
+    if (entry.record.shrincs.empty()) return false;
+    const std::vector<std::vector<unsigned char>> elements{PushedElements(txin.scriptSig)};
+    if (elements.size() < 3) return false;
+    const std::vector<unsigned char>& leaf_script{elements[elements.size() - 2]};
+    if (std::none_of(entry.leaves.begin(), entry.leaves.end(), [&](const pqsig::LeafSpend& leaf) {
+            return std::equal(leaf.script.begin(), leaf.script.end(), leaf_script.begin(), leaf_script.end());
+        })) {
+        return false;
+    }
+    if (std::none_of(elements.begin(), elements.end() - 2, [](const auto& element) { return StateOfSignatureElement(element).has_value(); })) return false;
+    return m_unvalidated_known.count(UnvalidatedSpendId(txin)) == 0;
+}
+
+bool PQScriptPubKeyMan::ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
                                                 const PrecomputedTransactionData& txdata)
 {
     LOCK(m_wallet_mutex);
     const auto it = m_scripts.find(spent_script);
-    if (it == m_scripts.end() || input >= tx.vin.size()) return;
+    if (it == m_scripts.end() || input >= tx.vin.size()) return false;
     const KeyId id{it->second};
     const Entry& entry{m_entries.at(id)};
     const pqsig::TypedPubKey& pubkey{entry.record.shrincs};
-    if (pubkey.empty()) return;
+    if (pubkey.empty()) return false;
 
     // Nobody checked this spend. What counts is a signature that verifies under this address's
     // SHRINCS key for the message this transaction commits to: only a holder of the key could
     // make it, whatever else is wrong with the transaction. The leaf it claims to spend through
     // must be one of this address's, as the message commits to the leaf.
     const std::vector<std::vector<unsigned char>> elements{PushedElements(tx.vin[input].scriptSig)};
-    if (elements.size() < 3) return;
+    if (elements.size() < 3) return false;
     const std::vector<unsigned char>& leaf_script{elements[elements.size() - 2]};
     const auto leaf_it = std::find_if(entry.leaves.begin(), entry.leaves.end(), [&](const pqsig::LeafSpend& leaf) {
         return std::equal(leaf.script.begin(), leaf.script.end(), leaf_script.begin(), leaf_script.end());
     });
-    if (leaf_it == entry.leaves.end()) return;
+    if (leaf_it == entry.leaves.end()) return false;
     ScriptExecutionData execdata;
     execdata.m_leaf_hash = ComputePQLeafHash(PQ_LEAF_VERSION, leaf_it->script);
     execdata.m_leaf_hash_init = true;
 
-    unsigned int verified{0};
+    unsigned int considered{0};
+    bool signed_with_key{false};
     for (size_t i = 0; i + 2 < elements.size(); ++i) {
         const std::vector<unsigned char>& element{elements[i]};
-        if (element.size() < shrincs::STATEFUL_SIG_SIZE_MIN + 1 || element.size() > shrincs::STATEFUL_SIG_SIZE_MAX + 1) continue;
-        const Span<const unsigned char> signature{Span{element}.first(element.size() - 1)};
-        const auto state = shrincs::StateCounterFromSignature(signature, shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
+        const auto state{StateOfSignatureElement(element)};
         if (!state) continue;
+        const Span<const unsigned char> signature{Span{element}.first(element.size() - 1)};
         // One address has one SHRINCS key, so one signature is all an honest spend carries.
         // Anyone can send a transaction that is refused: what it costs to look at is bounded.
-        if (++verified > 2) break;
+        if (++considered > 2) break;
         uint256 sighash;
         if (!SignatureHashPQ(sighash, execdata, tx, input, element.back(), pubkey[0], txdata)) continue;
-        if (!pqsig::ShrincsVerify(sighash, signature, Span{pubkey}.subspan(1))) continue;
-        NoteSignature(batch, id, *state, signature);
+        // A signature that was verified for this message before is not verified again. A
+        // forged one costs a hash: SHRINCS rejects it at the sum of its digits.
+        const uint256 signed_id{(HashWriter{} << uint8_t{1} << sighash << signature).GetHash()};
+        if (m_unvalidated_known.count(signed_id) == 0) {
+            if (!pqsig::ShrincsVerify(sighash, signature, Span{pubkey}.subspan(1))) continue;
+            LogPrint(BCLog::VALIDATION, "PQScriptPubKeyMan: refused transaction %s carries a signature of the key of %s address %u, made with SHRINCS state %u\n",
+                     tx.GetHash().ToString(), FormatPQAddressType(id.first), id.second, *state);
+            NoteSignature(batch, id, *state, signature);
+            NoteUnvalidatedKnown(signed_id);
+        }
+        signed_with_key = true;
     }
+    // Remembered is only a spend that was found signed with the key. One that was not is
+    // looked at again in whatever transaction carries it next: the same script is a valid
+    // spend in one transaction and not in another.
+    if (signed_with_key) NoteUnvalidatedKnown(UnvalidatedSpendId(tx.vin[input]));
+    return signed_with_key;
 }
 
 bool PQScriptPubKeyMan::SetReused(WalletBatch& batch, const KeyId& id, const std::string& message)

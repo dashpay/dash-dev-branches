@@ -18,9 +18,11 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -213,13 +215,11 @@ public:
     std::string StatefulWaitingReason() const;
     /**
      * Whether a signature by one of this wallet's keys that the wallet did not make means
-     * something to it: it signs with a state, or did. Such a wallet asks the node to watch
-     * what it refuses (pqsig::SpendWatch).
+     * something to it: it signs with a state, or did. Such a wallet asks the node for the
+     * transactions its mempool refuses.
      */
     bool WatchesForSecondSigner() const;
-    /** The scripts of this wallet's addresses in the order they came to be, from position `from` on. */
-    std::vector<CScript> ScriptsFrom(size_t from) const;
-    /** Called, with the wallet's lock held, when there are more scripts than before or when WatchesForSecondSigner() may have changed. */
+    /** Called, with the wallet's lock held, when WatchesForSecondSigner() may have changed. */
     void SetWatchChanged(std::function<void()> watch_changed);
     /**
      * The seed of this wallet was generated in this session, by this wallet, which is the only
@@ -266,10 +266,21 @@ public:
      * conflicts with another spend of the same output, which is what the transaction of a
      * second signer looks like when ours came first. Nothing is taken from it but a SHRINCS
      * signature that this wallet verifies itself, against the message the transaction commits
-     * to. txdata must hold every output the transaction spends.
+     * to. txdata must hold every output the transaction spends, as whoever made the
+     * transaction knew them: the wallet need not have them, and need not trust who names
+     * them, since a signature that verifies over any set of outputs was made with the key.
+     * Returns whether the input carries such a signature.
      */
-    void ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
+    bool ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
                                  const PrecomputedTransactionData& txdata);
+    /**
+     * Whether ObserveUnvalidatedSpend could learn anything from this input: it spends one of
+     * this wallet's addresses that has a SHRINCS key, through one of that address's leaves,
+     * with something of the size of a signature made with a state, and it is not a spend
+     * that was found signed with the key before. Costs no signature check and no hash but the
+     * one that names the spend.
+     */
+    bool WantsUnvalidatedSpend(const CScript& spent_script, const CTxIn& txin) const;
 
     /** Whether the next SHRINCS signature of a key that has states left would be stateful. */
     bool IsStatefulAllowed() const;
@@ -345,7 +356,6 @@ private:
     mutable std::map<KeyId, PQKeyState> m_states;
     std::map<PQAddressType, uint32_t> m_next_index;
     std::map<CScript, KeyId> m_scripts;
-    std::vector<CScript> m_scripts_in_order;
     std::map<pqsig::TypedPubKey, KeyId> m_typed_keys;
     std::map<CKeyID, KeyId> m_ecdsa_keys;
     mutable std::map<KeyId, std::map<uint64_t, PQUsedState>> m_used;
@@ -367,6 +377,12 @@ private:
     std::function<bool()> m_caught_up;
     std::function<std::string()> m_waiting_reason;
     std::function<void()> m_watch_changed;
+    //! What ObserveUnvalidatedSpend found signed with a key of this wallet and has nothing more
+    //! to learn from: an input by its outpoint and script, and a signature by its message.
+    //! The last MAX_UNVALIDATED_KNOWN of them; what was forgotten is looked at again.
+    std::set<uint256> m_unvalidated_known;
+    std::deque<uint256> m_unvalidated_known_in_order;
+    void NoteUnvalidatedKnown(const uint256& id);
     //! What FinishLoad() decided and CommitLoad() has yet to record.
     bool m_load_is_copy{false};
     //! The keys this wallet signed statefully with are marked as reused. None is added after that.

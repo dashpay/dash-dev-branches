@@ -22,7 +22,6 @@
 #include <policy/packages.h>
 #include <policy/policy.h>
 #include <pqsig/retirement.h>
-#include <pqsig/spendwatch.h>
 #include <script/script_error.h>
 #include <serialize.h>
 #include <sync.h>
@@ -256,30 +255,11 @@ struct PackageMempoolAcceptResult
  * @param[in]  bypass_limits      When true, don't enforce mempool fee and capacity limits,
  *                                and set entry_sequence to zero.
  * @param[in]  test_accept        When true, run validation checks but don't submit to mempool.
- * @param[in]  show_refused_pq_spend  When false, the caller sees to it that wallets are shown a
- *                                transaction that is refused (see CheckRefusedPQSpend).
  *
  * @returns a MempoolAcceptResult indicating whether the transaction was accepted/rejected with reason.
  */
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
-                                       int64_t accept_time, bool bypass_limits, bool test_accept,
-                                       bool show_refused_pq_spend = true)
-    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-
-/** What a transaction that the mempool refused is to the wallets that asked the node to watch (pqsig::SpendWatch). */
-enum class RefusedPQSpend {
-    NOT_ONE, //!< It spends no watched output, an output it spends is not known, or wallets were shown its spend before
-    SIGNED,  //!< An input is a valid spend of a watched output that wallets were not shown yet. Only a holder of its key can make one
-    FORGED,  //!< Inputs name watched outputs and none of them is a valid spend. No honest node relays that
-};
-
-/**
- * Looks in a transaction that the mempool refused for a spend of an output that a wallet asked
- * the node to watch, and checks it. What the transaction was refused for plays no part, and
- * neither does what else is wrong with it: a valid spend of the output is evidence of a holder
- * of the key by itself.
- */
-RefusedPQSpend CheckRefusedPQSpend(Chainstate& active_chainstate, const CTransaction& tx)
+                                       int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
@@ -1128,8 +1108,9 @@ public:
     /** Best header we've seen so far (used for getheaders queries' starting points). */
     CBlockIndex* m_best_header GUARDED_BY(::cs_main){nullptr};
 
-    //! What wallets that sign with a state asked the node to watch in what it refuses
-    pqsig::SpendWatch m_pq_spend_watch;
+    //! How many wallets want to see the transactions that the mempool refuses (wallets that
+    //! sign with a state, or did). Nothing is done for such a transaction while this is 0.
+    std::atomic<int> m_pq_refused_spend_listeners{0};
     //! Since this node started, three peers that it chose itself, in different parts
     //! of the network, have each shown a block with at least the work of the tip. A node that
     //! was put back from a copy has nothing else to tell it that the chain it has is the
@@ -1338,10 +1319,8 @@ public:
      * @param[in]  tx              The transaction to submit for mempool acceptance.
      * @param[in]  test_accept     When true, run validation checks but don't submit to mempool.
      * @param[in]  bypass_limits   When true, don't enforce mempool fee and capacity limits.
-     * @param[in]  show_refused_pq_spend  See AcceptToMemoryPool().
      */
-    [[nodiscard]] MempoolAcceptResult ProcessTransaction(const CTransactionRef& tx, bool test_accept=false, bool bypass_limits=false,
-                                                         bool show_refused_pq_spend=true)
+    [[nodiscard]] MempoolAcceptResult ProcessTransaction(const CTransactionRef& tx, bool test_accept=false, bool bypass_limits=false)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     //! Load the block tree and coins database from disk, initializing state if we're running with -reindex

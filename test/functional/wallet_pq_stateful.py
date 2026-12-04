@@ -79,6 +79,22 @@ class Asked(P2PInterface):
         self.asked.extend(inv.hash for inv in message.inv)
 
 
+class Recorder(P2PInterface):
+    """A peer that notes what the node sends it."""
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def on_message(self, message):
+        self.seen.append((message.msgtype.decode(), repr(message)))
+        super().on_message(message)
+
+
+# What a wallet says, with debugging on, of a refused transaction that it looked at
+LOOKED_AT = "looked at %d spends of this wallet's outputs, %d signed with their keys"
+SIGNATURE_FOUND = "carries a signature of the key of"
+
+
 class PQStatefulWalletTest(BitcoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser, legacy=False)
@@ -354,13 +370,19 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             holder.unloadwallet()
             self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
 
-    def forward(self, seconds):
-        """Let the clock of the first node run on."""
+    def forward(self, seconds, nodes=None):
+        """Let the clock of the first node, or of these nodes, run on."""
         if self.mocktime:
             self.bump_mocktime(seconds)
         else:
             self.clock = getattr(self, "clock", int(time.time())) + seconds
-            self.nodes[0].setmocktime(self.clock)
+            for node in nodes or self.nodes[:1]:
+                node.setmocktime(self.clock)
+
+    def signatures_found(self, node):
+        """How many signatures of wallet keys the wallets of the node have found in refused transactions."""
+        node.syncwithvalidationinterfacequeue()
+        return node.debug_log_path.read_text().count(SIGNATURE_FOUND)
 
     def second_signer_seen(self, wallet, address):
         info = wallet.pqgetwalletinfo()
@@ -368,12 +390,6 @@ class PQStatefulWalletTest(BitcoinTestFramework):
 
     def nothing_a_peer_sends_keeps_a_second_signer_from_the_wallet(self, node, other):
         self.log.info("Whatever a peer sends, a refused spend of the wallet's own output that carries a valid signature reaches the wallet")
-        shown = "Enqueuing PQSpendRefused: txid="
-
-        def times_shown():
-            node.syncwithvalidationinterfacequeue()
-            return node.debug_log_path.read_text().count(shown)
-
         def shaped(prevout):
             """What is shaped like the spend of a post-quantum output, with a signature of zeroes."""
             tx = tx_from_hex(node.createrawtransaction([prevout], {self.dest: Decimal("1")}))
@@ -394,7 +410,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             return wallet, address, coins, twin
 
         wallet, address, coins, twin = pair_with_a_twin("flooded")
-        before = times_shown()
+        before = self.signatures_found(node)
         attacker = node.add_p2p_connection(Asked())
         honest = node.add_p2p_connection(Asked())
         # The attacker sends what looks like spends of post-quantum outputs that are not there. Its
@@ -418,25 +434,12 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         attacker.send_and_ping(msg_tx(twin))
         self.wait_until(lambda: self.second_signer_seen(wallet, address), timeout=20)
         assert twin.sha256 not in honest.asked
-        assert_equal(times_shown() - before, 1)
+        assert_equal(self.signatures_found(node) - before, 1)
         assert_equal(node.debug_log_path.read_text().count("stored orphan tx") - stored, len(orphans))
         self.wait_until(lambda: asked(attacker, [tx.vin[0].prevout.hash for tx in orphans]))
         assert attacker.is_connected
 
-        self.log.info("What names an output of the wallet and carries no valid signature is not shown, and the peer that sent it is gone")
-        before = times_shown()
-        # Of the coin that the wallet's payment in the mempool spends: refused as a conflict before
-        # any signature is looked at, which is no fault of a peer. For an output that a wallet
-        # watches the node looks at the signature itself, and this one is not one.
-        with node.assert_debug_log(["invalid spend of a watched post-quantum output"]):
-            attacker.send_message(msg_tx(shaped(coins[0])))
-            attacker.wait_for_disconnect()
-        # Of an output of another kind that a payment in the mempool spends: refused the same way,
-        # nothing is looked at, and the peer stays
         funder = node.get_wallet_rpc(self.default_wallet_name)
-        legacy = node.getrawtransaction(funder.sendtoaddress(funder.getnewaddress(), 1), True)["vin"][0]
-        honest.send_and_ping(msg_tx(shaped({"txid": legacy["txid"], "vout": legacy["vout"]})))
-        assert_equal(times_shown() - before, 0)
         node.disconnect_p2ps()
         self.generate(node, 1, sync_fun=self.no_op)
         self.wait_until(lambda: wallet.listunspent(0, 9999999, [address]) == [])
@@ -485,40 +488,229 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.generate(node, 1, sync_fun=self.sync_blocks)
         self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
 
-    def a_valid_spend_is_told_of_once(self, node):
-        self.log.info("Around a valid spend anyone can make any number of transactions: wallets are told of the spend once")
-        shown = "Enqueuing PQSpendRefused: txid="
+    def a_valid_spend_is_looked_at_once(self, node):
+        self.log.info("Around a valid spend anyone can make any number of transactions: a wallet verifies its signature once")
         wallet = self.stateful_wallet(node, "varied")
         pq_address, legacy_address = wallet.pqgetnewaddress(), wallet.getnewaddress()
-        (legacy_coin,), (pq_coin,) = self.fund(legacy_address, 1), self.fund(pq_address, 1)
-        signed = wallet.signrawtransactionwithwallet(wallet.createrawtransaction([legacy_coin, pq_coin], {self.dest: Decimal("3.99")}))
+        (legacy_coin,), pq_coins = self.fund(legacy_address, 1), self.fund(pq_address, 4)
+        signed = wallet.signrawtransactionwithwallet(wallet.createrawtransaction([legacy_coin, pq_coins[0]], {self.dest: Decimal("3.99")}))
         assert signed["complete"]
         node.sendrawtransaction(signed["hex"])
         peer = node.add_p2p_connection(P2PInterface())
 
-        def variants(numbers):
+        def sent(transactions):
+            """What the wallet said of these transactions: how many it looked at, and how many signatures it found."""
+            log = node.debug_log_path.read_text()
+            before = log.count("] refused transaction "), log.count(SIGNATURE_FOUND)
+            for tx in transactions:
+                peer.send_message(msg_tx(tx))
+            peer.sync_with_ping(timeout=120)
+            node.syncwithvalidationinterfacequeue()
+            log = node.debug_log_path.read_text()
+            return log.count("] refused transaction ") - before[0], log.count(SIGNATURE_FOUND) - before[1]
+
+        def variant(number):
             """The payment with something put in front of the script of its legacy input. What the
             post-quantum signature of the other input signs has nothing of that script in it, so
             each is another transaction with the same valid spend of the wallet's output."""
-            before = node.debug_log_path.read_text().count(shown)
-            for number in numbers:
-                variant = tx_from_hex(signed["hex"])
-                variant.vin[0].scriptSig = bytes(CScript([number.to_bytes(2, "big")])) + variant.vin[0].scriptSig
-                peer.send_message(msg_tx(variant))
-            peer.sync_with_ping()
-            node.syncwithvalidationinterfacequeue()
-            return node.debug_log_path.read_text().count(shown) - before
+            tx = tx_from_hex(signed["hex"])
+            tx.vin[0].scriptSig = bytes(CScript([number.to_bytes(2, "big")])) + tx.vin[0].scriptSig
+            return tx
 
-        # Refused as conflicts with the payment in the mempool, and then as spends of what a block has spent
-        assert_equal(variants(range(1000, 1040)), 1)
+        # Refused as conflicts with the payment in the mempool, and then as spends of what a
+        # block has spent. The first is looked at, and its signature is the wallet's own.
+        assert_equal(sent(variant(number) for number in range(1000, 1040)), (1, 1))
         self.generate(node, 1, sync_fun=self.no_op)
-        assert_equal(variants(range(2000, 2040)), 0)
+        assert_equal(sent(variant(number) for number in range(2000, 2040)), (0, 0))
+        # The same signature behind a script that is written otherwise: the same message, which
+        # is not verified again
+        respelled = tx_from_hex(signed["hex"])
+        respelled.vin[1].scriptSig = bytes(CScript([b"\x01"])) + respelled.vin[1].scriptSig
+        assert_equal(sent([respelled]), (1, 0))
+
+        self.log.info("Behind such a spend, forged spends of the wallet's outputs cost a hash each, and nobody is punished for them")
+        # What anyone has once the address has spent: its leaf and control block, and a
+        # signature of its key for another message
+        signature, leaf, control = [e for e in CScript(tx_from_hex(signed["hex"]).vin[1].scriptSig) if isinstance(e, bytes)][-3:]
+        forged = []
+        for number in range(200):
+            tx = tx_from_hex(node.createrawtransaction([legacy_coin] + pq_coins, {self.dest: Decimal("1") + Decimal(number) / COIN}))
+            tx.vin[0].scriptSig = tx_from_hex(signed["hex"]).vin[0].scriptSig
+            tx.vin[1].scriptSig = tx_from_hex(signed["hex"]).vin[1].scriptSig
+            for vin in tx.vin[2:]:
+                vin.scriptSig = CScript([signature, leaf, control])
+            forged.append(tx)
+        misbehaving = node.debug_log_path.read_text().count("Misbehaving")
+        started = time.time()
+        # Each is looked at: the three forged spends are not known. None carries a signature
+        # for its message, the one in front included, which signed another transaction.
+        assert_equal(sent(forged), (200, 0))
+        self.log.info(f"200 transactions with 3 forged spends each: {time.time() - started:.2f} s")
+        assert LOOKED_AT % (3, 0) in node.debug_log_path.read_text()
         assert peer.is_connected
+        assert_equal(node.debug_log_path.read_text().count("Misbehaving"), misbehaving)
         info = wallet.pqgetwalletinfo()
         assert_equal((info["stateful_allowed"], self.reused(wallet)), (True, []))
         node.disconnect_p2ps()
         wallet.unloadwallet()
-        self.sync_blocks()
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+
+    def no_peer_can_tell_which_node_holds_an_address(self, node, other):
+        self.log.info("What a peer sees of a node does not depend on whether a wallet of the node holds the output a transaction names")
+        wallet = self.stateful_wallet(node, "probed")
+        address = wallet.pqgetnewaddress()
+        in_block, in_mempool, unspent = self.fund(address, 3)
+        mined = self.spend(wallet, in_block)
+        node.sendrawtransaction(mined)
+        self.generate(node, 1, sync_fun=self.sync_all)
+        pending = self.spend(wallet, in_mempool)
+        node.sendrawtransaction(pending)
+        self.sync_mempools()
+        signature, leaf, control = [e for e in CScript(tx_from_hex(mined).vin[0].scriptSig) if isinstance(e, bytes)][-3:]
+        # Shaped like a spend of a post-quantum output, with a signature of zeroes; and what
+        # anyone has once the address has spent: its leaf, its control block and a signature
+        # of its key for another message
+        zeroes = CScript([bytes(64), bytes([0x51]), bytes([0xd1])])
+        copied = CScript([signature, leaf, control])
+
+        def naming(coin, script_sig, amount):
+            tx = tx_from_hex(node.createrawtransaction([coin], {self.dest: Decimal(amount)}))
+            tx.vin[0].scriptSig = script_sig
+            tx.rehash()
+            return tx
+
+        def respelled(tx_hex):
+            """The same signature for the same message, in another transaction."""
+            tx = tx_from_hex(tx_hex)
+            tx.vin[0].scriptSig = bytes(CScript([b"\x01"])) + tx.vin[0].scriptSig
+            tx.rehash()
+            return tx
+
+        def seen_by_a_peer(n, tx):
+            misbehaving = n.debug_log_path.read_text().count("Misbehaving")
+            peer = n.add_p2p_connection(Recorder())
+            peer.sync_with_ping()
+            peer.seen.clear()
+            started = time.time()
+            peer.send_message(msg_tx(tx))
+            try:
+                peer.sync_with_ping(timeout=5)
+                answered = time.time() - started
+                # What the node asks a peer for, it asks for a little later
+                self.forward(5, self.nodes)
+                peer.sync_with_ping(timeout=5)
+                peer.sync_with_ping(timeout=5)
+            except (AssertionError, IOError):
+                answered = None
+            connected = peer.is_connected
+            n.disconnect_p2ps()
+            sent_to_peer = sorted(text for kind, text in peer.seen if kind in ("getdata", "notfound", "reject", "tx"))
+            return {"connected": connected, "sent": sent_to_peer,
+                    "held against it": n.debug_log_path.read_text().count("Misbehaving") - misbehaving}, answered
+
+        cases = [
+            ("a spent output, zeroes", lambda: naming(in_block, zeroes, "1.5")),
+            ("a spent output, a signature for another message", lambda: naming(in_block, copied, "1.5")),
+            ("a spent output, its own valid spend", lambda: respelled(mined)),
+            ("an output that the mempool spends, zeroes", lambda: naming(in_mempool, zeroes, "1.5")),
+            ("an output that the mempool spends, a signature for another message", lambda: naming(in_mempool, copied, "1.5")),
+            ("an output that the mempool spends, its own valid spend", lambda: respelled(pending)),
+            ("an unspent output without a fee, zeroes", lambda: naming(unspent, zeroes, "2")),
+            ("an unspent output without a fee, a signature for another message", lambda: naming(unspent, copied, "2")),
+            ("an unspent output with a fee, a signature for another message", lambda: naming(unspent, copied, "1.5")),
+        ]
+        looked_at = node.debug_log_path.read_text().count("] refused transaction ")
+        for label, make in cases:
+            tx = make()
+            on_owner, owner_time = seen_by_a_peer(node, tx)
+            on_other, other_time = seen_by_a_peer(other, tx)
+            self.log.info(f"  {label}: the owner's node {on_owner}, answered after {owner_time}; a node without the wallet {on_other}, answered after {other_time}")
+            assert_equal(on_owner, on_other)
+            # Nothing but what the node does with any transaction it refuses: a transaction
+            # with an invalid script is held against whoever sent it, by either node
+            if label.startswith("an unspent output with a fee"):
+                assert not on_owner["connected"] and on_owner["held against it"] > 0, on_owner
+            else:
+                assert_equal((on_owner["connected"], on_owner["held against it"]), (True, 0))
+        # The owner's wallet looked at those that could carry a signature of its key, and
+        # found its own two
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.debug_log_path.read_text().count("] refused transaction ") - looked_at, 6)
+        info = wallet.pqgetwalletinfo()
+        assert_equal((info["stateful_allowed"], self.reused(wallet)), (True, []))
+        wallet.unloadwallet()
+        self.generate(node, 1, sync_fun=self.sync_all)
+
+    def a_second_signer_that_spends_what_this_wallet_never_saw(self, node, other):
+        self.log.info("A second signer whose payment also spends a coin this wallet never saw is found out by that payment, refused or not")
+
+        def pair(name, far_coins):
+            wallet, copy, (address,), (coins,) = self.twins(name, 1, coins=3)
+            # The copy hands out more addresses than this wallet looks ahead for, and is paid at the last of them
+            far_address = [copy.pqgetnewaddress() for _ in range(8)][-1]
+            far = self.fund(far_address, far_coins)
+            node.syncwithvalidationinterfacequeue()
+            assert far[0]["txid"] not in [entry["txid"] for entry in wallet.listtransactions("*", 1000)]
+            self.disconnect_nodes(0, 1)
+            return wallet, copy, address, coins, far
+
+        def found_out(wallet, copy, address, coins, deliver):
+            """The wallet's own payment came first and took the first state of the address. The
+            twin's reaches the node from a peer and is refused."""
+            assert_equal((self.states_taken(wallet), wallet.pqgetwalletinfo()["stateful_allowed"]), (1, True))
+            peer = node.add_p2p_connection(P2PInterface())
+            deliver(peer)
+            self.wait_until(lambda: self.second_signer_seen(wallet, address), timeout=20)
+            # Before this wallet used a second state: nothing is signed with a state from here on
+            assert_equal(state_of(shrincs_signature(node, self.spend(wallet, coins[1]))), None)
+            node.disconnect_p2ps()
+            self.generate(node, 1, sync_fun=self.no_op)
+            self.wait_until(lambda: wallet.listunspent(0, 9999999, [address]) == [])
+            wallet.unloadwallet()
+            copy.unloadwallet()
+            self.connect_nodes(0, 1)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
+
+        # One coin of each, as an ordinary payment of the copy has them
+        wallet, copy, address, coins, far = pair("far", 1)
+        node.sendrawtransaction(self.spend(wallet, coins[0]))
+        there = copy.signrawtransactionwithwallet(copy.createrawtransaction([coins[0], far[0]], {self.dest: Decimal("3.98")}))
+        assert there["complete"], there
+        assert_equal(state_of(shrincs_signature(node, there["hex"])), 0)
+        found_out(wallet, copy, address, coins, lambda peer: peer.send_and_ping(msg_tx(tx_from_hex(there["hex"]))))
+
+        # Nine such coins in front of the one both have
+        wallet, copy, address, coins, far = pair("farfirst", 9)
+        node.sendrawtransaction(self.spend(wallet, coins[0]))
+        there = copy.signrawtransactionwithwallet(copy.createrawtransaction(far + [coins[0]], {self.dest: Decimal("19.9")}))
+        assert there["complete"], there
+        assert_equal(state_of(shrincs_signature(node, there["hex"], 9)), 0)
+        found_out(wallet, copy, address, coins, lambda peer: peer.send_and_ping(msg_tx(tx_from_hex(there["hex"]))))
+
+        # A coin whose transaction this node has not seen yet: there is nothing to check the
+        # signature against. The node has refused the payment for the wallet's own, which is in
+        # its mempool, and does not take it a second time while its tip stays: the wallet
+        # learns nothing until the payment reaches the node again after the next block.
+        wallet, copy, address, coins, far = pair("farparent", 1)
+        node.sendrawtransaction(self.spend(wallet, coins[0]))
+        parent = copy.signrawtransactionwithwallet(copy.createrawtransaction([far[0]], {copy.pqgetnewaddress(): Decimal("1.99")}))["hex"]
+        parent_txid = other.sendrawtransaction(parent)
+        there = copy.signrawtransactionwithwallet(copy.createrawtransaction([coins[0], {"txid": parent_txid, "vout": 0}], {self.dest: Decimal("3.97")}))
+        assert there["complete"], there
+
+        def before_its_parent(peer):
+            with node.assert_debug_log(["which neither the wallet nor the node knows"]):
+                peer.send_and_ping(msg_tx(tx_from_hex(there["hex"])))
+                node.syncwithvalidationinterfacequeue()
+            peer.send_and_ping(msg_tx(tx_from_hex(parent)))
+            assert parent_txid in node.getrawmempool()
+            peer.send_and_ping(msg_tx(tx_from_hex(there["hex"])))
+            node.syncwithvalidationinterfacequeue()
+            assert_equal((self.states_taken(wallet), wallet.pqgetwalletinfo()["stateful_allowed"]), (1, True))
+            self.generate(node, 1, sync_fun=self.no_op)
+            peer.send_and_ping(msg_tx(tx_from_hex(there["hex"])))
+        found_out(wallet, copy, address, coins, before_its_parent)
 
     def a_second_signer_seen_only_in_a_block(self, node, other):
         self.log.info("A copy's transaction that no peer ever relayed here is seen in the block that holds it")
@@ -885,7 +1077,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.twins_that_spend_the_same_coin(node, other)
         self.a_second_signer_seen_at_a_state_of_its_own(node, other)
         self.nothing_a_peer_sends_keeps_a_second_signer_from_the_wallet(node, other)
-        self.a_valid_spend_is_told_of_once(node)
+        self.a_valid_spend_is_looked_at_once(node)
+        self.no_peer_can_tell_which_node_holds_an_address(node, other)
+        self.a_second_signer_that_spends_what_this_wallet_never_saw(node, other)
         self.a_second_signer_seen_only_in_a_block(node, other)
         self.stateless_until_peers_have_shown_the_tip(node, other)
         self.a_refused_load_changes_nothing(node, pruned)

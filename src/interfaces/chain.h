@@ -253,13 +253,13 @@ public:
     //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
     virtual bool refusedForEcdsaRetirement(const CTransactionRef& tx) = 0;
 
-    //! A wallet that signs with a state asks the node to watch what it refuses for spends of
-    //! the wallet's outputs (pqsig::SpendWatch). The value names the wallet in the two calls below.
-    virtual uint64_t pqWatchSpends() = 0;
-    //! Scripts of the wallet's post-quantum addresses, and outputs of its transactions that are its own.
-    virtual void pqWatchSpendsOf(uint64_t watcher, const std::vector<CScript>& scripts,
-                                 const std::vector<std::pair<COutPoint, CTxOut>>& outputs) = 0;
-    virtual void pqStopWatchingSpends(uint64_t watcher) = 0;
+    //! A wallet that signs with a state, or did, listens for the transactions that the mempool
+    //! refuses (Notifications::pqSpendRefused) from this call with true to one with false.
+    //! The node is not told what the wallet holds.
+    virtual void pqListenForRefusedSpends(bool listen) = 0;
+    //! An output of a transaction in the mempool, or an unspent one in the chain, looked up
+    //! under the node's lock for this one output and not kept in the cache of the chain state.
+    virtual std::optional<CTxOut> pqFindOutput(const COutPoint& outpoint) = 0;
 
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;
@@ -367,7 +367,8 @@ public:
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
         //! The mempool refused a transaction shaped like a spend of a post-quantum output,
-        //! for whatever reason. Nothing in it can be taken as validated.
+        //! for whatever reason. Nothing in it can be taken as validated. Only for a wallet
+        //! that listens (pqListenForRefusedSpends).
         virtual void pqSpendRefused(const CTransactionRef& tx) {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}

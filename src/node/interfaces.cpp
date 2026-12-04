@@ -1646,20 +1646,28 @@ public:
     {
         if (!m_node.mempool) return false;
         LOCK(::cs_main);
-        // Without the fee limits, which come before the scripts. The wallet asks about a
-        // transaction of its own: there is nothing in it to show wallets.
-        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true,
-                                                                       /*show_refused_pq_spend=*/false)};
+        // Without the fee limits, which come before the scripts.
+        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true)};
         return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
                result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
     }
-    uint64_t pqWatchSpends() override { return chainman().m_pq_spend_watch.Open(); }
-    void pqWatchSpendsOf(uint64_t watcher, const std::vector<CScript>& scripts,
-                         const std::vector<std::pair<COutPoint, CTxOut>>& outputs) override
+    void pqListenForRefusedSpends(bool listen) override { chainman().m_pq_refused_spend_listeners += listen ? 1 : -1; }
+    std::optional<CTxOut> pqFindOutput(const COutPoint& outpoint) override
     {
-        chainman().m_pq_spend_watch.Add(watcher, scripts, outputs);
+        LOCK(::cs_main);
+        if (m_node.mempool) {
+            if (const CTransactionRef parent{m_node.mempool->get(outpoint.hash)}) {
+                if (outpoint.n < parent->vout.size()) return parent->vout[outpoint.n];
+                return std::nullopt;
+            }
+        }
+        CCoinsViewCache& coins{chainman().ActiveChainstate().CoinsTip()};
+        const bool was_cached{coins.HaveCoinInCache(outpoint)};
+        std::optional<CTxOut> txout;
+        if (const Coin& coin{coins.AccessCoin(outpoint)}; !coin.IsSpent()) txout = coin.out;
+        if (!was_cached) coins.Uncache(outpoint);
+        return txout;
     }
-    void pqStopWatchingSpends(uint64_t watcher) override { chainman().m_pq_spend_watch.Close(watcher); }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;

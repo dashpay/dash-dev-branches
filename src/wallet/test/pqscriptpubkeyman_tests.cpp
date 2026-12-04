@@ -1347,6 +1347,84 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
     BOOST_CHECK(c.Info(dest).reused);
 }
 
+BOOST_AUTO_TEST_CASE(a_second_signer_that_spends_what_the_wallet_does_not_have)
+{
+    // The payment of the other copy spends the coin both have and one that only it knows: a
+    // coin at an address beyond the ones this wallet has made. What a post-quantum signature
+    // signs commits to both outputs, so this wallet needs the second from whoever has it.
+    TestWallet a{m_node.chain.get(), 24, true};
+    const CTxDestination dest{a.NewAddress(PQAddressType::SHRINCS)};
+    const CScript script{GetScriptForDestination(dest)};
+    TestWallet b{m_node.chain.get(), 24, false, a.Records(), CopyOfPermitDir(a.permit_dir)};
+    BOOST_REQUIRE(a.man.IsStatefulAllowed() && b.man.IsStatefulAllowed());
+    Spend from_a{a.man, dest, 1};
+    BOOST_REQUIRE_EQUAL(from_a.State(), 0U);
+
+    const COutPoint shared{uint256{1}, 0};
+    const COutPoint far{uint256{9}, 3};
+    const CTxOut shared_output{COIN, script};
+    const CTxOut far_output{5 * COIN, CScript{} << OP_2 << std::vector<unsigned char>(32, 0x77)};
+    CMutableTransaction payment;
+    payment.nVersion = 2;
+    payment.vin.emplace_back(far);
+    payment.vin.emplace_back(shared);
+    payment.vout.emplace_back(6 * COIN - 3000, CScript{} << OP_TRUE);
+    std::map<int, bilingual_str> errors;
+    b.man.SignTransaction(payment, {{shared, Coin{shared_output, 1, false}}, {far, Coin{far_output, 1, false}}}, SIGHASH_ALL, errors);
+    BOOST_REQUIRE(!payment.vin[1].scriptSig.empty());
+
+    const auto observe{[&](const CMutableTransaction& tx, const CTxOut& far_as_told) {
+        PrecomputedTransactionData txdata;
+        txdata.Init(tx, {far_as_told, shared_output}, /*force=*/true);
+        WalletBatch batch{a.wallet.GetDatabase()};
+        return a.man.ObserveUnvalidatedSpend(batch, script, CTransaction{tx}, 1, txdata);
+    }};
+    // The input may carry a signature made with a state by the key of the address, so it is
+    // looked at. Nothing is learned from it against an output that is not the one that was
+    // signed for, and nothing is remembered of it then: it is looked at again.
+    BOOST_CHECK(a.man.WantsUnvalidatedSpend(script, payment.vin[1]));
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(script, payment.vin[0]));
+    BOOST_CHECK(!observe(payment, CTxOut{5 * COIN - 1, far_output.scriptPubKey}));
+    BOOST_CHECK(!observe(payment, CTxOut{5 * COIN, CScript{} << OP_TRUE}));
+    BOOST_CHECK(a.man.IsStatefulAllowed());
+    BOOST_CHECK(a.man.WantsUnvalidatedSpend(script, payment.vin[1]));
+    // Neither from the same script in another transaction, which it is not a valid spend of
+    CMutableTransaction other_payment{payment};
+    other_payment.vout[0].nValue -= 1;
+    BOOST_CHECK(!observe(other_payment, far_output));
+    BOOST_CHECK(a.man.WantsUnvalidatedSpend(script, payment.vin[1]));
+    // With the output as it is, the signature verifies: a holder of the key made it, and
+    // this wallet did not
+    BOOST_CHECK(observe(payment, far_output));
+    BOOST_CHECK(!a.man.IsStatefulAllowed());
+    BOOST_REQUIRE(a.man.GetStatefulEnded());
+    BOOST_CHECK(a.man.GetStatefulEnded()->another_signer);
+    BOOST_CHECK(a.Info(dest).reused);
+    // The spend is known now, in this transaction and in any other that carries it
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(script, payment.vin[1]));
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(script, other_payment.vin[1]));
+    // and so is the signature for its message, behind a script that is written otherwise
+    CMutableTransaction respelled{payment};
+    respelled.vin[1].scriptSig = CScript{} << std::vector<unsigned char>{0x42};
+    respelled.vin[1].scriptSig.insert(respelled.vin[1].scriptSig.end(), payment.vin[1].scriptSig.begin(), payment.vin[1].scriptSig.end());
+    BOOST_CHECK(a.man.WantsUnvalidatedSpend(script, respelled.vin[1]));
+    BOOST_CHECK(observe(respelled, far_output));
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(script, respelled.vin[1]));
+
+    // What cannot carry such a signature is not looked at: a stateless one, zeroes, a spend
+    // through a leaf that is not the address's, the spend of another script
+    TestWallet stateless{m_node.chain.get(), 24, false, a.Records()};
+    BOOST_REQUIRE(!stateless.man.IsStatefulAllowed());
+    const Spend without_state{stateless.man, dest, 2};
+    BOOST_REQUIRE(!without_state.IsStateful());
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(script, without_state.tx.vin[0]));
+    CTxIn zeroes{shared};
+    zeroes.scriptSig = CScript{} << std::vector<unsigned char>(64, 0) << std::vector<unsigned char>{0x51} << std::vector<unsigned char>{0xd1};
+    BOOST_CHECK(pqsig::HasPQSpendShape(zeroes));
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(script, zeroes));
+    BOOST_CHECK(!a.man.WantsUnvalidatedSpend(far_output.scriptPubKey, from_a.tx.vin[0]));
+}
+
 BOOST_AUTO_TEST_CASE(a_load_that_is_refused_changes_nothing)
 {
     // A wallet file is read before the wallet knows whether it will be used: it may belong to
