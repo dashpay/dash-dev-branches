@@ -12,6 +12,7 @@
 #include <governance/superblock.h>
 #include <governance/vote.h>
 #include <masternode/sync.h>
+#include <pqmn/keys.h>
 
 #include <chainparams.h>
 #include <core_io.h>
@@ -472,10 +473,25 @@ static RPCHelpMan gobject_submit()
 }
 
 #ifdef ENABLE_WALLET
+static RPCArg LatticeVotingSeedArg()
+{
+    return {"pqVotingSeed", RPCArg::Type::STR_HEX, RPCArg::Default{""},
+            "The 32-byte seed of the lattice voting key (see \"protx pq_keygen voting\"). A masternode whose entry\n"
+            "names a lattice voting key votes on the funding of proposals with that key and with no other."};
+}
+
+static std::optional<pqmn::CSecretKey> ParseLatticeVotingSeed(const UniValue& value)
+{
+    if (value.isNull() || value.get_str().empty()) return std::nullopt;
+    auto key{IsHex(value.get_str()) ? pqmn::CSecretKey::FromSeed(pqmn::Role::VOTING, ParseHex(value.get_str())) : std::nullopt};
+    if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, "pqVotingSeed must be a 32-byte seed in hex");
+    return key;
+}
+
 static UniValue VoteWithMasternodes(const JSONRPCRequest& request, const CWallet& wallet,
                              const std::map<uint256, CKeyID>& votingKeys,
                              const uint256& hash, vote_signal_enum_t eVoteSignal,
-                             vote_outcome_enum_t eVoteOutcome)
+                             vote_outcome_enum_t eVoteOutcome, const std::optional<pqmn::CSecretKey>& lattice_key)
 {
     const NodeContext& node = EnsureAnyNodeContext(request.context);
     CHECK_NONFATAL(node.govman);
@@ -507,7 +523,21 @@ static UniValue VoteWithMasternodes(const JSONRPCRequest& request, const CWallet
 
         CGovernanceVote vote(dmn->collateralOutpoint, hash, eVoteSignal, eVoteOutcome);
 
-        if (!wallet.SignGovernanceVote(keyID, vote) || !vote.CheckSignature(keyID)) {
+        if (const pqmn::CMnState& pq{dmn->pdmnState->pq}; pq.HasVotingKey()) {
+            std::vector<uint8_t> sig;
+            if (!lattice_key || lattice_key->GetKeyId() != pq.votingKeyId ||
+                !lattice_key->Sign(pqmn::VoteMessage(pqmn::ChainId(Params().GetConsensus()), pqmn::Role::VOTING, proTxHash,
+                                                     vote.GetSignatureHash()),
+                                   sig)) {
+                nFailed++;
+                statusObj.pushKV("result", "failed");
+                statusObj.pushKV("errorMessage", strprintf("The masternode votes with its lattice voting key %s: pqVotingSeed "
+                                                           "must be the seed of that key.", pq.votingKeyId.ToString()));
+                resultsObj.pushKV(proTxHash.ToString(), statusObj);
+                continue;
+            }
+            vote.SetSignature(sig);
+        } else if (!wallet.SignGovernanceVote(keyID, vote) || !vote.CheckSignature(keyID)) {
             nFailed++;
             statusObj.pushKV("result", "failed");
             statusObj.pushKV("errorMessage", "Failure to sign.");
@@ -569,6 +599,7 @@ static RPCHelpMan gobject_vote_many()
             {"governance-hash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "hash of the governance object"},
             {"vote", RPCArg::Type::STR, RPCArg::Optional::NO, "vote, possible values: [funding|valid|delete|endorsed]"},
             {"vote-outcome", RPCArg::Type::STR, RPCArg::Optional::NO, "vote outcome, possible values: [yes|no|abstain]"},
+            LatticeVotingSeedArg(),
         },
         vote_results,
         RPCExamples{""},
@@ -595,7 +626,8 @@ static RPCHelpMan gobject_vote_many()
         }
     });
 
-    return VoteWithMasternodes(request, *wallet, votingKeys, hash, eVoteSignal, eVoteOutcome);
+    return VoteWithMasternodes(request, *wallet, votingKeys, hash, eVoteSignal, eVoteOutcome,
+                               ParseLatticeVotingSeed(request.params[3]));
 },
     };
 }
@@ -610,6 +642,7 @@ static RPCHelpMan gobject_vote_alias()
             {"vote", RPCArg::Type::STR, RPCArg::Optional::NO, "vote, possible values: [funding|valid|delete|endorsed]"},
             {"vote-outcome", RPCArg::Type::STR, RPCArg::Optional::NO, "vote outcome, possible values: [yes|no|abstain]"},
             {"protx-hash", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "masternode's proTxHash"},
+            LatticeVotingSeedArg(),
         },
         vote_results,
         RPCExamples{""},
@@ -641,7 +674,8 @@ static RPCHelpMan gobject_vote_alias()
     std::map<uint256, CKeyID> votingKeys;
     votingKeys.emplace(proTxHash, dmn->pdmnState->keyIDVoting);
 
-    return VoteWithMasternodes(request, *wallet, votingKeys, hash, eVoteSignal, eVoteOutcome);
+    return VoteWithMasternodes(request, *wallet, votingKeys, hash, eVoteSignal, eVoteOutcome,
+                               ParseLatticeVotingSeed(request.params[4]));
 },
     };
 }

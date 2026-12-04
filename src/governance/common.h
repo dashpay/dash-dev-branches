@@ -36,6 +36,10 @@ class Object
 {
 public:
     static constexpr size_t MAX_SIGNATURE_SIZE{96};
+    //! Of a masternode whose entry names a lattice operator key: its BLS signature followed
+    //! by the ML-DSA-65 signature of that key. Whether a signature may be larger than
+    //! MAX_SIGNATURE_SIZE is decided where the object is received and where it is validated.
+    static constexpr size_t MAX_LATTICE_SIGNATURE_SIZE{MAX_SIGNATURE_SIZE + 3309};
 
     Object() = default;
 
@@ -83,7 +87,7 @@ public:
                 obj.masternodeOutpoint
                 );
         if (!std::is_same_v<Stream, SigHashWriter>) {
-            READWRITE(LIMITED_VECTOR(obj.vchSig, MAX_SIGNATURE_SIZE));
+            READWRITE(LIMITED_VECTOR(obj.vchSig, MAX_LATTICE_SIGNATURE_SIZE));
         }
     }
 };

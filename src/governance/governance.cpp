@@ -11,6 +11,7 @@
 #include <governance/superblock.h>
 #include <masternode/meta.h>
 #include <masternode/sync.h>
+#include <pqmn/deployment.h>
 
 #include <chain.h>
 #include <chainparams.h>
@@ -45,17 +46,27 @@ constexpr std::chrono::seconds RELIABLE_PROPAGATION_TIME{60};
 // signatures by the voting key and BLS signatures by the operator key.
 bool UsesVotingKey(const CGovernanceVote& vote)
 {
-    return vote.GetSignal() == VOTE_SIGNAL_FUNDING && vote.GetSignatureSize() == CGovernanceVote::COMPACT_SIG_SIZE;
+    return vote.GetSignal() == VOTE_SIGNAL_FUNDING && (vote.GetSignatureSize() == CGovernanceVote::COMPACT_SIG_SIZE ||
+                                                       vote.GetSignatureSize() == CGovernanceVote::LATTICE_VOTING_SIG_SIZE);
 }
 
+// A vote with lattice signatures is up to 35 times the size of one without. The cache is
+// bounded by its number of entries, which was chosen for the small ones: the large ones are
+// kept only while it holds fewer entries than this, 56 MB of their signatures at most.
+constexpr size_t MAX_ORPHAN_VOTES_FOR_LATTICE_SIG{16384};
+
 bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, const CDeterministicMNList& tip_mn_list,
-                      const governance::OrphanVote& orphan_vote)
+                      const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
 {
+    if (orphan_vote.vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE &&
+        static_cast<size_t>(cache.GetSize()) >= MAX_ORPHAN_VOTES_FOR_LATTICE_SIG) {
+        return false;
+    }
     const auto& parent = orphan_vote.vote.GetParentHash();
     if (const auto cached{cache.Find(parent, orphan_vote)}) {
         // Only an unexpired vote that still verifies against the current key may suppress a new one
         const bool usable{cached->expiration >= Now<NodeSeconds>() &&
-                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote))};
+                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote), pq_keys)};
         if (usable && cached->vote.GetTimestamp() >= orphan_vote.vote.GetTimestamp()) return false;
         cache.Erase(parent, *cached);
     }
@@ -334,7 +345,7 @@ void CGovernanceManager::CheckOrphanVotes(const std::shared_ptr<CGovernanceObjec
         CGovernanceException e;
         if (orphan_vote.expiration < now) {
             fRemove = true;
-        } else if (govobj->ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, vote, e)) {
+        } else if (govobj->ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, vote, e, &m_dmnman)) {
             if (cmapVoteToObject.Insert(vote.GetHash(), govobj)) {
                 RelayVote(vote);
             }
@@ -718,7 +729,7 @@ std::vector<CInv> CGovernanceManager::GetSyncableVoteInvs(const uint256& nProp, 
 
         bool onlyVotingKeyAllowed = govobj.GetObjectType() == GovernanceObject::PROPOSAL && vote.GetSignal() == VOTE_SIGNAL_FUNDING;
 
-        if (filter.contains(nVoteHash) || !vote.IsValid(tip_mn_list, onlyVotingKeyAllowed)) {
+        if (filter.contains(nVoteHash) || !vote.IsValid(tip_mn_list, onlyVotingKeyAllowed, &m_dmnman)) {
             return;
         }
         invs.emplace_back(MSG_GOVERNANCE_OBJECT_VOTE, nVoteHash);
@@ -874,7 +885,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
 
     auto it = mapObjects.find(nHashGovobj);
     if (it == mapObjects.end()) {
-        if (!vote.IsValidForUnknownParent(tip_mn_list)) {
+        if (!vote.IsValidForUnknownParent(tip_mn_list, &m_dmnman)) {
             std::string msg{strprintf("CGovernanceManager::%s -- Invalid vote for unknown parent object %s, MN outpoint = %s, vote hash = %s",
                 __func__, nHashGovobj.ToString(), vote.GetMasternodeOutpoint().ToStringShort(), nHashVote.ToString())};
             LogPrint(BCLog::GOBJECT, "%s\n", msg);
@@ -887,7 +898,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         // which routinely happens during governance sync. Misbehaviour scores never decay.
         exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING);
         if (InsertOrphanVote(cmmapOrphanVotes, tip_mn_list,
-                             governance::OrphanVote{vote, Now<NodeSeconds>() + GOVERNANCE_ORPHAN_EXPIRATION_TIME})) {
+                             governance::OrphanVote{vote, Now<NodeSeconds>() + GOVERNANCE_ORPHAN_EXPIRATION_TIME}, &m_dmnman)) {
             hashToRequest = nHashGovobj; // Caller should request this object
         }
         LogPrint(BCLog::GOBJECT, "%s\n", msg);
@@ -902,7 +913,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         return false;
     }
 
-    bool fOk = govobj.ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, vote, exception);
+    bool fOk = govobj.ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, vote, exception, &m_dmnman);
     if (fOk) {
         fOk = cmapVoteToObject.Insert(nHashVote, it->second);
     }
@@ -1160,6 +1171,7 @@ void CGovernanceManager::UpdatedBlockTip(const CBlockIndex* pindex)
     if (!pindex) {
         return;
     }
+    m_lattice_signatures = IsPqmnActiveAfter(pindex, m_chainman);
 
     nCachedBlockHeight = pindex->nHeight;
     LogPrint(BCLog::GOBJECT, "CGovernanceManager::UpdatedBlockTip -- nCachedBlockHeight: %d\n", nCachedBlockHeight.load());
@@ -1234,6 +1246,12 @@ void CGovernanceManager::RemoveInvalidVotes()
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperator) && pdmnState.state.pubKeyOperator != oldDmn->pdmnState->pubKeyOperator) {
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
+        } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pq) &&
+                   (pdmnState.state.pq.votingKeyId != oldDmn->pdmnState->pq.votingKeyId ||
+                    pdmnState.state.pq.operatorKeyId != oldDmn->pdmnState->pq.operatorKeyId)) {
+            // A lattice key was set, replaced or removed: what the key before it signed, lattice
+            // or not, is no vote of this masternode any more
+            changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         }
     }
     for (const auto& id : diff.removedMns) {
@@ -1246,7 +1264,7 @@ void CGovernanceManager::RemoveInvalidVotes()
 
     for (const auto& outpoint : changedKeyMNs) {
         for (auto& [_, govobj] : mapObjects) {
-            auto removed = Assert(govobj)->RemoveInvalidVotes(tip_mn_list, outpoint);
+            auto removed = Assert(govobj)->RemoveInvalidVotes(tip_mn_list, outpoint, &m_dmnman);
             if (removed.empty()) {
                 continue;
             }

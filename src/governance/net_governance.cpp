@@ -169,6 +169,10 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
         // MAKE SURE WE HAVE A VALID REFERENCE TO THE TIP BEFORE CONTINUING
         CGovernanceObject govobj;
         vRecv >> GOVERNANCE_NETWORK(govobj);
+        if (govobj.GetSignatureSize() > Governance::Object::MAX_SIGNATURE_SIZE && !m_gov_manager.AcceptsLatticeSignatures()) {
+            // Malformed until a masternode can have a lattice operator key
+            throw std::ios_base::failure("bad governance object signature size");
+        }
 
         uint256 nHash = govobj.GetHash();
 
@@ -202,7 +206,7 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
         // in CGovernanceVote scores the peer instead of falling through to
         // the outer log-only handler.
         try {
-            vRecv >> GOVERNANCE_NETWORK(vote);
+            vRecv >> (m_gov_manager.AcceptsLatticeSignatures() ? GOVERNANCE_NETWORK_LATTICE : GOVERNANCE_NETWORK)(vote);
         } catch (const std::ios_base::failure&) {
             m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
             return;

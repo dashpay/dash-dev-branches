@@ -264,6 +264,8 @@ private:
     int64_t nTimeLastDiff{0};
     // keep track of current block height
     std::atomic<int> nCachedBlockHeight{0};
+    //! Whether masternodes can have lattice keys in the block after the tip
+    std::atomic<bool> m_lattice_signatures{false};
     object_ref_cm_t cmapVoteToObject;
     std::map<uint256, std::shared_ptr<CGovernanceObject>> mapPostponedObjects;
     std::set<uint256> setAdditionalRelayObjects;
@@ -298,6 +300,9 @@ public:
 
     // Getters/Setters
     int GetCachedBlockHeight() const { return nCachedBlockHeight; }
+    /** Whether votes and objects with the signatures of lattice keys are read from the network.
+     *  Until masternodes can have such keys they are malformed, as they always were. */
+    bool AcceptsLatticeSignatures() const { return m_lattice_signatures; }
     int64_t GetLastDiffTime() const { return nTimeLastDiff; }
     std::vector<CGovernanceVote> GetCurrentVotes(const uint256& nParentHash, const COutPoint& mnCollateralOutpointFilter) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_store);
