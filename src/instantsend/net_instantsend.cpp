@@ -324,6 +324,9 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         }
         return;
     }
+    // Members and masternodes relay over connections that proved a masternode key; of any other peer few locks of
+    // BLS24-509 are verified together (CInstantSendManager::MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH)
+    const bool limited{bls24_lock && pfrom.GetVerifiedProRegTxHash().IsNull()};
     if (bls24_lock && m_peer_manager->PeerDiscreditedBls24(from)) {
         // A lock of BLS24-509 from this peer failed its verification; the others are learnt from another
         return;
@@ -359,7 +362,7 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         // a block behind them. What a lock binds is a rule of block heights, never of the tip at
         // which it arrived, so the lock is not dropped: it is kept and judged again when the tip
         // changes. A lock of BLS12-381 is taken at any tip, for the blocks it binds.
-        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash}) && m_is_manager.HoldLock(from, hash, std::move(islock))) {
+        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash}) && m_is_manager.HoldLock(from, hash, std::move(islock), limited)) {
             WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
         }
         return;
@@ -369,7 +372,7 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend -- ISDLOCK txid=%s, islock=%s: received islock, peer=%d\n",
                  islock->txid.ToString(), hash.ToString(), from);
 
-        m_is_manager.EnqueueInstantSendLock(from, hash, std::move(islock));
+        m_is_manager.EnqueueInstantSendLock(from, hash, std::move(islock), limited);
         // Enqueued locks count as AlreadyHave, no need to request them from anyone anymore.
         WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
     }

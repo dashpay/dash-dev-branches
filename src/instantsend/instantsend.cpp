@@ -30,7 +30,7 @@ CInstantSendManager::~CInstantSendManager() = default;
 bool ShouldReportISLockTiming() { return g_stats_client->active() || LogAcceptDebug(BCLog::INSTANTSEND); }
 
 void CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& hash,
-                                                 std::shared_ptr<instantsend::InstantSendLock> islock)
+                                                 std::shared_ptr<instantsend::InstantSendLock> islock, bool limited)
 {
     if (ShouldReportISLockTiming()) {
         auto time_diff = [&]() -> int64_t {
@@ -57,7 +57,7 @@ void CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& has
                  __func__, pendingInstantSendLocks.size(), hash.ToString(), from);
         return;
     }
-    pendingInstantSendLocks.emplace(hash, instantsend::PendingISLockFromPeer{from, std::move(islock)});
+    pendingInstantSendLocks.emplace(hash, instantsend::PendingISLockFromPeer{.node_id = from, .islock = std::move(islock), .limited = limited});
 }
 
 void CInstantSendManager::SetFetchPendingActive(bool active)
@@ -80,11 +80,17 @@ instantsend::PendingState CInstantSendManager::FetchPendingLocks()
     std::vector<uint256> removed;
     removed.reserve(std::min(maxCount, pendingInstantSendLocks.size()));
 
+    std::map<NodeId, size_t> limited_of_peer;
     for (auto& [islockHash, pending] : pendingInstantSendLocks) {
         // Check if we've reached max count
         if (ret.m_pending_is.size() >= maxCount) {
             ret.m_pending_work = true;
             break;
+        }
+        if (pending.limited && ++limited_of_peer[pending.node_id] > MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH) {
+            // With the next batch, when it is known whether this peer's locks verify
+            ret.m_pending_work = true;
+            continue;
         }
         ret.m_pending_is.push_back(instantsend::PendingISLockEntry{std::move(pending), islockHash});
         removed.emplace_back(islockHash);
@@ -518,7 +524,7 @@ void CInstantSendManager::ReleaseHeldLocks()
     }
 }
 
-bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock)
+bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock, bool limited)
 {
     LOCK(cs_pendingLocks);
     if (m_held_lock_hashes.count(hash) != 0) return true;
@@ -537,7 +543,8 @@ bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend
     m_held_lock_inputs += inputs;
     m_held_lock_hashes.insert(hash);
     const uint256 txid{islock->txid};
-    m_held_locks.emplace(txid, HeldLock{{from, std::move(islock)}, hash, GetTime<std::chrono::seconds>().count()});
+    m_held_locks.emplace(txid, HeldLock{{.node_id = from, .islock = std::move(islock), .limited = limited}, hash,
+                                        GetTime<std::chrono::seconds>().count()});
     return true;
 }
 

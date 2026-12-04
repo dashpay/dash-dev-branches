@@ -17,6 +17,7 @@ import importlib.util
 from io import BytesIO
 import os
 import shutil
+import struct
 import time
 
 from test_framework.messages import (
@@ -24,7 +25,9 @@ from test_framework.messages import (
     CFinalCommitmentPayload,
     CInv,
     COIN,
+    COutPoint,
     CTransaction,
+    MSG_GOVERNANCE_OBJECT_VOTE,
     hash256,
     msg_clsig,
     msg_clsigbls24,
@@ -36,7 +39,9 @@ from test_framework.messages import (
     ser_uint256,
     tx_from_hex,
     uint256_from_str,
+    uint256_to_string,
 )
+from test_framework.governance import prepare_object
 from test_framework.p2p import P2PInterface, P2PMnListDiffStore
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import (
@@ -219,6 +224,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_invalid_chainlocks()
         self.test_instantsend_after_switch()
         self.test_invalid_instantsend_locks()
+        self.test_invalid_votes_from_a_peer()
         self.test_masternode_list_diff()
         self.test_signers_offline()
         self.test_restart_and_fresh_sync()
@@ -959,6 +965,11 @@ class Bls24QuorumsTest(DashTestFramework):
         for refused in (replay, old_scheme):
             with node.assert_debug_log(["invalid CLSIG"]):
                 asked.announce_clsig(refused)
+        # That was the one ChainLock on BLS24-509 verified for this peer: another that the node asks it for is not looked at
+        another = msg_clsigbls24(height, int(block_hash, 16),
+                                 self.reference().encode(self.reference().sign(0x4242, b"\x11" * 32), SIG_SIZE_BLS24_509))
+        with node.assert_debug_log([], unexpected_msgs=["invalid CLSIG"]):
+            asked.announce_clsig(another)
         assert not node.getblock(block_hash)["chainlock"]
         assert_equal(node.getbestchainlock()["height"], tip_height)
 
@@ -1048,6 +1059,26 @@ class Bls24QuorumsTest(DashTestFramework):
             self.bump_mocktime(1)
         assert_equal(node.getislocks([txid]), ["None"])
         node.disconnect_p2ps()
+        # Thirty-two locks that carry a signature, from a peer that proved no masternode key, all there
+        # before any is checked: two are verified, against the quorums of the cycle and of the one
+        # before, and when they fail the peer's others are not
+        peer = node.add_p2p_connection(P2PInterface())
+        node.setinstantsendworkeractive(False)
+        for i in range(32):
+            peer.send_message(msg_isdlock(2, [COutPoint(0xb1524 + i, 0)], 0xfa4e + i, cycle_hash, bytes.fromhex(valid_lock["signature"])))
+        peer.sync_with_ping()
+        log_before = os.path.getsize(node.debug_log_path)
+        with node.assert_debug_log(["Misbehaving: peer="], timeout=30):
+            node.setinstantsendworkeractive(True)
+            self.bump_mocktime(1)
+        peer.sync_with_ping()
+        self.wait_until(lambda: node.getislocks([txid]) == ["None"] and self.pending_locks_drained(node, log_before))
+        with open(node.debug_log_path, encoding="utf8") as log:
+            log.seek(log_before)
+            verified = [int(line.split("count=")[1].split(",")[0]) for line in log if "verified locks. count=" in line]
+        assert_greater_than(sum(verified), 0)
+        assert_greater_than(2 * 2 + 1, sum(verified))
+        node.disconnect_p2ps()
 
         for i in range(1, len(self.nodes)):
             self.connect_nodes(i, 0)
@@ -1057,6 +1088,53 @@ class Bls24QuorumsTest(DashTestFramework):
         self.wait_for_instantlock(txid)
         assert_equal(node.getislocks([txid])[0]["hex"][:2], "02")
         self.generate(node, 1, sync_fun=self.sync_blocks)
+
+    def test_invalid_votes_from_a_peer(self):
+        node = self.nodes[0]
+        self.log.info("Votes with an invalid signature on BLS24-509: the first is verified and scored, the peer's others are not looked at")
+        proposal_time = self.mocktime
+        proposal = prepare_object(node, 1, uint256_to_string(0), proposal_time, 1, "Proposal", 1, node.getnewaddress())
+        # A block takes its collateral once it is locked
+        self.wait_for_instantlock(proposal["collateralHash"])
+        self.bump_mocktime(6)
+        self.generate(node, 6, sync_fun=self.sync_blocks)
+        parent = int(node.gobject("submit", "0", 1, proposal_time, proposal["hex"], proposal["collateralHash"]), 16)
+        info = node.protx("info", self.mninfo[0].proTxHash)
+        assert info["state"]["pubKeyOperatorBls24"] != ""
+        outpoint = COutPoint(int(info["collateralHash"], 16), info["collateralIndex"])
+        # A point of the group, so that the pairing is what refuses it
+        signature = self.reference().encode(self.reference().sign(0x4242, b"\x11" * 32), SIG_SIZE_BLS24_509)
+        peer = node.add_p2p_connection(P2PInterface())
+        def send_vote(vote_time):
+            signal, outcome = 2, 1  # "valid", yes: a vote the operator key signs
+            fields = ser_uint256(parent) + struct.pack("<ii", signal, outcome) + struct.pack("<q", vote_time)
+            vote_hash = uint256_from_str(hash256(outpoint.serialize() + b"\x00" + b"\xff" * 4 + fields))
+            peer.send_message(msg_inv([CInv(MSG_GOVERNANCE_OBJECT_VOTE, vote_hash)]))
+            peer.send_message(msg_generic(b"govobjvote", outpoint.serialize() + ser_uint256(parent) + struct.pack("<ii", outcome, signal) +
+                                          struct.pack("<q", vote_time) + ser_string(signature)))
+            peer.sync_with_ping()
+        with node.assert_debug_log(["CGovernanceVote::CheckSignature -- VerifyInsecure() failed", "Misbehaving: peer="]):
+            send_vote(self.mocktime)
+        with node.assert_debug_log([], unexpected_msgs=["VerifyInsecure() failed", "Misbehaving: peer="]):
+            for i in range(1, 6):
+                send_vote(self.mocktime + i)
+        assert peer.is_connected
+        node.disconnect_p2ps()
+
+    def reference(self):
+        """contrib/bls24/reference.py as a module"""
+        if getattr(self, "reference_module", None) is None:
+            path = os.path.join(self.config["environment"]["SRCDIR"], "contrib", "bls24", "reference.py")
+            spec = importlib.util.spec_from_file_location("bls24_reference", path)
+            self.reference_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.reference_module)
+        return self.reference_module
+
+    def pending_locks_drained(self, node, log_before):
+        """Whether every lock that waited has been through a batch: 32 of them, checked or left unchecked"""
+        with open(node.debug_log_path, encoding="utf8") as log:
+            log.seek(log_before)
+            return sum("verification failed" in line for line in log) >= 32
 
     def chainlock_quorum_members(self, height):
         """The masternodes of the quorum that signs the ChainLock of a block at this height"""

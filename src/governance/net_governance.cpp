@@ -4,6 +4,7 @@
 
 #include <governance/net_governance.h>
 
+#include <bls24/enabled.h>
 #include <chainparams.h>
 #include <common/bloom.h>
 #include <evo/deterministicmns.h>
@@ -187,11 +188,20 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             return;
         }
 
+        // An object that a masternode signed with a key on BLS24-509 (a trigger) costs a verification of that
+        // curve to refuse, fifteen times one of BLS12-381, and the score lets a peer send five
+        const bool bls24_object{bls24::Enabled() && govobj.Object().vchSig.size() == CGovernanceVote::BLS24_SIG_SIZE};
+        if (bls24_object && m_peer_manager->PeerDiscreditedBls24(peer.GetId())) {
+            // One such object of this peer was refused; the others are learnt from another
+            return;
+        }
+
         if (WITH_LOCK(::cs_main, return m_gov_manager.ProcessObject(peer.GetLogString(), nHash, govobj))) {
             WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_GOVERNANCE_OBJECT, nHash}));
         } else {
             // apply node's ban score
             m_peer_manager->PeerMisbehaving(peer.GetId(), 20);
+            if (bls24_object) m_peer_manager->PeerDiscreditBls24(peer.GetId());
         }
     }
 

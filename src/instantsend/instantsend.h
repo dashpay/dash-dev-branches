@@ -39,6 +39,8 @@ struct PendingISLockFromPeer {
     InstantSendLockPtr islock;
     //! Verified and announced while it waited for its transaction, so peers may still request it
     bool verified{false};
+    //! Of BLS24-509, from a peer that proved no masternode key: few of one such peer are verified together
+    bool limited{false};
 };
 
 struct PendingISLockEntry : PendingISLockFromPeer {
@@ -66,6 +68,11 @@ private:
     // never triggers legitimately, but it bounds memory if a peer floods locks faster than
     // they can be processed.
     static constexpr size_t MAX_PENDING_INSTANTSEND_LOCKS{1024};
+    //! Locks are verified in batches of up to 32, and a batch that fails is verified again by peer and against
+    //! the quorums of the cycle before. On BLS24-509 a lock in a batch costs 54 M instructions against 12 M on
+    //! BLS12-381, so a batch takes two unverified locks of a peer that proved no masternode key and leaves its
+    //! others for the next: what 32 that fail cost on BLS12-381. If the two fail, the others are not verified.
+    static constexpr size_t MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH{2};
 
     mutable Mutex cs_pendingLocks;
     // Incoming and not verified yet
@@ -185,14 +192,16 @@ public:
     void SetBls12LocksFinal() { m_bls12_locks_final = true; }
     [[nodiscard]] bool Bls12LocksFinal() const { return m_bls12_locks_final; }
     //! Keep a lock of BLS24-509 that came before this node's chain decided the switch. False if there is no room.
-    bool HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock)
+    bool HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock, bool limited)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
     // This helper returns up to 32 pending locks and remove them from queue of pending
     [[nodiscard]] instantsend::PendingState FetchPendingLocks() EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    void EnqueueInstantSendLock(NodeId from, const uint256& hash, std::shared_ptr<instantsend::InstantSendLock> islock)
+    //! `limited`: see PendingISLockFromPeer
+    void EnqueueInstantSendLock(NodeId from, const uint256& hash, std::shared_ptr<instantsend::InstantSendLock> islock,
+                                bool limited = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void SetFetchPendingActive(bool active) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     [[nodiscard]] std::vector<CTransactionRef> PrepareTxToRetry()
