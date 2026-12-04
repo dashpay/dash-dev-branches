@@ -7,7 +7,6 @@
 
 #include <bls/bls.h>
 #include <checkqueue.h>
-#include <common/bloom.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <llmq/cache.h>
 #include <llmq/params.h>
@@ -114,8 +113,11 @@ private:
     mutable Mutex minableCommitmentsCs;
     std::map<std::pair<Consensus::LLMQType, uint256>, uint256> minableCommitmentsByQuorum GUARDED_BY(minableCommitmentsCs);
     std::map<uint256, CFinalCommitment> minableCommitments GUARDED_BY(minableCommitmentsCs);
-    //! The hashes of the commitments of quorum types on BLS24-509 that failed their verification: not asked for again
-    mutable CRollingBloomFilter m_bls24_refused_commitments GUARDED_BY(minableCommitmentsCs){1000, 0.000001};
+    //! The hashes of the commitments of quorum types on BLS24-509 that failed their verification: not asked for
+    //! again. One is added per verification that failed, which is two per quorum for peers that proved no
+    //! masternode key: far below this, at which the set is emptied
+    static constexpr size_t MAX_BLS24_REFUSED_COMMITMENTS{1024};
+    Uint256HashSet m_bls24_refused_commitments GUARDED_BY(minableCommitmentsCs);
     //! How many such commitments of each quorum came from peers that proved no masternode key. A
     //! verification that fails costs 0.6 to 5.4 G instructions, and the commitment that makes it
     //! fail costs its sender a signature: only this many are verified for such peers, of a quorum.

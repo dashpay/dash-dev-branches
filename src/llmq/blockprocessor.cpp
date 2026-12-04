@@ -259,6 +259,8 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
             LOCK(minableCommitmentsCs);
             // The same bytes are not asked for again, and what is verified of this quorum for peers
             // without MNAUTH is counted
+            if (m_bls24_refused_commitments.size() >= MAX_BLS24_REFUSED_COMMITMENTS)
+                m_bls24_refused_commitments.clear();
             m_bls24_refused_commitments.insert(raw_hash);
             if (outsider) {
                 if (m_bls24_refused_from_outsiders.size() >= MAX_BLS24_REFUSED_QUORUMS)
@@ -591,7 +593,7 @@ bool CQuorumBlockProcessor::UndoBlock(const Chainstate& chainstate, const CBlock
     {
         // What was refused was refused on the chain as it was
         LOCK(minableCommitmentsCs);
-        m_bls24_refused_commitments.reset();
+        m_bls24_refused_commitments.clear();
         m_bls24_refused_from_outsiders.clear();
     }
 
@@ -1370,7 +1372,7 @@ std::optional<std::vector<const CBlockIndex*>> TraverseScanSequences(bool indexe
 bool CQuorumBlockProcessor::HasRefusedCommitment(const uint256& hash) const
 {
     LOCK(minableCommitmentsCs);
-    return m_bls24_refused_commitments.contains(hash);
+    return m_bls24_refused_commitments.count(hash) != 0;
 }
 
 bool CQuorumBlockProcessor::HasMineableCommitment(const uint256& hash) const

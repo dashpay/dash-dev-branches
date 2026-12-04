@@ -24,8 +24,6 @@
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
 
-#include <boost/multiprecision/cpp_int.hpp>
-
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -196,27 +194,76 @@ FUZZ_TARGET(bls24_objects_deserialize, .init = initialize_bls24)
 }
 
 namespace {
-using BigNumber = boost::multiprecision::cpp_int;
 using ScalarBytes = std::array<uint8_t, bls24::SCALAR_SIZE>;
+//! A number of up to twice the size of a scalar and a byte, big-endian: the reference that the arithmetic of
+//! src/bls24/fr.h is compared with works on bytes, one at a time, and shares nothing with it
+using WideBytes = std::array<uint8_t, 2 * bls24::SCALAR_SIZE + 1>;
 
-BigNumber NumberOf(Span<const uint8_t> bytes)
+WideBytes WideOf(Span<const uint8_t> bytes)
 {
-    BigNumber number{0};
-    for (const uint8_t byte : bytes) {
-        number = (number << 8) | byte;
-    }
-    return number;
+    WideBytes wide{};
+    std::copy(bytes.begin(), bytes.end(), wide.end() - bytes.size());
+    return wide;
 }
 
-ScalarBytes BytesOf(BigNumber number)
+WideBytes Sum(const WideBytes& a, const WideBytes& b)
 {
-    ScalarBytes bytes;
-    for (size_t i{bytes.size()}; i > 0; i--) {
-        bytes[i - 1] = static_cast<uint8_t>(number & 0xff);
-        number >>= 8;
+    WideBytes sum;
+    unsigned carry{0};
+    for (size_t i{sum.size()}; i > 0; i--) {
+        carry += a[i - 1] + b[i - 1];
+        sum[i - 1] = static_cast<uint8_t>(carry);
+        carry >>= 8;
     }
-    assert(number == 0);
-    return bytes;
+    assert(carry == 0);
+    return sum;
+}
+
+//! The product of two numbers of at most the size of a scalar each
+WideBytes Product(Span<const uint8_t> a, Span<const uint8_t> b)
+{
+    assert(a.size() <= bls24::SCALAR_SIZE && b.size() <= bls24::SCALAR_SIZE);
+    std::array<uint32_t, 2 * bls24::SCALAR_SIZE + 1> columns{};
+    for (size_t i{0}; i < a.size(); i++) {
+        for (size_t j{0}; j < b.size(); j++) {
+            columns[(a.size() - 1 - i) + (b.size() - 1 - j)] += uint32_t{a[i]} * b[j];
+        }
+    }
+    WideBytes product;
+    uint32_t carry{0};
+    for (size_t k{0}; k < columns.size(); k++) {
+        carry += columns[k];
+        product[product.size() - 1 - k] = static_cast<uint8_t>(carry);
+        carry >>= 8;
+    }
+    assert(carry == 0);
+    return product;
+}
+
+//! The remainder modulo the group order, bit by bit
+ScalarBytes Remainder(const WideBytes& number, const ScalarBytes& order)
+{
+    std::array<uint8_t, bls24::SCALAR_SIZE + 1> remainder{};
+    for (size_t bit{0}; bit < 8 * number.size(); bit++) {
+        for (size_t i{0}; i + 1 < remainder.size(); i++) {
+            remainder[i] = static_cast<uint8_t>(remainder[i] << 1 | remainder[i + 1] >> 7);
+        }
+        remainder.back() = static_cast<uint8_t>(remainder.back() << 1 | (number[bit / 8] >> (7 - bit % 8) & 1));
+        if (remainder[0] != 0 ||
+            !std::lexicographical_compare(remainder.begin() + 1, remainder.end(), order.begin(), order.end())) {
+            int borrow{0};
+            for (size_t i{remainder.size()}; i > 0; i--) {
+                const int difference{remainder[i - 1] - (i > 1 ? order[i - 2] : 0) - borrow};
+                remainder[i - 1] = static_cast<uint8_t>(difference);
+                borrow = difference < 0;
+            }
+            assert(borrow == 0);
+        }
+    }
+    assert(remainder[0] == 0);
+    ScalarBytes out;
+    std::copy(remainder.begin() + 1, remainder.end(), out.begin());
+    return out;
 }
 
 ScalarBytes ConsumeScalarBytes(FuzzedDataProvider& provider)
@@ -228,11 +275,11 @@ ScalarBytes ConsumeScalarBytes(FuzzedDataProvider& provider)
 }
 
 /** The arithmetic modulo the group order in words of one width, on numbers and a polynomial from the
- *  input, against big numbers: the sum, the product, the reduction of any 52 bytes and the value of a
+ *  input, against the reference: the sum, the product, the reduction of any 52 bytes and the value of a
  *  polynomial at a point. Returns what it computed, for the other width to be compared with. */
 template <typename Word>
 std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficients, Span<const uint8_t> x,
-                                      const BigNumber& order)
+                                      const ScalarBytes& order)
 {
     using Field = bls24::fr::Field<Word>;
     const ScalarBytes& a{coefficients.front()};
@@ -240,25 +287,25 @@ std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficien
     std::array<ScalarBytes, 4> out;
 
     Field::AddBytes(out[0].data(), a.data(), b.data());
-    assert(out[0] == BytesOf((NumberOf(a) + NumberOf(b)) % order));
+    assert(out[0] == Remainder(Sum(WideOf(a), WideOf(b)), order));
 
     Field::Store(out[1].data(), Field::MontgomeryMul(Field::ToMontgomery(Field::Load(a.data(), a.size())),
                                                      Field::Load(b.data(), b.size())));
-    assert(out[1] == BytesOf(NumberOf(a) * NumberOf(b) % order));
+    assert(out[1] == Remainder(Product(a, b), order));
 
     Field::Store(out[2].data(), Field::Load(a.data(), a.size()));
-    assert(out[2] == BytesOf(NumberOf(a) % order));
+    assert(out[2] == Remainder(WideOf(a), order));
 
     std::vector<const uint8_t*> pointers;
-    BigNumber value{0};
+    ScalarBytes value{};
     for (const ScalarBytes& coefficient : coefficients) {
         pointers.push_back(coefficient.data());
     }
     for (size_t i{coefficients.size()}; i > 0; i--) {
-        value = (value * NumberOf(x) + NumberOf(coefficients[i - 1])) % order;
+        value = Remainder(Sum(Product(value, x), WideOf(coefficients[i - 1])), order);
     }
     Field::Evaluate(out[3].data(), pointers.data(), pointers.size(), x.data(), x.size());
-    assert(out[3] == BytesOf(value));
+    assert(out[3] == value);
     return out;
 }
 } // namespace
@@ -274,7 +321,7 @@ FUZZ_TARGET(bls24_scalar_fields, .init = initialize_bls24)
     }
     const std::vector<uint8_t> x{
         provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, bls24::SCALAR_SIZE))};
-    static const BigNumber order{NumberOf(bls24::GroupOrder())};
+    const ScalarBytes order{bls24::GroupOrder()};
 
     const auto narrow{CheckField<uint32_t>(coefficients, x, order)};
 #ifdef __SIZEOF_INT128__
