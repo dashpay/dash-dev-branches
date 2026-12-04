@@ -152,6 +152,9 @@ private:
     //! last change of the tip: what a lock binds in the next block is judged by these
     std::atomic<int> m_view_tip_height{-1};
     std::atomic<int> m_view_switch_height{0};
+    //! The last checkpoint of the release on a network with quorums on BLS24-509, at or below which a lock of
+    //! BLS12-381 binds nothing (instantsend::InstantSendLock::IsSupersededByCheckpoint); -1 for none
+    const int m_checkpoint_height;
     //! A ChainLock at or above the block below the switch is known: nothing below the switch can
     //! change any more, so that a lock of BLS12-381 has nothing left to bind
     std::atomic<bool> m_bls12_locks_final{false};
@@ -245,9 +248,18 @@ public:
     //! `kept`: the lock is one of BLS12-381 and a lock of BLS24-509 has its transaction or an input of it: it is
     //! kept beside that one (instantsend::CInstantSendDb::WriteNewInstantSendLock) and binds where that one does not
     bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from, bool& kept) const;
-    static bool KeptLocksBind(int switch_height);
-    //! The switch the chain of the tip has decided, as of the last change of the tip; 0 if none
-    int ViewSwitchHeight() const { return m_view_switch_height; }
+    //! Whether a lock of this version binds the block at block_height on a chain that decided switch_height:
+    //! instantsend::InstantSendLock::Binds, less the blocks that the release gives
+    [[nodiscard]] bool Binds(uint8_t version, int switch_height, int block_height) const;
+    //! Whether a lock of BLS12-381 that is kept beside the lock of BLS24-509 that took its place binds that block
+    [[nodiscard]] bool KeptLocksBind(int switch_height, int block_height) const;
+    //! The same for the block after the tip
+    [[nodiscard]] bool KeptLocksBindNextBlock() const;
+    //! Whether this node takes a lock of BLS12-381 that it is sent: until none of the blocks that such a lock
+    //! binds can change. Nothing is asked of what this node alone knows (its tip, the headers it was given,
+    //! whether it has synchronised): two nodes of one release on the same chain that are offered the same lock
+    //! both take it, or both hold a ChainLock at or above the block below the switch.
+    [[nodiscard]] bool TakesBls12Locks() const;
 
     bool AlreadyHave(const CInv& inv) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     bool GetInstantSendLockByHash(const uint256& hash, instantsend::InstantSendLock& ret) const

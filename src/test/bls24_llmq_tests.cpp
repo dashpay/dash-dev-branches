@@ -707,16 +707,26 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
         BOOST_CHECK(!Lock::Binds(1, switch_height, height));
         BOOST_CHECK(Lock::Binds(2, switch_height, height));
     }
-    // While the next block is one that the release gives, a lock of the first version is left aside as a ChainLock
-    // of BLS12-381 is: no lock changes a block up to the checkpoint. One of the second version is taken
-    const int checkpoint{1200};
-    for (const int tip : {0, 999, 1000, 1199}) {
-        BOOST_CHECK(Lock::IsSupersededByCheckpoint(1, tip, checkpoint));
-        BOOST_CHECK(!Lock::IsSupersededByCheckpoint(2, tip, checkpoint));
+    // A lock of the first version binds nothing in a block that the release gives, as a ChainLock of BLS12-381
+    // names none: no lock changes a block up to the last checkpoint. A rule of the block's height, the
+    // checkpoint's own included, whatever the tip of the node. One of the second version binds there
+    const int checkpoint{990};
+    for (const int height : {0, 989, 990}) {
+        BOOST_CHECK(Lock::IsSupersededByCheckpoint(1, height, checkpoint));
+        BOOST_CHECK(!Lock::IsSupersededByCheckpoint(2, height, checkpoint));
     }
-    for (const int tip : {1200, 1201}) {
-        BOOST_CHECK(!Lock::IsSupersededByCheckpoint(1, tip, checkpoint));
+    for (const int height : {991, 999, 1000}) {
+        BOOST_CHECK(!Lock::IsSupersededByCheckpoint(1, height, checkpoint));
     }
+    // Without a checkpoint no block is given
+    BOOST_CHECK(!Lock::IsSupersededByCheckpoint(1, 0, -1));
+    // No block is left for a lock of the first version where the release gives every block below the switch
+    // that the chain decided, and one is left until the chain has decided
+    BOOST_CHECK(!Lock::Bls12LocksBindNothing(switch_height, switch_height - 2));
+    BOOST_CHECK(Lock::Bls12LocksBindNothing(switch_height, switch_height - 1));
+    BOOST_CHECK(Lock::Bls12LocksBindNothing(switch_height, switch_height + 100));
+    BOOST_CHECK(!Lock::Bls12LocksBindNothing(0, switch_height + 100));
+    BOOST_CHECK(!Lock::Bls12LocksBindNothing(0, -1));
     // No other version
     BOOST_CHECK(!Lock::Binds(0, switch_height, 990));
     BOOST_CHECK(!Lock::Binds(3, switch_height, 990));

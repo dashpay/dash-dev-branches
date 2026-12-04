@@ -80,13 +80,23 @@ struct InstantSendLock {
         return version == CURRENT_VERSION && (switch_height == 0 || block_height < switch_height);
     }
 
-    /** Whether a node of a network with quorums on BLS24-509 leaves a lock of this version aside while its tip is
-     *  at this height: one of BLS12-381 below the last checkpoint of the release. Every block up to the checkpoint
-     *  is given by the release and no lock changes one of them, and a lock of that curve is one that a forger can
-     *  make against a block of that chain. The counterpart of chainlock::ChainLockSig::IsSupersededByCheckpoint. */
-    [[nodiscard]] static bool IsSupersededByCheckpoint(uint8_t version, int tip_height, int checkpoint_height)
+    /** Whether, on a network with quorums on BLS24-509, a lock of this version binds nothing in a block at this
+     *  height because the release gives the block: a lock of BLS12-381, in a block at or below the last checkpoint
+     *  of the release. No lock changes a block of that chain, and a lock of that curve is one that a forger can
+     *  make against one. A rule of the block's height like Binds, whatever the tip of the node that asks; the
+     *  counterpart of chainlock::ChainLockSig::IsSupersededByCheckpoint. A checkpoint_height of -1 is no
+     *  checkpoint. */
+    [[nodiscard]] static bool IsSupersededByCheckpoint(uint8_t version, int block_height, int checkpoint_height)
     {
-        return version != BLS24_VERSION && tip_height < checkpoint_height;
+        return version != BLS24_VERSION && block_height <= checkpoint_height;
+    }
+
+    /** Whether no block is left that a lock of BLS12-381 binds, on a chain that decided switch_height (0 for none)
+     *  in a release with this last checkpoint: such a lock binds the blocks below the switch, and the release
+     *  gives every one of them. A node need not take one then. */
+    [[nodiscard]] static bool Bls12LocksBindNothing(int switch_height, int checkpoint_height)
+    {
+        return switch_height != 0 && switch_height - 1 <= checkpoint_height;
     }
 
     uint256 GetRequestId() const;

@@ -19,9 +19,18 @@ using node::fImporting;
 using node::fReindex;
 
 namespace llmq {
+namespace {
+int LastCheckpointForLocks()
+{
+    const auto& checkpoints{Params().Checkpoints().mapCheckpoints};
+    return Params().GetConsensus().HasBls24Quorums() && !checkpoints.empty() ? checkpoints.rbegin()->first : -1;
+}
+} // anonymous namespace
+
 CInstantSendManager::CInstantSendManager(CSporkManager& sporkman, const util::DbWrapperParams& db_params) :
     db{db_params},
-    spork_manager{sporkman}
+    spork_manager{sporkman},
+    m_checkpoint_height{LastCheckpointForLocks()}
 {
 }
 
@@ -529,9 +538,21 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetKeptLockByTxid(const uin
     return db.GetKeptLockByTxid(txid);
 }
 
+bool CInstantSendManager::Binds(uint8_t version, int switch_height, int block_height) const
+{
+    return instantsend::InstantSendLock::Binds(version, switch_height, block_height) &&
+           !instantsend::InstantSendLock::IsSupersededByCheckpoint(version, block_height, m_checkpoint_height);
+}
+
 bool CInstantSendManager::BindsNextBlock(uint8_t version) const
 {
-    return instantsend::InstantSendLock::Binds(version, m_view_switch_height, m_view_tip_height + 1);
+    return Binds(version, m_view_switch_height, m_view_tip_height + 1);
+}
+
+bool CInstantSendManager::TakesBls12Locks() const
+{
+    return !m_bls12_locks_final &&
+           !instantsend::InstantSendLock::Bls12LocksBindNothing(m_view_switch_height, m_checkpoint_height);
 }
 
 bool CInstantSendManager::IsFinalVersion(uint8_t version) const
@@ -550,7 +571,7 @@ bool CInstantSendManager::IsLocked(const uint256& txHash) const
     if (!db.KnownInstantSendLock(islock_hash)) {
         // A lock of BLS12-381 that is kept beside the lock of BLS24-509 of another transaction, on an input they
         // share, is the transaction's only lock: it answers here as it does for a block (IsLocked below)
-        return KeptLocksBind(m_view_switch_height) && db.GetKeptLockByTxid(txHash) != nullptr;
+        return KeptLocksBindNextBlock() && db.GetKeptLockByTxid(txHash) != nullptr;
     }
     if (!bls24::Enabled()) return true;
     // A lock that is known and no longer kept was removed with its transaction in a ChainLocked block
@@ -576,18 +597,24 @@ bool CInstantSendManager::IsLocked(const uint256& txHash, int switch_height, int
     if (db.KnownInstantSendLock(islock_hash)) {
         if (!bls24::Enabled()) return true;
         const auto islock{db.GetInstantSendLockByHash(islock_hash)};
-        if (islock == nullptr || instantsend::InstantSendLock::Binds(islock->nVersion, switch_height, block_height)) {
+        if (islock == nullptr || Binds(islock->nVersion, switch_height, block_height)) {
             return true;
         }
     }
-    return KeptLocksBind(switch_height) && db.GetKeptLockByTxid(txHash) != nullptr;
+    return KeptLocksBind(switch_height, block_height) && db.GetKeptLockByTxid(txHash) != nullptr;
 }
 
-bool CInstantSendManager::KeptLocksBind(int switch_height)
+bool CInstantSendManager::KeptLocksBind(int switch_height, int block_height) const
 {
     // A lock of BLS12-381 that was kept beside the lock of BLS24-509 that took its place binds where that one
     // binds nothing: on a chain that has not decided the switch
-    return bls24::Enabled() && switch_height == 0;
+    return bls24::Enabled() && switch_height == 0 &&
+           Binds(instantsend::InstantSendLock::CURRENT_VERSION, switch_height, block_height);
+}
+
+bool CInstantSendManager::KeptLocksBindNextBlock() const
+{
+    return KeptLocksBind(m_view_switch_height, m_view_tip_height + 1);
 }
 
 void CInstantSendManager::EraseHeldLock(Uint256HashMap<HeldLock>::iterator it)
@@ -696,12 +723,11 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
             continue;
         }
 
-        if (otherIsLock->txid != tx.GetHash() &&
-            instantsend::InstantSendLock::Binds(otherIsLock->nVersion, switch_height, block_height)) {
+        if (otherIsLock->txid != tx.GetHash() && Binds(otherIsLock->nVersion, switch_height, block_height)) {
             return otherIsLock;
         }
     }
-    if (KeptLocksBind(switch_height)) {
+    if (KeptLocksBind(switch_height, block_height)) {
         for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
             const auto kept{db.GetKeptLockByInput(outpoint)};
             if (kept != nullptr && kept->txid != tx.GetHash()) return kept;
