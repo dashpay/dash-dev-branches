@@ -349,8 +349,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 3);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "6b0dedc4db5ea236d0a6b4db3a149382532edd793a83cfec3764678099dd980d");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 4);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "8c69377e6b0bf0a42aadb871b850275cb6b33846362d8aad3885230c8a491baa");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -1356,7 +1356,50 @@ struct LockCases {
         judge("the last lock within the limit", chain[4 * DEFAULT_ANCESTOR_LIMIT - 1]);
         judge("the first lock past the limit", chain.back());
         judge("above the largest transaction", Store(LockOf(2, {largest->txid}), true));
+        // A lock that waits for its transaction is asked about by the transaction, before its
+        // scripts are run: the chain, and the locks of what it spends from outside the chain
+        const auto waited{[&](const std::string& name, const std::vector<COutPoint>& spent) {
+            CMutableTransaction tx;
+            for (const COutPoint& outpoint : spent) tx.vin.emplace_back(outpoint);
+            looked_up = 0;
+            verdicts.emplace_back("waited for, " + name, isman.LockOfTxIsVoidAtEcdsaRetirement(CTransaction{tx}, ChainOutput()));
+        }};
+        const uint256 pq_funding{TxidOf(++made)}, other_funding{TxidOf(++made)};
+        other_kind.insert(other_funding);
+        waited("outputs of the chain", {{pq_funding, 0}, {pq_funding, 1}});
+        waited("an output of another kind", {{pq_funding, 0}, {other_funding, 0}});
+        waited("on sound", {{pq_funding, 0}, {sound->txid, 0}});
+        waited("on unsound", {{pq_funding, 0}, {unsound->txid, 0}});
+        waited("on no record", {{unknown->txid, 0}});
+        waited("on nothing", {{child_of_nothing->inputs[0].hash, 1}});
+        waited("on a child of unsound", {{child_of_unsound->txid, 0}});
         return verdicts;
+    }
+
+    /** What kind of output a script is, for the test of the chain. */
+    static std::vector<std::pair<std::string, int>> KindsOfOutput()
+    {
+        const std::vector<unsigned char> root(32, 0x42), longer(33, 0x42), key_hash(20, 0x42);
+        const std::vector<std::pair<std::string, CScript>> scripts{
+            {"post-quantum", CScript{} << OP_2 << root},
+            {"empty", CScript{}},
+            {"key hash", CScript{} << OP_DUP << OP_HASH160 << key_hash << OP_EQUALVERIFY << OP_CHECKSIG},
+            {"script hash", CScript{} << OP_HASH160 << key_hash << OP_EQUAL},
+            {"key", CScript{} << longer << OP_CHECKSIG},
+            {"data", CScript{} << OP_RETURN << root},
+            {"anyone's", CScript{} << OP_TRUE},
+            {"OP_1 and 32 bytes", CScript{} << OP_1 << root},
+            {"OP_3 and 32 bytes", CScript{} << OP_3 << root},
+            {"OP_2 and 33 bytes", CScript{} << OP_2 << longer},
+            {"OP_2 and 20 bytes", CScript{} << OP_2 << key_hash},
+            {"OP_2, 32 bytes and more", CScript{} << OP_2 << root << OP_NOP},
+            {"32 bytes alone", CScript{} << root},
+        };
+        std::vector<std::pair<std::string, int>> kinds;
+        for (const auto& [name, script] : scripts) {
+            kinds.emplace_back(name, static_cast<int>(llmq::CInstantSendManager::KindOfLockedOutput(script)));
+        }
+        return kinds;
     }
 };
 
@@ -1369,6 +1412,7 @@ struct LockCases {
 const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {2, "c9057bb03e7be65b373a23e0aa65f4af65e7563894b2d3a7032ba9d0db77fd47"},
     {3, "e3cb1553d471394416f5a24127d38256af34cd6b64247b8040605eb6f5083ec1"},
+    {4, "f1dc4b674c812314ff9b93ba5b134f23d3fc541e9802f43884bd17e4268a4458"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1472,6 +1516,7 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     // Which InstantSend locks bind once ECDSA is retired: a block that spends what a binding
     // lock names for another transaction is invalid until a ChainLock says otherwise
     for (const auto& [name, is_void] : LockCases{*Assert(m_node.isman)}.Verdicts()) verdicts << name << is_void;
+    for (const auto& [name, kind] : LockCases::KindsOfOutput()) verdicts << name << kind;
 
     const std::string digest{HexStr(verdicts.GetSHA256())};
     BOOST_REQUIRE(!PQ_RULES_DIGESTS.empty());
@@ -1624,6 +1669,8 @@ BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
         {"child of sound", false}, {"child of unsound", true}, {"child of nothing", true}, {"child of another kind of output", true}, {"grandchild", true},
         {"the largest transaction", false}, {"the top of the largest package", false}, {"the top of thirty layers", false},
         {"the last lock within the limit", false}, {"the first lock past the limit", true}, {"above the largest transaction", true},
+        {"waited for, outputs of the chain", false}, {"waited for, an output of another kind", true}, {"waited for, on sound", false},
+        {"waited for, on unsound", true}, {"waited for, on no record", true}, {"waited for, on nothing", true}, {"waited for, on a child of unsound", true},
     };
     const auto verdicts{cases.Verdicts()};
     BOOST_CHECK_EQUAL(verdicts.size(), expected.size());
@@ -1632,6 +1679,12 @@ BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
         BOOST_CHECK_MESSAGE(is_void == expected.at(name), name << ": void " << is_void);
     }
     auto& isman{*Assert(m_node.isman)};
+
+    // Only OP_2 and 32 bytes, with nothing after them, is a post-quantum output
+    for (const auto& [name, kind] : LockCases::KindsOfOutput()) {
+        const auto expected_kind{name == "post-quantum" ? llmq::CInstantSendManager::LockedOutput::POST_QUANTUM : llmq::CInstantSendManager::LockedOutput::OTHER};
+        BOOST_CHECK_MESSAGE(kind == static_cast<int>(expected_kind), name);
+    }
 
     // What the chain shows by itself is the first of the two tests, and needs nothing stored
     const auto on_other{cases.LockOf(2, {}, /*other_kind=*/true)}, on_pq{cases.LockOf(2)};
@@ -1666,7 +1719,11 @@ BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
     // With ECDSA retired, what is void and in no mempool is not kept, with a record or without
     const auto in_no_mempool{[](const uint256&) { return false; }};
     BOOST_CHECK(isman.IsLocked(cases.child_of_unsound->txid) && isman.IsLocked(cases.unsound->txid) && isman.IsLocked(cases.sound->txid));
-    BOOST_CHECK_GT(isman.RemoveLocksVoidAtEcdsaRetirement(in_no_mempool, cases.ChainOutput()), 0U);
+    // (nothing if the chain has moved on since the caller was told of it: a block that this
+    // node has not been told of may hold a transaction that looks unmined)
+    BOOST_CHECK_EQUAL(isman.RemoveLocksVoidAtEcdsaRetirement(in_no_mempool, cases.ChainOutput(), [] { return false; }), 0U);
+    BOOST_CHECK(isman.IsLocked(cases.child_of_unsound->txid) && isman.IsLocked(cases.unsound->txid));
+    BOOST_CHECK_GT(isman.RemoveLocksVoidAtEcdsaRetirement(in_no_mempool, cases.ChainOutput(), [] { return true; }), 0U);
     for (const auto& gone : {cases.unsound, cases.unknown, cases.other_sound, cases.child_of_unsound, cases.child_of_nothing, cases.grandchild}) {
         BOOST_CHECK(!isman.IsLocked(gone->txid));
     }

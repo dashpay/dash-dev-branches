@@ -885,7 +885,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // With ECDSA retired, the lock of a transaction that can no longer be in a block binds nothing.
+    // With ECDSA retired, a lock may bind nothing (CInstantSendManager::IsVoidAtEcdsaRetirement).
     // To find that out can take a look at every output that the transaction and the unconfirmed
     // ones below it spend, and at the lock of each of those. A peer asks as often as it sends a
     // transaction that conflicts with a lock, at no cost to it. So the mempool does not ask where
@@ -897,20 +897,20 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     static constexpr size_t MAX_UNCONFIRMED_FOR_VOID_LOCKS{5};
     size_t looked_up{0};
     size_t unconfirmed{0};
+    const auto past_limits{[&] { return looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS || unconfirmed > MAX_UNCONFIRMED_FOR_VOID_LOCKS; }};
+    const auto chain_output{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        // Past the limits nothing is looked up, and the answer that comes of it is not used
+        if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
+        CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
+        const bool was_cached{coins.HaveCoinInCache(which)};
+        const Coin& coin{coins.AccessCoin(which)};
+        const auto kind{coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey)};
+        if (!was_cached) coins.Uncache(which);
+        if (kind == llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN) ++unconfirmed;
+        return kind;
+    }};
     const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
         if (!pqsig::IsEcdsaRetiredAtTip() || m_pool.exists(islock.txid)) return false;
-        CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
-        const auto past_limits{[&] { return looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS || unconfirmed > MAX_UNCONFIRMED_FOR_VOID_LOCKS; }};
-        const auto chain_output{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
-            // Past the limits nothing is looked up, and the answer that comes of it is not used
-            if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
-            const bool was_cached{coins.HaveCoinInCache(which)};
-            const Coin& coin{coins.AccessCoin(which)};
-            const auto kind{coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey)};
-            if (!was_cached) coins.Uncache(which);
-            if (kind == llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN) ++unconfirmed;
-            return kind;
-        }};
         const CTransactionRef parent{m_pool.get(outpoint.hash)};
         if (!(parent ? outpoint.n < parent->vout.size() : chain_output(outpoint) != llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN)) return false;
         const bool is_void{m_isman->IsVoidAtEcdsaRetirement(islock, chain_output)};
@@ -1013,13 +1013,19 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         }
     }
 
-    // With ECDSA retired, a lock that names an output in the chain which is not a post-quantum
-    // output binds nothing, on any node (CInstantSendManager::IsVoidAtEcdsaRetirement, the test
-    // of the chain). A transaction that such a lock waits for is one that no lock waits for.
+    // With ECDSA retired, a lock binds nothing if it names an output in the chain that is not a
+    // post-quantum output, or an output of a transaction outside the chain whose own lock binds
+    // nothing (CInstantSendManager::IsVoidAtEcdsaRetirement; what that rule takes from a record
+    // of this transaction's scripts is found below, where they are run). A transaction that
+    // such a lock waits for is one that no lock waits for.
+    // That an input spends another kind of output is seen at once, for every input. The locks
+    // of the transactions it spends from are asked within the bounds above; past them the
+    // lock is taken to wait.
     if (ws.m_lock_waits && pqsig::IsEcdsaRetiredAtTip() &&
-        std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
-            return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
-        })) {
+        (std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+             return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
+         }) ||
+         (m_isman->LockOfTxIsVoidAtEcdsaRetirement(tx, chain_output) && !past_limits()))) {
         ws.m_lock_waits = false;
         if (conflicts_with_mempool()) return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
@@ -1830,14 +1836,15 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 
 } // anon namespace
 
-std::optional<bool> RestsOnEcdsaAlone(const Chainstate& active_chainstate, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
 {
-    AssertLockHeld(::cs_main);
+    AssertLockNotHeld(::cs_main);
     if (spent_outputs.size() != tx.vin.size()) return std::nullopt;
     PrecomputedTransactionData txdata;
     txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
-    // By the rules of the chain but for the retirement of ECDSA, which is what is asked about
-    const unsigned int flags{GetNextBlockScriptFlags(active_chainstate.m_chain.Tip(), active_chainstate.m_chainman) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
+    // By the rules of the chain but for the retirement of ECDSA, which is what is asked about.
+    // The scripts are run without the lock of the chain: a signature can take a while.
+    const unsigned int flags{WITH_LOCK(::cs_main, return GetNextBlockScriptFlags(chainman.ActiveChain().Tip(), chainman)) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
     bool any_rests_on_ecdsa_alone{false};
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         const CTxOut& txout{txdata.m_spent_outputs[i]};

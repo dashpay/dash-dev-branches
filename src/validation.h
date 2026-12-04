@@ -269,8 +269,8 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
  * ECDSA. Nothing if a script does not verify. For a transaction that a block of this node
  * holds, whose lock arrives afterwards (CInstantSendManager::IsVoidAtEcdsaRetirement).
  */
-std::optional<bool> RestsOnEcdsaAlone(const Chainstate& active_chainstate, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
-    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+    LOCKS_EXCLUDED(cs_main);
 
 /**
 * Validate (and maybe submit) a package to the mempool. See doc/policy/packages.md for full details

@@ -145,8 +145,9 @@ public:
      * first of which every node makes alike:
      *
      * 1. The chain. A lock that names an output in the chain that is not a post-quantum
-     *    output is void: with ECDSA retired no block can hold a spend of one. Nothing a node
-     *    has stored, and nothing it saw or missed, plays a part in this.
+     *    output is void by rule (also for the few spends of such an output that no ECDSA
+     *    signature guards and that a block could still hold). Nothing a node has stored, and
+     *    nothing it saw or missed, plays a part in this.
      * 2. The record. Of a post-quantum output the chain holds the root of its script tree
      *    and not which leaf a spend goes through, and one of its leaves may ask for an ECDSA
      *    signature alone. So a lock whose outputs in the chain are all post-quantum binds only
@@ -168,12 +169,19 @@ public:
     /** The first of the two tests alone: what the chain shows without anything this node stored. */
     static bool ChainShowsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output);
     /**
+     * The same question for a lock that waits for this transaction, before the scripts of the
+     * transaction are run: what the chain shows of the outputs it names, and whether the lock
+     * of each transaction it spends from outside the chain binds.
+     */
+    bool LockOfTxIsVoidAtEcdsaRetirement(const CTransaction& tx, const ChainOutput& chain_output) const;
+    /**
      * With ECDSA retired: removes every lock that binds nothing by the above and whose
      * transaction is neither in a block of the chain nor in the mempool, with a record or
-     * without. Such a lock is of a transaction that no block can hold any more, or of one
-     * this node cannot vouch for: what is reported as a lock is one that binds.
+     * without: what is reported as a lock is one that binds. chain_is_as_judged says whether
+     * the chain is still the one the caller was told of: a lock is removed only if it is.
      */
-    size_t RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output)
+    size_t RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output,
+                                            const std::function<bool()>& chain_is_as_judged)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
     /**
      * What the mempool recorded of this transaction: whether an input rests on ECDSA alone.

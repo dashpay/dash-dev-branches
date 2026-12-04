@@ -492,7 +492,8 @@ bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSend
             if (++outputs > MAX_OUTPUTS) return true;
             switch (chain_output(outpoint)) {
             case LockedOutput::OTHER:
-                // What every node sees alike: no block can hold a spend of this output
+                // What every node sees alike. Such a lock binds nothing by rule, also where
+                // a block could still hold the spend because no ECDSA signature guards it.
                 return true;
             case LockedOutput::POST_QUANTUM:
                 continue;
@@ -511,6 +512,23 @@ bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSend
         return false;
     }};
     return is_void(islock);
+}
+
+bool CInstantSendManager::LockOfTxIsVoidAtEcdsaRetirement(const CTransaction& tx, const ChainOutput& chain_output) const
+{
+    for (const COutPoint& outpoint : instantsend::GetLockInputs(tx)) {
+        switch (chain_output(outpoint)) {
+        case LockedOutput::OTHER:
+            return true;
+        case LockedOutput::POST_QUANTUM:
+            continue;
+        case LockedOutput::NOT_IN_CHAIN:
+            break;
+        }
+        const auto parent{db.GetInstantSendLockByTxid(outpoint.hash)};
+        if (parent == nullptr || IsVoidAtEcdsaRetirement(*parent, chain_output)) return true;
+    }
+    return false;
 }
 
 void CInstantSendManager::NoteRestsOnEcdsaAlone(const uint256& txid, std::optional<bool> rests_on_ecdsa_alone)
@@ -546,11 +564,15 @@ std::optional<bool> CInstantSendManager::NotedRestsOnEcdsaAlone(const uint256& t
     return it != nonLockedTxs.end() ? it->second.rests_on_ecdsa_alone : std::nullopt;
 }
 
-size_t CInstantSendManager::RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output)
+size_t CInstantSendManager::RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output,
+                                                             const std::function<bool()>& chain_is_as_judged)
 {
     size_t removed{0};
     for (const auto& islock : db.UnminedLocks()) {
         if (in_mempool(islock->txid) || !IsVoidAtEcdsaRetirement(*islock, chain_output)) continue;
+        // A block that was connected meanwhile may hold the transaction, and this node has
+        // not been told of it yet: what is unmined is asked again when it has been
+        if (!chain_is_as_judged()) break;
         // It may have gone with a lock that was removed before it in this loop
         const uint256 hash{db.GetInstantSendLockHashByTxid(islock->txid)};
         if (hash.IsNull()) continue;
