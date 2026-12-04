@@ -168,6 +168,7 @@ static RPCResult PqStateHelp()
         {RPCResult::Type::STR_HEX, "ownerKeyId", /*optional=*/true, "Identifier of the ML-DSA-87 owner key"},
         {RPCResult::Type::STR_HEX, "votingKeyId", /*optional=*/true, "Identifier of the ML-DSA-44 voting key"},
         {RPCResult::Type::STR_HEX, "operatorKeyId", /*optional=*/true, "Identifier of the ML-DSA-65 operator key"},
+        {RPCResult::Type::NUM, "classicalAuthHeight", "The height of the last block in which the owner or the operator lattice key was set or removed without a lattice key of the masternode signing for it (-1: never)"},
         {RPCResult::Type::BOOL, "withdrawalAddressSet", "Whether the masternode has a predefined withdrawal address: the one address a spend of the collateral must pay"},
         {RPCResult::Type::STR_HEX, "withdrawalScript", /*optional=*/true, "The script a spend of the collateral must pay"},
         {RPCResult::Type::STR, "withdrawalAddress", /*optional=*/true, "The same as a Dash address, if it has one"},

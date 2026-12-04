@@ -205,15 +205,22 @@ public:
     uint256 operatorKeyId;
     //! The one script a spend of the collateral must pay, or empty: the collateral lock
     CScript scriptLock;
+    //! The height of the last block in which the owner key or the operator key above was set
+    //! or removed with no lattice key of the masternode signing for it: by an ECDSA owner
+    //! key, the BLS operator key, the share owners, or the registration itself. -1: never.
+    //! What relies on these keys alone (a set of signers that is fixed at some height) follows
+    //! a masternode's operator key only while this height is not above its own.
+    int32_t classicalAuthHeight{-1};
 
     SERIALIZE_METHODS(CMnState, obj)
     {
-        READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock);
+        READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight);
     }
 
     [[nodiscard]] bool IsNull() const
     {
-        return ownerKeyId.IsNull() && votingKeyId.IsNull() && operatorKeyId.IsNull() && scriptLock.empty();
+        return ownerKeyId.IsNull() && votingKeyId.IsNull() && operatorKeyId.IsNull() && scriptLock.empty() &&
+               classicalAuthHeight == -1;
     }
     [[nodiscard]] bool HasOwnerKey() const { return !ownerKeyId.IsNull(); }
     [[nodiscard]] bool HasVotingKey() const { return !votingKeyId.IsNull(); }

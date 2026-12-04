@@ -260,6 +260,14 @@ class PqMasternode:
         return any(mn["proTxHash"] == self.pro_tx_hash for mn in node.protx("list", "registered", True))
 
 
+def height_of(node, txid):
+    return node.getblock(node.getrawtransaction(txid, 1)["blockhash"])["height"]
+
+
+def without_auth_height(pq_state):
+    return {name: value for name, value in pq_state.items() if name != "classicalAuthHeight"}
+
+
 def register_external(wallet, collateral_txid, collateral_vout, collateral_wif, service, owner_address, operator_pubkey,
                       voting_address, payout_address, fee_address, pq_keys=None):
     """A registration on a collateral that exists: its key signs the message of the registration"""

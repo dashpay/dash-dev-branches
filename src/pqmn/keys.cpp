@@ -237,8 +237,9 @@ void CMnState::SetKeyId(Role role, const uint256& key_id)
 
 std::string CMnState::ToString() const
 {
-    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s)", ownerKeyId.ToString(),
-                     votingKeyId.ToString(), operatorKeyId.ToString(), HexStr(scriptLock));
+    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s, classicalAuthHeight=%d)",
+                     ownerKeyId.ToString(), votingKeyId.ToString(), operatorKeyId.ToString(), HexStr(scriptLock),
+                     classicalAuthHeight);
 }
 
 UniValue CMnState::ToJson() const
@@ -247,6 +248,7 @@ UniValue CMnState::ToJson() const
     if (HasOwnerKey()) obj.pushKV("ownerKeyId", ownerKeyId.ToString());
     if (HasVotingKey()) obj.pushKV("votingKeyId", votingKeyId.ToString());
     if (HasOperatorKey()) obj.pushKV("operatorKeyId", operatorKeyId.ToString());
+    obj.pushKV("classicalAuthHeight", classicalAuthHeight);
     obj.pushKV("withdrawalAddressSet", IsLocked());
     if (IsLocked()) {
         obj.pushKV("withdrawalScript", HexStr(scriptLock));

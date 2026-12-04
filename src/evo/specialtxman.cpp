@@ -551,6 +551,10 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
 
         auto dmnState = std::make_shared<CDeterministicMNState>(proTx);
         dmnState->nRegisteredHeight = nHeight;
+        if (dmnState->pq.HasOwnerKey() || dmnState->pq.HasOperatorKey()) {
+            // the keys of a new masternode rest on the keys that registered it
+            dmnState->pq.classicalAuthHeight = nHeight;
+        }
         if (proTx.netInfo->IsEmpty()) {
             // start in banned pdmnState as we need to wait for a ProUpServTx
             dmnState->BanIfNotBanned(nHeight);
@@ -688,6 +692,10 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
 
         if (operator_changed) {
             // reset all operator related fields and put MN into PoSe-banned state in case the operator key changes
+            if (newState->pq.HasOperatorKey() && !newState->pq.HasOwnerKey()) {
+                // an ECDSA owner key alone takes the operator's lattice key away
+                newState->pq.classicalAuthHeight = nHeight;
+            }
             newState->ResetOperatorFields();
             newState->BanIfNotBanned(nHeight);
             newState->pubKeyOperator = opt_proTx->pubKeyOperator;
@@ -800,6 +808,10 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         if (operator_changed) {
             // Operator-key change semantics match ProUpRegTx: reset all operator related
             // fields and put the MN into PoSe-banned state until a new ProUpServTx arrives
+            if (newState->pq.HasOperatorKey()) {
+                // the share owners' ECDSA keys take the operator's lattice key away
+                newState->pq.classicalAuthHeight = nHeight;
+            }
             newState->ResetOperatorFields();
             newState->BanIfNotBanned(nHeight);
             newState->pubKeyOperator = opt_proTx->pubKeyOperator;
@@ -872,6 +884,11 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         }
 
         auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
+        // The bootstrap by the ECDSA owner key, and the operator's first key by its BLS key
+        if (proTx.nAuth == CProUpPqTx::AUTH_ECDSA_OWNER ||
+            (proTx.nAuth == CProUpPqTx::AUTH_OPERATOR && !pq.HasOperatorKey())) {
+            newState->pq.classicalAuthHeight = nHeight;
+        }
         for (const auto& key : proTx.keys) {
             newState->pq.SetKeyId(key.GetRole(), key.GetKeyId());
         }

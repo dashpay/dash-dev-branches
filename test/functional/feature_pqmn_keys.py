@@ -22,6 +22,7 @@ from test_framework.pqmn import (
     flip_last_byte,
     fund_fee_addresses,
     hash_to_bytes,
+    height_of,
     inputs_hash,
     make_special_tx,
     rewrite_payload,
@@ -101,6 +102,7 @@ class PqmnKeysTest(DashTestFramework):
         assert_equal(state["pq"]["votingKeyId"], voting_key.key_id_hex)
         assert "operatorKeyId" not in state["pq"]
         assert_equal(state["pq"]["withdrawalAddressSet"], False)
+        assert_equal(state["pq"]["classicalAuthHeight"], height_of(node, bootstrap))
         self.log.info("... and nothing the masternode had is different for it")
         state.pop("pq")
         assert_equal(without_payments(state), without_payments(state_before))
@@ -147,6 +149,8 @@ class PqmnKeysTest(DashTestFramework):
         assert_equal(operator_pop["publicKey"], operator_key.pubkey.hex())
         self.bury(mn.pq_register({"operator": {"publicKey": operator_pop["publicKey"], "pop": operator_pop["pop"]}}, "", owner_key.seed))
         assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
+        # set by a lattice key: the last change by an elliptic curve key is still the bootstrap
+        assert_equal(mn.state(node)["pq"]["classicalAuthHeight"], height_of(node, bootstrap))
         self.log.info("From then on the operator signs with both its keys")
         assert_rejected(node, stale_service, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_service", mn.pro_tx_hash,
@@ -205,12 +209,15 @@ class PqmnKeysTest(DashTestFramework):
         node.sendrawtransaction(by_operator)
         assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_owner)
         self.bury(tx_from_hex(by_operator).rehash())
-        assert_equal(legacy.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "withdrawalAddressSet": False})
+        assert_equal(legacy.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "withdrawalAddressSet": False,
+                                                "classicalAuthHeight": height_of(node, tx_from_hex(by_operator).rehash())})
         assert_raises_rpc_error(-8, "its seed is needed to sign", legacy.pq_register_operator, operator_key.seed)
         self.log.info("... which its owner's first lattice key does not undo")
         legacy_owner_key = PqKey(node, ROLE_OWNER)
-        self.bury(legacy.pq_register({"owner": legacy_owner_key.seed}))
+        legacy_bootstrap = legacy.pq_register({"owner": legacy_owner_key.seed})
+        self.bury(legacy_bootstrap)
         assert_equal(legacy.state(node)["pq"]["operatorKeyId"], legacy_operator_key.key_id_hex)
+        assert_equal(legacy.state(node)["pq"]["classicalAuthHeight"], height_of(node, legacy_bootstrap))
 
         self.log.info("A registration can carry the keys: then no ECDSA owner key ever signs for the masternode")
         keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}

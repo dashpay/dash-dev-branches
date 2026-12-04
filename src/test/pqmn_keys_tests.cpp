@@ -248,12 +248,20 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     const std::vector<uint8_t> state_with_keys{Bytes(state)};
     BOOST_CHECK_EQUAL(ReadLE32(plain_state.data()) & CDeterministicMNState::PQMN_STATE_FLAG, 0U);
     BOOST_CHECK_EQUAL(ReadLE32(state_with_keys.data()), static_cast<uint32_t>(ProTxVersion::BasicBLS) | CDeterministicMNState::PQMN_STATE_FLAG);
-    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 97);
+    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 101);
     BOOST_CHECK(std::equal(plain_state.begin() + 4, plain_state.end(), state_with_keys.begin() + 4));
     CDeterministicMNState decoded_state;
     BOOST_CHECK(Decodes(state_with_keys, decoded_state));
     BOOST_CHECK_EQUAL(decoded_state.nVersion, ProTxVersion::BasicBLS);
     BOOST_CHECK(decoded_state.pq == state.pq);
+    // a masternode whose lattice operator key an elliptic curve key took away keeps the height of it
+    pqmn::CMnState removed;
+    BOOST_CHECK(removed.IsNull());
+    removed.classicalAuthHeight = 0;
+    BOOST_CHECK(!removed.IsNull());
+    state.pq = removed;
+    BOOST_CHECK(Decodes(Bytes(state), decoded_state));
+    BOOST_CHECK_EQUAL(decoded_state.pq.classicalAuthHeight, 0);
     BOOST_CHECK(Decodes(plain_state, decoded_state));
     BOOST_CHECK(decoded_state.pq.IsNull());
 }

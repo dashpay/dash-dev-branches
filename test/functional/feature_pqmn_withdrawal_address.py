@@ -21,9 +21,11 @@ from test_framework.pqmn import (
     block_with,
     fund_fee_addresses,
     hash_to_bytes,
+    height_of,
     owner_update_raw,
     setup_wallets,
     spend_collaterals,
+    without_auth_height,
 )
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -86,7 +88,7 @@ class PqmnWithdrawalAddressTest(DashTestFramework):
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d2)
         assert_rejected(node, spend_collaterals(bank, [mn], {d1: 1000}), "bad-collateral-withdrawal-address")
         self.bury(mn.pq_clear_withdrawal_address(mn.owner_key.seed))
-        assert_equal(mn.state(node)["pq"], {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
+        assert_equal(without_auth_height(mn.state(node)["pq"]), {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
         assert_equal(node.testmempoolaccept([spend_collaterals(bank, [mn], {anywhere: 1000})])[0].get("reject-reason", "allowed"), "allowed")
         self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1))
 
@@ -188,7 +190,8 @@ class PqmnWithdrawalAddressTest(DashTestFramework):
                      (moved.owner_address, moved.voting_address, moved.bls["public"]))
         assert_equal(state["service"] if "service" in state else state["addresses"]["core_p2p"][0], moved.service)
         assert_equal(state["pq"], {"ownerKeyId": new_keys["owner"].key_id_hex, "votingKeyId": new_keys["voting"].key_id_hex,
-                                   "operatorKeyId": new_keys["operator"].key_id_hex, "withdrawalAddressSet": False})
+                                   "operatorKeyId": new_keys["operator"].key_id_hex, "withdrawalAddressSet": False,
+                                   "classicalAuthHeight": height_of(node, move_txid)})
         raw = node.getrawtransaction(move_txid, 1)
         assert_equal(raw["proRegTx"]["pqMoveAuthKeyId"], moved.owner_key.key_id_hex)
 
