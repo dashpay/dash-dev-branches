@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Lattice (ML-DSA) masternode keys and the collateral lock: what a test needs to build
+provider transactions itself. Keys and signatures come from the node (protx pq_keygen,
+protx pq_sign); everything that is hashed is hashed here, so that a test checks the node
+against the specification and not against itself."""
+
+from .messages import hash256, ser_compact_size, ser_string, tx_from_hex
+
+ROLE_OWNER = 1
+ROLE_VOTING = 2
+ROLE_OPERATOR = 3
+ROLE_NAMES = {ROLE_OWNER: "owner", ROLE_VOTING: "voting", ROLE_OPERATOR: "operator"}
+# algorithm id, public key size, signature size
+ROLE_PARAMS = {ROLE_OWNER: (4, 2592, 4627), ROLE_VOTING: (3, 1312, 2420), ROLE_OPERATOR: (1, 1952, 3309)}
+
+ANCHOR_PROTX = 1
+ANCHOR_REGISTRATION = 2
+
+AUTH_ECDSA_OWNER = 1
+AUTH_PQ_OWNER = 2
+AUTH_OPERATOR = 3
+
+LOCK_NONE = 0
+LOCK_SET = 1
+LOCK_CLEAR = 2
+
+TX_TYPE_PROREG = 1
+TX_TYPE_PROUPSERV = 2
+TX_TYPE_PROUPREG = 3
+TX_TYPE_PROUPREV = 4
+TX_TYPE_PROUPPQ = 19
+
+# The genesis block of regtest, as the hash is serialized
+REGTEST_CHAIN_ID = bytes.fromhex("000008ca1832a4baf228eb1553c03d3a2c8e02399550dd6ea8d65cec3ef23d2e")[::-1]
+
+
+def hash_to_bytes(hex_hash):
+    """An RPC hash (displayed byte order) as it is serialized"""
+    return bytes.fromhex(hex_hash)[::-1]
+
+
+def key_id(role, pubkey):
+    """SHA256d(algorithm id || CompactSize(len) || key), as serialized"""
+    return hash256(bytes([ROLE_PARAMS[role][0]]) + ser_string(pubkey))
+
+
+def _tagged(purpose, chain_id, role, body):
+    return hash256(ser_string(purpose.encode()) + chain_id + bytes([role]) + body)
+
+
+def pop_message(chain_id, role, anchor_type, anchor, kid):
+    return _tagged("DashPQMN/pop/v1", chain_id, role, bytes([anchor_type]) + anchor + kid)
+
+
+def protx_message(chain_id, role, tx_type, pro_tx_hash, sig_hash):
+    return _tagged("DashPQMN/protx/v1", chain_id, role, tx_type.to_bytes(2, "little") + pro_tx_hash + sig_hash)
+
+
+def vote_message(chain_id, role, pro_tx_hash, vote_sig_hash):
+    return _tagged("DashPQMN/vote/v1", chain_id, role, pro_tx_hash + vote_sig_hash)
+
+
+def gobject_message(chain_id, pro_tx_hash, object_sig_hash):
+    return _tagged("DashPQMN/gobject/v1", chain_id, ROLE_OPERATOR, pro_tx_hash + object_sig_hash)
+
+
+def mnauth_message(chain_id, pro_tx_hash, sign_hash):
+    return _tagged("DashPQMN/mnauth/v1", chain_id, ROLE_OPERATOR, pro_tx_hash + sign_hash)
+
+
+def registration_anchor(key_id_owner, bls_operator_key, key_id_voting):
+    return hash256(key_id_owner + bls_operator_key + key_id_voting)
+
+
+class PqKey:
+    """A lattice key made by a node from a seed"""
+
+    def __init__(self, node, role, seed=None):
+        ret = node.protx("pq_keygen", ROLE_NAMES[role], seed or "")
+        self.role = role
+        self.seed = ret["seed"]
+        self.pubkey = bytes.fromhex(ret["publicKey"])
+        self.key_id = key_id(role, self.pubkey)
+        self.chain_id = REGTEST_CHAIN_ID
+        assert self.key_id == hash_to_bytes(ret["keyId"])
+        assert len(self.pubkey) == ROLE_PARAMS[role][1]
+
+    @property
+    def key_id_hex(self):
+        return self.key_id[::-1].hex()
+
+    def sign(self, node, message):
+        sig = bytes.fromhex(node.protx("pq_sign", ROLE_NAMES[self.role], self.seed, message.hex()))
+        assert len(sig) == ROLE_PARAMS[self.role][2]
+        return sig
+
+    def entry(self, node, anchor_type, anchor, chain_id=REGTEST_CHAIN_ID):
+        """role || key || proof of possession"""
+        pop = self.sign(node, pop_message(chain_id, self.role, anchor_type, anchor, self.key_id))
+        return PqKeyEntry(self.role, self.pubkey, pop)
+
+
+class PqKeyEntry:
+    def __init__(self, role, pubkey, pop):
+        self.role = role
+        self.pubkey = pubkey
+        self.pop = pop
+
+    def serialize(self):
+        return bytes([self.role]) + ser_string(self.pubkey) + ser_string(self.pop)
+
+    def to_json(self):
+        return {"publicKey": self.pubkey.hex(), "pop": self.pop.hex()}
+
+
+def ser_pq_auth(pubkey=b"", sig=b""):
+    return ser_string(pubkey) + ser_string(sig)
+
+
+def inputs_hash(tx):
+    return hash256(b"".join(txin.prevout.serialize() for txin in tx.vin))
+
+
+class CProUpPqTx:
+    """Payload of a ProUpPqTx (special transaction type 19)"""
+
+    def __init__(self, pro_tx_hash, auth, keys=None, lock_op=LOCK_NONE, script_lock=b"", version=1):
+        self.nVersion = version
+        self.proTxHash = hash_to_bytes(pro_tx_hash)
+        self.nAuth = auth
+        self.keys = keys or []
+        self.lockOp = lock_op
+        self.scriptLock = script_lock
+        self.inputsHash = b"\x00" * 32
+        self.vchSig = b""
+        self.pqAuthPubKey = b""
+        self.pqAuthSig = b""
+
+    def serialize_unsigned(self):
+        r = self.nVersion.to_bytes(2, "little") + self.proTxHash + bytes([self.nAuth])
+        r += bytes([len(self.keys)]) + b"".join(k.serialize() for k in self.keys)
+        r += bytes([self.lockOp])
+        if self.lockOp == LOCK_SET:
+            r += ser_string(self.scriptLock)
+        r += self.inputsHash
+        return r
+
+    def sig_hash(self):
+        return hash256(self.serialize_unsigned())
+
+    def serialize(self):
+        return self.serialize_unsigned() + ser_string(self.vchSig) + ser_pq_auth(self.pqAuthPubKey, self.pqAuthSig)
+
+    def sign_pq(self, node, key, chain_id=REGTEST_CHAIN_ID):
+        """The lattice signature of `key` (owner or operator) over this payload"""
+        self.pqAuthPubKey = key.pubkey
+        self.pqAuthSig = key.sign(node, protx_message(chain_id, key.role, TX_TYPE_PROUPPQ, self.proTxHash, self.sig_hash()))
+
+
+def make_special_tx(node, tx_type, payload_fn, fee=50000, utxo=None, extra_inputs=None, extra_outputs=None):
+    """A special transaction funded by one wallet coin of the node. payload_fn(tx) returns the
+    payload bytes once the inputs are known. Returns the signed transaction in hex."""
+    if utxo is None:
+        utxo = next(u for u in node.listunspent() if 1 < u["amount"] < 900 and u["spendable"])
+    inputs = [{"txid": utxo["txid"], "vout": utxo["vout"]}] + (extra_inputs or [])
+    outputs = dict(extra_outputs or {})
+    change = int(utxo["amount"] * 100000000) - fee
+    outputs[node.getrawchangeaddress()] = change / 100000000
+    tx = tx_from_hex(node.createrawtransaction(inputs, outputs))
+    tx.nVersion = 3
+    tx.nType = tx_type
+    tx.vExtraPayload = payload_fn(tx)
+    signed = node.signrawtransactionwithwallet(tx.serialize().hex())
+    return signed["hex"]
+
+
+def sig_hash_proregtx(payload, keys=None):
+    """The signature hash of a registration built with messages.CProRegTx (whose serialization
+    ends in an empty payload signature), with the lattice keys it registers"""
+    data = payload.serialize()[:-1]
+    if keys:
+        data += bytes([len(keys)]) + b"".join(k.serialize() for k in keys)
+    return hash256(data)
+
+
+def ser_proregtx_pq_section(keys=None, move_auth_pubkey=b"", move_auth_sig=b""):
+    """What follows the fields a registration always had"""
+    keys = keys or []
+    return bytes([len(keys)]) + b"".join(k.serialize() for k in keys) + ser_pq_auth(move_auth_pubkey, move_auth_sig)
+
+
+class PqMasternode:
+    """A regular masternode whose owner keeps its ECDSA keys in `wallet`, pays fees from
+    `fee_address` there, and holds the key of the collateral outside of it, as on a hardware
+    wallet: `collateral_wif` is all that an attacker who broke that key has.
+    `bank` is a wallet with coins that belongs to nobody in particular."""
+
+    def __init__(self, test, bank, wallet, port, pq_keys=None):
+        from .address import key_to_p2pkh
+        from .key import ECKey
+        from .wallet_util import bytes_to_wif
+        self.wallet = wallet
+        key = ECKey()
+        key.generate()
+        self.collateral_address = key_to_p2pkh(key.get_pubkey().get_bytes())
+        self.collateral_wif = bytes_to_wif(key.get_bytes())
+        self.fee_address = wallet.getnewaddress()
+        self.collateral_txid = bank.sendmany("", {self.collateral_address: 1000, self.fee_address: 5})
+        test.bury_tx(test.nodes[0], self.collateral_txid)
+        self.collateral_vout = next(o["n"] for o in wallet.getrawtransaction(self.collateral_txid, 1)["vout"] if o["value"] == 1000)
+        self.owner_address = wallet.getnewaddress()
+        self.voting_address = wallet.getnewaddress()
+        self.payout_address = wallet.getnewaddress()
+        self.bls = wallet.bls("generate")
+        self.service = f"127.0.0.1:{port}"
+        self.pro_tx_hash = register_external(wallet, self.collateral_txid, self.collateral_vout, self.collateral_wif, self.service,
+                                             self.owner_address, self.bls["public"], self.voting_address, self.payout_address,
+                                             self.fee_address, pq_keys)
+        test.bury_tx(test.nodes[0], self.pro_tx_hash)
+
+    def pq_register(self, keys, lock_address="", owner_seed="", submit=True):
+        """Set lattice keys, signed by the ECDSA owner key in the wallet or by the lattice owner key"""
+        return self.wallet.protx("pq_register", self.pro_tx_hash, keys, lock_address, owner_seed, self.fee_address, submit)
+
+    def pq_register_operator(self, seed, current_seed="", submit=True):
+        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed, self.fee_address, submit)
+
+    def pq_lock(self, owner_seed, lock_address, submit=True):
+        return self.wallet.protx("pq_lock", self.pro_tx_hash, owner_seed, lock_address, self.fee_address, submit)
+
+    def pq_unlock(self, owner_seed, submit=True):
+        return self.wallet.protx("pq_unlock", self.pro_tx_hash, owner_seed, self.fee_address, submit)
+
+    def state(self, node):
+        return node.protx("info", self.pro_tx_hash)["state"]
+
+    def listed(self, node):
+        return any(mn["proTxHash"] == self.pro_tx_hash for mn in node.protx("list", "registered", True))
+
+
+def register_external(wallet, collateral_txid, collateral_vout, collateral_wif, service, owner_address, operator_pubkey,
+                      voting_address, payout_address, fee_address, pq_keys=None):
+    """A registration on a collateral that exists: its key signs the message of the registration"""
+    prepared = wallet.protx("register_prepare", collateral_txid, collateral_vout, [service], owner_address, operator_pubkey,
+                            voting_address, 0, payout_address, fee_address, pq_keys or {})
+    signature = wallet.signmessagewithprivkey(collateral_wif, prepared["signMessage"])
+    return wallet.protx("register_submit", prepared["tx"], signature)
+
+
+def setup_wallets(test, node):
+    """(bank, owner): the wallet the node's coins are in, and a new one for a masternode owner"""
+    node.createwallet(wallet_name="owner", descriptors=test.options.descriptors)
+    return node.get_wallet_rpc(test.default_wallet_name), node.get_wallet_rpc("owner")
