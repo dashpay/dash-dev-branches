@@ -5,7 +5,7 @@
 # ML-DSA (FIPS 204) for masternode keys: the vendored mldsa-native, built once per parameter
 # set as one compilation unit each, and the C++ interface over the three builds.
 
-# ML-DSA-65 is also what pqattest/CMakeLists.txt builds, with the same configuration file.
+# ML-DSA-65 is also what the build of src/pqattest (ChainLock attestation keys, another branch) builds, with the same configuration file.
 # Whichever directory is read first defines the target.
 if(NOT TARGET dash_mldsa65)
   add_library(dash_mldsa65 STATIC EXCLUDE_FROM_ALL

@@ -6,11 +6,13 @@
 the funding of a proposal (the voting key), triggers and their votes (both operator keys);
 and what becomes of the votes of a key that is replaced."""
 
+import base64
 import json
+import struct
 
 from test_framework.governance import prepare_object
-from test_framework.messages import uint256_to_string
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING
+from test_framework.messages import hash256, uint256_to_string
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, vote_message
 from test_framework.test_framework import DashTestFramework, p2p_port
 from test_framework.util import assert_equal, force_finish_mnsync, satoshi_round
 
@@ -123,9 +125,14 @@ class PqmnGovernanceTest(DashTestFramework):
             self.wait_until(lambda n=n: self.yes_votes(n, proposal) == 1)
         self.bump_mocktime(60 * 60)
         self.bump_mocktime(1)
-        for mn, key in ((first, new_voting), (second, second.pq_voting)):
-            result = node.gobject("vote-alias", proposal, "funding", "yes", mn.proTxHash, key.seed)
-            assert_equal(result["overall"], "Voted successfully 1 time(s) and failed 0 time(s).")
+        result = node.gobject("vote-alias", proposal, "funding", "yes", first.proTxHash, new_voting.seed)
+        assert_equal(result["overall"], "Voted successfully 1 time(s) and failed 0 time(s).")
+        self.log.info("... also as a vote that was signed elsewhere and is handed to the node whole")
+        outpoint = bytes.fromhex(second.collateral_txid)[::-1] + struct.pack("<I", second.collateral_vout)
+        vote_hash = hash256(outpoint + bytes.fromhex(proposal)[::-1] + struct.pack("<iiq", 1, 1, self.mocktime))
+        signature = second.pq_voting.sign(node, vote_message(second.pq_voting.chain_id, ROLE_VOTING, hash_to_bytes(second.proTxHash), vote_hash))
+        assert_equal(node.voteraw(second.collateral_txid, second.collateral_vout, proposal, "funding", "yes", self.mocktime,
+                                  base64.b64encode(signature).decode()), "Voted successfully")
         for n in self.nodes:
             self.wait_until(lambda n=n: self.yes_votes(n, proposal) == 3)
 

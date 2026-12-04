@@ -36,7 +36,8 @@ void Verify(benchmark::Bench& bench, pqmn::Role role)
     const pqmn::CSecretKey key{BenchKey(role)};
     const uint256 message{uint256S("01")};
     std::vector<uint8_t> sig;
-    assert(key.Sign(message, sig));
+    const bool have_sig{key.Sign(message, sig)};
+    assert(have_sig);
     bench.run([&] { ankerl::nanobench::doNotOptimizeAway(pqmn::Verify(role, key.PubKey(), message, sig)); });
 }
 

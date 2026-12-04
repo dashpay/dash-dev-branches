@@ -5,6 +5,8 @@
 #include <pqmn/keys.h>
 
 #include <addresstype.h>
+#include <chainparams.h>
+#include <common/args.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
 #include <evo/deterministicmns.h>
@@ -19,6 +21,7 @@
 #include <streams.h>
 #include <test/util/setup_common.h>
 #include <uint256.h>
+#include <util/chaintype.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -381,8 +384,9 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
     const CPubKey pubkey{key.GetPubKey()};
     BOOST_CHECK(pqmn::IsLockDestination(GetScriptForDestination(PKHash{pubkey})));
     BOOST_CHECK(pqmn::IsLockDestination(GetScriptForDestination(ScriptHash{CScript{} << OP_TRUE})));
-    BOOST_CHECK(pqmn::IsLockDestination(GetScriptForRawPubKey(pubkey)));
-    BOOST_CHECK(pqmn::IsLockDestination(GetScriptForMultisig(1, {pubkey, pubkey})));
+    // A script that states its keys is no address to outlast a key
+    BOOST_CHECK(!pqmn::IsLockDestination(GetScriptForRawPubKey(pubkey)));
+    BOOST_CHECK(!pqmn::IsLockDestination(GetScriptForMultisig(1, {pubkey, pubkey})));
     BOOST_CHECK(!pqmn::IsLockDestination({}));
     BOOST_CHECK(!pqmn::IsLockDestination(CScript{} << OP_RETURN));
     BOOST_CHECK(!pqmn::IsLockDestination(CScript{} << OP_RETURN << std::vector<uint8_t>(20, 1)));
@@ -411,6 +415,34 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
     BOOST_CHECK(!params.KeysRequiredAt(109) && params.KeysRequiredAt(110));
     BOOST_CHECK(!params.IsDeadline(119) && params.IsDeadline(120) && !params.IsDeadline(121));
     BOOST_CHECK(!params.DeadlinePassedAt(119) && params.DeadlinePassedAt(120) && params.DeadlinePassedAt(121));
+}
+
+BOOST_AUTO_TEST_CASE(the_version_bit_is_an_unknown_bit_where_the_deployment_cannot_activate)
+{
+    // A masternode hard fork signal for a bit no deployment has is valid; one for the bit of a
+    // deployment that is not activated by such signals is not. Where pqmn cannot activate, its
+    // bit is still the first kind.
+    const int bit{Params().GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQMN].bit};
+    BOOST_CHECK_EQUAL(bit, 20);
+    const int64_t some_time{1800000000};
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+        const auto params{CreateChainParams(ArgsManager{}, chain)};
+        BOOST_CHECK(!params->GetConsensus().PqmnCanActivate());
+        BOOST_CHECK(params->IsValidMNActivation(bit, some_time));
+    }
+    ArgsManager args;
+    args.ForceSetArg("-pqmnactivationheight", "100");
+    const auto scheduled{CreateChainParams(args, ChainType::REGTEST)};
+    BOOST_CHECK(scheduled->GetConsensus().PqmnCanActivate());
+    BOOST_CHECK(!scheduled->IsValidMNActivation(bit, some_time));
+
+    // A deadline needs the two heights before it
+    args.ForceSetArg("-pqmndeadlineheight", "200");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    args.ForceSetArg("-pqmnregheight", "150");
+    BOOST_CHECK_NO_THROW(CreateChainParams(args, ChainType::REGTEST));
+    args.ForceSetArg("-pqmnregheight", "250");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(votes_with_lattice_signatures_are_read_only_where_masternodes_can_have_lattice_keys)

@@ -6,6 +6,7 @@
 
 #include <pqmn/mldsa_level.h>
 #include <random.h>
+#include <support/cleanse.h>
 
 #include <array>
 
@@ -79,7 +80,9 @@ bool MlDsaSignHedged(MlDsa level, Span<const uint8_t> seckey, Span<const uint8_t
 {
     std::array<uint8_t, MLDSA_RND_SIZE> rnd;
     GetStrongRandBytes(rnd);
-    return MlDsaSign(level, seckey, msg, context, rnd, sig);
+    const bool ok{MlDsaSign(level, seckey, msg, context, rnd, sig)};
+    memory_cleanse(rnd.data(), rnd.size());
+    return ok;
 }
 
 bool MlDsaVerify(MlDsa level, Span<const uint8_t> pubkey, Span<const uint8_t> msg, Span<const uint8_t> context,

@@ -146,8 +146,16 @@ class PqmnDormancyTest(DashTestFramework):
 
         self.log.info("A vote with a signature of a lattice key's size is the malformed message it always was")
         for n in nodes:
-            for size in (2420, 3405):
+            for size in (97, 2420, 3405):
                 peer = n.add_p2p_connection(P2PInterface())
+                if n == scheduled and size != 97:
+                    # ... except where the chain will have lattice keys: there it is ahead of its
+                    # time, and a peer that may be a block further is not punished for it
+                    with n.assert_debug_log([], unexpected_msgs=["malformed governance vote"]):
+                        peer.send_message(msg_generic(b"govobjvote", self.vote_with_signature_of(size)))
+                        peer.sync_with_ping()
+                    assert_equal(n.gobject("count")["votes"], 0)
+                    continue
                 with n.assert_debug_log(["malformed governance vote"]):
                     peer.send_message(msg_generic(b"govobjvote", self.vote_with_signature_of(size)))
                     peer.wait_for_disconnect()
