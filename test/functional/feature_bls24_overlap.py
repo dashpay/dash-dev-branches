@@ -60,6 +60,9 @@ from feature_bls24_quorums import (
 )
 
 MSG_ISDLOCK = 31
+# Transactions whose two locks wait for them at a node. A node that took one of the two, whichever its hash map
+# gave it first, would pass with half of them: with eight, once in 256 runs
+LOCKS_FIRST = 8
 
 
 def lock_message(lock, signature=None):
@@ -103,7 +106,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         super().add_options(parser)
         parser.add_argument("--skip", dest="skip", default="",
                             help="Parts to leave out, separated by commas: score, relayed, share, masternode, first, restart, served, notify, kill, "
-                                 "reindex, branch, header, chainlock. For running a later part on a node that fails an earlier one")
+                                 "reindex, branch, header, chainlock, window. For running a later part on a node that fails an earlier one")
 
     def set_test_params(self):
         super().set_test_params()
@@ -232,7 +235,9 @@ class Bls24OverlapTest(Bls24QuorumsTest):
 
         tx_names = ["relayed0", "relayed1", "relayed2", "relayed3", "first_come", "restarted", "killed", "reindexed",
                     "branch", "header", "late", "bls12_only", "both", "capped", "from_masternode"]
-        tx = {name: self.pay_from_deep(node.getnewaddress()) for name in tx_names}
+        # Transactions whose locks of both curves reach a node before they do
+        locks_first = [f"locks_first{i}" for i in range(LOCKS_FIRST)]
+        tx = {name: self.pay_from_deep(node.getnewaddress()) for name in tx_names + locks_first}
         tx["notified"] = self.pay_from_deep(notified.getnewaddress())
         txids = list(tx.values())
         self.wait_for_instantlock(*txids, nodes=connected, timeout=120)
@@ -242,6 +247,8 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             assert_equal(lock1[txid]["hex"][:2], "01")
             node.prioritisetransaction(txid, -COIN)
             for n in with_transactions:
+                if n == apart["both_reversed"] and txid in [tx[name] for name in locks_first]:
+                    continue
                 n.sendrawtransaction(node.getrawtransaction(txid))
         self.offer_locks(apart["first_come"], [lock1[tx["first_come"]]])
         self.offer_locks(apart["restarted"], [lock1[tx["restarted"]]])
@@ -327,7 +334,8 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.test_reindex_inside_the_overlap(apart["reindexed"], apart["reindexed_chainstate"], stayed, D + 1,
                                                  tx["reindexed"], lock1, lock2)
         if self.runs("branch"):
-            self.test_branch_that_does_not_decide(lone_miner, apart, commitment_height, D, tx["branch"], lock1, lock2)
+            self.test_branch_that_does_not_decide(lone_miner, apart, commitment_height, D, tx["branch"],
+                                                  [tx[name] for name in locks_first], lock1, lock2)
 
         self.set_chainlocks(True)
         self.mine_to(D + 2)
@@ -378,6 +386,27 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             for n in (apart["both"], apart["both_reversed"]):
                 self.give_main(n, S + 2, fork_height=commitment_height)
                 self.refuses_block_with(n, self.spends[tx["branch"]])
+        if self.runs("window"):
+            self.test_after_the_window(stayed, S, lock2, worthless)
+
+    def test_after_the_window(self, victim, S, lock2, worthless):
+        self.log.info("A window after the switch a node no longer lists its mempool to ask for locks: what is dropped for a peer, or not taken from it, is asked for all the same")
+        node = self.nodes[0]
+        height = S + DKG_INTERVAL + 1
+        self.mine_to(height)
+        self.give_main(victim, height)
+        new = [self.pay_from_deep(node.getnewaddress()) for _ in range(8)]
+        self.wait_for_instantlock(*new, nodes=self.connected, timeout=120)
+        for txid in new:
+            lock2[txid] = node.getislocks([txid])[0]
+            assert_equal(lock2[txid]["hex"][:2], "02")
+            self.spends[txid] = self.double_spend(txid)
+            node.prioritisetransaction(txid, -COIN)
+            victim.sendrawtransaction(node.getrawtransaction(txid))
+            assert_equal(self.lock_version(victim, txid), None)
+        self.test_relayed_locks(victim, new[:4], new[4:6], lock2, worthless)
+        self.test_share_of_the_queue(victim, new[6], lock2)
+        self.test_masternode_peer(victim, new[7], lock2)
 
     def test_relayed_locks(self, victim, group, later, lock2, worthless):
         self.log.info("A peer without a masternode key relays genuine locks of BLS24-509 and then worthless ones: the genuine ones are taken")
@@ -668,7 +697,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.refuses_block_with(n, self.spends[txid])
         self.refuses_block_with(stayed, self.spends[txid])
 
-    def test_branch_that_does_not_decide(self, lone_miner, apart, commitment_height, D, txid, lock1, lock2):
+    def test_branch_that_does_not_decide(self, lone_miner, apart, commitment_height, D, txid, locks_first, lock1, lock2):
         self.log.info("A branch without the commitments of the cycle's quorums does not decide the switch: the lock of BLS12-381 binds it on every node that had one")
         node = self.nodes[0]
         both, both_reversed, bls12_only, builder = (apart[name] for name in ("both", "both_reversed", "bls12_only", "builder"))
@@ -685,6 +714,14 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.wait_for_lock(n, lock2[txid], final=True)
             self.refuses_block_with(n, self.spends[txid])
         assert_equal(self.lock_version(bls12_only, txid), 1)
+        # And for some transactions it has both locks before it has the transaction. Which of the two waiting locks
+        # a node finds first when the transaction comes is a matter of its own hash map: it takes both
+        for early in locks_first:
+            assert early not in both_reversed.getrawmempool()
+            self.offer_locks(both_reversed, [lock1[early], lock2[early]])
+        for early in locks_first:
+            both_reversed.sendrawtransaction(node.getrawtransaction(early))
+            self.wait_for_lock(both_reversed, lock2[early], final=True)
 
         self.give_main(lone_miner, commitment_height - 1)
         while lone_miner.getblockcount() < D + 3:
@@ -708,6 +745,10 @@ class Bls24OverlapTest(Bls24QuorumsTest):
             self.refuses_block_with(n, self.spends[txid])
             # On that chain the transaction is final by the lock of BLS12-381
             assert self.is_locked(n, txid)
+        for early in locks_first:
+            assert early in both_reversed.getrawmempool()
+            self.refuses_block_with(both_reversed, self.spends[early])
+            assert self.is_locked(both_reversed, early)
 
     def test_header_at_the_switch(self, apart, header_miner, commitment_height, S, txid, lock1):
         self.log.info("A lock of BLS12-381 two blocks below the switch: taken by a node that knows a header at the switch as by one that knows none")

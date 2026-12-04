@@ -8,6 +8,7 @@
 #include <chainlock/chainlock.h>
 #include <chainparams.h>
 #include <consensus/validation.h>
+#include <dbwrapper.h>
 #include <evo/assetlocktx.h>
 #include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
@@ -17,6 +18,7 @@
 #include <evo/specialtx.h>
 #include <evo/specialtxman.h>
 #include <hash.h>
+#include <instantsend/db.h>
 #include <instantsend/lock.h>
 #include <llmq/commitment.h>
 #include <llmq/dkgmessages.h>
@@ -716,6 +718,89 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
 
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(BLS24_ROTATED_TYPE), 2);
     BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024), 1);
+}
+
+BOOST_AUTO_TEST_CASE(instantsend_kept_lock_index)
+{
+    // A transaction with a lock of each curve. The one of BLS24-509 is the transaction's lock and the one of
+    // BLS12-381 is kept beside it under an index of its own, whichever of the two was written first.
+    const auto make_lock = [](uint8_t version, const uint256& txid, const std::vector<COutPoint>& inputs) {
+        auto lock{std::make_shared<instantsend::InstantSendLock>()};
+        lock->nVersion = version;
+        lock->txid = txid;
+        lock->inputs = inputs;
+        lock->cycleHash = uint256::ONE;
+        lock->sig.Set(
+            NewKey(version == instantsend::InstantSendLock::BLS24_VERSION ? BLSCurve::Bls24_509 : BLSCurve::Bls12_381)
+                .Sign(txid));
+        return lock;
+    };
+    const uint256 txid{InsecureRand256()};
+    const uint256 parent{InsecureRand256()};
+    const std::vector<COutPoint> inputs{COutPoint{parent, 0}, COutPoint{parent, 1}};
+    const auto lock1{make_lock(instantsend::InstantSendLock::CURRENT_VERSION, txid, inputs)};
+    const auto lock2{make_lock(instantsend::InstantSendLock::BLS24_VERSION, txid, inputs)};
+    const uint256 hash1{::SerializeHash(*lock1)};
+    const uint256 hash2{::SerializeHash(*lock2)};
+    const fs::path path{m_args.GetDataDirBase() / "kept_lock_index"};
+
+    for (const bool bls12_first : {true, false}) {
+        instantsend::CInstantSendDb db{util::DbWrapperParams{path, /*memory=*/true, /*wipe=*/true}};
+        BOOST_CHECK(!db.HasBls24LockBeside(*lock1));
+        if (bls12_first) {
+            BOOST_CHECK(db.WriteNewInstantSendLock(hash1, lock1).empty());
+            BOOST_CHECK(db.GetInstantSendLockHashByTxid(txid) == hash1);
+            BOOST_CHECK(db.GetKeptLockByTxid(txid) == nullptr);
+            BOOST_CHECK(!db.HasBls24LockBeside(*lock1));
+            const auto superseded{db.WriteNewInstantSendLock(hash2, lock2)};
+            BOOST_REQUIRE_EQUAL(superseded.size(), 1U);
+            BOOST_CHECK(superseded[0] == hash1);
+        } else {
+            BOOST_CHECK(db.WriteNewInstantSendLock(hash2, lock2).empty());
+            BOOST_CHECK(db.HasBls24LockBeside(*lock1));
+            BOOST_CHECK(db.WriteNewInstantSendLock(hash1, lock1, /*kept=*/true).empty());
+        }
+        // The same state either way
+        BOOST_CHECK(db.GetInstantSendLockHashByTxid(txid) == hash2);
+        BOOST_REQUIRE(db.GetKeptLockByTxid(txid) != nullptr);
+        BOOST_CHECK(::SerializeHash(*db.GetKeptLockByTxid(txid)) == hash1);
+        for (const auto& in : inputs) {
+            BOOST_REQUIRE(db.GetInstantSendLockByInput(in) != nullptr);
+            BOOST_CHECK(::SerializeHash(*db.GetInstantSendLockByInput(in)) == hash2);
+            BOOST_REQUIRE(db.GetKeptLockByInput(in) != nullptr);
+            BOOST_CHECK(::SerializeHash(*db.GetKeptLockByInput(in)) == hash1);
+        }
+        BOOST_CHECK(db.KnownInstantSendLock(hash1));
+        BOOST_CHECK(db.KnownInstantSendLock(hash2));
+        BOOST_CHECK(db.HasBls24LockBeside(*lock1));
+
+        // The transaction is mined and its block confirmed: the lock of BLS24-509 goes and the kept one with it
+        db.WriteInstantSendLockMined(hash2, 100);
+        BOOST_CHECK_EQUAL(db.RemoveConfirmedInstantSendLocks(100).count(hash2), 1U);
+        BOOST_CHECK(db.GetKeptLockByTxid(txid) == nullptr);
+        for (const auto& in : inputs) {
+            BOOST_CHECK(db.GetKeptLockByInput(in) == nullptr);
+        }
+        // Both are remembered, so that neither is taken again
+        BOOST_CHECK(db.KnownInstantSendLock(hash1));
+        BOOST_CHECK(db.KnownInstantSendLock(hash2));
+        // The lookups by transaction still answer for the lock that went, from their caches. The database does
+        // not, and a lock of BLS12-381 that came now would be kept beside nothing.
+        BOOST_CHECK(!db.HasBls24LockBeside(*lock1));
+    }
+
+    // A database that has a kept lock when it is opened reads the second index
+    {
+        instantsend::CInstantSendDb db{util::DbWrapperParams{path, /*memory=*/false, /*wipe=*/true}};
+        db.WriteNewInstantSendLock(hash1, lock1);
+        db.WriteNewInstantSendLock(hash2, lock2);
+    }
+    {
+        instantsend::CInstantSendDb db{util::DbWrapperParams{path, /*memory=*/false, /*wipe=*/false}};
+        BOOST_REQUIRE(db.GetKeptLockByTxid(txid) != nullptr);
+        BOOST_CHECK(::SerializeHash(*db.GetKeptLockByTxid(txid)) == hash1);
+        BOOST_CHECK(db.GetInstantSendLockHashByTxid(txid) == hash2);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(ehf_signal_version_2)
