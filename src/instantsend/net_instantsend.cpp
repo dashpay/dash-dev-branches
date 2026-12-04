@@ -67,6 +67,8 @@ struct NetInstantSend::BatchVerificationData {
     //! Locks whose own signature was checked, by the batch verifier or against a stored recovered signature.
     //! Any other lock of the batch is dropped.
     Uint256HashSet checked;
+    //! Locks of BLS24-509 whose signature is no point of the group
+    Uint256HashSet undecodable;
     size_t verifyCount{0};
     size_t alreadyVerified{0};
 };
@@ -131,8 +133,10 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
                 // No quorum made a signature that is no point of the curve, and no honest peer relays one: it is
                 // scored as a lock that is malformed in any other way. Here, where the lock's turn has come, and not
                 // where it was received: decoding a point of this curve is not work for the thread that serves
-                // peers. It says nothing about the peer's other locks, which wait their turn.
+                // peers. It says of its source what a signature that is refused says (ApplyVerificationResults):
+                // the source's other locks are not decoded for it.
                 m_peer_manager->PeerMisbehaving(nodeId, INVALID_ISLOCK_MISBEHAVIOR_SCORE);
+                data->undecodable.emplace(hash);
             }
             continue;
         }
@@ -238,6 +242,10 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
         if (message_bad || !data.checked.count(hash)) {
             LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: verification failed, peer=%d\n",
                      __func__, islock->txid.ToString(), hash.ToString(), nodeId);
+            if (data.undecodable.count(hash) != 0) {
+                refused.push_back(&pending);
+                continue;
+            }
             if (!ban && llmq_params.bls24 && llmq_params.useRotation && message_bad && data.checked.count(hash) &&
                 nodeId != -1) {
                 // The quorum of the lock's own cycle was found and the signature is not that quorum's. The
