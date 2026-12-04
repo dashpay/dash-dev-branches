@@ -23,8 +23,11 @@ from test_framework.pqmn import (
     ROLE_VOTING,
     TX_TYPE_PROREG,
     block_with,
+    fund_fee_addresses,
     owner_update_raw,
     registration_anchor,
+    rewrite_payload,
+    ser_pq_auth,
     ser_proregtx_pq_section,
     setup_wallets,
     take_coin,
@@ -118,6 +121,13 @@ class PqmnDormancyTest(DashTestFramework):
         self.log.info("A masternode is registered, updated and revoked: every node has the same chain, list and JSON")
         mn = PqMasternode(self, bank, wallet, 21001)
         txids = [mn.pro_tx_hash]
+        # updates of it that are kept, for the lattice signature they get further down
+        fees = fund_fee_addresses(self, bank, wallet, 3)
+        updates = [
+            wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21003"], mn.bls["secret"], "", fees[0], False),
+            wallet.protx("update_registrar", mn.pro_tx_hash, "", wallet.getnewaddress(), "", fees[1], False),
+            wallet.protx("revoke", mn.pro_tx_hash, mn.bls["secret"], 2, fees[2], False),
+        ]
         txids.append(wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21002"], mn.bls["secret"], "", mn.fee_address))
         self.bury_tx(node, txids[-1])
         txids.append(wallet.protx("update_registrar", mn.pro_tx_hash, "", wallet.getnewaddress(), "", mn.fee_address))
@@ -139,8 +149,14 @@ class PqmnDormancyTest(DashTestFramework):
             (owner_update_raw(node, bank, mn, keys[0], lock_address=bank.getnewaddress(), fee=100000), "bad-txns-type"),
             (self.registration_with_keys(keys[1:2]), "bad-protx-payload"),
             (self.registration_with_keys(keys), "bad-txns-payload-oversize"),
+        ) + tuple(
+            (rewrite_payload(wallet, raw, lambda payload, key=key: payload + ser_pq_auth(key.pubkey, key.sign(node, b"\x00" * 32))),
+             "bad-protx-payload")
+            for raw, key in zip(updates, (keys[2], keys[0], keys[2]))
         ):
             for n in nodes:
+                # the wallet paid for the size the update had without the signature
+                n.prioritisetransaction(tx_from_hex(raw_tx).rehash(), 100000)
                 assert_equal(self.answers(n, raw_tx), (expected, expected))
         assert_raises_rpc_error(None, "bad-tx-type-check", mn.pq_register, {"owner": keys[0].seed})
 
