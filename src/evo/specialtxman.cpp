@@ -874,13 +874,13 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             break;
         case pqmn::LockOp::SET:
             if (!newState->pq.HasOwnerKey()) {
-                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-lock");
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-withdrawal");
             }
             newState->pq.scriptLock = proTx.scriptLock;
             break;
         case pqmn::LockOp::CLEAR:
             if (!newState->pq.IsLocked()) {
-                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-lock");
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-withdrawal");
             }
             newState->pq.scriptLock.clear();
             break;
@@ -889,7 +889,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         newList.UpdateMN(proTx.proTxHash, newState);
 
         if (debugLogs) {
-            LogPrintf("%s -- MN %s lattice keys or collateral lock updated at height %d: %s\n", __func__,
+            LogPrintf("%s -- MN %s lattice keys or predefined withdrawal address updated at height %d: %s\n", __func__,
                       proTx.proTxHash.ToString(), nHeight, proTx.ToString());
         }
     } else if (tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
@@ -1211,7 +1211,7 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
                 for (const auto& ptr_tx : block.vtx) {
                     if (TxValidationState tx_state; !::CheckCollateralLockSpends(*ptr_tx, updatesRet.old_list, tx_state)) {
                         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
-                                             strprintf("Collateral lock check failed (tx hash %s) %s",
+                                             strprintf("Predefined withdrawal address check failed (tx hash %s) %s",
                                                        ptr_tx->GetHash().ToString(), tx_state.GetDebugMessage()));
                     }
                 }
@@ -2101,7 +2101,7 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         // IsTriviallyValid() left this to the owner. A lock is the lattice owner key's, so the
         // masternode has one or gets one here.
         if (mn_state.IsShared() || !(pq.HasOwnerKey() || sets_owner_key)) {
-            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock");
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal");
         }
         Coin coin;
         if (!view.GetCoin(dmn->collateralOutpoint, coin) || coin.IsSpent()) {
@@ -2111,13 +2111,13 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         // A collateral locked to its own script would be locked to the key the lock is there
         // to take out of the picture
         if (coin.out.scriptPubKey == ptx.scriptLock) {
-            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock-dest");
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-address");
         }
         break;
     }
     case pqmn::LockOp::CLEAR:
         if (!pq.IsLocked()) {
-            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock");
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal");
         }
         break;
     }

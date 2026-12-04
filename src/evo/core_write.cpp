@@ -395,11 +395,11 @@ UniValue CProUpPqTx::ToJson() const
     ret.pushKV("proTxHash", proTxHash.ToString());
     ret.pushKV("auth", nAuth);
     ret.pushKV("pqKeys", PqKeyEntriesToJson(keys));
-    ret.pushKV("lockOp", lockOp);
+    ret.pushKV("withdrawalOp", lockOp);
     if (lockOp == static_cast<uint8_t>(pqmn::LockOp::SET)) {
-        ret.pushKV("lockScript", HexStr(scriptLock));
+        ret.pushKV("withdrawalScript", HexStr(scriptLock));
         if (CTxDestination dest; ExtractDestination(scriptLock, dest)) {
-            ret.pushKV("lockAddress", EncodeDestination(dest));
+            ret.pushKV("withdrawalAddress", EncodeDestination(dest));
         }
     }
     ret.pushKV("inputsHash", inputsHash.ToString());

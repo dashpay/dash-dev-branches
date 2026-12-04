@@ -2,10 +2,10 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""The collateral lock of a masternode with a lattice owner key: the destination it commits,
-what a spend of the collateral must pay, a change of the destination next to a spend in the
+"""The predefined withdrawal address of a masternode with a lattice owner key: the one address
+its collateral can be sent to, what a spend of the collateral must pay, a change of the address next to a spend in the
 mempool, in one block and across a reorganisation, and the move of a collateral into a new
-registration at the destination."""
+registration at the address."""
 
 from decimal import Decimal
 
@@ -35,7 +35,7 @@ def txid_of(raw_tx):
     return tx_from_hex(raw_tx).rehash()
 
 
-class PqmnLockTest(DashTestFramework):
+class PqmnWithdrawalAddressTest(DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 
@@ -73,24 +73,24 @@ class PqmnLockTest(DashTestFramework):
         anywhere = bank.getnewaddress()
         d1, d2, d3 = (wallet.getnewaddress() for _ in range(3))
 
-        self.log.info("The lock is the lattice owner key's: it commits a destination, changes it and removes it")
+        self.log.info("The predefined withdrawal address is the lattice owner key's: it sets it, changes it and removes it")
         mn = self.new_masternode(21001)
-        assert_equal(mn.state(node)["pq"]["collateralLocked"], False)
-        assert_raises_rpc_error(None, "bad-protx-pq-lock", mn.pq_unlock, mn.owner_key.seed)
-        assert_raises_rpc_error(None, "bad-protx-pq-lock-dest", mn.pq_lock, mn.owner_key.seed, mn.collateral_address)
-        self.bury(mn.pq_lock(mn.owner_key.seed, d1))
-        assert_equal(mn.state(node)["pq"]["lockAddress"], d1)
-        assert_equal(mn.state(node)["pq"]["lockScript"], wallet.getaddressinfo(d1)["scriptPubKey"])
-        assert_equal(node.protx("pq_status")["locked"], 1)
-        self.bury(mn.pq_lock(mn.owner_key.seed, d2))
-        assert_equal(mn.state(node)["pq"]["lockAddress"], d2)
-        assert_rejected(node, spend_collaterals(bank, [mn], {d1: 1000}), "bad-collateral-lock-dest")
-        self.bury(mn.pq_unlock(mn.owner_key.seed))
-        assert_equal(mn.state(node)["pq"], {"ownerKeyId": mn.owner_key.key_id_hex, "collateralLocked": False})
+        assert_equal(mn.state(node)["pq"]["withdrawalAddressSet"], False)
+        assert_raises_rpc_error(None, "bad-protx-pq-withdrawal", mn.pq_clear_withdrawal_address, mn.owner_key.seed)
+        assert_raises_rpc_error(None, "bad-protx-pq-withdrawal-address", mn.pq_set_withdrawal_address, mn.owner_key.seed, mn.collateral_address)
+        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1))
+        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d1)
+        assert_equal(mn.state(node)["pq"]["withdrawalScript"], wallet.getaddressinfo(d1)["scriptPubKey"])
+        assert_equal(node.protx("pq_status")["withWithdrawalAddress"], 1)
+        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d2))
+        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d2)
+        assert_rejected(node, spend_collaterals(bank, [mn], {d1: 1000}), "bad-collateral-withdrawal-address")
+        self.bury(mn.pq_clear_withdrawal_address(mn.owner_key.seed))
+        assert_equal(mn.state(node)["pq"], {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
         assert_equal(node.testmempoolaccept([spend_collaterals(bank, [mn], {anywhere: 1000})])[0].get("reject-reason", "allowed"), "allowed")
-        self.bury(mn.pq_lock(mn.owner_key.seed, d1))
+        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1))
 
-        self.log.info("A spend pays the destination the collateral's value: in one output or several, next to anything else")
+        self.log.info("A spend pays the withdrawal address the collateral's value: in one output or several, next to anything else")
         for outputs, fee_input, allowed in (
             ({d1: Decimal("999.9999")}, False, False),
             ({d1: 1000}, True, True),
@@ -101,8 +101,8 @@ class PqmnLockTest(DashTestFramework):
             if allowed:
                 assert_equal(node.testmempoolaccept([raw])[0].get("reject-reason", "allowed"), "allowed")
             else:
-                assert_rejected(node, raw, "bad-collateral-lock-dest")
-        self.log.info("... and each locked collateral among the inputs is owed for")
+                assert_rejected(node, raw, "bad-collateral-withdrawal-address")
+        self.log.info("... and each collateral with a withdrawal address among the inputs is owed for")
         same = self.new_masternode(21002, d1)
         other = self.new_masternode(21003, d2)
         for masternodes, outputs, allowed in (
@@ -115,15 +115,15 @@ class PqmnLockTest(DashTestFramework):
             if allowed:
                 assert_equal(node.testmempoolaccept([raw])[0].get("reject-reason", "allowed"), "allowed")
             else:
-                assert_rejected(node, raw, "bad-collateral-lock-dest")
+                assert_rejected(node, raw, "bad-collateral-withdrawal-address")
 
         self.log.info("A commitment counts from the block after the one it is in")
         to_d2 = spend_collaterals(bank, [mn], {d2: 1000})
         change_to_d2 = owner_update_raw(node, bank, mn, mn.owner_key, lock_address=d2)
-        assert_equal(node.submitblock(block_with(node, change_to_d2, to_d2)), "bad-collateral-lock-dest")
+        assert_equal(node.submitblock(block_with(node, change_to_d2, to_d2)), "bad-collateral-withdrawal-address")
         self.log.info("... so a spend to the destination before it is valid next to the change, whichever comes first in the block")
         same_spend = node.sendrawtransaction(spend_collaterals(bank, [same], {d1: 1000}))
-        same_change = same.pq_lock(same.owner_key.seed, d2, fee_address=fees[4])
+        same_change = same.pq_set_withdrawal_address(same.owner_key.seed, d2, fee_address=fees[4])
         node.sendrawtransaction(same_change)
         self.bury(same_spend)
         assert_equal(node.getrawmempool(), [])
@@ -138,8 +138,8 @@ class PqmnLockTest(DashTestFramework):
         self.mine_only(change_to_d2, [txid_of(to_d1)])
         for n in self.nodes:
             assert txid_of(to_d1) not in n.getrawmempool()
-        assert_equal(mn.state(node)["pq"]["lockAddress"], d2)
-        assert_rejected(node, to_d1, "bad-collateral-lock-dest")
+        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d2)
+        assert_rejected(node, to_d1, "bad-collateral-withdrawal-address")
 
         self.log.info("A reorganisation that takes the change back takes the spend it allowed out of the mempool")
         change_block = node.getbestblockhash()
@@ -148,22 +148,22 @@ class PqmnLockTest(DashTestFramework):
         assert not mn.listed(node)
         node.invalidateblock(change_block)
         assert mn.listed(node)
-        assert_equal(mn.state(node)["pq"]["lockAddress"], d1)
+        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d1)
         mempool = node.getrawmempool()
         assert spend_txid not in mempool
         assert txid_of(change_to_d2) in mempool
-        assert_rejected(node, to_d2, "bad-collateral-lock-dest")
+        assert_rejected(node, to_d2, "bad-collateral-withdrawal-address")
         node.reconsiderblock(change_block)
         assert not mn.listed(node)
         assert_equal(node.gettxout(spend_txid, 0)["scriptPubKey"]["address"], d2)
         self.sync_all()
 
-        self.log.info("The collateral moves into a new registration at the destination: its own key signs its input, no more")
+        self.log.info("The collateral moves into a new registration at the withdrawal address: its own key signs its input, no more")
         moved = self.new_masternode(21004, d3)
         new_keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
         move_args = [[moved.service], moved.owner_address, moved.bls["public"], moved.voting_address, 0, moved.payout_address,
                      {role: key.seed for role, key in new_keys.items()}, fees[1], False]
-        assert_raises_rpc_error(-8, "the new collateral address must be the committed destination", wallet.protx, "pq_move",
+        assert_raises_rpc_error(-8, "the new collateral address must be that address", wallet.protx, "pq_move",
                                 moved.pro_tx_hash, moved.owner_key.seed, d2, *move_args)
         assert_raises_rpc_error(-8, "does not belong to the registered key id", wallet.protx, "pq_move", moved.pro_tx_hash,
                                 new_keys["owner"].seed, d3, *move_args)
@@ -188,7 +188,7 @@ class PqmnLockTest(DashTestFramework):
                      (moved.owner_address, moved.voting_address, moved.bls["public"]))
         assert_equal(state["service"] if "service" in state else state["addresses"]["core_p2p"][0], moved.service)
         assert_equal(state["pq"], {"ownerKeyId": new_keys["owner"].key_id_hex, "votingKeyId": new_keys["voting"].key_id_hex,
-                                   "operatorKeyId": new_keys["operator"].key_id_hex, "collateralLocked": False})
+                                   "operatorKeyId": new_keys["operator"].key_id_hex, "withdrawalAddressSet": False})
         raw = node.getrawtransaction(move_txid, 1)
         assert_equal(raw["proRegTx"]["pqMoveAuthKeyId"], moved.owner_key.key_id_hex)
 
@@ -210,7 +210,7 @@ class PqmnLockTest(DashTestFramework):
         node.sendrawtransaction(first)
         assert_raises_rpc_error(None, "protx-dup", wallet.protx, "update_registrar", other.pro_tx_hash, "", wallet.getnewaddress(),
                                 "", fees[10], True, other.owner_key.seed)
-        assert_raises_rpc_error(None, "protx-dup", other.pq_lock, other.owner_key.seed, d3)
+        assert_raises_rpc_error(None, "protx-dup", other.pq_set_withdrawal_address, other.owner_key.seed, d3)
         self.bury(txid_of(first))
 
         self.log.info("A provider transaction that waits in the mempool leaves it when a block changes the keys it was signed for")
@@ -240,4 +240,4 @@ class PqmnLockTest(DashTestFramework):
 
 
 if __name__ == '__main__':
-    PqmnLockTest().main()
+    PqmnWithdrawalAddressTest().main()

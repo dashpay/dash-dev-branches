@@ -625,7 +625,7 @@ RegistrationResult BuildRegistration(node::NodeContext& node, Wallet& wallet,
         const CScript collateral_script{GetScriptForDestination(collateral->destination)};
         if (old_dmn.pdmnState->pq.IsLocked() && old_dmn.pdmnState->pq.scriptLock != collateral_script) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                         "the collateral is locked: the new collateral address must be the committed destination");
+                         "the masternode has a predefined withdrawal address: the new collateral address must be that address");
         }
         const CAmount collateral_amount{GetMnType(request.type).collat_amount};
 
@@ -1276,9 +1276,9 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
 ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet& wallet, const ProviderPqUpdateRequest& request)
 {
     if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
-    if (auto error{CheckDestination(request.lock_destination, "lock destination")}) return *error;
+    if (auto error{CheckDestination(request.lock_destination, "withdrawal address")}) return *error;
     if (request.lock_destination && request.clear_lock) {
-        return Error(ProviderTxErrorCode::INVALID_PARAMETER, "a destination is committed or the commitment is removed, not both");
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER, "a withdrawal address is set or removed, not both");
     }
 
     const ChainSnapshot chain_snapshot{SnapshotChain(node, request.pro_tx_hash, std::nullopt)};

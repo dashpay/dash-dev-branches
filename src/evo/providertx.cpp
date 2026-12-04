@@ -543,7 +543,7 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-version");
     }
     if (!pqmn::IsValidLockOp(lockOp)) {
-        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-lock");
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal");
     }
     const auto lock_op{static_cast<pqmn::LockOp>(lockOp)};
     if (keys.empty() && lock_op == pqmn::LockOp::NONE) {
@@ -553,10 +553,13 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-key");
     }
     if (lock_op == pqmn::LockOp::SET && !pqmn::IsLockDestination(scriptLock)) {
-        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock-dest");
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-address");
     }
     // Each way to authorise has its signatures and nothing else, so that a transaction has one
     // encoding per meaning
+    const auto has_sizes_of = [this](pqmn::Role role) {
+        return pqAuth.pubKey.size() == pqmn::RolePubKeySize(role) && pqAuth.sig.size() == pqmn::RoleSigSize(role);
+    };
     switch (nAuth) {
     case AUTH_ECDSA_OWNER:
         // gives the masternode its first lattice owner key, and may commit a destination with it
@@ -565,14 +568,15 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
         }
         break;
     case AUTH_PQ_OWNER:
-        if (!vchSig.empty() || pqAuth.IsNull()) {
+        if (!vchSig.empty() || !has_sizes_of(pqmn::Role::OWNER)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
         }
         break;
     case AUTH_OPERATOR:
         // an operator sets its own lattice key and nothing else
         if (vchSig.size() != CBLSSignature::SerSize || keys.size() != 1 ||
-            keys[0].GetRole() != pqmn::Role::OPERATOR || lock_op != pqmn::LockOp::NONE) {
+            keys[0].GetRole() != pqmn::Role::OPERATOR || lock_op != pqmn::LockOp::NONE ||
+            !(pqAuth.IsNull() || has_sizes_of(pqmn::Role::OPERATOR))) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
         }
         break;
@@ -589,7 +593,7 @@ std::string CProUpPqTx::ToString() const
         if (!roles.empty()) roles += ",";
         roles += pqmn::IsValidRole(key.role) ? std::string{pqmn::RoleName(key.GetRole())} : "?";
     }
-    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], lockOp=%d, scriptLock=%s)", nVersion,
+    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], withdrawalOp=%d, withdrawalScript=%s)", nVersion,
                      proTxHash.ToString(), nAuth, roles, lockOp, HexStr(scriptLock));
 }
 

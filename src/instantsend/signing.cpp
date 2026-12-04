@@ -195,7 +195,7 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
         if (const auto locked{chainstate.m_special_tx.LockedCollateralFilter(chainstate.m_chain.Tip())};
             locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); })) {
             if (printDebug) {
-                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: spends a locked masternode collateral\n", __func__,
+                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: spends a masternode collateral that has a predefined withdrawal address\n", __func__,
                          tx.GetHash().ToString());
             }
             return false;

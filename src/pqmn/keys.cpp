@@ -237,7 +237,7 @@ void CMnState::SetKeyId(Role role, const uint256& key_id)
 
 std::string CMnState::ToString() const
 {
-    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, scriptLock=%s)", ownerKeyId.ToString(),
+    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s)", ownerKeyId.ToString(),
                      votingKeyId.ToString(), operatorKeyId.ToString(), HexStr(scriptLock));
 }
 
@@ -247,11 +247,11 @@ UniValue CMnState::ToJson() const
     if (HasOwnerKey()) obj.pushKV("ownerKeyId", ownerKeyId.ToString());
     if (HasVotingKey()) obj.pushKV("votingKeyId", votingKeyId.ToString());
     if (HasOperatorKey()) obj.pushKV("operatorKeyId", operatorKeyId.ToString());
-    obj.pushKV("collateralLocked", IsLocked());
+    obj.pushKV("withdrawalAddressSet", IsLocked());
     if (IsLocked()) {
-        obj.pushKV("lockScript", HexStr(scriptLock));
+        obj.pushKV("withdrawalScript", HexStr(scriptLock));
         if (CTxDestination dest; ExtractDestination(scriptLock, dest)) {
-            obj.pushKV("lockAddress", EncodeDestination(dest));
+            obj.pushKV("withdrawalAddress", EncodeDestination(dest));
         }
     }
     return obj;

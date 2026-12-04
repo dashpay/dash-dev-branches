@@ -1688,7 +1688,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
     }
-    // Lattice masternode keys and the collateral lock, where the chain can have them at all.
+    // Lattice masternode keys and the predefined withdrawal address, where the chain can have them at all.
     // With its own heights: the one from which registrations must carry the keys, and the one
     // at which masternodes without them are banned (-1: never).
     if (const Consensus::Params& consensus{chainman.GetConsensus()}; blockindex != nullptr && consensus.PqmnCanActivate()) {

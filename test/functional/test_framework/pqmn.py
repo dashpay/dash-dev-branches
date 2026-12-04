@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Lattice (ML-DSA) masternode keys and the collateral lock: what a test needs to build
+"""Lattice (ML-DSA) masternode keys and the predefined withdrawal address: what a test needs to build
 provider transactions itself. Keys and signatures come from the node (protx pq_keygen,
 protx pq_sign); everything that is hashed is hashed here, so that a test checks the node
 against the specification and not against itself."""
@@ -246,12 +246,12 @@ class PqMasternode:
         return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed,
                                  fee_address or self.fee_address, fee_address is None)
 
-    def pq_lock(self, owner_seed, lock_address, fee_address=None):
-        return self.wallet.protx("pq_lock", self.pro_tx_hash, owner_seed, lock_address,
+    def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, fee_address=None):
+        return self.wallet.protx("pq_set_withdrawal_address", self.pro_tx_hash, owner_seed, withdrawal_address,
                                  fee_address or self.fee_address, fee_address is None)
 
-    def pq_unlock(self, owner_seed, fee_address=None):
-        return self.wallet.protx("pq_unlock", self.pro_tx_hash, owner_seed, fee_address or self.fee_address, fee_address is None)
+    def pq_clear_withdrawal_address(self, owner_seed, fee_address=None):
+        return self.wallet.protx("pq_clear_withdrawal_address", self.pro_tx_hash, owner_seed, fee_address or self.fee_address, fee_address is None)
 
     def state(self, node):
         return node.protx("info", self.pro_tx_hash)["state"]

@@ -3,7 +3,8 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """What somebody who holds only the key of a masternode's collateral can do to a masternode
-that has a lattice owner key: replace it, spend its collateral, eject it."""
+that has a lattice owner key, and to one that has a predefined withdrawal address as well:
+replace it, spend its collateral, eject it."""
 
 from decimal import Decimal
 
@@ -89,7 +90,7 @@ class PqmnAttackerTest(DashTestFramework):
         assert_equal((info["type"], info["height"], info["active"]), ("buried", PQMN_HEIGHT, True))
         assert_equal((info["registration_height"], info["deadline_height"]), (-1, -1))
 
-        self.log.info("Three masternodes: with the keys it always had, with a lattice owner key, and with a lock as well")
+        self.log.info("Three masternodes: with the keys it always had, with a lattice owner key, and with a predefined withdrawal address as well")
         plain = PqMasternode(self, bank, wallet, 21001)
         owned = PqMasternode(self, bank, wallet, 21002)
         locked = PqMasternode(self, bank, wallet, 21003)
@@ -100,9 +101,9 @@ class PqmnAttackerTest(DashTestFramework):
         self.bury_tx(node, locked.pq_register({"owner": locked_key.seed}, lock_address))
         assert "pq" not in plain.state(node)
         assert_equal(owned.state(node)["pq"]["ownerKeyId"], owned_key.key_id_hex)
-        assert_equal(owned.state(node)["pq"]["collateralLocked"], False)
+        assert_equal(owned.state(node)["pq"]["withdrawalAddressSet"], False)
         assert_equal(locked.state(node)["pq"]["ownerKeyId"], locked_key.key_id_hex)
-        assert_equal(locked.state(node)["pq"]["lockAddress"], lock_address)
+        assert_equal(locked.state(node)["pq"]["withdrawalAddress"], lock_address)
         self.sync_all()
         assert_equal(self.nodes[1].protx("info", locked.pro_tx_hash)["state"], locked.state(node))
 
@@ -116,7 +117,7 @@ class PqmnAttackerTest(DashTestFramework):
         assert not plain.listed(node)
         assert_equal(node.protx("info", taken)["collateralHash"], plain.collateral_txid)
 
-        self.log.info("Spend: the locked collateral goes to the address its owner committed, or nowhere")
+        self.log.info("Spend: the collateral goes to the withdrawal address its owner predefined, or nowhere")
         attacker_address = bank.getnewaddress()
         for outputs, fee_input in (
             ({attacker_address: Decimal("999.999")}, False),
@@ -125,11 +126,11 @@ class PqmnAttackerTest(DashTestFramework):
             ({lock_address: Decimal("999.9"), attacker_address: Decimal("0.1")}, True),
         ):
             raw = spend_collaterals(bank, [locked], outputs, fee_input)
-            assert_raises_rpc_error(-26, "bad-collateral-lock-dest", node.sendrawtransaction, raw)
-            assert_equal(node.submitblock(block_with(node, raw)), "bad-collateral-lock-dest")
+            assert_raises_rpc_error(-26, "bad-collateral-withdrawal-address", node.sendrawtransaction, raw)
+            assert_equal(node.submitblock(block_with(node, raw)), "bad-collateral-withdrawal-address")
         assert locked.listed(node)
 
-        self.log.info("Eject: a masternode of the attacker on the locked coins, at the committed address or not")
+        self.log.info("Eject: a masternode of the attacker on the same coins, at the predefined withdrawal address or not")
         attacker_key = PqKey(node, ROLE_OWNER)
 
         def by_attacker(sig_hash):
@@ -143,10 +144,10 @@ class PqmnAttackerTest(DashTestFramework):
         assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, raw)
         assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
         raw = self.registration_on_collateral(locked, attacker_address, by_attacker)
-        assert_raises_rpc_error(-26, "bad-collateral-lock-dest", node.sendrawtransaction, raw)
+        assert_raises_rpc_error(-26, "bad-collateral-withdrawal-address", node.sendrawtransaction, raw)
         assert locked.listed(node)
 
-        self.log.info("Keys and lock of the masternode are not the attacker's to change: with a lattice key of its own ...")
+        self.log.info("Keys and withdrawal address of the masternode are not the attacker's to change: with a lattice key of its own ...")
         for lock_op, script in ((LOCK_SET, address_to_scriptpubkey(attacker_address)), (LOCK_CLEAR, b"")):
             payload = CProUpPqTx(locked.pro_tx_hash, AUTH_PQ_OWNER, lock_op=lock_op, script_lock=script)
 
@@ -160,15 +161,15 @@ class PqmnAttackerTest(DashTestFramework):
             assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
         self.log.info("... or, having the owner's wallet with the ECDSA owner key as well, without the lattice key")
         assert_raises_rpc_error(-8, "its seed is needed to sign", locked.pq_register, {"owner": attacker_key.seed}, attacker_address)
-        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_lock, attacker_key.seed, attacker_address)
-        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_unlock, attacker_key.seed)
-        assert_equal(locked.state(node)["pq"]["lockAddress"], lock_address)
+        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_set_withdrawal_address, attacker_key.seed, attacker_address)
+        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_clear_withdrawal_address, attacker_key.seed)
+        assert_equal(locked.state(node)["pq"]["withdrawalAddress"], lock_address)
 
-        self.log.info("What is left to the attacker: the coins of a masternode without a lock, as it always was ...")
+        self.log.info("What is left to the attacker: the coins of a masternode without a predefined withdrawal address, as it always was ...")
         self.bury_tx(node, node.sendrawtransaction(spend_collaterals(bank, [owned], {attacker_address: 1000})))
         assert not owned.listed(node)
 
-        self.log.info("... and to send a locked collateral whole to the address its owner chose, which ends the masternode")
+        self.log.info("... and to send the collateral whole to the withdrawal address its owner predefined, which ends the masternode")
         txid = node.sendrawtransaction(spend_collaterals(bank, [locked], {lock_address: 1000}))
         self.bury_tx(node, txid)
         assert not locked.listed(node)

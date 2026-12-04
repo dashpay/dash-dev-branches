@@ -163,14 +163,14 @@ RPCResult CCbTx::GetJsonHelp(const std::string& key, bool optional)
 //! `pq` in a masternode state or state diff: present once the masternode has a lattice key or a locked collateral
 static RPCResult PqStateHelp()
 {
-    return {RPCResult::Type::OBJ, "pq", /*optional=*/true, "Lattice (ML-DSA) keys and the collateral lock of the masternode",
+    return {RPCResult::Type::OBJ, "pq", /*optional=*/true, "Lattice (ML-DSA) keys and the predefined withdrawal address of the masternode",
     {
         {RPCResult::Type::STR_HEX, "ownerKeyId", /*optional=*/true, "Identifier of the ML-DSA-87 owner key"},
         {RPCResult::Type::STR_HEX, "votingKeyId", /*optional=*/true, "Identifier of the ML-DSA-44 voting key"},
         {RPCResult::Type::STR_HEX, "operatorKeyId", /*optional=*/true, "Identifier of the ML-DSA-65 operator key"},
-        {RPCResult::Type::BOOL, "collateralLocked", "Whether a spend of the collateral must pay a committed destination"},
-        {RPCResult::Type::STR_HEX, "lockScript", /*optional=*/true, "The script a spend of the collateral must pay"},
-        {RPCResult::Type::STR, "lockAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
+        {RPCResult::Type::BOOL, "withdrawalAddressSet", "Whether the masternode has a predefined withdrawal address: the one address a spend of the collateral must pay"},
+        {RPCResult::Type::STR_HEX, "withdrawalScript", /*optional=*/true, "The script a spend of the collateral must pay"},
+        {RPCResult::Type::STR, "withdrawalAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
     }};
 }
 
@@ -293,15 +293,15 @@ RPCResult CProRegTx::GetJsonHelp(const std::string& key, bool optional)
 
 RPCResult CProUpPqTx::GetJsonHelp(const std::string& key, bool optional)
 {
-    return {RPCResult::Type::OBJ, key, optional, key.empty() ? "" : "The masternode lattice key and collateral lock special transaction",
+    return {RPCResult::Type::OBJ, key, optional, key.empty() ? "" : "The masternode lattice key and predefined withdrawal address special transaction",
     {
         GetRpcResult("version"),
         GetRpcResult("proTxHash"),
         {RPCResult::Type::NUM, "auth", "Who authorises: 1 the ECDSA owner key, 2 the lattice owner key, 3 the operator"},
         PqKeyEntriesHelp(/*optional=*/false),
-        {RPCResult::Type::NUM, "lockOp", "Collateral lock operation: 0 none, 1 commit a destination, 2 remove the commitment"},
-        {RPCResult::Type::STR_HEX, "lockScript", /*optional=*/true, "The script a spend of the collateral must pay"},
-        {RPCResult::Type::STR, "lockAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
+        {RPCResult::Type::NUM, "withdrawalOp", "What becomes of the predefined withdrawal address: 0 nothing, 1 it is set, 2 it is removed"},
+        {RPCResult::Type::STR_HEX, "withdrawalScript", /*optional=*/true, "The script a spend of the collateral must pay"},
+        {RPCResult::Type::STR, "withdrawalAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
         GetRpcResult("inputsHash"),
     }};
 }

@@ -100,7 +100,7 @@ class PqmnKeysTest(DashTestFramework):
         assert_equal(state["pq"]["ownerKeyId"], owner_key.key_id_hex)
         assert_equal(state["pq"]["votingKeyId"], voting_key.key_id_hex)
         assert "operatorKeyId" not in state["pq"]
-        assert_equal(state["pq"]["collateralLocked"], False)
+        assert_equal(state["pq"]["withdrawalAddressSet"], False)
         self.log.info("... and nothing the masternode had is different for it")
         state.pop("pq")
         assert_equal(without_payments(state), without_payments(state_before))
@@ -205,7 +205,7 @@ class PqmnKeysTest(DashTestFramework):
         node.sendrawtransaction(by_operator)
         assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_owner)
         self.bury(tx_from_hex(by_operator).rehash())
-        assert_equal(legacy.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "collateralLocked": False})
+        assert_equal(legacy.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "withdrawalAddressSet": False})
         assert_raises_rpc_error(-8, "its seed is needed to sign", legacy.pq_register_operator, operator_key.seed)
         self.log.info("... which its owner's first lattice key does not undo")
         legacy_owner_key = PqKey(node, ROLE_OWNER)
@@ -248,7 +248,7 @@ class PqmnKeysTest(DashTestFramework):
         status = node.protx("pq_status")
         assert_equal((status["active"], status["total"], status["ownerKey"], status["votingKey"], status["operatorKey"]),
                      (True, 3, 3, 2, 2))
-        assert_equal((status["fullSet"], status["locked"], status["registrationHeight"], status["deadlineHeight"]), (1, 0, -1, -1))
+        assert_equal((status["fullSet"], status["withWithdrawalAddress"], status["registrationHeight"], status["deadlineHeight"]), (1, 0, -1, -1))
 
         self.log.info("A block that is disconnected takes its keys with it; connected again it brings them back")
         tip_state = mn.state(node)

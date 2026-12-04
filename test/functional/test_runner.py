@@ -119,7 +119,7 @@ BASE_SCRIPTS = [
     'feature_masternode_payout_shares.py',
     'feature_pqmn_attacker.py',
     'feature_pqmn_keys.py',
-    'feature_pqmn_lock.py',
+    'feature_pqmn_withdrawal_address.py',
     'feature_pqmn_activation.py',
     'feature_pqmn_governance.py',
     'feature_pqmn_dormancy.py',

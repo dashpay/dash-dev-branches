@@ -2399,7 +2399,7 @@ static RPCHelpMan protx_shared_dissolve_prepare()
 }
 #endif // ENABLE_WALLET
 
-// ---- Lattice (ML-DSA) masternode keys and the collateral lock (DEPLOYMENT_PQMN) ----
+// ---- Lattice (ML-DSA) masternode keys and the predefined withdrawal address (DEPLOYMENT_PQMN) ----
 
 static pqmn::Role ParsePqRole(const UniValue& value)
 {
@@ -2662,8 +2662,8 @@ static RPCHelpMan protx_pq_status()
 {
     return RPCHelpMan{
         "protx pq_status",
-        "\nReturns how far the masternodes of the list at the chain tip have registered lattice keys and locked\n"
-        "their collaterals, and the heights of the deployment.\n",
+        "\nReturns how far the masternodes of the list at the chain tip have registered lattice keys and set a\n"
+        "predefined withdrawal address, and the heights of the deployment.\n",
         {},
         RPCResult{RPCResult::Type::OBJ, "", "",
                   {
@@ -2677,7 +2677,7 @@ static RPCHelpMan protx_pq_status()
                       {RPCResult::Type::NUM, "votingKey", "With a lattice voting key"},
                       {RPCResult::Type::NUM, "operatorKey", "With a lattice operator key"},
                       {RPCResult::Type::NUM, "fullSet", "With every key they need at the deadline"},
-                      {RPCResult::Type::NUM, "locked", "With a locked collateral"},
+                      {RPCResult::Type::NUM, "withWithdrawalAddress", "With a predefined withdrawal address"},
                       {RPCResult::Type::NUM, "validFullSet", "Not banned and with every key: the masternodes that stay valid at the deadline"},
                       {RPCResult::Type::NUM, "validFullSetRegular", "Of those, regular masternodes"},
                       {RPCResult::Type::NUM, "validFullSetEvo", "Of those, Evo masternodes (Platform's validator quorums need 100 on mainnet)"},
@@ -2717,7 +2717,7 @@ static RPCHelpMan protx_pq_status()
             obj.pushKV("votingKey", voting);
             obj.pushKV("operatorKey", op);
             obj.pushKV("fullSet", full);
-            obj.pushKV("locked", locked);
+            obj.pushKV("withWithdrawalAddress", locked);
             obj.pushKV("validFullSet", valid_full);
             obj.pushKV("validFullSetRegular", valid_full_regular);
             obj.pushKV("validFullSetEvo", valid_full_evo);
@@ -2737,7 +2737,7 @@ static RPCHelpMan protx_pq_register()
     return RPCHelpMan{
         "protx pq_register",
         "\nCreates and sends a ProUpPqTx that sets or replaces lattice keys of the masternode specified by \"proTxHash\"\n"
-        "and can lock its collateral.\n"
+        "and can set its predefined withdrawal address.\n"
         "For a masternode without a lattice owner key, the keys must include an owner key and the transaction is\n"
         "signed with the masternode's ECDSA owner key, which must be known to your wallet and which signs nothing\n"
         "for the masternode afterwards. For a masternode with one, \"ownerSeed\" is the seed of that key.\n" +
@@ -2745,15 +2745,16 @@ static RPCHelpMan protx_pq_register()
         {
             GetRpcArg("proTxHash"),
             PqKeysArg(),
-            {"lockAddress", RPCArg::Type::STR, RPCArg::Default{""},
-             "If set, lock the collateral: a spend of it must then pay its full value to this address.\n"
+            {"withdrawalAddress", RPCArg::Type::STR, RPCArg::Default{""},
+             "If set, the predefined withdrawal address of the masternode: the one address its collateral can be\n"
+             "sent to from then on. A spend of the collateral must pay its full value there.\n"
              "Use an address whose key has never been published."},
             {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Default{""}, "The seed of the masternode's lattice owner key, if it has one"},
             GetRpcArg("feeSourceAddress"),
             GetRpcArg("submit"),
         },
         PqSubmitResult(),
-        RPCExamples{HelpExampleCli("protx", "pq_register \"proTxHash\" '{\"owner\":\"seed\",\"voting\":\"seed\"}' \"lockAddress\"")},
+        RPCExamples{HelpExampleCli("protx", "pq_register \"proTxHash\" '{\"owner\":\"seed\",\"voting\":\"seed\"}' \"withdrawalAddress\"")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             NodeContext& node{EnsureAnyNodeContext(request.context)};
             std::shared_ptr<CWallet> const wallet{GetWalletForJSONRPCRequest(request)};
@@ -2766,7 +2767,7 @@ static RPCHelpMan protx_pq_register()
             if (!request.params[2].isNull() && !request.params[2].get_str().empty()) {
                 typed_request.lock_destination = DecodeDestination(request.params[2].get_str());
                 if (!IsValidDestination(*typed_request.lock_destination)) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid lock address");
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid withdrawal address");
                 }
             }
             typed_request.owner_key = ParseOptionalPqSeed(request.params[3], pqmn::Role::OWNER, "ownerSeed");
@@ -2823,30 +2824,30 @@ static RPCHelpMan protx_pq_register_operator()
     };
 }
 
-static RPCHelpMan protx_pq_lock_wrapper(const bool lock)
+static RPCHelpMan protx_pq_withdrawal_address_wrapper(const bool lock)
 {
     std::vector<RPCArg> args{
         GetRpcArg("proTxHash"),
         {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The seed of the masternode's lattice owner key"},
     };
     if (lock) {
-        args.push_back({"lockAddress", RPCArg::Type::STR, RPCArg::Optional::NO,
-                        "The address a spend of the collateral must pay its full value to. Use an address whose key\n"
-                        "has never been published."});
+        args.push_back({"withdrawalAddress", RPCArg::Type::STR, RPCArg::Optional::NO,
+                        "The one address the collateral can be sent to from then on: a spend of it must pay its full\n"
+                        "value there. Use an address whose key has never been published."});
     }
     args.push_back(GetRpcArg("feeSourceAddress"));
     args.push_back(GetRpcArg("submit"));
     return RPCHelpMan{
-        lock ? "protx pq_lock" : "protx pq_unlock",
-        std::string{lock ? "\nCreates and sends a ProUpPqTx that locks the collateral of the masternode specified by \"proTxHash\" to an\n"
-                           "address, or commits another address for a collateral that is locked.\n"
-                         : "\nCreates and sends a ProUpPqTx that removes the lock of the collateral of the masternode specified by\n"
-                           "\"proTxHash\".\n"} +
+        lock ? "protx pq_set_withdrawal_address" : "protx pq_clear_withdrawal_address",
+        std::string{lock ? "\nCreates and sends a ProUpPqTx that sets the predefined withdrawal address of the masternode specified by\n"
+                           "\"proTxHash\", or replaces the one it has.\n"
+                         : "\nCreates and sends a ProUpPqTx that removes the predefined withdrawal address of the masternode\n"
+                           "specified by \"proTxHash\": its collateral can then be sent anywhere again.\n"} +
             HELP_REQUIRING_PASSPHRASE,
         args,
         PqSubmitResult(),
-        RPCExamples{HelpExampleCli("protx", lock ? "pq_lock \"proTxHash\" \"ownerSeed\" \"lockAddress\""
-                                                 : "pq_unlock \"proTxHash\" \"ownerSeed\"")},
+        RPCExamples{HelpExampleCli("protx", lock ? "pq_set_withdrawal_address \"proTxHash\" \"ownerSeed\" \"withdrawalAddress\""
+                                                 : "pq_clear_withdrawal_address \"proTxHash\" \"ownerSeed\"")},
         [lock](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             NodeContext& node{EnsureAnyNodeContext(request.context)};
             std::shared_ptr<CWallet> const wallet{GetWalletForJSONRPCRequest(request)};
@@ -2860,7 +2861,7 @@ static RPCHelpMan protx_pq_lock_wrapper(const bool lock)
             if (lock) {
                 typed_request.lock_destination = DecodeDestination(request.params[idx].get_str());
                 if (!IsValidDestination(*typed_request.lock_destination)) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid lock address");
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid withdrawal address");
                 }
                 ++idx;
             } else {
@@ -2877,8 +2878,8 @@ static RPCHelpMan protx_pq_lock_wrapper(const bool lock)
     };
 }
 
-static RPCHelpMan protx_pq_lock() { return protx_pq_lock_wrapper(true); }
-static RPCHelpMan protx_pq_unlock() { return protx_pq_lock_wrapper(false); }
+static RPCHelpMan protx_pq_set_withdrawal_address() { return protx_pq_withdrawal_address_wrapper(true); }
+static RPCHelpMan protx_pq_clear_withdrawal_address() { return protx_pq_withdrawal_address_wrapper(false); }
 
 static RPCHelpMan protx_pq_move()
 {
@@ -2886,8 +2887,8 @@ static RPCHelpMan protx_pq_move()
         "protx pq_move",
         "\nCreates a ProTx that spends the collateral of the masternode specified by \"proTxHash\" into its own\n"
         "collateral output: the masternode is registered anew on the same coins at another address, and the key\n"
-        "of that address signs nothing. For a locked collateral, \"collateralAddress\" must be the address it is\n"
-        "locked to. The new registration may keep the addresses and keys of the old one, which leaves the list\n"
+        "of that address signs nothing. For a masternode with a predefined withdrawal address,\n"
+        "\"collateralAddress\" must be that address. The new registration may keep the addresses and keys of the old one, which leaves the list\n"
         "with this transaction. The old masternode's lattice owner key signs for the move.\n"
         "If the wallet does not hold the key of the old collateral, use \"submit\" false: the result is the\n"
         "transaction with the fee inputs signed, to be completed where that key is.\n" +
@@ -3004,12 +3005,12 @@ static RPCHelpMan protx_help()
         "  pq_pop_registration      - Make the proof of possession of a lattice key for a new registration\n"
         "  pq_sign                  - Sign a 32-byte message with a lattice key\n"
         "  pq_key                   - Return a registered lattice key by its identifier\n"
-        "  pq_status                - Count the masternodes with lattice keys and locked collaterals\n"
+        "  pq_status                - Count the masternodes with lattice keys and a predefined withdrawal address\n"
 #ifdef ENABLE_WALLET
-        "  pq_register              - Create and send a ProUpPqTx: set lattice keys, lock the collateral\n"
+        "  pq_register              - Create and send a ProUpPqTx: set lattice keys and the predefined withdrawal address\n"
         "  pq_register_operator     - Create and send a ProUpPqTx with which an operator sets its lattice key\n"
-        "  pq_lock                  - Create and send a ProUpPqTx that locks the collateral to an address\n"
-        "  pq_unlock                - Create and send a ProUpPqTx that removes the collateral lock\n"
+        "  pq_set_withdrawal_address   - Create and send a ProUpPqTx that sets the predefined withdrawal address\n"
+        "  pq_clear_withdrawal_address - Create and send a ProUpPqTx that removes the predefined withdrawal address\n"
         "  pq_move                  - Create a ProTx that moves a collateral into a new registration\n"
 #endif
         ,
@@ -3289,8 +3290,8 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_shared_update_registrar_prepare},
         {"evo", &protx_pq_register},
         {"evo", &protx_pq_register_operator},
-        {"evo", &protx_pq_lock},
-        {"evo", &protx_pq_unlock},
+        {"evo", &protx_pq_set_withdrawal_address},
+        {"evo", &protx_pq_clear_withdrawal_address},
         {"evo", &protx_pq_move},
         {"wallet", &getnewoperatorkey},
         {"wallet", &getoperatorkey},

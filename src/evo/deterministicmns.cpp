@@ -1768,7 +1768,7 @@ bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNLis
             if (out.scriptPubKey == script) paid += out.nValue;
         }
         if (paid < amount) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-collateral-lock-dest");
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-collateral-withdrawal-address");
         }
     }
     return true;
