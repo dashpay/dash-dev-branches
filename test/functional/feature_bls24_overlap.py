@@ -410,6 +410,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
 
     def test_relayed_locks(self, victim, group, later, lock2, worthless):
         self.log.info("A peer without a masternode key relays genuine locks of BLS24-509 and then worthless ones: the genuine ones are taken")
+
         def has(txids):
             def has_them():
                 # The node asks a peer for the locks it has not got every two seconds
