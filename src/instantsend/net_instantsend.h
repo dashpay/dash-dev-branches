@@ -10,6 +10,7 @@
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -60,13 +61,14 @@ public:
     {
         workInterrupt.reset();
     }
-    void ProcessMessage(CNode& pfrom, const std::string& msg_type, DataStream& vRecv) override;
+    void ProcessMessage(CNode& pfrom, const std::string& msg_type, DataStream& vRecv) override
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
     void Start() override;
     void Stop() override;
     void Interrupt() override { workInterrupt(); };
 
-    void WorkThreadMain();
+    void WorkThreadMain() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
 protected:
     // -- CValidationInterface
@@ -91,22 +93,29 @@ private:
     std::unique_ptr<BatchVerificationData> BuildVerificationBatch(const Consensus::LLMQParams& llmq_params,
                                                                   int signOffset, bool ban,
                                                                   const std::vector<instantsend::PendingISLockEntry>& pend);
-    Uint256HashSet ApplyVerificationResults(
-        const Consensus::LLMQParams& llmq_params, bool ban,
-        BatchVerificationData& data,
-        const std::vector<instantsend::PendingISLockEntry>& pend);
+    Uint256HashSet ApplyVerificationResults(const Consensus::LLMQParams& llmq_params, bool ban, BatchVerificationData& data,
+                                            const std::vector<instantsend::PendingISLockEntry>& pend)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
-    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
+    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! The locks signed by one quorum type
-    void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
+    void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
-    //! Whether a lock of BLS12-381 from a peer is still one that an honest quorum can have just signed
-    [[nodiscard]] bool TakesBls12Locks(const CBlockIndex* tip) const;
-    //! Lists what waits in the mempool with a lock of BLS12-381 alone, for the signer to lock again on BLS24-509
-    void RelockForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Whether a lock of BLS12-381 still has a block to bind that can change
+    [[nodiscard]] bool TakesBls12Locks() const;
+    //! Lists what waits in the mempool without a lock of BLS24-509 once the chain has decided the switch: for the
+    //! signer to lock again, and for every node to ask its peers for the locks it has not got
+    void ListWaitingForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Starts the next of them, as many as fit the budget of signing sessions, and tries again those that ran out
     void RelockStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Asks a peer for the locks of BLS24-509 of the next of them
+    void FetchStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! A lock of BLS24-509 on this transaction was not taken, or not verified, because of the peer it came from
+    //! (no room, a peer that has just sent a lock no quorum signed): it is asked for from other peers
+    void WantLockOf(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
     struct RelockInFlight {
         int64_t started{0};
@@ -125,10 +134,26 @@ private:
     bool m_relock_deferred GUARDED_BY(cs_relock){false};
     int64_t m_relock_restarted GUARDED_BY(cs_relock){0};
     std::map<uint256, RelockInFlight> m_relock_in_flight GUARDED_BY(cs_relock);
+    //! Transactions asked for in one request, and the time between two requests: a request of 36 bytes for a
+    //! transaction, answered with the lock by a peer that has it. Every lock that comes back is verified, so the
+    //! batch stays below what the queue of unverified locks takes (CInstantSendManager::MAX_PENDING_INSTANTSEND_LOCKS).
+    static constexpr size_t FETCH_BATCH{400};
+    static constexpr int64_t FETCH_INTERVAL_SECONDS{10};
+    std::vector<uint256> m_fetch_queue GUARDED_BY(cs_relock);
+    //! WantLockOf: the transaction, and how often its lock was asked for. As many as the queue of unverified locks
+    //! takes four times over; the oldest goes for a new one.
+    static constexpr size_t MAX_FETCH_LOST{4096};
+    static constexpr int FETCH_LOST_ATTEMPTS{3};
+    std::map<uint256, int> m_fetch_lost GUARDED_BY(cs_relock);
+    size_t m_fetch_next GUARDED_BY(cs_relock){0};
+    int64_t m_fetch_asked GUARDED_BY(cs_relock){0};
+    //! The list is made at each block, and again when it is this old
+    static constexpr int64_t RELIST_SECONDS{60};
+    std::atomic<int64_t> m_listed_waiting_at{0};
 
-    Uint256HashSet ProcessPendingInstantSendLocks(
-        const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
-        const std::vector<instantsend::PendingISLockEntry>& pend);
+    Uint256HashSet ProcessPendingInstantSendLocks(const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
+                                                  const std::vector<instantsend::PendingISLockEntry>& pend)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
     void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
 

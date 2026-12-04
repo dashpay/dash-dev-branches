@@ -39,8 +39,11 @@ struct PendingISLockFromPeer {
     InstantSendLockPtr islock;
     //! Verified and announced while it waited for its transaction, so peers may still request it
     bool verified{false};
-    //! Of BLS24-509, from a peer that proved no masternode key: few of one such peer are verified together
+    //! Of BLS24-509, from a peer that proved no key of a valid masternode: few of one such peer are verified together
     bool limited{false};
+    //! The valid masternode whose key the peer proved, if it proved one. What is counted for the source of a lock
+    //! of BLS24-509, and held against it, is counted for the masternode on whatever connection it comes back.
+    uint256 masternode{};
 };
 
 struct PendingISLockEntry : PendingISLockFromPeer {
@@ -71,8 +74,21 @@ private:
     //! Locks are verified in batches of up to 32, and a batch that fails is verified again by peer and against
     //! the quorums of the cycle before. On BLS24-509 a lock in a batch costs 54 M instructions against 12 M on
     //! BLS12-381, so a batch takes two unverified locks of a peer that proved no masternode key and leaves its
-    //! others for the next: what 32 that fail cost on BLS12-381. If the two fail, the others are not verified.
+    //! others for the next: what 32 that fail cost on BLS12-381. A valid masternode has eight, one group of the
+    //! batch verifier.
     static constexpr size_t MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH{2};
+    static constexpr size_t MAX_BLS24_LOCKS_OF_MASTERNODE_IN_BATCH{8};
+    //! Unverified locks of BLS24-509 that one source has in the queue: a sixteenth of it, so that no source fills
+    //! it. A lock that finds no room is not taken, and is asked for again from another peer.
+    static constexpr size_t MAX_PENDING_BLS24_LOCKS_OF_SOURCE{MAX_PENDING_INSTANTSEND_LOCKS / 16};
+    //! How long nothing of BLS24-509 is taken from a source whose lock was refused on its own signature
+    static constexpr int64_t BLS24_DISCREDIT_SECONDS{60};
+    //! The source of a lock: the masternode, or the connection of a peer that proved none
+    using Source = std::pair<uint256, NodeId>;
+    static Source SourceOf(const instantsend::PendingISLockFromPeer& pending)
+    {
+        return pending.masternode.IsNull() ? Source{uint256{}, pending.node_id} : Source{pending.masternode, -1};
+    }
 
     mutable Mutex cs_pendingLocks;
     // Incoming and not verified yet
@@ -80,11 +96,10 @@ private:
     // Tried to verify but there is no tx yet
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingNoTxInstantSendLocks GUARDED_BY(cs_pendingLocks);
     //! A lock of BLS24-509 that arrived while this node's chain had not decided the switch: the
-    //! node may be behind the signers. It is kept, one for a transaction, and judged when the tip
-    //! changes: never dropped because of the tip it arrived at.
+    //! node may be behind the signers. It is kept and judged when the tip changes: never dropped
+    //! because of the tip it arrived at.
     struct HeldLock {
         instantsend::PendingISLockFromPeer pending;
-        uint256 islock_hash;
         int64_t held_since{0};
     };
     //! What a node that trails the deciding block has to keep is what the signers lock meanwhile:
@@ -98,8 +113,8 @@ private:
         size_t locks{0};
         size_t inputs{0};
     };
-    Uint256HashMap<HeldLock> m_held_locks GUARDED_BY(cs_pendingLocks); //!< by txid
-    Uint256HashSet m_held_lock_hashes GUARDED_BY(cs_pendingLocks);
+    Uint256HashMap<HeldLock> m_held_locks GUARDED_BY(cs_pendingLocks); //!< by the hash of the lock
+    std::map<Source, int64_t> m_discredited_until GUARDED_BY(cs_pendingLocks);
     std::map<NodeId, HeldFromPeer> m_held_from_peer GUARDED_BY(cs_pendingLocks);
     size_t m_held_lock_inputs GUARDED_BY(cs_pendingLocks){0};
     //! Held locks are checked as room appears, and leave this much of the room to the locks that arrive meanwhile
@@ -195,36 +210,54 @@ public:
     void SetBls12LocksFinal() { m_bls12_locks_final = true; }
     [[nodiscard]] bool Bls12LocksFinal() const { return m_bls12_locks_final; }
     //! Keep a lock of BLS24-509 that came before this node's chain decided the switch. False if there is no room.
-    bool HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock, bool limited)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    bool HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock, bool limited,
+                  const uint256& masternode) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
     // This helper returns up to 32 pending locks and remove them from queue of pending
     [[nodiscard]] instantsend::PendingState FetchPendingLocks() EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    //! `limited`: see PendingISLockFromPeer
-    void EnqueueInstantSendLock(NodeId from, const uint256& hash, std::shared_ptr<instantsend::InstantSendLock> islock,
-                                bool limited = false) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    //! A lock of BLS24-509 of this peer, which proved no masternode key, failed its verification: the others it
-    //! has waiting or held, unverified, are not checked. By the peer's id, whether it is still connected or not.
-    void DropLimitedLocksOf(NodeId from) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    //! `limited`, `masternode`: see PendingISLockFromPeer. False if the queue is full, or the source's share of
+    //! it: the lock is not known then, and is taken from whoever announces it next.
+    bool EnqueueInstantSendLock(NodeId from, const uint256& hash, std::shared_ptr<instantsend::InstantSendLock> islock,
+                                bool limited = false, const uint256& masternode = {})
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    //! A lock of BLS24-509 of this source was verified against the quorum of its own cycle and refused: no honest
+    //! peer relays such a lock. For BLS24_DISCREDIT_SECONDS nothing of the curve is taken from the source, and what
+    //! it has waiting or held, unverified, is not verified for it. Returns the transactions of those locks: a
+    //! source relays locks it did not make, and they are asked for again from other peers.
+    [[nodiscard]] std::vector<uint256> DiscreditSource(const instantsend::PendingISLockFromPeer& of)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    [[nodiscard]] bool IsDiscredited(NodeId from, const uint256& masternode) const
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void SetFetchPendingActive(bool active) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     [[nodiscard]] std::vector<CTransactionRef> PrepareTxToRetry()
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry);
 
     void RemoveBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
     void WriteBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
+    //! `kept`: as PreVerifyIsLock found
     void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
-                        std::optional<int> minedHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+                        std::optional<int> minedHeight, bool kept = false);
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
-    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
+    //! `kept`: the lock is one of BLS12-381 and a lock of BLS24-509 has its transaction or an input of it: it is
+    //! kept beside that one (instantsend::CInstantSendDb::WriteNewInstantSendLock) and binds where that one does not
+    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from, bool& kept) const;
+    static bool KeptLocksBind(int switch_height);
+    //! The switch the chain of the tip has decided, as of the last change of the tip; 0 if none
+    int ViewSwitchHeight() const { return m_view_switch_height; }
 
     bool AlreadyHave(const CInv& inv) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     bool GetInstantSendLockByHash(const uint256& hash, instantsend::InstantSendLock& ret) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     instantsend::InstantSendLockPtr GetInstantSendLockByTxid(const uint256& txid) const;
+    //! The lock of BLS24-509 on the transaction, for a peer that asks for it by the transaction: a node whose
+    //! chain has decided the switch asks so for what it has no such lock of (NetInstantSend::FetchStep)
+    bool GetBls24LockOfTx(const uint256& txid, instantsend::InstantSendLock& ret) const;
+    //! The lock of BLS12-381 that is kept beside the lock of BLS24-509 on the transaction, if there is one
+    instantsend::InstantSendLockPtr GetKeptLockByTxid(const uint256& txid) const;
 
     void TransactionIsRemoved(const CTransactionRef& tx)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);

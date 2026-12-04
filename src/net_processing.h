@@ -132,6 +132,11 @@ public:
     virtual void PeerRelayDSQ(const CCoinJoinQueue& queue) = 0;
     virtual void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
     virtual void PeerAskPeersForTransaction(const uint256& txid) = 0;
+    /** Ask one peer, a different one each time, for the InstantSend locks of BLS24-509 of these
+     *  transactions: a getdata of MSG_ISDLOCK that names the transaction where it otherwise names the
+     *  lock. A peer that has such a lock answers with it; one that has none, or that does not know the
+     *  request, answers notfound. */
+    virtual void PeerAskForLocksOfTxs(const std::vector<uint256>& txids) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;
 };

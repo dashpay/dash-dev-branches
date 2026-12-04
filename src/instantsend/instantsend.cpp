@@ -29,8 +29,9 @@ CInstantSendManager::~CInstantSendManager() = default;
 
 bool ShouldReportISLockTiming() { return g_stats_client->active() || LogAcceptDebug(BCLog::INSTANTSEND); }
 
-void CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& hash,
-                                                 std::shared_ptr<instantsend::InstantSendLock> islock, bool limited)
+bool CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& hash,
+                                                 std::shared_ptr<instantsend::InstantSendLock> islock, bool limited,
+                                                 const uint256& masternode)
 {
     if (ShouldReportISLockTiming()) {
         auto time_diff = [&]() -> int64_t {
@@ -55,23 +56,58 @@ void CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& has
         // unbounded memory with unverified islocks; honest islocks are re-relayed.
         LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- pending islock queue full (%d), dropping islock=%s peer=%d\n",
                  __func__, pendingInstantSendLocks.size(), hash.ToString(), from);
-        return;
+        return false;
     }
-    pendingInstantSendLocks.emplace(hash, instantsend::PendingISLockFromPeer{.node_id = from,
-                                                                             .islock = std::move(islock),
-                                                                             .limited = limited});
+    instantsend::PendingISLockFromPeer pending{.node_id = from,
+                                               .islock = std::move(islock),
+                                               .limited = limited,
+                                               .masternode = masternode};
+    if (pending.islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && from != -1) {
+        const Source source{SourceOf(pending)};
+        const size_t of_source{static_cast<size_t>(std::ranges::count_if(pendingInstantSendLocks, [&](const auto& entry) {
+            return !entry.second.verified && SourceOf(entry.second) == source;
+        }))};
+        if (of_source >= MAX_PENDING_BLS24_LOCKS_OF_SOURCE) {
+            LogPrint(BCLog::INSTANTSEND,
+                     "CInstantSendManager::%s -- %d locks of the peer wait already, not taking islock=%s peer=%d\n",
+                     __func__, of_source, hash.ToString(), from);
+            return false;
+        }
+    }
+    pendingInstantSendLocks.emplace(hash, std::move(pending));
+    return true;
 }
 
-void CInstantSendManager::DropLimitedLocksOf(NodeId from)
+std::vector<uint256> CInstantSendManager::DiscreditSource(const instantsend::PendingISLockFromPeer& of)
 {
+    const Source source{SourceOf(of)};
+    std::vector<uint256> txids;
     LOCK(cs_pendingLocks);
+    const int64_t now{GetTime<std::chrono::seconds>().count()};
+    std::erase_if(m_discredited_until, [&](const auto& entry) { return entry.second <= now; });
+    m_discredited_until[source] = now + BLS24_DISCREDIT_SECONDS;
     std::erase_if(pendingInstantSendLocks, [&](const auto& entry) {
-        return entry.second.limited && !entry.second.verified && entry.second.node_id == from;
+        if (entry.second.verified || entry.second.islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION ||
+            SourceOf(entry.second) != source) {
+            return false;
+        }
+        txids.push_back(entry.second.islock->txid);
+        return true;
     });
     for (auto it = m_held_locks.begin(); it != m_held_locks.end();) {
         const auto current{it++};
-        if (current->second.pending.limited && current->second.pending.node_id == from) EraseHeldLock(current);
+        if (SourceOf(current->second.pending) != source) continue;
+        txids.push_back(current->second.pending.islock->txid);
+        EraseHeldLock(current);
     }
+    return txids;
+}
+
+bool CInstantSendManager::IsDiscredited(NodeId from, const uint256& masternode) const
+{
+    LOCK(cs_pendingLocks);
+    const auto it{m_discredited_until.find(masternode.IsNull() ? Source{uint256{}, from} : Source{masternode, -1})};
+    return it != m_discredited_until.end() && GetTime<std::chrono::seconds>().count() < it->second;
 }
 
 void CInstantSendManager::SetFetchPendingActive(bool active)
@@ -94,15 +130,18 @@ instantsend::PendingState CInstantSendManager::FetchPendingLocks()
     std::vector<uint256> removed;
     removed.reserve(std::min(maxCount, pendingInstantSendLocks.size()));
 
-    std::map<NodeId, size_t> limited_of_peer;
+    std::map<Source, size_t> of_source;
     for (auto& [islockHash, pending] : pendingInstantSendLocks) {
         // Check if we've reached max count
         if (ret.m_pending_is.size() >= maxCount) {
             ret.m_pending_work = true;
             break;
         }
-        if (pending.limited && ++limited_of_peer[pending.node_id] > MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH) {
-            // With the next batch, when it is known whether this peer's locks verify
+        if (pending.islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && !pending.verified &&
+            pending.node_id != -1 &&
+            ++of_source[SourceOf(pending)] >
+                (pending.limited ? MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH : MAX_BLS24_LOCKS_OF_MASTERNODE_IN_BATCH)) {
+            // With the next batch, when it is known whether this source's locks verify
             ret.m_pending_work = true;
             continue;
         }
@@ -117,41 +156,48 @@ instantsend::PendingState CInstantSendManager::FetchPendingLocks()
     return ret;
 }
 
-bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const
+bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
+                                          NodeId from, bool& kept) const
 {
+    kept = false;
     if (db.KnownInstantSendLock(hash)) {
         return false;
     }
 
+    const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION};
     if (const auto sameTxIsLock = db.GetInstantSendLockByTxid(islock->txid)) {
-        // can happen, nothing to do, unless this is the lock of BLS24-509 that takes the place of
-        // the one of BLS12-381 on the transaction
-        if (islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION ||
-            sameTxIsLock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) {
+        // can happen, nothing to do, unless the two are of different curves: the lock of BLS24-509 takes the
+        // place of the one of BLS12-381 on the transaction, and that one is kept beside it, whichever came first
+        if (bls24_lock == (sameTxIsLock->nVersion == instantsend::InstantSendLock::BLS24_VERSION)) {
             return false;
+        }
+        if (!bls24_lock) {
+            if (db.GetKeptLockByTxid(islock->txid) != nullptr) return false;
+            kept = true;
         }
     }
     for (const auto& in : islock->inputs) {
         const auto sameOutpointIsLock = db.GetInstantSendLockByInput(in);
-        if (sameOutpointIsLock != nullptr) {
+        if (sameOutpointIsLock != nullptr && sameOutpointIsLock->txid != islock->txid) {
             LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: conflicting outpoint in islock. input=%s, other islock=%s, peer=%d\n", __func__,
                       islock->txid.ToString(), hash.ToString(), in.ToStringShort(), ::SerializeHash(*sameOutpointIsLock).ToString(), from);
+            // The lock of BLS24-509 stands on the index whichever came first, on every node alike
+            if (!bls24_lock && sameOutpointIsLock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) kept = true;
         }
     }
     return true;
 }
 
 void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
-                                         std::optional<int> minedHeight)
+                                         std::optional<int> minedHeight, bool kept)
 {
-    if (islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) {
-        for (const auto& superseded : db.RemoveLocksSupersededBy(hash, *islock, GetTipHeight())) {
-            LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: takes the place of the lock of BLS12-381 %s\n",
-                      __func__, islock->txid.ToString(), hash.ToString(), superseded.ToString());
-        }
+    for (const auto& superseded : db.WriteNewInstantSendLock(hash, islock, kept)) {
+        LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: takes the place of the lock of BLS12-381 %s, which "
+                  "is kept\n",
+                  __func__, islock->txid.ToString(), hash.ToString(), superseded.ToString());
     }
-    db.WriteNewInstantSendLock(hash, islock);
-    if (minedHeight.has_value()) {
+    // A kept lock goes when the lock it is kept beside goes
+    if (minedHeight.has_value() && !kept) {
         db.WriteInstantSendLockMined(hash, *minedHeight);
     }
 }
@@ -411,7 +457,7 @@ bool CInstantSendManager::AlreadyHave(const CInv& inv) const
 
     return WITH_LOCK(cs_pendingLocks, return pendingInstantSendLocks.count(inv.hash) != 0 ||
                                              pendingNoTxInstantSendLocks.count(inv.hash) != 0 ||
-                                             m_held_lock_hashes.count(inv.hash) != 0) ||
+                                             m_held_locks.count(inv.hash) != 0) ||
            db.KnownInstantSendLock(inv.hash);
 }
 
@@ -450,6 +496,21 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetInstantSendLockByTxid(co
     return db.GetInstantSendLockByTxid(txid);
 }
 
+bool CInstantSendManager::GetBls24LockOfTx(const uint256& txid, instantsend::InstantSendLock& ret) const
+{
+    if (!bls24::Enabled() || !IsInstantSendEnabled()) return false;
+    const auto islock{db.GetInstantSendLockByTxid(txid)};
+    if (islock == nullptr || islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) return false;
+    ret = *islock;
+    return true;
+}
+
+instantsend::InstantSendLockPtr CInstantSendManager::GetKeptLockByTxid(const uint256& txid) const
+{
+    if (!IsInstantSendEnabled()) return nullptr;
+    return db.GetKeptLockByTxid(txid);
+}
+
 bool CInstantSendManager::BindsNextBlock(uint8_t version) const
 {
     return instantsend::InstantSendLock::Binds(version, m_view_switch_height, m_view_tip_height + 1);
@@ -472,7 +533,10 @@ bool CInstantSendManager::IsLocked(const uint256& txHash) const
     if (!bls24::Enabled()) return true;
     // A lock that is known and no longer kept was removed with its transaction in a ChainLocked block
     const auto islock{db.GetInstantSendLockByHash(islock_hash)};
-    return islock == nullptr || IsFinalVersion(islock->nVersion);
+    if (islock == nullptr || IsFinalVersion(islock->nVersion)) return true;
+    // On a chain that has not decided the switch the lock of BLS12-381 is the final one, also where
+    // it was kept beside its successor
+    return m_view_switch_height == 0 && db.GetKeptLockByTxid(txHash) != nullptr;
 }
 
 bool CInstantSendManager::HasBindingLock(const uint256& txHash) const
@@ -487,10 +551,21 @@ bool CInstantSendManager::IsLocked(const uint256& txHash, int switch_height, int
     }
 
     const uint256 islock_hash{db.GetInstantSendLockHashByTxid(txHash)};
-    if (!db.KnownInstantSendLock(islock_hash)) return false;
-    if (!bls24::Enabled()) return true;
-    const auto islock{db.GetInstantSendLockByHash(islock_hash)};
-    return islock == nullptr || instantsend::InstantSendLock::Binds(islock->nVersion, switch_height, block_height);
+    if (db.KnownInstantSendLock(islock_hash)) {
+        if (!bls24::Enabled()) return true;
+        const auto islock{db.GetInstantSendLockByHash(islock_hash)};
+        if (islock == nullptr || instantsend::InstantSendLock::Binds(islock->nVersion, switch_height, block_height)) {
+            return true;
+        }
+    }
+    return KeptLocksBind(switch_height) && db.GetKeptLockByTxid(txHash) != nullptr;
+}
+
+bool CInstantSendManager::KeptLocksBind(int switch_height)
+{
+    // A lock of BLS12-381 that was kept beside the lock of BLS24-509 that took its place binds where that one
+    // binds nothing: on a chain that has not decided the switch
+    return bls24::Enabled() && switch_height == 0;
 }
 
 void CInstantSendManager::EraseHeldLock(Uint256HashMap<HeldLock>::iterator it)
@@ -503,7 +578,6 @@ void CInstantSendManager::EraseHeldLock(Uint256HashMap<HeldLock>::iterator it)
         if (peer->second.locks == 0) m_held_from_peer.erase(peer);
     }
     m_held_lock_inputs -= std::min(m_held_lock_inputs, inputs);
-    m_held_lock_hashes.erase(it->second.islock_hash);
     m_held_locks.erase(it);
 }
 
@@ -534,18 +608,19 @@ void CInstantSendManager::ReleaseHeldLocks()
     // room wait for the ones before them to be checked.
     while (!m_held_locks.empty() && pendingInstantSendLocks.size() < MAX_PENDING_FROM_HELD) {
         const auto first{m_held_locks.begin()};
-        pendingInstantSendLocks.try_emplace(first->second.islock_hash, first->second.pending);
+        pendingInstantSendLocks.try_emplace(first->first, first->second.pending);
         EraseHeldLock(first);
     }
 }
 
-bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock, bool limited)
+bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock,
+                                   bool limited, const uint256& masternode)
 {
     LOCK(cs_pendingLocks);
-    if (m_held_lock_hashes.count(hash) != 0) return true;
-    // One for a transaction: the first that came. A second differs from it in its cycle or its
-    // signature, and at most one of the two is valid.
-    if (m_held_locks.count(islock->txid) != 0) return false;
+    if (m_held_locks.count(hash) != 0) return true;
+    // Every distinct lock is held, also a second on a transaction: the two differ in their cycle or their
+    // signature, at most one of them is valid, and which one is known only when they are verified. What a
+    // peer can have held is bounded below, so that one peer's worthless locks leave room for the others'.
     const size_t inputs{islock->inputs.size()};
     const HeldFromPeer from_peer{m_held_from_peer.count(from) != 0 ? m_held_from_peer.at(from) : HeldFromPeer{}};
     if (m_held_locks.size() >= MAX_HELD_LOCKS || m_held_lock_inputs + inputs > MAX_HELD_LOCK_INPUTS ||
@@ -556,11 +631,9 @@ bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend
     }
     m_held_from_peer[from] = {from_peer.locks + 1, from_peer.inputs + inputs};
     m_held_lock_inputs += inputs;
-    m_held_lock_hashes.insert(hash);
-    const uint256 txid{islock->txid};
-    m_held_locks.emplace(txid, HeldLock{{.node_id = from, .islock = std::move(islock), .limited = limited},
-                                        hash,
-                                        GetTime<std::chrono::seconds>().count()});
+    m_held_locks.emplace(hash,
+                         HeldLock{{.node_id = from, .islock = std::move(islock), .limited = limited, .masternode = masternode},
+                                  GetTime<std::chrono::seconds>().count()});
     return true;
 }
 
@@ -606,6 +679,12 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
             return otherIsLock;
         }
     }
+    if (KeptLocksBind(switch_height)) {
+        for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
+            const auto kept{db.GetKeptLockByInput(outpoint)};
+            if (kept != nullptr && kept->txid != tx.GetHash()) return kept;
+        }
+    }
     return nullptr;
 }
 
@@ -629,6 +708,10 @@ void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx)
         const auto islock = db.GetInstantSendLockByInput(outpoint);
         if (islock && islock->txid != tx.GetHash()) {
             RemoveConflictingLock(::SerializeHash(*islock), *islock);
+        }
+        const auto kept = db.GetKeptLockByInput(outpoint);
+        if (kept && kept->txid != tx.GetHash()) {
+            RemoveConflictingLock(::SerializeHash(*kept), *kept);
         }
     }
 }
