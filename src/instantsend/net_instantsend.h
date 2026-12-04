@@ -100,6 +100,8 @@ private:
     void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
+    //! Whether a lock of BLS12-381 from a peer is still one that an honest quorum can have just signed
+    [[nodiscard]] bool TakesBls12Locks(const CBlockIndex* tip) const;
     //! Lists what waits in the mempool with a lock of BLS12-381 alone, for the signer to lock again on BLS24-509
     void RelockForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Starts the next of them, as many as fit the budget of signing sessions, and tries again those that ran out

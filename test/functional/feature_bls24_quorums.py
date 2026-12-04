@@ -723,6 +723,16 @@ class Bls24QuorumsTest(DashTestFramework):
             assert self.is_locked(n, payment["txid"])
         assert_equal(node.submitblock(behind.getblock(block_with_spend, 0)), "conflict-tx-lock")
 
+        self.log.info("A lock of BLS12-381 that a node first hears of when a block of the switch height exists is none, whether a ChainLock has come or not")
+        unheard = self.bls12_locks[2]
+        for apart in (ahead, behind):
+            # Neither has heard of a ChainLock on BLS24-509: what makes the lock one that anyone could have
+            # signed is the height the chain has reached, and they know that from its headers
+            assert_greater_than(S - 1, apart.getbestchainlock()["height"])
+            with apart.assert_debug_log([], unexpected_msgs=["ISDLOCK txid="]):
+                self.offer_locks(apart, [unheard])
+            assert not self.has_lock(apart, unheard)
+
         self.log.info("A reorganisation to below the switch: the lock of BLS12-381 binds again, on both nodes")
         for apart in (ahead, behind):
             apart.invalidateblock(first_after)

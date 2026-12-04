@@ -328,8 +328,7 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         // A lock of BLS24-509 from this peer failed its verification; the others are learnt from another
         return;
     }
-    if (!bls24_lock && m_is_manager.Bls12LocksFinal()) {
-        // Nothing below the switch can change any more, and a lock of BLS12-381 binds nothing from it
+    if (!bls24_lock && tip != nullptr && !TakesBls12Locks(tip)) {
         return;
     }
     const Consensus::LLMQType llmqType{bls24::Enabled() ? consensus.InstantSendType(bls24_lock)
@@ -374,6 +373,21 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         // Enqueued locks count as AlreadyHave, no need to request them from anyone anymore.
         WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
     }
+}
+
+bool NetInstantSend::TakesBls12Locks(const CBlockIndex* tip) const
+{
+    // Nothing below the switch can change any more, and a lock of BLS12-381 binds nothing from it
+    if (m_is_manager.Bls12LocksFinal()) return false;
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, tip)};
+    if (switch_height == 0) return true;
+    // From the switch a signature of BLS12-381 is one that can be forged, and a lock says nothing of when it
+    // was signed. The quorums of BLS12-381 signed their last lock below the block that decided the switch, a
+    // window of blocks ago, so a lock of theirs that first arrives once a block of the switch height is known
+    // to exist is none that an honest node is still waiting for. A node that has just started does not know
+    // yet how far the chain is: it takes none until it has caught up with its peers.
+    const CBlockIndex* best_header{WITH_LOCK(::cs_main, return m_chainman.m_best_header)};
+    return m_mn_sync.IsBlockchainSynced() && best_header != nullptr && best_header->nHeight < switch_height;
 }
 
 void NetInstantSend::Start()
