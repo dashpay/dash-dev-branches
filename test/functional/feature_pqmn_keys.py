@@ -263,6 +263,7 @@ class PqmnKeysTest(DashTestFramework):
 
         self.log.info("A node has the same list and keys after a restart, and when it validates the chain anew")
         self.sync_all()
+
         def listing(n):
             return {entry["proTxHash"]: entry["state"] for entry in n.protx("list", "registered", True)}
 

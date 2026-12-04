@@ -300,7 +300,7 @@ def flip_last_byte(payload):
     return payload[:-1] + bytes([payload[-1] ^ 1])
 
 
-def block_with(node, *raw_txs):
+def block_with(node, *raw_txs, time_offset=0):
     """A block on the tip with the transactions in it, as a miner who ignores the rules makes it"""
     bt = node.getblocktemplate()
     coinbase = create_coinbase(bt["height"])
@@ -315,7 +315,7 @@ def block_with(node, *raw_txs):
     coinbase.nType = 5
     coinbase.vExtraPayload = bytes.fromhex(bt["coinbase_payload"])
     coinbase.rehash()
-    block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"], version=bt["version"])
+    block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"] + time_offset, version=bt["version"])
     for tx_obj in bt["transactions"]:
         tx = tx_from_hex(tx_obj["data"])
         if tx.nType == 6:

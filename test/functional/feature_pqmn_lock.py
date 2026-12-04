@@ -226,6 +226,7 @@ class PqmnLockTest(DashTestFramework):
         assert_equal(other.state(node)["pq"]["ownerKeyId"], new_owner_key.key_id_hex)
 
         self.log.info("Both nodes agree, and a node that validates the chain anew arrives at the same list")
+
         def listing(n):
             return {entry["proTxHash"]: entry["state"] for entry in n.protx("list", "registered", True)}
 

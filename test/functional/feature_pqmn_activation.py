@@ -168,6 +168,7 @@ class PqmnActivationTest(DashTestFramework):
         assert_equal(late.state(node)["PoSeBanHeight"], DEADLINE_HEIGHT)
 
         self.log.info("A node that validates the chain anew bans and revives the same masternodes")
+
         def listing(n):
             return {entry["proTxHash"]: entry["state"] for entry in n.protx("list", "registered", True)}
 
