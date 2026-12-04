@@ -22,13 +22,14 @@ of the last one otherwise is refused by every node that has the lock.
 """
 
 import shutil
+import sys
 import time
 from decimal import Decimal
 
 from test_framework.authproxy import JSONRPCException
 from test_framework.key import ECKey, TaggedHash
 from test_framework.p2p import P2PInterface
-from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, from_hex, msg_isdlock
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, from_hex, msg_isdlock, msg_tx, tx_from_hex
 from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
 from test_framework.script_util import key_to_p2pkh_script
 from test_framework.test_framework import DashTestFramework
@@ -46,6 +47,7 @@ PACKAGE = 25
 INPUTS_EACH = 81
 SMALL_VALUE = 20000
 REFUSED_FOR_A_LOCK = "conflict-tx-lock"
+RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone after ECDSA was retired)"
 NOT_JUDGED_IN_FULL = "was not found void within the limits of the mempool: it stands"
 
 
@@ -54,6 +56,10 @@ class PQRetiredLocksTest(DashTestFramework):
         self.add_wallet_options(parser)
         parser.add_argument("--reorg", action="store_true",
                             help="The other part of this test: a reorganisation across the retirement, with a node that got a lock only when its transaction was in a block")
+        parser.add_argument("--replay", action="store_true",
+                            help="A third part: the locks of payments that the retirement removed are sent to nodes again, at once and 150 blocks later")
+        parser.add_argument("--latelock", action="store_true",
+                            help="A fourth part: after the retirement a node gets a valid payment in a block and its lock afterwards, and is offered a branch without that block")
 
     def set_test_params(self):
         self.tripwire_key = ECKey()
@@ -64,8 +70,10 @@ class PQRetiredLocksTest(DashTestFramework):
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
             "-whitelist=127.0.0.1",
         ]
-        # The second node gets no transaction it was not there for: it does not ask for the mempools of the others
-        self.set_dash_test_params(6, 4, [self.pq_args, self.pq_args + ["-syncmempool=0"]] + [self.pq_args] * 4)
+        # The second node gets no transaction it was not there for: it does not ask for the mempools of the others.
+        # One part of the test has a third node that is no masternode.
+        nodes = 7 if "--latelock" in sys.argv else 6
+        self.set_dash_test_params(nodes, 4, [self.pq_args, self.pq_args + ["-syncmempool=0"]] + [self.pq_args] * (nodes - 2))
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -120,6 +128,10 @@ class PQRetiredLocksTest(DashTestFramework):
         coins = self.prepare()
         if self.options.reorg:
             self.a_reorganisation_across_the_retirement(coins)
+        elif self.options.replay:
+            self.locks_of_removed_payments_sent_again(coins)
+        elif self.options.latelock:
+            self.a_lock_that_comes_after_its_block(coins)
         else:
             self.one_chain_after_the_retirement(coins)
 
@@ -391,6 +403,204 @@ class PQRetiredLocksTest(DashTestFramework):
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), settled)
             assert_equal(n.getrawtransaction(previous, True)["confirmations"], 1)
+
+    def cut_off(self, index):
+        for i in range(len(self.nodes)):
+            if i != index:
+                self.disconnect_nodes(index, i)
+
+    def without_chainlocks(self, without):
+        self.nodes[0].sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800 if without else 0)
+        self.wait_for_sporks_same()
+
+    def locks_of_removed_payments_sent_again(self, coins):
+        node = self.nodes[0]
+        self.log.info("Payments that the retirement will remove are locked before the tripwire is spent: with a legacy input, and through the ECDSA leaf of a two-leaf address")
+        two_leaf = node.pqgetnewaddress("", "fallback")
+        # (the wallet is not to pay for them with the coins of this test)
+        prepared = [coin for pair in coins for coin in pair]
+        node.lockunspent(False, prepared)
+        two_leaf_coins = [self.coin_of(node.sendtoaddress(two_leaf, 3), two_leaf) for _ in range(2)]
+        node.lockunspent(True, prepared)
+        self.bump_mocktime(10 * 60 + 1)
+        self.mine(node)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash(), timeout=60)
+        merchant = self.nodes[REBUILT].getnewaddress()
+        # Two of each: one for now, one for 150 blocks later
+        rounds = []
+        for (legacy_coin, pq_coin), two_leaf_coin in zip(coins[:2], two_leaf_coins):
+            mixed = self.pay_mixed(legacy_coin, pq_coin, merchant)
+            by_ecdsa_leaf = self.spend_again(two_leaf_coin)
+            # While no retirement is in sight the wallet spends that address through its ECDSA leaf
+            assert len(node.decoderawtransaction(by_ecdsa_leaf)["vin"][0]["scriptSig"]["hex"]) < 1000
+            rounds.append({"payments": [mixed, node.sendrawtransaction(by_ecdsa_leaf)], "coins": [pq_coin, two_leaf_coin]})
+        doomed = [txid for r in rounds for txid in r["payments"]]
+        self.wait_for_instantlock(*doomed, timeout=60)
+        for r in rounds:
+            r["locks"] = [node.getislocks([txid])[0]["hex"] for txid in r["payments"]]
+            r["raw"] = [node.getrawtransaction(txid) for txid in r["payments"]]
+        # The miner of this test will not have them in its blocks
+        for txid in doomed:
+            node.prioritisetransaction(txid, -COIN)
+        self.spend_tripwire()
+        self.mine(node)
+        retirement = node.getpqinfo()["retirement_height"]
+        self.mine(node, retirement - 1 - node.getblockcount())
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        for n in self.nodes:
+            self.wait_until(lambda: not any(txid in n.getrawmempool() for txid in doomed))
+            n.syncwithvalidationinterfacequeue()
+            assert_equal([self.has_lock(n, txid) for txid in doomed], [False] * len(doomed))
+        self.one_chain()
+
+        def sent_again(r, by_peer_of, with_block_from, label):
+            """Whoever kept the locks sends them and the payments to one node after the payer has
+            spent the post-quantum inputs again, first while those spends are in the mempools,
+            then when a block without a ChainLock holds them."""
+            respent = [node.sendrawtransaction(self.spend_again(coin)) for coin in r["coins"]]
+            self.sync_mempools()
+            target = self.nodes[by_peer_of]
+            peer = target.add_p2p_connection(P2PInterface())
+            for lock in r["locks"]:
+                peer.send_and_ping(from_hex(msg_isdlock(), lock))
+            # The lock that names a legacy output binds nothing by what the chain shows: dropped
+            self.wait_until(lambda: f"txid={r['payments'][0]}" in target.debug_log_path.read_text(encoding="utf-8") and
+                            "names an output that is not post-quantum and binds nothing with ECDSA retired: dropped" in target.debug_log_path.read_text(encoding="utf-8"))
+            target.syncwithvalidationinterfacequeue()
+            self.bump_mocktime(1)
+            time.sleep(1)
+            # Trying the payments changes nothing in the mempool, and neither does a peer that sends them
+            reasons = [target.testmempoolaccept([raw])[0]["reject-reason"] for raw in r["raw"]]
+            assert_equal(reasons, ["txn-mempool-conflict", RETIRED])
+            assert all(txid in target.getrawmempool() for txid in respent)
+            for raw in r["raw"]:
+                peer.send_and_ping(msg_tx(tx_from_hex(raw)))
+            assert peer.is_connected
+            self.bump_mocktime(1)
+            time.sleep(1)
+            for n in self.nodes:
+                assert all(txid in n.getrawmempool() for txid in respent), label
+                assert not any(txid in n.getrawmempool() for txid in r["payments"])
+            target.disconnect_p2ps()
+
+            # A block takes the new spends, and has no ChainLock yet. The locks reach another node.
+            self.without_chainlocks(True)
+            self.bump_mocktime(10 * 60 + 1)
+            block = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+            assert all(txid in node.getblock(block)["tx"] for txid in respent)
+            holder = self.nodes[with_block_from]
+            holder.syncwithvalidationinterfacequeue()
+            invalidated = holder.debug_log_path.read_text(encoding="utf-8").count("invalidating block")
+            peer = holder.add_p2p_connection(P2PInterface())
+            for lock in r["locks"]:
+                peer.send_and_ping(from_hex(msg_isdlock(), lock))
+            self.bump_mocktime(1)
+            time.sleep(3)
+            holder.syncwithvalidationinterfacequeue()
+            holder.disconnect_p2ps()
+            # No node holds the block against a lock that binds nothing
+            assert_equal(holder.debug_log_path.read_text(encoding="utf-8").count("invalidating block"), invalidated)
+            assert_equal([n.getbestblockhash() for n in self.nodes], [block] * len(self.nodes))
+            assert_equal([self.has_lock(n, txid) for n in self.nodes for txid in r["payments"]], [False] * (2 * len(self.nodes)))
+            self.without_chainlocks(False)
+            self.mine(node)
+            self.one_chain()
+
+        self.log.info("A node that was rebuilt does not remember the locks: they are sent to it, and nothing follows")
+        for index in (REBUILT, 2):
+            self.restart_node(index, extra_args=self.pq_args + ["-reindex"] + (["-syncmempool=0"] if index == REBUILT else []))
+            self.reconnect(index)
+        self.wait_until(lambda: all(n.getbestblockhash() == node.getbestblockhash() for n in self.nodes), timeout=120)
+        for index in (REBUILT, 2):
+            force_finish_mnsync(self.nodes[index])
+        sent_again(rounds[0], by_peer_of=2, with_block_from=REBUILT, label="a rebuilt node")
+
+        self.log.info("150 blocks later no node remembers them: they are sent to nodes that were never rebuilt, and nothing follows")
+        self.mine(node, 150)
+        self.one_chain()
+        sent_again(rounds[1], by_peer_of=3, with_block_from=4, label="150 blocks later")
+
+    def a_lock_that_comes_after_its_block(self, coins):
+        node, miner_without, late = self.nodes[0], self.nodes[REBUILT], self.nodes[2]
+        holders = [node] + [mn.get_node(self) for mn in self.mninfo]
+        self.log.info("ECDSA is retired")
+        self.spend_tripwire()
+        self.mine(node)
+        self.mine(node, node.getpqinfo()["retirement_height"] - 1 - node.getblockcount())
+        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        self.one_chain()
+
+        self.log.info("A node gets a post-quantum payment only in a block, and its lock afterwards")
+        self.without_chainlocks(True)
+        self.sync_blocks()
+        self.cut_off(2)
+        self.cut_off(REBUILT)
+        pq_coin = coins[0][1]
+        # Two spends of one output, signed while the wallet has it
+        payment_hex, other_spend_hex = self.spend_again(pq_coin), self.spend_again(pq_coin)
+        payment = node.sendrawtransaction(payment_hex)
+        self.wait_for_lock_on(holders, payment)
+        lock = node.getislocks([payment])[0]["hex"]
+        self.bump_mocktime(1)
+        with_payment = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(holders))[0]
+        assert payment in node.getblock(with_payment)["tx"]
+        late.submitblock(node.getblock(with_payment, 0))
+        assert_equal(late.getbestblockhash(), with_payment)
+        late.syncwithvalidationinterfacequeue()
+        assert_equal(self.has_lock(late, payment), False)
+        # (what the node has of the chain is on disk before it is killed below)
+        late.gettxoutsetinfo()
+        peer = late.add_p2p_connection(P2PInterface())
+        peer.send_and_ping(from_hex(msg_isdlock(), lock))
+        self.wait_until(lambda: self.has_lock(late, payment), timeout=30)
+        late.disconnect_p2ps()
+
+        self.log.info("The node is killed and starts again: the lock is there with what it needs to bind, in one write")
+        late.kill_process()
+        log_before = len(late.debug_log_path.read_text(encoding="utf-8"))
+        self.start_node(2, extra_args=self.pq_args)
+        force_finish_mnsync(late)
+        assert_equal(late.getbestblockhash(), with_payment)
+        # (a node that was killed has to hear of the sporks again before it reports any lock)
+        self.connect_nodes(2, 0)
+        self.wait_for_sporks_same()
+        self.cut_off(2)
+        assert_equal(self.has_lock(late, payment), True)
+        # Nobody sent it the lock a second time
+        assert "ISDLOCK txid=" not in late.debug_log_path.read_text(encoding="utf-8")[log_before:]
+
+        self.log.info("A miner that never had the payment builds on the block before it, with another spend of the same output")
+        other_spend = miner_without.sendrawtransaction(other_spend_hex)
+        self.bump_mocktime(10 * 60 + 1)
+        branch = self.generate(miner_without, 1, sync_fun=self.no_op)
+        assert other_spend in miner_without.getblock(branch[0])["tx"]
+        self.bump_mocktime(1)
+        branch += self.generate(miner_without, 1, sync_fun=self.no_op)
+        # The node that has the lock refuses that branch, as every node with the lock does and
+        # as it would before any retirement, and keeps the lock
+        with late.assert_debug_log([REFUSED_FOR_A_LOCK]):
+            for block in branch:
+                late.submitblock(miner_without.getblock(block, 0))
+        late.syncwithvalidationinterfacequeue()
+        assert_equal(late.getbestblockhash(), with_payment)
+        assert_equal(self.has_lock(late, payment), True)
+        for holder in holders:
+            holder.submitblock(miner_without.getblock(branch[0], 0))
+            assert_equal(holder.getbestblockhash(), with_payment)
+
+        self.log.info("The next ChainLock settles it for the miner too")
+        self.reconnect(2)
+        self.reconnect(REBUILT)
+        self.without_chainlocks(False)
+        self.bump_mocktime(10 * 60 + 1)
+        for _ in range(3):
+            self.bump_mocktime(1)
+            self.generate(node, 1, sync_fun=self.no_op)
+        tip = node.getbestblockhash()
+        self.wait_for_chainlocked_block_all_nodes(tip, timeout=60)
+        for n in self.nodes:
+            assert_equal(n.getbestblockhash(), tip)
+            assert n.getrawtransaction(payment, True)["confirmations"] > 0
 
     def a_reorganisation_across_the_retirement(self, coins):
         node, late = self.nodes[0], self.nodes[REBUILT]
