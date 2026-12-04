@@ -84,18 +84,18 @@ class PQOutputsTest(BitcoinTestFramework):
 
         root = bytes(range(32))
         early_address = self.pq_address_for_root(root)
-        # The address is not one yet, and the script is one of the many that mean nothing: what
-        # can be spent by anyone is not shown as an address of someone
-        assert_equal(node.validateaddress(early_address)["isvalid"], False)
-        assert_raises_rpc_error(-5, "Invalid Dash address", node.sendtoaddress, early_address, 1)
-        assert_raises_rpc_error(-5, "Invalid Dash address", node.createrawtransaction, [], {early_address: 1})
-        assert_equal(node.decodescript("5220" + root.hex())["type"], "nonstandard")
-        # A transaction that pays the script is not relayed
+        validated = node.validateaddress(early_address)
+        assert_equal(validated["isvalid"], True)
+        assert_equal(validated["scriptPubKey"], "5220" + root.hex())
+        # The wallet does not pay it, as it did not when the address was not one
+        assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", node.sendtoaddress, early_address, 1)
+        raw = node.createrawtransaction([], {early_address: 1})
+        assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.fundrawtransaction, raw)
+        # A transaction made by other means that pays it is not relayed
         utxo = node.listunspent()[0]
-        paying = tx_from_hex(node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}],
-                                                       {node.getnewaddress(): utxo["amount"] - 1 - Decimal("0.001")}))
-        paying.vout.append(CTxOut(COIN, bytes.fromhex("5220" + root.hex())))
-        signed = node.signrawtransactionwithwallet(paying.serialize().hex())["hex"]
+        raw = node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}],
+                                        {early_address: 1, node.getnewaddress(): utxo["amount"] - 1 - Decimal("0.001")})
+        signed = node.signrawtransactionwithwallet(raw)["hex"]
         assert_equal(node.testmempoolaccept([signed])[0]["reject-reason"], "scriptpubkey")
         # Where it gets into a block anyway, anyone can spend it with an empty scriptSig,
         # and a spend that would be valid after activation is not
@@ -103,6 +103,14 @@ class PQOutputsTest(BitcoinTestFramework):
         self.generate(loose, 1)
         early_tx = tx_from_hex(signed)
         early_vout = next(i for i, o in enumerate(early_tx.vout) if o.scriptPubKey.hex() == "5220" + root.hex())
+        # Asked about that output, the node says what it is until the activation: a script that
+        # means nothing, and no address of anyone
+        for described in (node.gettxout(early_txid, early_vout)["scriptPubKey"],
+                          node.getrawtransaction(early_txid, True)["vout"][early_vout]["scriptPubKey"],
+                          node.getblock(node.getbestblockhash(), 2)["tx"][-1]["vout"][early_vout]["scriptPubKey"],
+                          node.decodescript("5220" + root.hex())):
+            assert_equal(described["type"], "nonstandard")
+            assert "address" not in described
         anyone = CTransaction()
         anyone.nVersion = 2
         anyone.vin = [CTxIn(COutPoint(int(early_txid, 16), early_vout))]
@@ -137,6 +145,9 @@ class PQOutputsTest(BitcoinTestFramework):
         signed = node.signrawtransactionwithwallet(node.fundrawtransaction(raw)["hex"])["hex"]
         late_txid = node.sendrawtransaction(signed)
         self.generate(node, 1)
+        late_vout = next(o["n"] for o in node.getrawtransaction(late_txid, True)["vout"] if o["scriptPubKey"]["hex"] == "5220" + root.hex())
+        for described in (node.gettxout(late_txid, late_vout)["scriptPubKey"], node.decodescript("5220" + root.hex())):
+            assert_equal((described["type"], described["address"]), ("pqmerkleroot", early_address))
         late_tx = tx_from_hex(signed)
         anyone.vin = [CTxIn(COutPoint(int(late_txid, 16), next(i for i, o in enumerate(late_tx.vout) if o.scriptPubKey.hex() == "5220" + root.hex())))]
         anyone.rehash()

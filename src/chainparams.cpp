@@ -392,9 +392,7 @@ void SelectParams(const ChainType chain)
 {
     SelectBaseParams(chain);
     globalChainParams = CreateChainParams(gArgs, chain);
-    // Scripts and addresses of post-quantum outputs mean something once the outputs are active
-    // at the tip of a chain (pqsig::SetOutputsActiveAtTip), and nothing before
-    SetPQOutputsKnown(false);
+    SetPQOutputsKnown(globalChainParams->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE);
 }
 
 void SetupChainParamsOptions(ArgsManager& argsman)

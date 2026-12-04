@@ -17,9 +17,12 @@
 typedef std::vector<unsigned char> valtype;
 
 static std::atomic<bool> g_pq_outputs_known{false};
+static std::atomic<bool> g_pq_outputs_described{false};
 
 void SetPQOutputsKnown(bool known) { g_pq_outputs_known = known; }
 bool ArePQOutputsKnown() { return g_pq_outputs_known; }
+void SetPQOutputsDescribed(bool described) { g_pq_outputs_described = described; }
+bool ArePQOutputsDescribed() { return g_pq_outputs_described; }
 
 std::string GetTxnOutputType(TxoutType t)
 {

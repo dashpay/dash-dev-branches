@@ -150,21 +150,21 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_raises_rpc_error(-1, "Address index is not enabled", dormant.getaddressbalance, dormant.getnewaddress())
         assert_equal(dormant.getblockcount(), 200)
 
-        self.log.info("With a schedule, until the outputs are active, the node answers the same: the script can be spent by anyone until then")
-        assert "pq" in active.getdeploymentinfo()["deployments"]
+        self.log.info("With a schedule the address is one before activation, and the wallet does not pay it yet")
         assert_equal(active.getpqinfo()["active"], False)
-        scheduled_results = self.every_address_rpc(active, PQ_ADDRESS)
-        assert_equal(sorted(scheduled_results), sorted(results))
-        for name, result in results.items():
-            scheduled = scheduled_results[name]
-            if isinstance(result, JSONRPCException):
-                assert isinstance(scheduled, JSONRPCException), f"{name} returned {scheduled}"
-                assert_equal(scheduled.error, result.error)
-            elif name in ("validateaddress", "decodescript", "decoderawtransaction", "importdescriptors"):
-                assert_equal(scheduled, result)
-            else:
-                assert_equal(type(scheduled), type(result))
-        self.sync_blocks([active, indexed])
+        assert_equal(active.validateaddress(PQ_ADDRESS)["isvalid"], True)
+        # A script of that form can be spent by anyone until the outputs are active. Asked about
+        # one, the node says what a node without a schedule says: no type and no address.
+        paying = CTransaction()
+        paying.nVersion = 2
+        paying.vout = [CTxOut(COIN, bytes.fromhex(PQ_SCRIPT))]
+        assert_equal(active.decodescript(PQ_SCRIPT), dormant.decodescript(PQ_SCRIPT))
+        assert_equal(active.decodescript(PQ_SCRIPT)["type"], "nonstandard")
+        assert_equal(active.decoderawtransaction(paying.serialize().hex()), dormant.decoderawtransaction(paying.serialize().hex()))
+        assert "address" not in active.decoderawtransaction(paying.serialize().hex())["vout"][0]["scriptPubKey"]
+        assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", active.sendtoaddress, PQ_ADDRESS, 1)
+        assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generatetoaddress, 1, PQ_ADDRESS, invalid_call=False)
+        assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generateblock, PQ_ADDRESS, [], invalid_call=False)
 
         self.log.info("With the outputs active, every RPC that takes an address takes this one or says why not")
         while not active.getpqinfo()["active"]:
@@ -220,6 +220,19 @@ class PQAddressRPCTest(BitcoinTestFramework):
         cli = [self.options.bitcoincli, f"-datadir={indexed.datadir_path}"]
         assert_equal(subprocess.run([sys.executable, scanner, "--dump"] + cli, check=True, capture_output=True, text=True).stdout.splitlines(), lines)
         assert_equal(subprocess.run([sys.executable, scanner], capture_output=True).returncode, 1)
+
+        self.log.info("What the wallet knows of its post-quantum addresses does not depend on how far the node's chain has come")
+        labelled = active.pqgetnewaddress("pqlabel")
+        active.sendtoaddress(labelled, 1)
+        self.generate(active, 1, sync_fun=self.no_op)
+        height = active.getblockcount()
+        # While the node goes through its blocks again, the outputs are not active at its tip
+        self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
+        self.wait_until(lambda: active.getblockcount() == height)
+        assert_equal(list(active.getaddressesbylabel("pqlabel")), [labelled])
+        assert_equal(active.getaddressinfo(labelled)["labels"], ["pqlabel"])
+        assert_equal(active.getreceivedbyaddress(labelled), 1)
+        assert labelled in [entry["address"] for entry in active.listreceivedbyaddress(0, True, True)]
 
 
 if __name__ == '__main__':

@@ -155,9 +155,7 @@ bool AreOutputsActiveAtTip() { return g_outputs_active_at_tip; }
 void SetOutputsActiveAtTip(bool active)
 {
     g_outputs_active_at_tip = active;
-    // Until then such a script is what it is to a version without this code: one of the many
-    // that mean nothing, with no address, also where the outputs are scheduled
-    SetPQOutputsKnown(active);
+    SetPQOutputsDescribed(active);
 }
 bool IsInstantSendCutoffAtTip() { return g_instantsend_cutoff_at_tip; }
 bool IsEcdsaRetiredAtTip() { return g_ecdsa_retired_at_tip; }

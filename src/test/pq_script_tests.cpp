@@ -5,6 +5,7 @@
 #include <addresstype.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <core_io.h>
 #include <hash.h>
 #include <key.h>
 #include <key_io.h>
@@ -25,6 +26,8 @@
 #include <util/strencodings.h>
 #include <validation.h>
 #include <versionbits.h>
+
+#include <univalue.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -208,11 +211,10 @@ struct PQOutputsKnownSetup : BasicTestingSetup {
 
 BOOST_FIXTURE_TEST_SUITE(pq_script_tests, PQOutputsKnownSetup)
 
-BOOST_AUTO_TEST_CASE(unknown_until_active)
+BOOST_AUTO_TEST_CASE(unknown_without_a_schedule)
 {
-    // Until post-quantum outputs are active at the tip of the chain, the script is one of the
-    // many that mean nothing and the address is not one, as for a version without this code:
-    // on mainnet, testnet and regtest as they are, and where the outputs are scheduled.
+    // On a chain whose rules do not schedule post-quantum outputs, the script is one of the many
+    // that mean nothing and the address is not one: mainnet, testnet and regtest as they are.
     const CScript spk{pqsig::ScriptForMerkleRoot(uint256::ONE)};
     const std::string address{EncodeDestination(PQMerkleRoot{uint256::ONE})};
     for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
@@ -228,14 +230,36 @@ BOOST_AUTO_TEST_CASE(unknown_until_active)
     }
     SelectParams(ChainType::MAIN);
     BOOST_CHECK(!IsValidDestination(DecodeDestination(address)));
-    // The tip of a chain says when
-    pqsig::SetOutputsActiveAtTip(true);
-    BOOST_CHECK(IsValidDestination(DecodeDestination(address)));
-    std::vector<valtype> solutions;
-    BOOST_CHECK(Solver(spk, solutions) == TxoutType::PQ_MERKLEROOT);
-    pqsig::SetOutputsActiveAtTip(false);
-    BOOST_CHECK(Solver(spk, solutions) == TxoutType::NONSTANDARD);
     SetPQOutputsKnown(true);
+    BOOST_CHECK(IsValidDestination(DecodeDestination(address)));
+}
+
+BOOST_AUTO_TEST_CASE(described_as_a_post_quantum_output_only_when_active)
+{
+    // What the node takes the script for does not follow the tip of its chain: a wallet's own
+    // outputs and addresses are the same before and after a block. What the node tells whoever
+    // asks about the script does: until the outputs are active, anyone can spend it.
+    const CScript spk{PQOutput(SingleLeaf(CScript{} << OP_TRUE)).scriptPubKey};
+    const auto described{[&] {
+        UniValue out{UniValue::VOBJ};
+        ScriptToUniv(spk, out, /*include_hex=*/true, /*include_address=*/true);
+        return out;
+    }};
+    std::vector<valtype> solutions;
+    const UniValue before{described()};
+    BOOST_CHECK_EQUAL(before["type"].get_str(), "nonstandard");
+    BOOST_CHECK(!before.exists("address"));
+    BOOST_CHECK_EQUAL(before["desc"].get_str().substr(0, 8), "raw(5220");
+    BOOST_CHECK(Solver(spk, solutions) == TxoutType::PQ_MERKLEROOT);
+
+    pqsig::SetOutputsActiveAtTip(true);
+    const UniValue active{described()};
+    BOOST_CHECK_EQUAL(active["type"].get_str(), GetTxnOutputType(TxoutType::PQ_MERKLEROOT));
+    BOOST_CHECK(active.exists("address"));
+    BOOST_CHECK(active["desc"].get_str().substr(0, 4) != "raw(");
+    pqsig::SetOutputsActiveAtTip(false);
+    BOOST_CHECK_EQUAL(described().write(), before.write());
+    BOOST_CHECK(Solver(spk, solutions) == TxoutType::PQ_MERKLEROOT);
 }
 
 BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
