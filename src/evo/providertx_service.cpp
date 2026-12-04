@@ -1311,6 +1311,12 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
                          "the operator key does not belong to the registered public key");
         }
         if (auto error{RequireV19ForOperatorSignature(chain_snapshot)}) return *error;
+        if (!pq.OperatorSetsOwnKey()) {
+            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                         "the masternode has a lattice owner key and its operator no lattice key yet: the owner registers "
+                         "the operator's first lattice key (protx pq_register with the public key and the proof of "
+                         "possession from protx pq_pop)");
+        }
         payload.nAuth = CProUpPqTx::AUTH_OPERATOR;
         payload.vchSig.resize(CBLSSignature::SerSize);
         if (pq.HasOperatorKey()) {

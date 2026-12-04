@@ -856,7 +856,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         case CProUpPqTx::AUTH_OPERATOR: {
             const auto prev_dmn{m_dmnman.GetListForBlock(pindexPrev).GetMN(proTx.proTxHash)};
             authorised = prev_dmn != nullptr && prev_dmn->pdmnState->pubKeyOperator == dmn->pdmnState->pubKeyOperator &&
-                         PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId);
+                         pq.OperatorSetsOwnKey() && PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId);
             break;
         }
         }
@@ -2077,7 +2077,7 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         break;
     case CProUpPqTx::AUTH_OPERATOR:
         // An operator that was revoked or replaced and not appointed anew has no key to sign with
-        if (!mn_state.pubKeyOperator.Get().IsValid()) {
+        if (!mn_state.pubKeyOperator.Get().IsValid() || !pq.OperatorSetsOwnKey()) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
         }
         break;

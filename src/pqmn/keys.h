@@ -228,6 +228,11 @@ public:
         return HasOperatorKey() && (shared || (HasOwnerKey() && HasVotingKey()));
     }
     [[nodiscard]] bool IsLocked() const { return !scriptLock.empty(); }
+    //! Whether the operator sets its lattice key itself. It replaces the one it has, signing
+    //! with it. Its first one it sets with its BLS key alone only while the masternode has no
+    //! lattice owner key: once there is one, that key sets it, so that no lattice key of the
+    //! masternode rests on an elliptic curve key alone.
+    [[nodiscard]] bool OperatorSetsOwnKey() const { return HasOperatorKey() || !HasOwnerKey(); }
 
     [[nodiscard]] std::string ToString() const;
     [[nodiscard]] UniValue ToJson() const;
