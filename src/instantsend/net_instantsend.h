@@ -6,6 +6,7 @@
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
 #include <net_processing.h>
+#include <sync.h>
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
@@ -14,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+class CBlockIndex;
 class ChainstateManager;
 
 namespace Consensus {
@@ -36,6 +38,7 @@ class InstantSendSigner;
 namespace llmq {
 class CSigningManager;
 class CInstantSendManager;
+class CQuorum;
 class CQuorumManager;
 } // namespace llmq
 
@@ -64,7 +67,7 @@ public:
     void Stop() override;
     void Interrupt() override { workInterrupt(); };
 
-    void WorkThreadMain();
+    void WorkThreadMain() EXCLUSIVE_LOCKS_REQUIRED(!m_cl_floor_mutex);
 
 protected:
     // -- CValidationInterface
@@ -84,22 +87,27 @@ private:
     bool ValidateIncomingISLock(const instantsend::InstantSendLock& islock, NodeId node_id);
     std::optional<int> ResolveCycleHeight(const uint256& cycle_hash);
     bool ValidateDeterministicCycleHeight(int cycle_height, const Consensus::LLMQParams& llmq_params, NodeId node_id);
+    const CBlockIndex* ChainLockedFloor() const EXCLUSIVE_LOCKS_REQUIRED(!m_cl_floor_mutex);
+    bool IsQuorumRetired(const Consensus::LLMQParams& llmq_params, const llmq::CQuorum& quorum,
+                         const CBlockIndex* chainlocked) const;
 
     std::unique_ptr<BatchVerificationData> BuildVerificationBatch(const Consensus::LLMQParams& llmq_params,
                                                                   int signOffset, bool ban,
-                                                                  const std::vector<instantsend::PendingISLockEntry>& pend);
+                                                                  const std::vector<instantsend::PendingISLockEntry>& pend)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_cl_floor_mutex);
     Uint256HashSet ApplyVerificationResults(
         const Consensus::LLMQParams& llmq_params, bool ban,
         BatchVerificationData& data,
         const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
+    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_cl_floor_mutex);
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
 
     Uint256HashSet ProcessPendingInstantSendLocks(
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
-        const std::vector<instantsend::PendingISLockEntry>& pend);
+        const std::vector<instantsend::PendingISLockEntry>& pend) EXCLUSIVE_LOCKS_REQUIRED(!m_cl_floor_mutex);
 
     void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
 
@@ -116,6 +124,12 @@ private:
     const ChainstateManager& m_chainman;
     CTxMemPool& m_mempool;
     const CMasternodeSync& m_mn_sync;
+
+    //! The highest block of the active chain known to be final by a ChainLock: it never moves back, and it is seeded
+    //! from the tip's coinbase ChainLock, so it exists from start-up on.
+    mutable Mutex m_cl_floor_mutex;
+    mutable const CBlockIndex* m_cl_floor GUARDED_BY(m_cl_floor_mutex){nullptr};
+    mutable bool m_cl_floor_seeded GUARDED_BY(m_cl_floor_mutex){false};
 
     std::thread workThread;
     CThreadInterrupt workInterrupt;
