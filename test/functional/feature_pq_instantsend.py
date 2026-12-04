@@ -391,15 +391,26 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         self.log.info("The chain is reorganised from below the retirement: every node follows, and no block is refused for a lock")
         before = node.getblockcount()
         fork = node.getblockhash(retirement - 2)
+        # (its miner no longer keeps the payments out that it kept out before)
+        self.let_into_blocks(early, early_child)
         for n in self.nodes:
             n.invalidateblock(fork)
         assert_equal(node.getpqinfo()["ecdsa_retired"], False)
-        # What the blocks held is back in the mempools; the payments that the retirement took are not
-        self.wait_until(lambda: respent in node.getrawmempool())
-        assert not any(txid in node.getrawmempool() for txid in gone)
+        # What the blocks held is back in the mempools. And the wallet takes up again what it
+        # had put aside for the retirement: on this chain those are payments like any other,
+        # but for the two whose post-quantum input was spent again since.
+        self.wait_until(lambda: respent in node.getrawmempool() and again in node.getrawmempool())
+        revived = (early, early_child, late, child)
+        self.wait_until(lambda: all(txid in node.getrawmempool() for txid in revived))
+        for txid in revived:
+            assert_equal(node.gettransaction(txid)["details"][0]["abandoned"], False)
+        assert mixed not in node.getrawmempool() and late_mixed not in node.getrawmempool()
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, before - node.getblockcount() + 1)
         assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        # A miner took them before the chain retired ECDSA anew
+        for txid in revived:
+            assert node.gettransaction(txid)["confirmations"] > 0
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), node.getbestblockhash())
             assert_equal(n.getpqinfo(), node.getpqinfo())
