@@ -1158,6 +1158,7 @@ public:
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
         UpdateLLMQInstantSendDIP0024(opts);
         ApplyBls24Options(opts.bls24);
+        if (opts.checkpoint) checkpointData.mapCheckpoints.emplace(opts.checkpoint->first, opts.checkpoint->second);
         // V20 features for CbTx (credit pool, CL) have no meaning without masternodes
         assert(consensus.V20Height >= consensus.DIP0003Height);
         // MN_RR reallocate part of reward to CreditPool which exits since V20

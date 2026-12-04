@@ -260,6 +260,8 @@ public:
         //! Name of the LLMQ to use for InstantSend (DIP0024)
         std::optional<std::string> llmq_dip0024_instantsend{};
         Bls24Options bls24{};
+        //! A checkpoint above the genesis block, for the rules that read the last checkpoint of a release
+        std::optional<std::pair<int, uint256>> checkpoint{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);
