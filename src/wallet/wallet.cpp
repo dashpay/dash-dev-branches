@@ -1737,9 +1737,14 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx, const std::vector<std::o
             if (prev_it == mapWallet.end() || prevout.n >= prev_it->second.tx->vout.size()) continue;
             spent[i] = prev_it->second.tx->vout[prevout.n];
             // What the wallet acts on is a signature made with a state by one of its keys, and
-            // only an input that may carry one is looked at further. Every such input is: a
-            // second signer's payment has as many as it has, in any order.
-            if (m_pq_spk_man->WantsUnvalidatedSpend(spent[i]->scriptPubKey, tx->vin[i]) && ours_seen.insert(prevout).second) {
+            // only an input that may carry one is looked at further: the first two of them,
+            // wherever they are among the inputs. In the payment of a second signer each such
+            // input carries its signature, so the first is enough; and what one refused
+            // transaction costs this wallet, which no other node's wallet pays, stays below
+            // what it costs the node to refuse it.
+            static constexpr size_t MAX_OWN_INPUTS_LOOKED_AT{2};
+            if (ours.size() < MAX_OWN_INPUTS_LOOKED_AT && m_pq_spk_man->WantsUnvalidatedSpend(spent[i]->scriptPubKey, tx->vin[i]) &&
+                ours_seen.insert(prevout).second) {
                 ours.push_back(i);
             }
         }

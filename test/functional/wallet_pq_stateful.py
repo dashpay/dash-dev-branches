@@ -542,11 +542,13 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             forged.append(tx)
         misbehaving = node.debug_log_path.read_text().count("Misbehaving")
         started = time.time()
-        # Each is looked at: the three forged spends are not known. None carries a signature
-        # for its message, the one in front included, which signed another transaction.
+        # Each is looked at: the forged spends are not known. Of however many, the wallet
+        # looks at two. None carries a signature for its message, the one in front included,
+        # which signed another transaction.
         assert_equal(sent(forged), (200, 0))
         self.log.info(f"200 transactions with 3 forged spends each: {time.time() - started:.2f} s")
-        assert LOOKED_AT % (3, 0) in node.debug_log_path.read_text()
+        log = node.debug_log_path.read_text()
+        assert LOOKED_AT % (2, 0) in log and LOOKED_AT % (3, 0) not in log
         assert peer.is_connected
         assert_equal(node.debug_log_path.read_text().count("Misbehaving"), misbehaving)
         info = wallet.pqgetwalletinfo()
