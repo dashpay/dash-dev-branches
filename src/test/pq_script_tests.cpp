@@ -29,6 +29,7 @@
 #include <undo.h>
 #include <util/strencodings.h>
 #include <validation.h>
+#include <validationinterface.h>
 #include <versionbits.h>
 
 #include <univalue.h>
@@ -40,6 +41,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <vector>
@@ -450,6 +452,54 @@ BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
     BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, second.get(), testnet_now));
     // When the chain has stood still for ten minutes, a block costs a tenth, and so does a header
     BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), tenth->GetBlockTime()));
+}
+
+namespace {
+struct SignatureListener final : CValidationInterface {
+    std::vector<uint256> told;
+    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override
+    {
+        for (const auto& signature : verified) told.push_back(signature.id);
+    }
+};
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(a_verified_signature_is_told_once_between_two_blocks, TestChain100Setup)
+{
+    const auto verified{[](uint8_t which) {
+        pqsig::VerifiedStatefulSignature signature;
+        signature.pubkey.assign(49, which);
+        signature.signature.assign(548, which);
+        signature.id = pqsig::SignatureId(signature.signature);
+        return std::vector<pqsig::VerifiedStatefulSignature>{signature};
+    }};
+    const auto first{std::make_shared<SignatureListener>()};
+    RegisterSharedValidationInterface(first);
+    // One signature, in however many refused transactions the node finds it
+    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
+    GetMainSignals().PQStatefulSignaturesVerified(verified(2));
+    SyncWithPQSignaturesQueue();
+    BOOST_CHECK_EQUAL(first->told.size(), 2U);
+    BOOST_CHECK(first->told.at(0) != first->told.at(1));
+
+    // A listener that comes later was told nothing: it is told when the signature comes again
+    const auto second{std::make_shared<SignatureListener>()};
+    RegisterSharedValidationInterface(second);
+    for (int i = 0; i < 3; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
+    SyncWithPQSignaturesQueue();
+    BOOST_CHECK_EQUAL(second->told.size(), 1U);
+    BOOST_CHECK_EQUAL(first->told.size(), 3U);
+
+    // And after a block every listener is told again, once: one that could not use it when it
+    // came (a wallet that was still being loaded) can now
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    for (int i = 0; i < 3; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
+    SyncWithPQSignaturesQueue();
+    BOOST_CHECK_EQUAL(second->told.size(), 2U);
+    BOOST_CHECK_EQUAL(first->told.size(), 4U);
+
+    UnregisterSharedValidationInterface(first);
+    UnregisterSharedValidationInterface(second);
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

@@ -342,6 +342,12 @@ class PQRetirementTest(BitcoinTestFramework):
         for n in self.net():
             n.invalidateblock(proof_block)
             assert "tripwire_height" not in n.getpqinfo()
+        # Both wallets take it up and send it to their own nodes. (A node does not announce a
+        # transaction a second time to a peer that has heard of it, as the miner's node has,
+        # so that node is given it here.)
+        self.wait_until(lambda: all(owed_txid in n.getrawmempool() for n in (legacy_node, third)))
+        if owed_txid not in node.getrawmempool():
+            node.sendrawtransaction(legacy_node.gettransaction(owed_txid)["hex"])
         self.wait_until(owed_in_every_mempool)
         # The payment that is not to be in a block this far down is a payment again in both
         # wallets, and no mempool takes it yet: the wallets keep on record why they had put it aside
@@ -349,13 +355,16 @@ class PQRetirementTest(BitcoinTestFramework):
         for n in self.net():
             assert_equal(n.testmempoolaccept([legacy_node.gettransaction(timed_txid)["hex"]])[0]["reject-reason"], "non-final")
             assert timed_txid not in n.getrawmempool()
+        # (the reason stays until a block has the payment: a mempool can take one while the
+        # blocks are still being disconnected, and drop it again at the next)
         for wallet in (legacy_node, third):
             assert_equal(wallet.gettransaction(timed_txid).get("was_abandoned_for"), "ecdsa-retirement")
-        assert "was_abandoned_for" not in legacy_node.gettransaction(owed_txid)
+            assert_equal(wallet.gettransaction(owed_txid).get("was_abandoned_for"), "ecdsa-retirement")
         self.generateblock(node, node.getnewaddress(), [owed_txid], sync_fun=lambda: self.sync_blocks(self.net()))
         assert "tripwire_height" not in node.getpqinfo()
         self.wait_until(lambda: [wallet.gettransaction(owed_txid)["confirmations"] for wallet in (legacy_node, third)] == [1, 1])
         assert_equal(owed_put_aside(), [False, False])
+        self.wait_until(lambda: all("was_abandoned_for" not in wallet.gettransaction(owed_txid) for wallet in (legacy_node, third)))
         assert_equal(third.getreceivedbyaddress(owed_address, 1), owed_amount)
         # The chain with the proof has more work, and has the retirement
         for n in self.net():

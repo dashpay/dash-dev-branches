@@ -356,6 +356,12 @@ bool PQScriptPubKeyMan::MayMakeAddresses(bilingual_str& error) const
     }
     switch (*scheme) {
     case PQ_KEY_SCHEME_CURRENT:
+        // Not when the wallet's seed was replaced since (importdescriptors): what is ready is
+        // of the seed that left, and cannot be signed for. Told as soon as the seed can be read.
+        if (const auto seed_id{m_meta ? ComputeSeedId(m_seed, m_coin_type) : std::nullopt}; seed_id && *seed_id != m_meta->seed_id) {
+            error = _("The post-quantum addresses of this wallet belong to another seed");
+            return false;
+        }
         return true;
     case PQKeyScheme::BIP32_BRANCH:
         error = _("The post-quantum addresses of this wallet were made by an earlier derivation, under the wallet's BIP 32 master key, whose public half is in the wallet file unencrypted. This version signs for them, so that the coins can be moved, and makes no address in this wallet: make a new wallet and send the coins there");
@@ -517,6 +523,20 @@ bool PQScriptPubKeyMan::CommitLoad()
     }
     VerifyPermit();
     RecordScheme();
+    if (m_permit) {
+        // Keys with states left whose records a version without the scan rule wrote: when
+        // they were made is not on record, so they wait like keys that were made late, for a
+        // scan from the block of the permission (which such a version did not record either:
+        // from the first block) to the block the wallet is at now.
+        const auto position{m_chain_position ? m_chain_position() : std::nullopt};
+        WalletBatch batch(m_storage.GetDatabase());
+        for (auto& [id, state] : m_states) {
+            if (!std::exchange(state.before_scan_rule, false) || state.next >= SHRINCS_CAPACITY || state.scan_to >= 0) continue;
+            state.scan_to = position ? std::max(position->first, 0) : 0;
+            state.scan_to_hash = position ? position->second : uint256{};
+            recorded &= batch.WritePQState(static_cast<uint8_t>(id.first), id.second, state);
+        }
+    }
     return recorded;
 }
 
@@ -659,6 +679,7 @@ bool PQScriptPubKeyMan::GenerateKey(WalletBatch& batch, PQAddressType type, uint
         const auto position{m_chain_position()};
         if (!position || position->first != m_permit->birth_height || position->second != m_permit->birth_hash) {
             initial.scan_to = position ? std::max(position->first, 0) : 0;
+            if (position) initial.scan_to_hash = position->second;
         }
     }
     if (!batch.WritePQKey(static_cast<uint8_t>(type), index, entry.record)) return false;
@@ -1496,6 +1517,7 @@ void PQScriptPubKeyMan::NoteScanned(const std::set<KeyId>& keys, int start_heigh
         if (it == m_states.end() || it->second.scan_to < 0 || end_height < it->second.scan_to) continue;
         PQKeyState updated{it->second};
         updated.scan_to = -1;
+        updated.scan_to_hash.SetNull();
         if (!batch.WritePQState(static_cast<uint8_t>(id.first), id.second, updated)) continue;
         it->second = updated;
         ++covered;
@@ -1503,7 +1525,7 @@ void PQScriptPubKeyMan::NoteScanned(const std::set<KeyId>& keys, int start_heigh
     if (covered > 0) LogPrintf("PQScriptPubKeyMan: the chain from block %d on was looked through for %u addresses made after stateful signing was turned on: they sign with a state now\n", start_height, covered);
 }
 
-void PQScriptPubKeyMan::NotePaymentInBlock(const CScript& script, int height)
+void PQScriptPubKeyMan::NotePaymentInBlock(const CScript& script, int height, const std::function<bool(const uint256&)>& is_at_or_below)
 {
     LOCK(m_wallet_mutex);
     if (!m_permit) return;
@@ -1511,6 +1533,9 @@ void PQScriptPubKeyMan::NotePaymentInBlock(const CScript& script, int height)
     if (it == m_scripts.end()) return;
     const auto state_it = m_states.find(it->second);
     if (state_it == m_states.end() || state_it->second.scan_to < 0 || height > state_it->second.scan_to) return;
+    // A block of another branch at such a height was connected after the key was made (a
+    // reorganisation at the wallet's tip): whoever it pays was given the address by this wallet
+    if (is_at_or_below && !state_it->second.scan_to_hash.IsNull() && !is_at_or_below(state_it->second.scan_to_hash)) return;
     EndStateful(strprintf("%s address %u was paid in block %d, and this wallet made the address only at block %d: another wallet holds this seed",
                           FormatPQAddressType(it->second.first), it->second.second, height, state_it->second.scan_to), /*another_signer=*/true);
 }

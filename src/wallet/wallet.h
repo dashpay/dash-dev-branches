@@ -553,6 +553,8 @@ private:
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
     //! Whether ECDSA was retired when the wallet last followed the chain (FollowEcdsaRetirement)
     bool m_pq_retirement_seen GUARDED_BY(cs_wallet){false};
+    //! ECDSA was retired when the wallet looked, and the wallet has not yet heard of every block up to the node's tip (FollowEcdsaRetirement)
+    bool m_pq_asks_about_unconfirmed GUARDED_BY(cs_wallet){false};
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
     //! The seed this wallet generated in this session, if it did
@@ -757,7 +759,7 @@ public:
      * On a chain where ECDSA is not retired, what AbandonLostToEcdsaRetirement put aside is a
      * payment again: a reorganisation has undone the retirement. It is taken up again and
      * sent to the node, which may not take it yet (it may not be final on the shorter chain).
-     * Why it was put aside stays on record until it is in the mempool or in a block, so that it
+     * Why it was put aside stays on record until it is in a block, so that it
      * is put aside anew if the chain retires ECDSA anew before that. Called at every block that
      * is connected or disconnected.
      */

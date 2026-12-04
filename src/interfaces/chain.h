@@ -362,10 +362,11 @@ public:
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
         //! SHRINCS signatures made with a state that the node verified, each under the key
-        //! named with it, in a transaction that it then refused because another spend of an
-        //! input is known. The node does this for every such transaction, whatever wallets
-        //! are loaded and whatever they hold, and tells every wallet the same. Called on a
-        //! background thread and not in order with the other notifications.
+        //! named with it, in a transaction that it refused for something other than its
+        //! scripts. The node does this for every such transaction, whatever wallets are
+        //! loaded and whatever they hold, and tells every wallet the same, one signature once
+        //! between two blocks. Called on a background thread and not in order with the other
+        //! notifications.
         virtual void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}

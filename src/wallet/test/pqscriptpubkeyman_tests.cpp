@@ -1737,9 +1737,19 @@ BOOST_AUTO_TEST_CASE(a_scan_lets_a_late_key_sign_with_a_state)
     CTxDestination later;
     for (unsigned int i = 0; i < TEST_KEYPOOL + 1; ++i) later = w.NewAddress(PQAddressType::SHRINCS);
     BOOST_REQUIRE(w.Info(later).waits_for_scan);
+    // A payment to it in a block at the height the wallet was at, or below, of another branch:
+    // that block was connected when the wallet had the address, which it had handed out
+    for (const int height : {130, 125}) {
+        w.man.NotePaymentInBlock(GetScriptForDestination(later), height, [](const uint256& key_made_at) {
+            BOOST_CHECK(key_made_at == uint256{130});
+            return false;
+        });
+    }
+    BOOST_CHECK(w.man.IsStatefulAllowed());
+    BOOST_CHECK(w.StoredState(PQAddressType::SHRINCS, w.Info(later).index)->scan_to_hash == uint256{130});
     // A payment to it in a block that the wallet went through before it made the address:
     // someone else made that address from this seed
-    w.man.NotePaymentInBlock(GetScriptForDestination(later), 125);
+    w.man.NotePaymentInBlock(GetScriptForDestination(later), 125, [](const uint256&) { return true; });
     BOOST_CHECK(!w.man.IsStatefulAllowed());
     BOOST_REQUIRE(w.man.GetStatefulEnded());
     BOOST_CHECK(w.man.GetStatefulEnded()->another_signer);
@@ -1775,6 +1785,60 @@ BOOST_AUTO_TEST_CASE(a_permission_without_its_block_is_as_old_as_the_wallet)
     // The permit is written again with every state that is taken, and keeps what it had
     BOOST_REQUIRE(Spend(w.man, fresh, 2).IsStateful());
     BOOST_CHECK_EQUAL(w.StoredPermit()->birth_height, -1);
+}
+
+BOOST_AUTO_TEST_CASE(a_key_of_a_version_without_the_scan_rule_waits_for_a_scan)
+{
+    // The records of a version that wrote neither the block of the permission nor when a key
+    // was made: such a key may have been made at any block since
+    TestWallet made{m_node.chain.get(), 35, true};
+    const CTxDestination had{made.NewAddress(PQAddressType::SHRINCS)};
+    const uint32_t index{made.Info(had).index};
+    BOOST_CHECK(Spend(made.man, had, 1).IsStateful());
+    MockableData records{made.Records()};
+    const PQStatefulPermit permit{*made.StoredPermit()};
+    const PQKeyState state{*made.StoredState(PQAddressType::SHRINCS, index)};
+    DataStream permit_key, permit_value, state_key, state_value;
+    permit_key << DBKeys::PQ_STATEFUL_PERMIT;
+    permit_value << permit.id << permit.token << permit.seed_id << permit.states_taken;
+    records[SerializeData{permit_key.begin(), permit_key.end()}] = SerializeData{permit_value.begin(), permit_value.end()};
+    state_key << std::make_pair(DBKeys::PQ_STATE, std::make_pair(static_cast<uint8_t>(PQAddressType::SHRINCS), index));
+    state_value << state.next << state.reused;
+    records[SerializeData{state_key.begin(), state_key.end()}] = SerializeData{state_value.begin(), state_value.end()};
+
+    TestWallet w{m_node.chain.get(), 35, false, records, made.permit_dir};
+    BOOST_REQUIRE(w.man.IsStatefulAllowed());
+    BOOST_REQUIRE(w.Info(had).waits_for_scan);
+    BOOST_CHECK(!Spend(w.man, had, 2).IsStateful());
+    // It is on record now, as for a key that was made at the block the wallet is at
+    BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, index)->scan_to, 100);
+    BOOST_CHECK_EQUAL(*w.man.ScanFromHeight(), 0);
+    w.man.NoteScanned(w.man.KeysWaitingForScan(), 0, 100);
+    BOOST_CHECK(!w.Info(had).waits_for_scan);
+    const Spend with_state{w.man, had, 3};
+    BOOST_CHECK(with_state.IsStateful());
+    BOOST_CHECK(with_state.Verifies());
+    // and stays so when the wallet is loaded again
+    TestWallet again{m_node.chain.get(), 35, false, w.Records(), made.permit_dir};
+    BOOST_CHECK(!again.Info(had).waits_for_scan);
+}
+
+BOOST_AUTO_TEST_CASE(no_address_of_a_seed_that_left_the_wallet)
+{
+    // The wallet has addresses ready, and its seed is replaced (importdescriptors): what is
+    // ready is of the seed that left and cannot be signed for, so it is not handed out
+    TestWallet w{m_node.chain.get(), 36, false};
+    w.NewAddress(PQAddressType::SHRINCS);
+    BOOST_REQUIRE_GT(TEST_KEYPOOL, 0U);
+    w.seed_byte = 37;
+    const auto refused{w.man.GetNewPQDestination(PQAddressType::SHRINCS)};
+    BOOST_REQUIRE(!refused);
+    BOOST_CHECK(util::ErrorString(refused).original.find("belong to another seed") != std::string::npos);
+    bilingual_str why;
+    BOOST_CHECK(!w.man.MayMakeAddresses(why));
+    // With its own seed again it hands out what it has ready
+    w.seed_byte = 36;
+    BOOST_CHECK(w.man.GetNewPQDestination(PQAddressType::SHRINCS));
 }
 
 namespace {

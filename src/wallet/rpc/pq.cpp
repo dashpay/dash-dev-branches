@@ -100,7 +100,9 @@ RPCHelpMan pqkeypoolrefill()
     if (count < 1 || count > 10000) throw JSONRPCError(RPC_INVALID_PARAMETER, "count must be between 1 and 10000");
     EnsureWalletIsUnlocked(*pwallet);
     bilingual_str error;
-    if (!EnsurePQScriptPubKeyMan(*pwallet).TopUpType(type, static_cast<unsigned int>(count), error)) {
+    PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
+    // A wallet whose keys are of an earlier derivation is told so also when none is missing
+    if (!man.TopUpType(type, static_cast<unsigned int>(count), error) || !man.MayMakeAddresses(error)) {
         throw JSONRPCError(RPC_WALLET_ERROR, error.empty() ? "Failed to generate post-quantum keys" : error.original);
     }
     return UniValue::VNULL;
@@ -127,8 +129,9 @@ RPCHelpMan pqsetstateful()
         "\nIt can be turned on only in the session that created the wallet with a new seed, and it applies to\n"
         "the addresses made after that. Once it has ended, for whatever reason, it cannot start again in\n"
         "this wallet: the keys sign stateless from then on.\n"
-        "\nThe SHRINCS addresses that are made before the next block sign with a state at once: this call makes\n"
-        "as many ready as the wallet keeps (-pqkeypool), and pqkeypoolrefill right after it makes more. No copy\n"
+        "\nThe SHRINCS addresses that are made before the next block sign with a state at once: this call fills\n"
+        "the wallet's ready addresses up to as many as it keeps (-pqkeypool; what was ready before stays\n"
+        "stateless), and pqkeypoolrefill right after it makes more. No copy\n"
         "of the wallet can have used those. An address made at a later block signs without a state until the\n"
         "wallet has looked through the chain since this call for it, because a copy could have used it first:\n"
         "pqgetwalletinfo says how many wait and from which height to run rescanblockchain. With -blockfilterindex\n"
@@ -208,8 +211,8 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::STR, "stateful_waiting", /*optional=*/true, "Why SHRINCS keys sign on the stateless path for now although stateful signing is allowed: what the wallet waits for"},
                 {RPCResult::Type::NUM, "stateful_scan_waiting", /*optional=*/true, "How many addresses were made after stateful signing was turned on and sign on the stateless path until the chain since then has been looked through for them: another copy of the wallet could have used them first"},
                 {RPCResult::Type::NUM, "stateful_scan_from", /*optional=*/true, "The height to give rescanblockchain for those addresses. With -blockfilterindex the wallet does this itself when it is loaded"},
-                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed. Absent while a wallet whose records an earlier version wrote has not been unlocked"},
-                {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes addresses by that derivation. If not, it signs for the ones there are, so that the coins can be moved to another wallet"},
+                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed. Absent while a wallet whose records an earlier version wrote has not been unlocked, and for a derivation this version does not know (see warnings)"},
+                {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes and hands out addresses in this wallet. Not for an earlier derivation, where it signs for the addresses there are so that the coins can be moved to another wallet, and not when the wallet's seed was replaced since its post-quantum addresses were made"},
                 {RPCResult::Type::ARR, "warnings", /*optional=*/true, "What needs attention", {{RPCResult::Type::STR, "", ""}}},
                 {RPCResult::Type::BOOL, "change_is_post_quantum", /*optional=*/true, "Whether change goes to a post-quantum address"},
                 {RPCResult::Type::OBJ_DYN, "types", /*optional=*/true, "Per address type",
@@ -261,7 +264,8 @@ RPCHelpMan pqgetwalletinfo()
     }
     if (const auto scheme{man->KeyScheme()}; scheme && *scheme != PQKeyScheme::UNKNOWN) {
         result.pushKV("key_scheme", static_cast<int>(*scheme));
-        result.pushKV("key_scheme_makes_addresses", *scheme == PQ_KEY_SCHEME_CURRENT);
+        bilingual_str why_not;
+        result.pushKV("key_scheme_makes_addresses", man->MayMakeAddresses(why_not));
     }
     UniValue warnings(UniValue::VARR);
     for (const std::string& warning : man->Warnings()) warnings.push_back(warning);

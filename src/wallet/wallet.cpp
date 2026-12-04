@@ -111,7 +111,7 @@ namespace wallet {
 static const std::string ABANDONED_FOR{"abandoned_for"};
 static const std::string ABANDONED_FOR_ECDSA_RETIREMENT{"ecdsa-retirement"};
 //! On a transaction that was put aside for the retirement and taken up again when a reorganisation
-//! undid the retirement, until it is in the mempool or in a block again
+//! undid the retirement, until it is in a block again
 static const std::string WAS_ABANDONED_FOR{"was_abandoned_for"};
 
 static isminetype InputIsMine(const CWallet& wallet, const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
@@ -1408,7 +1408,9 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             // loop though all outputs
             for (const CTxOut& txout: tx.vout) {
                 if (const auto* conf = std::get_if<TxStateConfirmed>(&state); conf && m_pq_spk_man) {
-                    m_pq_spk_man->NotePaymentInBlock(txout.scriptPubKey, conf->confirmed_block_height);
+                    m_pq_spk_man->NotePaymentInBlock(txout.scriptPubKey, conf->confirmed_block_height, [&](const uint256& key_made_at) {
+                        return key_made_at == conf->confirmed_block_hash || chain().findAncestorByHash(key_made_at, conf->confirmed_block_hash);
+                    });
                 }
                 for (const auto& spk_man : GetScriptPubKeyMans(txout.scriptPubKey)) {
                     for (auto &dest : spk_man->MarkUnusedAddresses(batch, txout.scriptPubKey, block_time)) {
@@ -1564,20 +1566,26 @@ void CWallet::ReviveLostToEcdsaRetirement()
             MarkInputsDirty(wtx.tx);
             NotifyTransactionChanged(wtx.GetHash(), CT_UPDATED);
         }};
-        if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || (!put_aside && !taken_up)) {
-            // It is a payment again, in the mempool or in a block, or something else has
-            // decided about it (a conflicting block, the user): the note of why it was put
-            // aside has done its work.
+        if (wtx.isConfirmed() || wtx.isBlockConflicted() || (!put_aside && !taken_up)) {
+            // It is a payment again, in a block, or something else has decided about it (a
+            // conflicting block, the user): the note of why it was put aside has done its work.
             m_abandoned_for_ecdsa_retirement.erase(txid);
             if (wtx.mapValue.erase(ABANDONED_FOR) + wtx.mapValue.erase(WAS_ABANDONED_FOR) > 0) changed();
             continue;
         }
-        // (one that was taken up and is in no mempool when ECDSA is retired again:
-        // FollowEcdsaRetirement)
-        if (m_pq_chain_state.ecdsa_retired) continue;
+        // In a mempool the note stays. A mempool can take the payment while a reorganisation
+        // is still under way and drop it again at the next block that is disconnected, as one
+        // whose lock time the shorter chain has not reached.
+        if (wtx.InMempool()) continue;
+        if (m_pq_chain_state.ecdsa_retired) {
+            // Taken up on a chain without the retirement, in no mempool and no block since,
+            // and ECDSA is retired again: it is put aside again for the reason on record,
+            // whatever the node would refuse it for first (a lock time it has not reached)
+            if (taken_up) AbandonLostToEcdsaRetirement(txid);
+            continue;
+        }
         if (put_aside) {
-            // Taken up again. Why it was put aside stays on record until it is in the mempool
-            // or in a block.
+            // Taken up again. Why it was put aside stays on record until it is in a block.
             wtx.m_state = TxStateInactive{/*abandoned=*/false};
             wtx.mapValue.erase(ABANDONED_FOR);
             wtx.mapValue[WAS_ABANDONED_FOR] = ABANDONED_FOR_ECDSA_RETIREMENT;
@@ -1602,13 +1610,25 @@ void CWallet::FollowEcdsaRetirement()
     AssertLockHeld(cs_wallet);
     ReviveLostToEcdsaRetirement();
     const bool retired{m_pq_chain_state.ecdsa_retired};
-    if (std::exchange(m_pq_retirement_seen, retired) || !retired) return;
+    if (!std::exchange(m_pq_retirement_seen, retired) && retired) m_pq_asks_about_unconfirmed = true;
+    if (!retired) m_pq_asks_about_unconfirmed = false;
+    if (!m_pq_asks_about_unconfirmed) return;
     // ECDSA is retired where it was not when the wallet last looked. A payment that was in
     // the mempool has left it for that, and the wallet was told. One that was in no mempool
-    // (taken up again on a shorter chain that its lock time was above, or taken out of a block
-    // of a chain that was left) nobody tells the wallet of: the node is asked about every
-    // payment that is in no block, and what it refuses for the retirement is put aside.
+    // (taken out of a block of a chain that was left) nobody tells the wallet of: the node is
+    // asked about every payment that is in no block, and what it refuses for the retirement
+    // is put aside.
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
+    // The wallet hears of the blocks of a reorganisation one by one, after the node has made
+    // it, and a payment that a block of the chain that was left had taken counts as in a
+    // block until the wallet has heard that the block is gone. So the node is asked at every
+    // block until the wallet is where the node is.
+    bool at_the_tip{false};
+    int height{-1};
+    if (chain().findBlock(GetLastBlockHash(), FoundBlock().inActiveChain(at_the_tip).height(height)) && at_the_tip &&
+        height >= chain().pqState().height) {
+        m_pq_asks_about_unconfirmed = false;
+    }
 }
 
 bool CWallet::SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const

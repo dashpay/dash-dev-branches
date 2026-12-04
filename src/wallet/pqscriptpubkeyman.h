@@ -82,20 +82,29 @@ struct PQKeyState {
     //! without knowing the script. Until a scan from the block of the permission has covered
     //! the script, the key signs stateless.
     int32_t scan_to{-1};
+    //! The block at that height then, or null if the wallet had no block. A payment at the
+    //! address shows that another wallet made it first only in that block or below it: a
+    //! block of another branch was connected when this wallet had the script.
+    uint256 scan_to_hash{};
+    //! Not stored: the record was written by a version without the rule, which did not say
+    //! when the key was made (CommitLoad has such a key wait for a scan).
+    bool before_scan_rule{false};
 
     template <typename Stream>
     void Serialize(Stream& s) const
     {
-        s << next << reused << scan_to;
+        s << next << reused << scan_to << scan_to_hash;
     }
 
     template <typename Stream>
     void Unserialize(Stream& s)
     {
         s >> next >> reused;
-        // A record of a version without the rule ends here
         scan_to = -1;
+        scan_to_hash.SetNull();
+        before_scan_rule = s.empty();
         if (!s.empty()) s >> scan_to;
+        if (!s.empty()) s >> scan_to_hash;
     }
 };
 
@@ -305,6 +314,8 @@ public:
      * read (a locked wallet), UNKNOWN for a number this version does not know.
      */
     std::optional<PQKeyScheme> KeyScheme() const;
+    /** Whether this wallet may make and hand out addresses: its records are of the current scheme. Says why not. */
+    bool MayMakeAddresses(bilingual_str& error) const;
     /**
      * The block the wallet has gone through last, for the rule that a key made after the
      * permission to sign statefully signs stateless until a scan has covered its script.
@@ -324,10 +335,12 @@ public:
     std::optional<std::pair<int, uint256>> StatefulBirth() const;
     /**
      * A block at this height pays one of our scripts. If the key waits for a scan and the block
-     * is not above the wallet's block when the key was made, whoever was paid made the address
-     * before this wallet did: another wallet holds the seed.
+     * is the wallet's block when the key was made, or one below it, whoever was paid made the
+     * address before this wallet did: another wallet holds the seed. is_at_or_below says
+     * whether the paying block is the block with the given hash or an ancestor of it; without
+     * it, and for a key whose block is not on record, the height decides.
      */
-    void NotePaymentInBlock(const CScript& script, int height);
+    void NotePaymentInBlock(const CScript& script, int height, const std::function<bool(const uint256&)>& is_at_or_below = {});
 
     /** A new address of the given type. Needs the seed unless an unused address is ready. */
     util::Result<CTxDestination> GetNewPQDestination(PQAddressType type);
@@ -483,8 +496,6 @@ private:
     /** The 64 bytes all keys of one address derive from for the given role, or nullopt without the seed. */
     std::optional<std::array<unsigned char, 64>> DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id = nullptr) const;
     bool EnsureMeta(bilingual_str& error);
-    /** Whether this wallet may make and hand out addresses: its records are of the current scheme. Says why not. */
-    bool MayMakeAddresses(bilingual_str& error) const;
     //! The height a scan for keys made after the permission has to start at or before
     int ScanStart() const;
     /** Write down the scheme of records that have no number, once it is known, and tell the user if it is an earlier one. */
