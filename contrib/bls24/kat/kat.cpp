@@ -292,8 +292,8 @@ int main(int argc, char** argv)
             keys.Add(bls24::PublicKeyOf(secret.data()));
             sigs.Add(bls24::Sign(secret.data(), hash));
         }
-        CHECK(Encoded<bls24::G2, bls24::G2_SIZE>(keys) == AGGREGATE_VECTOR.pk);
-        CHECK(Encoded<bls24::G1, bls24::G1_SIZE>(sigs) == AGGREGATE_VECTOR.sig);
+        CHECK((Encoded<bls24::G2, bls24::G2_SIZE>(keys) == AGGREGATE_VECTOR.pk));
+        CHECK((Encoded<bls24::G1, bls24::G1_SIZE>(sigs) == AGGREGATE_VECTOR.sig));
         CHECK(bls24::Verify(keys, hash, sigs));
     }
     for (const auto& v : POSSESSION_VECTORS) {

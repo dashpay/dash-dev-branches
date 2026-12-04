@@ -828,8 +828,8 @@ BOOST_AUTO_TEST_CASE(threshold_recovery_at_dash_quorum_shapes)
 BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
 {
     // What is derived around keys and signatures, against contrib/bls24/reference.py, which shares
-    // no code with what is tested here: the number a member id is, shares, the weights of a secure
-    // aggregate, the key a DKG share is encrypted with and a proof of possession with its context.
+    // no code with what is tested here: the number a member id is, shares, the key a DKG share is
+    // encrypted with and a proof of possession with its context.
     const auto id_of = [](const char* hex) {
         // The 32 bytes as they are serialised
         const auto bytes{ParseHex(hex)};

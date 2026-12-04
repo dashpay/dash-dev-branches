@@ -631,7 +631,7 @@ def markdown():
         "integers that shares no code with RELIC or with `src/bls24`, and `reference.py --check` fails if one of them",
         "is not what the script computes. The implementation (RELIC and `src/bls24`) produced none of them and is",
         "checked against all of them: `src/test/bls24_tests.cpp` compares the encodings, the message mapping, keys,",
-        "signatures, proofs, shares and weights (`reference_vectors`, `derived_values_reference_vectors`) and accepts,",
+        "signatures, proofs and shares (`reference_vectors`, `derived_values_reference_vectors`) and accepts,",
         "rejects, recovers and aggregates as the script does",
         "(`reference_vectors_of_verification_recovery_aggregation_and_rejection`, from `src/test/data/bls24_vectors.json`,",
         "which is `reference.py --json`); `contrib/bls24/kat` runs the first group on hosts of 32 bits and on a",
