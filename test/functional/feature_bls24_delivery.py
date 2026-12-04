@@ -277,7 +277,7 @@ class Bls24DeliveryTest(Bls24OverlapTest):
             assert_greater_than(10, seconds)
         n.disconnect_p2ps()
 
-        self.log.info("A peer that the node chose answers nothing: it is passed over after ten seconds, and what it was asked for is asked of the next")
+        self.log.info("A peer that the node chose answers nothing: after ten seconds it is passed over, and is asked for nothing more")
         # On a node that is done with its own case, with transactions that are new to it: the ports of thirteen
         # nodes and eight peers that a node connects to would overlap
         n = victims["held"]
@@ -287,19 +287,29 @@ class Bls24DeliveryTest(Bls24OverlapTest):
             self.lock2[txid] = node.getislocks([txid])[0]
             assert_equal(self.lock2[txid]["hex"][:2], "02")
             n.sendrawtransaction(node.getrawtransaction(txid))
+        # The one that connected first is asked first
         mute = n.add_outbound_p2p_connection(LockPeer(answers=False), p2p_idx=0, connection_type="outbound-full-relay")
         honest = self.honest_peer(n, mine, outbound_index=1)
         force_finish_mnsync(n)
+        # The node lists what is new in its mempool once a minute. The same transactions are asked of the next peer
+        # two seconds after the first, whether the first has answered or not
         seconds = self.seconds_to_locks(n, mine)
         self.log.info(f"RESULT unanswered: the peer that answers nothing was asked for {len(set(mute.asked))} transactions, the other for {len(set(honest.asked))}")
         self.check("unanswered", n, mine, seconds, [mute, honest])
         if not self.options.measure:
             assert_equal(set(mute.asked), {int(txid, 16) for txid in mine})
             assert_equal(set(honest.asked), {int(txid, 16) for txid in mine})
-            # Ten seconds for the first to answer, after the node has listed what is new in its mempool, which it
-            # does once a minute
-            assert_greater_than(seconds, 9)
-            assert_greater_than(90, seconds)
+            with n.assert_debug_log(["no answer of peer="], timeout=30):
+                self.let_work(12)
+            # A transaction that comes after that is asked of the peer that answers, and not of the other
+            late = self.pay_from_deep(node.getnewaddress())
+            self.wait_for_instantlock(late, nodes=self.connected, timeout=120)
+            self.lock2[late] = node.getislocks([late])[0]
+            n.sendrawtransaction(node.getrawtransaction(late))
+            honest.give(self.lock2[late])
+            assert self.seconds_to_locks(n, [late]) is not None
+            assert int(late, 16) in honest.asked
+            assert_equal(set(mute.asked), {int(txid, 16) for txid in mine})
         n.disconnect_p2ps()
 
         self.log.info("At the switch each node refuses the block that spends an input of a transaction it has the lock of")
