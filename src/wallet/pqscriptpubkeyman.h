@@ -13,6 +13,7 @@
 #include <sync.h>
 #include <uint256.h>
 #include <util/fs.h>
+#include <wallet/platformkeys.h>
 #include <wallet/scriptpubkeyman.h>
 
 #include <array>
@@ -75,15 +76,66 @@ struct PQKeyState {
     //! Two different messages are known to have been signed with one state of this key.
     //! Whoever saw both signatures can forge more, so coins at the address have to move.
     bool reused{false};
+    //! -1, or the height of the wallet's last block when the key was made, if that was after
+    //! the wallet was given the permission to sign statefully. Another copy of the wallet may
+    //! have made the key earlier and signed with it in a block this wallet went through
+    //! without knowing the script. Until a scan from the block of the permission has covered
+    //! the script, the key signs stateless.
+    int32_t scan_to{-1};
 
-    SERIALIZE_METHODS(PQKeyState, obj) { READWRITE(obj.next, obj.reused); }
+    template <typename Stream>
+    void Serialize(Stream& s) const
+    {
+        s << next << reused << scan_to;
+    }
+
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        s >> next >> reused;
+        // A record of a version without the rule ends here
+        scan_to = -1;
+        if (!s.empty()) s >> scan_to;
+    }
 };
 
-struct PQMeta {
-    //! Identifies the seed branch the records belong to.
-    uint256 seed_id;
+/**
+ * How the keys of a wallet derive from its seed. A scheme that was in a version that others
+ * ran is never removed from here: its keys can be signed with for as long as coins may be at
+ * their addresses. New addresses are made by the current scheme only, and only in a wallet
+ * whose addresses are all of that scheme.
+ */
+enum class PQKeyScheme : uint8_t {
+    //! A record of a version that wrote no number: one of the two below, told apart by the
+    //! identifier of the seed once the seed can be read.
+    UNKNOWN = 0,
+    //! HMAC-SHA512 under the BIP 32 key at m/9'/coin'/64'/0'. A wallet file holds the public
+    //! half of the BIP 32 master key unencrypted, so these keys are no safer than that key.
+    //! For signing only.
+    BIP32_BRANCH = 1,
+    //! HMAC-SHA512 under a root that is itself an HMAC-SHA512 of the BIP 39 seed and the coin type.
+    BIP39_SEED = 2,
+};
+inline constexpr PQKeyScheme PQ_KEY_SCHEME_CURRENT{PQKeyScheme::BIP39_SEED};
 
-    SERIALIZE_METHODS(PQMeta, obj) { READWRITE(obj.seed_id); }
+struct PQMeta {
+    //! Identifies the seed the records belong to, as the scheme names it.
+    uint256 seed_id;
+    uint8_t scheme{static_cast<uint8_t>(PQKeyScheme::UNKNOWN)};
+
+    template <typename Stream>
+    void Serialize(Stream& s) const
+    {
+        s << seed_id << scheme;
+    }
+
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        s >> seed_id;
+        scheme = static_cast<uint8_t>(PQKeyScheme::UNKNOWN);
+        if (!s.empty()) s >> scheme;
+    }
 };
 
 /**
@@ -101,8 +153,26 @@ struct PQStatefulPermit {
     //! state records give another sum was copied while it was being written, and its states are
     //! not the ones this token belongs to.
     uint64_t states_taken{0};
+    //! The wallet's last block when the permission was given, or -1 and null if it had none or
+    //! the record is of a version that did not write it. No copy of the permission can be
+    //! older, so no other signer can have signed with a state in that block or before it.
+    int32_t birth_height{-1};
+    uint256 birth_hash;
 
-    SERIALIZE_METHODS(PQStatefulPermit, obj) { READWRITE(obj.id, obj.token, obj.seed_id, obj.states_taken); }
+    template <typename Stream>
+    void Serialize(Stream& s) const
+    {
+        s << id << token << seed_id << states_taken << birth_height << birth_hash;
+    }
+
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        s >> id >> token >> seed_id >> states_taken;
+        birth_height = -1;
+        birth_hash.SetNull();
+        if (!s.empty()) s >> birth_height >> birth_hash;
+    }
 };
 
 /** Why a wallet no longer signs statefully. It never does again. */
@@ -180,10 +250,13 @@ class PQScriptPubKeyMan : public ScriptPubKeyMan
 public:
     /** Gives the 64 bytes of the BIP39 seed, or false while the wallet is locked or if it holds no mnemonic. */
     using SeedFn = std::function<bool(SecureVector&)>;
+    /** Gives the BIP 32 key at a hardened path under the wallet's master key, for the keys of PQKeyScheme::BIP32_BRANCH. */
+    using LegacyBranchFn = std::function<bool(const platformkeys::Path&, platformkeys::ExtKey256&)>;
     using KeyId = std::pair<PQAddressType, uint32_t>;
 
     /** permit_dir is where the files that stateful signing needs outside the wallet file are kept. */
-    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, uint32_t coin_type, unsigned int keypool_size, fs::path permit_dir);
+    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, LegacyBranchFn legacy_branch, uint32_t coin_type,
+                      unsigned int keypool_size, fs::path permit_dir);
 
     //! Loading from the wallet database
     void LoadKey(PQAddressType type, uint32_t index, const PQKeyRecord& record);
@@ -218,22 +291,43 @@ public:
     /** Why stateful signing waits although it is allowed, or empty. */
     std::string StatefulWaitingReason() const;
     /**
-     * Whether a signature by one of this wallet's keys that the wallet did not make means
-     * something to it: it signs with a state, or did. Such a wallet asks the node for the
-     * transactions its mempool refuses.
-     */
-    bool WatchesForSecondSigner() const;
-    /** Called, with the wallet's lock held, when WatchesForSecondSigner() may have changed. */
-    void SetWatchChanged(std::function<void()> watch_changed);
-    /**
      * The seed of this wallet was generated in this session, by this wallet, which is the only
      * time it is known not to exist anywhere else. Not recorded: a wallet loaded from a file
      * cannot be given the permission to sign statefully.
      */
     void SetSeedGeneratedHere(const uint256& seed_id);
-    /** Identifies the seed the keys derive from now, or nullopt without the seed. */
+    /** Identifies the seed the keys of the current scheme derive from now, or nullopt without the seed. */
     std::optional<uint256> SeedId() const;
     static std::optional<uint256> ComputeSeedId(const SeedFn& seed, uint32_t coin_type);
+    /**
+     * The scheme the records of this wallet were made by: the current one for a wallet without
+     * records, nullopt for records of a version that wrote no number while the seed cannot be
+     * read (a locked wallet), UNKNOWN for a number this version does not know.
+     */
+    std::optional<PQKeyScheme> KeyScheme() const;
+    /**
+     * The block the wallet has gone through last, for the rule that a key made after the
+     * permission to sign statefully signs stateless until a scan has covered its script.
+     */
+    void SetChainPosition(std::function<std::optional<std::pair<int, uint256>>()> position);
+    /** The keys that wait for such a scan. */
+    std::set<KeyId> KeysWaitingForScan() const;
+    /** The height such a scan has to start at or before, or nullopt if nothing waits. */
+    std::optional<int> ScanFromHeight() const;
+    /**
+     * A scan of the chain from start_height to end_height is done, and looked in every block
+     * for the scripts of keys, which is what KeysWaitingForScan() returned when it started.
+     * Those of them that were made at or before end_height sign with a state from now on.
+     */
+    void NoteScanned(const std::set<KeyId>& keys, int start_height, int end_height);
+    /** The block the wallet was at when it was allowed to sign with a state; height -1 if a version that did not record it gave the permission. */
+    std::optional<std::pair<int, uint256>> StatefulBirth() const;
+    /**
+     * A block at this height pays one of our scripts. If the key waits for a scan and the block
+     * is not above the wallet's block when the key was made, whoever was paid made the address
+     * before this wallet did: another wallet holds the seed.
+     */
+    void NotePaymentInBlock(const CScript& script, int height);
 
     /** A new address of the given type. Needs the seed unless an unused address is ready. */
     util::Result<CTxDestination> GetNewPQDestination(PQAddressType type);
@@ -266,25 +360,13 @@ public:
      */
     void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CScript& script_sig);
     /**
-     * The same for a spend that no node validated: a transaction that was refused because it
-     * conflicts with another spend of the same output, which is what the transaction of a
-     * second signer looks like when ours came first. Nothing is taken from it but a SHRINCS
-     * signature that this wallet verifies itself, against the message the transaction commits
-     * to. txdata must hold every output the transaction spends, as whoever made the
-     * transaction knew them: the wallet need not have them, and need not trust who names
-     * them, since a signature that verifies over any set of outputs was made with the key.
-     * Returns whether the input carries such a signature.
+     * The same for a signature that the node verified under the key in a transaction it then
+     * refused, which is what the transaction of a second signer is when ours came first. The
+     * node verifies such signatures for every transaction alike, whatever wallets it has, and
+     * hands over only what verified: nothing is verified here that a stranger chose. Returns
+     * whether the key is one of this wallet's.
      */
-    bool ObserveUnvalidatedSpend(WalletBatch& batch, const CScript& spent_script, const CTransaction& tx, unsigned int input,
-                                 const PrecomputedTransactionData& txdata);
-    /**
-     * Whether ObserveUnvalidatedSpend could learn anything from this input: it spends one of
-     * this wallet's addresses that has a SHRINCS key, through one of that address's leaves,
-     * with something of the size of a signature made with a state, and it is not a spend
-     * that was found signed with the key before. Costs no signature check and no hash but the
-     * one that names the spend.
-     */
-    bool WantsUnvalidatedSpend(const CScript& spent_script, const CTxIn& txin) const;
+    bool ObserveVerifiedSignature(const pqsig::VerifiedStatefulSignature& seen);
 
     /** Whether the next SHRINCS signature of a key that has states left would be stateful. */
     bool IsStatefulAllowed() const;
@@ -337,6 +419,8 @@ public:
         std::optional<uint64_t> stateful_left;
         std::optional<uint64_t> state_next;
         bool reused{false};
+        //! The key was made after the permission to sign statefully and no scan has covered it yet
+        bool waits_for_scan{false};
     };
     std::vector<AddressInfo> ListAddresses() const;
     bool IsInUse() const;
@@ -352,6 +436,7 @@ private:
 
     RecursiveMutex& m_wallet_mutex;
     const SeedFn m_seed;
+    const LegacyBranchFn m_legacy_branch;
     const uint32_t m_coin_type;
     const unsigned int m_keypool_size;
     const fs::path m_permit_dir;
@@ -380,13 +465,15 @@ private:
     PQChainState m_chain_state;
     std::function<bool()> m_caught_up;
     std::function<std::string()> m_waiting_reason;
-    std::function<void()> m_watch_changed;
-    //! What ObserveUnvalidatedSpend found signed with a key of this wallet and has nothing more
-    //! to learn from: an input by its outpoint and script, and a signature by its message.
-    //! The last MAX_UNVALIDATED_KNOWN of them; what was forgotten is looked at again.
-    std::set<uint256> m_unvalidated_known;
-    std::deque<uint256> m_unvalidated_known_in_order;
-    void NoteUnvalidatedKnown(const uint256& id);
+    //! The name of the signature this wallet made with a state of a key, where it is known: from
+    //! the signing, or from the first time it was seen and verified for the message on record.
+    //! The same signature seen again costs a comparison.
+    mutable std::map<std::pair<KeyId, uint64_t>, uint256> m_own_signature_ids;
+    std::function<std::optional<std::pair<int, uint256>>()> m_chain_position;
+    //! The scheme of the records, once it is known (KeyScheme)
+    mutable std::optional<PQKeyScheme> m_scheme;
+    //! Whether the user was told that this wallet's addresses are of an earlier scheme
+    bool m_scheme_warned{false};
     //! What FinishLoad() decided and CommitLoad() has yet to record.
     bool m_load_is_copy{false};
     //! The keys this wallet signed statefully with are marked as reused. None is added after that.
@@ -396,6 +483,12 @@ private:
     /** The 64 bytes all keys of one address derive from for the given role, or nullopt without the seed. */
     std::optional<std::array<unsigned char, 64>> DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id = nullptr) const;
     bool EnsureMeta(bilingual_str& error);
+    /** Whether this wallet may make and hand out addresses: its records are of the current scheme. Says why not. */
+    bool MayMakeAddresses(bilingual_str& error) const;
+    //! The height a scan for keys made after the permission has to start at or before
+    int ScanStart() const;
+    /** Write down the scheme of records that have no number, once it is known, and tell the user if it is an earlier one. */
+    void RecordScheme();
     bool GenerateKey(WalletBatch& batch, PQAddressType type, uint32_t index, bilingual_str& error);
     bool BuildEntry(Entry& entry, PQAddressType type) const;
     void IndexEntry(const KeyId& id, const Entry& entry);
@@ -411,8 +504,8 @@ private:
     bool SetReused(WalletBatch& batch, const KeyId& id, const std::string& message);
     void MarkReused(WalletBatch& batch, const KeyId& id, uint64_t state);
     void MarkSignedKeysReused(WalletBatch& batch);
-    /** A stateful signature of one of our keys that is known to be valid, at the state it names. */
-    void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature);
+    /** A stateful signature of one of our keys that is known to be valid, at the state it names. signature_id is pqsig::SignatureId(signature). */
+    void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature, const uint256& signature_id);
     /** The sum the permit is bound to. */
     uint64_t StatesTaken() const;
     void VerifyPermit();

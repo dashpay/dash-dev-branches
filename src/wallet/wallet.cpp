@@ -110,6 +110,9 @@ namespace wallet {
 //! Under this name a transaction's record says why the wallet abandoned it, if not for the user
 static const std::string ABANDONED_FOR{"abandoned_for"};
 static const std::string ABANDONED_FOR_ECDSA_RETIREMENT{"ecdsa-retirement"};
+//! On a transaction that was put aside for the retirement and taken up again when a reorganisation
+//! undid the retirement, until it is in the mempool or in a block again
+static const std::string WAS_ABANDONED_FOR{"was_abandoned_for"};
 
 static isminetype InputIsMine(const CWallet& wallet, const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
@@ -390,6 +393,14 @@ public:
                 it->second = current_range_end;
             }
         }
+        // The post-quantum addresses are not among those managers
+        if (const PQScriptPubKeyMan* pq_man{m_wallet.PeekPQScriptPubKeyMan()}) {
+            const auto scripts{pq_man->GetScriptPubKeys()};
+            if (scripts.size() != m_pq_scripts) {
+                for (const CScript& script : scripts) m_filter_set.emplace(script.begin(), script.end());
+                m_pq_scripts = scripts.size();
+            }
+        }
     }
 
     std::optional<bool> MatchesBlock(const uint256& block_hash) const
@@ -407,6 +418,8 @@ private:
       * top-ups into account.
       */
     std::map<uint256, int32_t> m_last_range_ends;
+    //! How many scripts of post-quantum addresses the filter set has: they are only ever added
+    size_t m_pq_scripts{0};
     GCSFilter::ElementSet m_filter_set;
 
     void AddScriptPubKeys(const DescriptorScriptPubKeyMan* desc_spkm, int32_t last_range_end = 0)
@@ -1394,6 +1407,9 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             }
             // loop though all outputs
             for (const CTxOut& txout: tx.vout) {
+                if (const auto* conf = std::get_if<TxStateConfirmed>(&state); conf && m_pq_spk_man) {
+                    m_pq_spk_man->NotePaymentInBlock(txout.scriptPubKey, conf->confirmed_block_height);
+                }
                 for (const auto& spk_man : GetScriptPubKeyMans(txout.scriptPubKey)) {
                     for (auto &dest : spk_man->MarkUnusedAddresses(batch, txout.scriptPubKey, block_time)) {
                         // If internal flag is not defined try to infer it from the ScriptPubKeyMan
@@ -1482,6 +1498,8 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
         // If already conflicted or abandoned, no need to set abandoned
         if (!wtx.isBlockConflicted() && !wtx.isAbandoned()) {
             wtx.m_state = TxStateInactive{/*abandoned=*/true};
+            // The user's own decision: it is not taken back for them (ReviveLostToEcdsaRetirement)
+            wtx.mapValue.erase(WAS_ABANDONED_FOR);
             return TxUpdate::NOTIFY_CHANGED;
         }
         return TxUpdate::UNCHANGED;
@@ -1511,6 +1529,7 @@ void CWallet::AbandonLostToEcdsaRetirement(const uint256& txid)
         wtx.fIsInstantSendLocked = false;
         wtx.m_state = TxStateInactive{/*abandoned=*/true};
         wtx.mapValue[ABANDONED_FOR] = ABANDONED_FOR_ECDSA_RETIREMENT;
+        wtx.mapValue.erase(WAS_ABANDONED_FOR);
         m_abandoned_for_ecdsa_retirement.insert(wtx.GetHash());
         return TxUpdate::NOTIFY_CHANGED;
     });
@@ -1527,31 +1546,69 @@ bool CWallet::IsAbandonedForEcdsaRetirement(const CWalletTx& wtx) const
 void CWallet::ReviveLostToEcdsaRetirement()
 {
     AssertLockHeld(cs_wallet);
-    if (m_abandoned_for_ecdsa_retirement.empty() || m_pq_chain_state.ecdsa_retired) return;
+    if (m_abandoned_for_ecdsa_retirement.empty()) return;
     WalletBatch batch(GetDatabase());
     unsigned int revived{0};
-    for (const uint256& txid : std::exchange(m_abandoned_for_ecdsa_retirement, {})) {
+    for (const uint256& txid : std::set<uint256>{m_abandoned_for_ecdsa_retirement}) {
         const auto it{mapWallet.find(txid)};
-        if (it == mapWallet.end()) continue;
-        CWalletTx& wtx{it->second};
-        // One that is in the mempool or in a block again, or that the user abandoned since,
-        // keeps its state and only loses the note of why it was put aside
-        const bool abandoned_for_it{IsAbandonedForEcdsaRetirement(wtx)};
-        if (wtx.mapValue.erase(ABANDONED_FOR) == 0) continue;
-        if (abandoned_for_it) {
-            wtx.m_state = TxStateInactive{/*abandoned=*/false};
-            ++revived;
+        if (it == mapWallet.end()) {
+            m_abandoned_for_ecdsa_retirement.erase(txid);
+            continue;
         }
-        wtx.MarkDirty();
-        batch.WriteTx(wtx);
-        MarkInputsDirty(wtx.tx);
-        NotifyTransactionChanged(wtx.GetHash(), CT_UPDATED);
+        CWalletTx& wtx{it->second};
+        const bool put_aside{IsAbandonedForEcdsaRetirement(wtx)};
+        const bool taken_up{!wtx.isAbandoned() && wtx.mapValue.count(WAS_ABANDONED_FOR) > 0};
+        const auto changed{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+            wtx.MarkDirty();
+            batch.WriteTx(wtx);
+            MarkInputsDirty(wtx.tx);
+            NotifyTransactionChanged(wtx.GetHash(), CT_UPDATED);
+        }};
+        if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || (!put_aside && !taken_up)) {
+            // It is a payment again, in the mempool or in a block, or something else has
+            // decided about it (a conflicting block, the user): the note of why it was put
+            // aside has done its work.
+            m_abandoned_for_ecdsa_retirement.erase(txid);
+            if (wtx.mapValue.erase(ABANDONED_FOR) + wtx.mapValue.erase(WAS_ABANDONED_FOR) > 0) changed();
+            continue;
+        }
+        // (one that was taken up and is in no mempool when ECDSA is retired again:
+        // FollowEcdsaRetirement)
+        if (m_pq_chain_state.ecdsa_retired) continue;
+        if (put_aside) {
+            // Taken up again. Why it was put aside stays on record until it is in the mempool
+            // or in a block.
+            wtx.m_state = TxStateInactive{/*abandoned=*/false};
+            wtx.mapValue.erase(ABANDONED_FOR);
+            wtx.mapValue[WAS_ABANDONED_FOR] = ABANDONED_FOR_ECDSA_RETIREMENT;
+            ++revived;
+            changed();
+        } else if (HaveChain() && GetBroadcastTransactions()) {
+            // Taken up at an earlier block and refused then, as one whose lock time the
+            // shorter chain had not reached: offered again at each block until it is taken
+            bilingual_str unused_error;
+            SubmitTxMemoryPoolAndRelay(wtx, unused_error, /*relay=*/true);
+        }
     }
     if (revived == 0) return;
     fAnonymizableTallyCached = false;
     fAnonymizableTallyCachedNonDenom = false;
     WalletLogPrintf("ECDSA is not retired on this chain any more: %u transactions that were put aside for the retirement are sent again\n", revived);
     ResubmitWalletTransactions(/*relay=*/true, /*force=*/true);
+}
+
+void CWallet::FollowEcdsaRetirement()
+{
+    AssertLockHeld(cs_wallet);
+    ReviveLostToEcdsaRetirement();
+    const bool retired{m_pq_chain_state.ecdsa_retired};
+    if (std::exchange(m_pq_retirement_seen, retired) || !retired) return;
+    // ECDSA is retired where it was not when the wallet last looked. A payment that was in
+    // the mempool has left it for that, and the wallet was told. One that was in no mempool
+    // (taken up again on a shorter chain that its lock time was above, or taken out of a block
+    // of a chain that was left) nobody tells the wallet of: the node is asked about every
+    // payment that is in no block, and what it refuses for the retirement is put aside.
+    ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
 }
 
 bool CWallet::SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const
@@ -1707,75 +1764,15 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcce
     }
 }
 
-void CWallet::pqSpendRefused(const CTransactionRef& tx, const std::vector<std::optional<CTxOut>>& node_outputs)
+void CWallet::pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified)
 {
-    // The transaction of a second signer with this wallet's keys looks like this when ours
-    // came first: it spends an output of ours, was refused, perhaps before anything in it was
-    // checked, and will never be in the mempool or in a block where the wallet would see its
-    // signature. Anyone can make a transaction that is refused, so nothing here is evidence
-    // but a signature that the wallet verifies itself. This runs on the thread that brings the
-    // wallet its notifications, in their order: what the node knew of the wallet's outputs
-    // when it refused the transaction, the wallet knows by now.
-    //
-    // The message a post-quantum signature signs commits to every output the transaction
-    // spends. A second signer also spends what this wallet never saw, a coin at an address
-    // beyond the ones it has made, and the node knows such an output from its mempool or the
-    // chain: it has looked them all up, as it does for every such transaction whatever a
-    // wallet holds, so that no peer can tell from what a node does which node has the wallet
-    // of an address. What the node says is not trusted and need not be: a signature that
-    // verifies under the wallet's key over any set of outputs was made by a holder of that key.
-    if (node_outputs.size() != tx->vin.size()) return;
-    std::vector<unsigned int> ours;
-    std::vector<std::optional<CTxOut>> spent{node_outputs};
-    {
-        LOCK(cs_wallet);
-        if (!m_pq_listens_for_refused || !m_pq_spk_man || mapWallet.count(tx->GetHash())) return;
-        std::set<COutPoint> ours_seen;
-        for (unsigned int i = 0; i < tx->vin.size(); ++i) {
-            const COutPoint& prevout{tx->vin[i].prevout};
-            const auto prev_it = mapWallet.find(prevout.hash);
-            if (prev_it == mapWallet.end() || prevout.n >= prev_it->second.tx->vout.size()) continue;
-            spent[i] = prev_it->second.tx->vout[prevout.n];
-            // What the wallet acts on is a signature made with a state by one of its keys, and
-            // only an input that may carry one is looked at further: the first two of them,
-            // wherever they are among the inputs. In the payment of a second signer each such
-            // input carries its signature, so the first is enough; and what one refused
-            // transaction costs this wallet, which no other node's wallet pays, stays below
-            // what it costs the node to refuse it.
-            static constexpr size_t MAX_OWN_INPUTS_LOOKED_AT{2};
-            if (ours.size() < MAX_OWN_INPUTS_LOOKED_AT && m_pq_spk_man->WantsUnvalidatedSpend(spent[i]->scriptPubKey, tx->vin[i]) &&
-                ours_seen.insert(prevout).second) {
-                ours.push_back(i);
-            }
-        }
-    }
-    if (ours.empty()) return;
-    for (unsigned int i = 0; i < tx->vin.size(); ++i) {
-        // An output nobody knows: its transaction has not arrived, or it is spent in the
-        // chain and was never this wallet's. There is nothing to check a signature against,
-        // and nothing is remembered of the transaction: it is looked at again when it comes
-        // again.
-        if (!spent[i]) {
-            LogPrint(BCLog::VALIDATION, "[%s] refused transaction %s names outputs of this wallet and spends %s, which neither the wallet nor the node knows: nothing in it can be checked\n",
-                     GetName(), tx->GetHash().ToString(), tx->vin[i].prevout.ToStringShort());
-            return;
-        }
-    }
-    std::vector<CTxOut> spent_outputs;
-    spent_outputs.reserve(spent.size());
-    for (auto& txout : spent) spent_outputs.push_back(std::move(*txout));
-    PrecomputedTransactionData txdata;
-    txdata.Init(*tx, std::move(spent_outputs), /*force=*/true);
-
+    // The payment of a second signer with this wallet's keys looks like this when ours came
+    // first: it is refused, and is in no mempool and no block the wallet is shown. The node
+    // has verified these signatures, for every node alike; the wallet compares each with what
+    // it signed with that key and state, and verifies nothing that anyone can make.
     LOCK(cs_wallet);
     if (!m_pq_spk_man) return;
-    WalletBatch batch(GetDatabase());
-    unsigned int signed_with_key{0};
-    for (const unsigned int i : ours) {
-        if (m_pq_spk_man->ObserveUnvalidatedSpend(batch, txdata.m_spent_outputs[i].scriptPubKey, *tx, i, txdata)) ++signed_with_key;
-    }
-    LogPrint(BCLog::VALIDATION, "[%s] refused transaction %s: looked at %u spends of this wallet's outputs, %u signed with their keys\n",
-             GetName(), tx->GetHash().ToString(), ours.size(), signed_with_key);
+    for (const auto& seen : verified) m_pq_spk_man->ObserveVerifiedSignature(seen);
 }
 
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {
@@ -1875,6 +1872,7 @@ void CWallet::blockConnected(const interfaces::BlockInfo& block)
         wallet_updated |= SyncTransaction(block.data->vtx[index], TxStateConfirmed{block.hash, block.height, static_cast<int>(index)}, batch);
         transactionRemovedFromMempool(block.data->vtx[index], MemPoolRemovalReason::BLOCK);
     }
+    FollowEcdsaRetirement();
 
     // Update on disk if this block resulted in us updating a tx, or periodically every 144 blocks (~1 day)
     if (wallet_updated || block.height % 144 == 0) {
@@ -1891,7 +1889,7 @@ void CWallet::blockDisconnected(const interfaces::BlockInfo& block)
     assert(block.data);
     LOCK(cs_wallet);
     RefreshPQChainState();
-    ReviveLostToEcdsaRetirement();
+    FollowEcdsaRetirement();
 
     // At block disconnection, this will change an abandoned transaction to
     // be unconfirmed, whether or not the transaction is added back to the mempool.
@@ -2374,6 +2372,17 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     WalletLogPrintf("Rescan started from block %s... (%s)\n", start_block.ToString(),
                     fast_rescan_filter ? "fast variant using block filters" : "slow variant inspecting all blocks");
 
+    // The post-quantum keys that sign on the stateless path until the chain since the wallet
+    // was allowed to sign with a state has been looked through for them
+    // (PQScriptPubKeyMan::KeysWaitingForScan): the ones there are now, whose scripts this scan
+    // looks for in every block, and whether it starts early enough for them.
+    std::set<PQScriptPubKeyMan::KeyId> pq_keys_waiting;
+    {
+        LOCK(cs_wallet);
+        const auto pq_scan_start{PQStatefulScanStart()};
+        if (pq_scan_start && start_height <= *pq_scan_start) pq_keys_waiting = m_pq_spk_man->KeysWaitingForScan();
+    }
+
     ShowProgress(strprintf("%s " + _("Rescanning…").translated, GetDisplayName()), 0); // show rescan progress in GUI as dialog or on splashscreen, if rescan required on startup (e.g. due to corruption)
     uint256 tip_hash = WITH_LOCK(cs_wallet, return GetLastBlockHash());
     uint256 end_hash = tip_hash;
@@ -2496,8 +2505,45 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));
+        if (result.status == ScanResult::SUCCESS && result.last_scanned_height && !pq_keys_waiting.empty()) {
+            LOCK(cs_wallet);
+            if (m_pq_spk_man) m_pq_spk_man->NoteScanned(pq_keys_waiting, start_height, *result.last_scanned_height);
+        }
     }
     return result;
+}
+
+std::optional<int> CWallet::PQStatefulScanStart() const
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_pq_spk_man || !HaveChain()) return std::nullopt;
+    const auto from{m_pq_spk_man->ScanFromHeight()};
+    if (!from) return std::nullopt;
+    // On a chain that no longer has the block at which the wallet was allowed to sign with a
+    // state, a block below it may be newer than the permission
+    const auto birth{m_pq_spk_man->StatefulBirth()};
+    uint256 at_birth_height;
+    if (!birth || birth->first < 0 || !chain().findAncestorByHeight(m_last_block_processed, birth->first, FoundBlock().hash(at_birth_height)) ||
+        at_birth_height != birth->second) {
+        return 0;
+    }
+    return from;
+}
+
+bool CWallet::ScanForPQStatefulKeys()
+{
+    int start_height;
+    uint256 start_hash;
+    {
+        LOCK(cs_wallet);
+        const auto start{PQStatefulScanStart()};
+        if (!start || !chain().findAncestorByHeight(m_last_block_processed, *start, FoundBlock().hash(start_hash))) return false;
+        start_height = *start;
+    }
+    WalletRescanReserver reserver(*this);
+    if (!reserver.reserve()) return false;
+    WalletLogPrintf("Looking through the chain from block %d on for the post-quantum addresses made after stateful signing was turned on\n", start_height);
+    return ScanForWalletTransactions(start_hash, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false).status == ScanResult::SUCCESS;
 }
 
 bool CWallet::CanTxBeResent(const CWalletTx& wtx) const
@@ -4155,6 +4201,15 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         for (const std::string& warning : walletInstance->m_pq_spk_man->Warnings()) warnings.push_back(Untranslated(warning));
         // Keys are made ready from here on, with the states the wallet may or may not use
         walletInstance->m_pq_spk_man->TopUp();
+        // A key made after the wallet was allowed to sign with a state signs on the stateless
+        // path until the chain since then has been looked through for it. With an index of
+        // block filters that takes little, and is done now; without one it means reading
+        // every block since, which is left to the user (rescanblockchain).
+        const bool keys_wait{!walletInstance->m_pq_spk_man->KeysWaitingForScan().empty()};
+        if (keys_wait && chain.hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) {
+            // (the lock of the wallet is taken again in there: it is a recursive one)
+            walletInstance->ScanForPQStatefulKeys();
+        }
     }
 
     return true;
@@ -4200,7 +4255,7 @@ void CWallet::postInitProcess()
         // that has none now
         LOCK(cs_wallet);
         for (const auto& [txid, wtx] : mapWallet) {
-            if (wtx.mapValue.count(ABANDONED_FOR) > 0) m_abandoned_for_ecdsa_retirement.insert(txid);
+            if (wtx.mapValue.count(ABANDONED_FOR) + wtx.mapValue.count(WAS_ABANDONED_FOR) > 0) m_abandoned_for_ecdsa_retirement.insert(txid);
         }
         RefreshPQChainState();
         ReviveLostToEcdsaRetirement();
@@ -4211,10 +4266,10 @@ void CWallet::postInitProcess()
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
 
     // Update wallet transactions with current mempool transactions.
-    WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
     LOCK(cs_wallet);
-    m_pq_may_listen_for_refused = true;
-    ListenForRefusedPQSpends();
+    chain().requestMempoolTransactions(*this);
+    // (what the retirement refuses was put aside just now: FollowEcdsaRetirement)
+    m_pq_retirement_seen = m_pq_chain_state.ecdsa_retired;
 }
 
 std::vector<fs::path> GetBackupsToDelete(const std::multimap<std::chrono::system_clock::time_point, fs::path>& backups,
@@ -4574,9 +4629,24 @@ PlatformKeyStatus CWallet::GetMnemonicSeed(SecureVector& seed) const
 {
     AssertLockHeld(cs_wallet);
     const ScriptPubKeyMan* source{nullptr};
-    const auto status{GetPlatformKeySource(source)};
-    if (status != PlatformKeyStatus::SUCCESS) return status;
-    return source->MnemonicSeed(seed);
+    if (const auto status{GetPlatformKeySource(source)}; status != PlatformKeyStatus::SUCCESS) return status;
+    std::vector<unsigned char> root_id;
+    source->GetPlatformKeySource(root_id);
+    // Every descriptor of the root key counts as the same source, but only one made with the
+    // wallet holds the words: one imported later (importdescriptors with the extended private
+    // key) has the root key without them, and may be the active one, or an active one that
+    // happens to come first. The words are taken from whichever manager of this root has them,
+    // active or not. Each checks that its words give the root key, so any of them gives the
+    // same seed.
+    PlatformKeyStatus result{PlatformKeyStatus::NOT_SUPPORTED};
+    for (const ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
+        std::vector<unsigned char> candidate_id;
+        if (spk_man->GetPlatformKeySource(candidate_id) != PlatformKeyStatus::SUCCESS || candidate_id != root_id) continue;
+        const auto status{spk_man->MnemonicSeed(seed)};
+        if (status == PlatformKeyStatus::SUCCESS) return status;
+        if (status != PlatformKeyStatus::NOT_SUPPORTED) result = status;
+    }
+    return result;
 }
 
 PlatformKeyStatus CWallet::DerivePlatformKey(const PlatformKeyRequest& request, platformkeys::ExtKey256& out) const
@@ -4957,14 +5027,6 @@ bool CWallet::IsTxFinalByInstantSend(const CWalletTx& wtx) const
     return IsTxLockedByInstantSend(wtx) && !MayBeLostToEcdsaRetirement(wtx);
 }
 
-void CWallet::ListenForRefusedPQSpends()
-{
-    AssertLockHeld(cs_wallet);
-    if (m_pq_listens_for_refused || !m_pq_may_listen_for_refused || !m_pq_spk_man || !HaveChain() || !m_pq_spk_man->WatchesForSecondSigner()) return;
-    m_pq_listens_for_refused = true;
-    chain().pqListenForRefusedSpends(true);
-}
-
 bool CWallet::IsLostToEcdsaRetirement(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
@@ -5266,8 +5328,16 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         return GetMnemonicSeed(out) == PlatformKeyStatus::SUCCESS;
     };
     const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
-    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, static_cast<uint32_t>(Params().ExtCoinType()),
+    const auto legacy_branch = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
+        LOCK(cs_wallet);
+        return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
+    };
+    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, legacy_branch, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
+    m_pq_spk_man->SetChainPosition([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::optional<std::pair<int, uint256>> {
+        if (!HaveChain() || m_last_block_processed_height < 0) return std::nullopt;
+        return std::pair{m_last_block_processed_height, m_last_block_processed};
+    });
     // A stateful signature needs the wallet to have seen everything the chain holds: a wallet
     // that is behind, as one restored from a snapshot of the machine is, has not yet seen the
     // signatures its keys made after the snapshot.
@@ -5290,7 +5360,6 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         if (m_last_block_processed_height < state.height) return "the wallet has not yet processed the block at the node's tip";
         return {};
     });
-    m_pq_spk_man->SetWatchChanged([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { ListenForRefusedPQSpends(); });
     return m_pq_spk_man.get();
 }
 

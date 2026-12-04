@@ -125,6 +125,18 @@ bool HasPQSpendShape(const CTxIn& txin)
     return (last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1;
 }
 
+bool MayCarryStatefulSignature(const CScript& script_sig)
+{
+    CScript::const_iterator pc{script_sig.begin()};
+    opcodetype opcode;
+    std::vector<unsigned char> element;
+    while (pc < script_sig.end()) {
+        if (!script_sig.GetOp(pc, opcode, element)) return false;
+        if (element.size() > shrincs::STATEFUL_SIG_SIZE_MIN && element.size() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1) return true;
+    }
+    return false;
+}
+
 CScript ScriptForMerkleRoot(const uint256& root)
 {
     return CScript() << OP_2 << std::vector<unsigned char>(root.begin(), root.end());

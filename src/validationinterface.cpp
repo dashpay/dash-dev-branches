@@ -9,11 +9,14 @@
 #include <chain.h>
 #include <consensus/validation.h>
 #include <logging.h>
+#include <pqsig/pqsig.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <scheduler.h>
 
+#include <deque>
 #include <future>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -44,8 +47,26 @@ public:
     // but must ensure all callbacks happen in-order, so we end up creating
     // our own queue here :(
     SingleThreadedSchedulerClient m_schedulerClient;
+    //! For PQStatefulSignaturesVerified alone. What a peer sends that the node refuses can be
+    //! made in any number at no cost, and the connection of blocks waits for m_schedulerClient
+    //! to be nearly empty (LimitValidationInterfaceQueue): it must not wait for these.
+    SingleThreadedSchedulerClient m_pq_signatures_client;
+    Mutex m_pq_signatures_mutex;
+    //! The signatures (by pqsig::SignatureId) that were queued in m_pq_signatures_client since
+    //! the last block was connected or an interface was registered: the last
+    //! MAX_PQ_SIGNATURES_TOLD of them
+    std::set<uint256> m_pq_signatures_told GUARDED_BY(m_pq_signatures_mutex);
+    std::deque<uint256> m_pq_signatures_told_order GUARDED_BY(m_pq_signatures_mutex);
+    static constexpr size_t MAX_PQ_SIGNATURES_TOLD{4096};
 
-    explicit MainSignalsImpl(CScheduler& scheduler LIFETIMEBOUND) : m_schedulerClient(scheduler) {}
+    explicit MainSignalsImpl(CScheduler& scheduler LIFETIMEBOUND) : m_schedulerClient(scheduler), m_pq_signatures_client(scheduler) {}
+
+    void TellPQSignaturesAgain() EXCLUSIVE_LOCKS_REQUIRED(!m_pq_signatures_mutex)
+    {
+        LOCK(m_pq_signatures_mutex);
+        m_pq_signatures_told.clear();
+        m_pq_signatures_told_order.clear();
+    }
 
     void Register(std::shared_ptr<CValidationInterface> callbacks) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
@@ -109,6 +130,7 @@ void CMainSignals::FlushBackgroundCallbacks()
 {
     if (m_internals) {
         m_internals->m_schedulerClient.EmptyQueue();
+        m_internals->m_pq_signatures_client.EmptyQueue();
     }
 }
 
@@ -128,6 +150,8 @@ void RegisterSharedValidationInterface(std::shared_ptr<CValidationInterface> cal
     // Each connection captures the shared_ptr to ensure that each callback is
     // executed before the subscriber is destroyed. For more details see #18338.
     g_signals.m_internals->Register(std::move(callbacks));
+    // (it was told nothing yet)
+    g_signals.m_internals->TellPQSignaturesAgain();
 }
 
 void RegisterValidationInterface(CValidationInterface* callbacks)
@@ -168,6 +192,16 @@ void SyncWithValidationInterfaceQueue()
     // Block until the validation queue drains
     std::promise<void> promise;
     CallFunctionInValidationInterfaceQueue([&promise] {
+        promise.set_value();
+    });
+    promise.get_future().wait();
+}
+
+void SyncWithPQSignaturesQueue()
+{
+    AssertLockNotHeld(cs_main);
+    std::promise<void> promise;
+    g_signals.m_internals->m_pq_signatures_client.AddToProcessQueue([&promise] {
         promise.set_value();
     });
     promise.get_future().wait();
@@ -229,15 +263,34 @@ void CMainSignals::TransactionRemovedFromMempool(const CTransactionRef& tx, MemP
                           RemovalReasonToString(reason));
 }
 
-void CMainSignals::PQSpendRefused(const CTransactionRef& tx, const std::shared_ptr<const std::vector<std::optional<CTxOut>>>& spent) {
-    auto event = [tx, spent, this] {
-        m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQSpendRefused(tx, spent); });
-    };
-    ENQUEUE_AND_LOG_EVENT(event, "%s: txid=%s", __func__,
-                          tx->GetHash().ToString());
+void CMainSignals::PQStatefulSignaturesVerified(std::vector<pqsig::VerifiedStatefulSignature>&& verified) {
+    // One signature can stand in any number of transactions that anyone can make around it. It
+    // is told once to those who are registered, until the next block: what is queued, and what
+    // a listener does, follows the signatures that were made and not how often one is sent.
+    // A listener that could not use it when it came (a wallet that was still being loaded) is
+    // told when it is sent again after a block. Nothing that was queued is dropped.
+    auto fresh{std::make_shared<std::vector<pqsig::VerifiedStatefulSignature>>()};
+    {
+        LOCK(m_internals->m_pq_signatures_mutex);
+        for (auto& signature : verified) {
+            if (!m_internals->m_pq_signatures_told.insert(signature.id).second) continue;
+            m_internals->m_pq_signatures_told_order.push_back(signature.id);
+            if (m_internals->m_pq_signatures_told_order.size() > MainSignalsImpl::MAX_PQ_SIGNATURES_TOLD) {
+                m_internals->m_pq_signatures_told.erase(m_internals->m_pq_signatures_told_order.front());
+                m_internals->m_pq_signatures_told_order.pop_front();
+            }
+            fresh->push_back(std::move(signature));
+        }
+    }
+    LogPrint(BCLog::VALIDATION, "%s: %u of %u signatures are told, the others were since the last block\n", __func__, fresh->size(), verified.size());
+    if (fresh->empty()) return;
+    m_internals->m_pq_signatures_client.AddToProcessQueue([fresh, this] {
+        m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQStatefulSignaturesVerified(*fresh); });
+    });
 }
 
 void CMainSignals::BlockConnected(const std::shared_ptr<const CBlock> &pblock, const CBlockIndex *pindex) {
+    m_internals->TellPQSignaturesAgain();
     auto event = [pblock, pindex, this] {
         m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.BlockConnected(pblock, pindex); });
     };

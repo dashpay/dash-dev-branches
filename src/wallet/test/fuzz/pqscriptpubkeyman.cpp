@@ -41,6 +41,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     CWallet wallet{g_setup->m_node.chain.get(), "", CreateMockableWalletDatabase()};
     PQScriptPubKeyMan man{wallet, wallet.cs_wallet,
                           [](SecureVector&) { return false; },
+                          [](const platformkeys::Path&, platformkeys::ExtKey256&) { return false; },
                           /*coin_type=*/1, /*keypool_size=*/2, gArgs.GetDataDirBase() / "pqpermits"};
 
     LIMITED_WHILE(provider.ConsumeBool(), 30)
@@ -69,6 +70,13 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
                 if (const auto ended{ConsumeDeserializable<PQStatefulEnded>(provider)}) man.LoadStatefulEnded(*ended);
             });
     }
+    if (provider.ConsumeBool()) {
+        const int height{provider.ConsumeIntegralInRange<int>(-1, 1000)};
+        man.SetChainPosition([height]() -> std::optional<std::pair<int, uint256>> {
+            if (height < 0) return std::nullopt;
+            return std::pair{height, uint256{static_cast<uint8_t>(height)}};
+        });
+    }
     man.FinishLoad(provider.ConsumeBool());
     if (provider.ConsumeBool()) (void)man.CommitLoad();
     if (provider.ConsumeBool()) man.SetSeedGeneratedHere(ConsumeUInt256(provider));
@@ -91,6 +99,22 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
         WalletBatch batch{wallet.GetDatabase()};
         man.ObserveSpend(batch, info.script, script_sig);
         (void)man.MarkUnusedAddresses(batch, info.script, std::nullopt);
+        man.NotePaymentInBlock(info.script, provider.ConsumeIntegralInRange<int>(0, 1000));
+    }
+    {
+        // What a node says it verified, under a key that may be one of the wallet's
+        pqsig::VerifiedStatefulSignature seen;
+        seen.pubkey = ConsumeRandomLengthByteVector(provider, 40);
+        seen.signature = ConsumeRandomLengthByteVector(provider, 600);
+        seen.id = pqsig::SignatureId(seen.signature);
+        (void)man.ObserveVerifiedSignature(seen);
+    }
+    (void)man.KeyScheme();
+    {
+        const auto waiting{man.KeysWaitingForScan()};
+        (void)man.ScanFromHeight();
+        (void)man.StatefulBirth();
+        man.NoteScanned(waiting, provider.ConsumeIntegralInRange<int>(0, 1000), provider.ConsumeIntegralInRange<int>(0, 1000));
     }
     for (const PQAddressType type : PQ_ADDRESS_TYPES) {
         (void)man.PeekPQDestination(type);

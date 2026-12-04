@@ -96,8 +96,8 @@ class PQRetirementTest(BitcoinTestFramework):
         vout = next(o["n"] for o in tx["vout"] if o["scriptPubKey"].get("address") == address)
         return txid, vout
 
-    def spend(self, node, txid, vout, amount, dest):
-        raw = node.createrawtransaction([{"txid": txid, "vout": vout}], {dest: amount - Decimal("0.001")})
+    def spend(self, node, txid, vout, amount, dest, locktime=0):
+        raw = node.createrawtransaction([{"txid": txid, "vout": vout, "sequence": 0xfffffffe}], {dest: amount - Decimal("0.001")}, locktime)
         signed = node.signrawtransactionwithwallet(raw)
         assert signed["complete"], signed
         return signed["hex"]
@@ -240,6 +240,10 @@ class PQRetirementTest(BitcoinTestFramework):
         owed_address = third.getnewaddress()
         owed_amount = Decimal(5) - Decimal("0.001")
         owed_txid = legacy_node.sendrawtransaction(self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), owed_address))
+        # and one as a wallet makes them on a network that is in step: not to be in a block
+        # below the height it was made at
+        timed_address = third.getnewaddress()
+        timed_txid = legacy_node.sendrawtransaction(self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), timed_address, locktime=node.getblockcount()))
         pq_spend_txid = node.sendrawtransaction(self.spend(node, *utxos["shrincs"].pop(), Decimal(5), addresses["slhdsa"]))
         hybrid_spend_txid = node.sendrawtransaction(self.spend(node, *utxos["hybrid"].pop(), Decimal(5), addresses["slhdsa"]))
         self.sync_mempools(self.net())
@@ -253,10 +257,11 @@ class PQRetirementTest(BitcoinTestFramework):
             assert hybrid_spend_txid in mempool
         assert_equal(node.getdeploymentinfo()["pq_retirement"]["ecdsa_retired"], True)
 
-        def owed_put_aside():
+        def owed_put_aside(txid=owed_txid):
             """Whether the wallet of who paid and the wallet of who is paid have put the payment aside."""
-            return [wallet.gettransaction(owed_txid)["details"][0]["abandoned"] for wallet in (legacy_node, third)]
+            return [wallet.gettransaction(txid)["details"][0]["abandoned"] for wallet in (legacy_node, third)]
         self.wait_until(lambda: owed_put_aside() == [True, True])
+        self.wait_until(lambda: owed_put_aside(timed_txid) == [True, True])
         assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
 
         self.log.info("ECDSA-only spends are refused by the mempool and in blocks")
@@ -322,6 +327,7 @@ class PQRetirementTest(BitcoinTestFramework):
         self.wait_until(lambda: owed_put_aside() == [False, False])
         assert_equal(third.getreceivedbyaddress(owed_address, 0), owed_amount)
         assert_equal(third.getreceivedbyaddress(owed_address, 1), 0)
+        self.wait_until(lambda: all(timed_txid in n.getrawmempool() for n in self.net()))
         # When the chain retires ECDSA anew, it is put aside anew
         for n in self.net():
             n.reconsiderblock(boundary)
@@ -332,10 +338,20 @@ class PQRetirementTest(BitcoinTestFramework):
         assert all(owed_txid not in n.getrawmempool() for n in self.net())
         # On a chain without the proof it is a payment like any other, and a block takes it
         proof_block = node.getblockhash(tripwire_height)
+        spendable_before = legacy_node.getbalances()["mine"]["trusted"]
         for n in self.net():
             n.invalidateblock(proof_block)
             assert "tripwire_height" not in n.getpqinfo()
         self.wait_until(owed_in_every_mempool)
+        # The payment that is not to be in a block this far down is a payment again in both
+        # wallets, and no mempool takes it yet: the wallets keep on record why they had put it aside
+        self.wait_until(lambda: owed_put_aside(timed_txid) == [False, False])
+        for n in self.net():
+            assert_equal(n.testmempoolaccept([legacy_node.gettransaction(timed_txid)["hex"]])[0]["reject-reason"], "non-final")
+            assert timed_txid not in n.getrawmempool()
+        for wallet in (legacy_node, third):
+            assert_equal(wallet.gettransaction(timed_txid).get("was_abandoned_for"), "ecdsa-retirement")
+        assert "was_abandoned_for" not in legacy_node.gettransaction(owed_txid)
         self.generateblock(node, node.getnewaddress(), [owed_txid], sync_fun=lambda: self.sync_blocks(self.net()))
         assert "tripwire_height" not in node.getpqinfo()
         self.wait_until(lambda: [wallet.gettransaction(owed_txid)["confirmations"] for wallet in (legacy_node, third)] == [1, 1])
@@ -349,6 +365,16 @@ class PQRetirementTest(BitcoinTestFramework):
         self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.net()))
         for n in self.net():
             n.syncwithvalidationinterfacequeue()
+        # With ECDSA retired again, the payment that was in no mempool is put aside again like
+        # the one that was: what it spent is the payer's to spend
+        self.wait_until(lambda: owed_put_aside(timed_txid) == [True, True])
+        # and so is the one that a block of the chain that was left had taken
+        self.wait_until(lambda: owed_put_aside() == [True, True])
+        for wallet in (legacy_node, third):
+            entry = wallet.gettransaction(timed_txid)
+            assert_equal((entry.get("abandoned_for"), entry.get("was_abandoned_for")), ("ecdsa-retirement", None))
+        assert_equal(legacy_node.getbalances()["mine"]["trusted"], spendable_before)
+        assert_equal(third.getreceivedbyaddress(timed_address, 0), 0)
         assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
         assert_equal(third.gettransaction(owed_txid)["confirmations"], 0)
         self.assert_same_state(self.net())

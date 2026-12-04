@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <common/args.h>
 #include <core_io.h>
 #include <key_io.h>
 #include <rpc/util.h>
@@ -12,6 +13,8 @@
 #include <wallet/wallet.h>
 
 #include <univalue.h>
+
+#include <algorithm>
 
 namespace wallet {
 namespace {
@@ -123,7 +126,13 @@ RPCHelpMan pqsetstateful()
         "It cannot see a copy of the whole data directory or of the machine. That is what the promise is for.\n"
         "\nIt can be turned on only in the session that created the wallet with a new seed, and it applies to\n"
         "the addresses made after that. Once it has ended, for whatever reason, it cannot start again in\n"
-        "this wallet: the keys sign stateless from then on.\n",
+        "this wallet: the keys sign stateless from then on.\n"
+        "\nThe SHRINCS addresses that are made before the next block sign with a state at once: this call makes\n"
+        "as many ready as the wallet keeps (-pqkeypool), and pqkeypoolrefill right after it makes more. No copy\n"
+        "of the wallet can have used those. An address made at a later block signs without a state until the\n"
+        "wallet has looked through the chain since this call for it, because a copy could have used it first:\n"
+        "pqgetwalletinfo says how many wait and from which height to run rescanblockchain. With -blockfilterindex\n"
+        "the wallet does that itself each time it is loaded.\n",
         {
             {"stateful", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Whether SHRINCS keys sign on their stateful path"},
             {"promise", RPCArg::Type::STR, RPCArg::Default{""}, "To turn it on, these words: \"" + PQ_STATEFUL_PROMISE + "\""},
@@ -138,8 +147,15 @@ RPCHelpMan pqsetstateful()
     LOCK(pwallet->cs_wallet);
     PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
     if (request.params[0].get_bool()) {
+        const bool was_allowed{man.IsStatefulAllowed()};
         const auto enabled{man.EnableStateful(request.params[1].isNull() ? "" : request.params[1].get_str())};
         if (!enabled) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(enabled).original);
+        if (!was_allowed) {
+            // What is made now is what no copy of the wallet can have used
+            bilingual_str unused_error;
+            const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
+            man.TopUpType(PQAddressType::SHRINCS, static_cast<unsigned int>(keypool), unused_error);
+        }
     } else {
         man.DisableStateful();
     }
@@ -190,6 +206,10 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::BOOL, "stateful_allowed", /*optional=*/true, "Whether SHRINCS keys that have states left sign on their stateful path. Off unless turned on with pqsetstateful"},
                 {RPCResult::Type::STR, "stateful_ended", /*optional=*/true, "Why stateful signing ended in this wallet, if it did. It cannot start again"},
                 {RPCResult::Type::STR, "stateful_waiting", /*optional=*/true, "Why SHRINCS keys sign on the stateless path for now although stateful signing is allowed: what the wallet waits for"},
+                {RPCResult::Type::NUM, "stateful_scan_waiting", /*optional=*/true, "How many addresses were made after stateful signing was turned on and sign on the stateless path until the chain since then has been looked through for them: another copy of the wallet could have used them first"},
+                {RPCResult::Type::NUM, "stateful_scan_from", /*optional=*/true, "The height to give rescanblockchain for those addresses. With -blockfilterindex the wallet does this itself when it is loaded"},
+                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed. Absent while a wallet whose records an earlier version wrote has not been unlocked"},
+                {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes addresses by that derivation. If not, it signs for the ones there are, so that the coins can be moved to another wallet"},
                 {RPCResult::Type::ARR, "warnings", /*optional=*/true, "What needs attention", {{RPCResult::Type::STR, "", ""}}},
                 {RPCResult::Type::BOOL, "change_is_post_quantum", /*optional=*/true, "Whether change goes to a post-quantum address"},
                 {RPCResult::Type::OBJ_DYN, "types", /*optional=*/true, "Per address type",
@@ -210,6 +230,7 @@ RPCHelpMan pqgetwalletinfo()
                         {RPCResult::Type::BOOL, "handed_out", ""},
                         {RPCResult::Type::NUM, "shrincs_state", /*optional=*/true, "Stateful signatures issued, or possibly issued"},
                         {RPCResult::Type::NUM, "shrincs_stateful_left", /*optional=*/true, "Stateful signatures left. 0: the next signature is stateless"},
+                        {RPCResult::Type::BOOL, "shrincs_waits_for_scan", /*optional=*/true, "The address signs on the stateless path until the chain has been looked through for it (stateful_scan_from)"},
                         {RPCResult::Type::BOOL, "shrincs_reused", /*optional=*/true, "Two messages were signed with one state of this address's key, or another wallet signs with the key and may have done that: its coins are not safe here"},
                     }},
                 }},
@@ -234,6 +255,14 @@ RPCHelpMan pqgetwalletinfo()
     result.pushKV("stateful_allowed", man->IsStatefulAllowed());
     if (const auto ended{man->GetStatefulEnded()}) result.pushKV("stateful_ended", ended->reason);
     if (const std::string waiting{man->StatefulWaitingReason()}; !waiting.empty()) result.pushKV("stateful_waiting", waiting);
+    if (const auto scan_from{pwallet->PQStatefulScanStart()}) {
+        result.pushKV("stateful_scan_waiting", static_cast<uint64_t>(man->KeysWaitingForScan().size()));
+        result.pushKV("stateful_scan_from", *scan_from);
+    }
+    if (const auto scheme{man->KeyScheme()}; scheme && *scheme != PQKeyScheme::UNKNOWN) {
+        result.pushKV("key_scheme", static_cast<int>(*scheme));
+        result.pushKV("key_scheme_makes_addresses", *scheme == PQ_KEY_SCHEME_CURRENT);
+    }
     UniValue warnings(UniValue::VARR);
     for (const std::string& warning : man->Warnings()) warnings.push_back(warning);
     result.pushKV("warnings", warnings);
@@ -266,6 +295,7 @@ RPCHelpMan pqgetwalletinfo()
             entry.pushKV("handed_out", info.handed_out);
             if (info.state_next) entry.pushKV("shrincs_state", *info.state_next);
             if (info.stateful_left) entry.pushKV("shrincs_stateful_left", *info.stateful_left);
+            if (info.waits_for_scan) entry.pushKV("shrincs_waits_for_scan", true);
             if (info.reused) entry.pushKV("shrincs_reused", true);
             list.push_back(entry);
         }

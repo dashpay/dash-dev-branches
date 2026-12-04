@@ -551,10 +551,8 @@ private:
     //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
     //! of them: all of them once the wallet is loaded.
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
-    //! The node hands this wallet the transactions its mempool refuses (ListenForRefusedPQSpends)
-    bool m_pq_listens_for_refused GUARDED_BY(cs_wallet){false};
-    //! The wallet's transactions are loaded and it follows the chain: it may start to listen
-    bool m_pq_may_listen_for_refused GUARDED_BY(cs_wallet){false};
+    //! Whether ECDSA was retired when the wallet last followed the chain (FollowEcdsaRetirement)
+    bool m_pq_retirement_seen GUARDED_BY(cs_wallet){false};
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
     //! The seed this wallet generated in this session, if it did
@@ -667,7 +665,6 @@ public:
     {
         // Should not have slots connected at this point.
         assert(NotifyUnload.empty());
-        if (m_pq_listens_for_refused && m_chain) m_chain->pqListenForRefusedSpends(false);
     }
 
     /** Interface to assert chain access */
@@ -750,12 +747,6 @@ public:
      */
     bool IsLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /**
-     * A wallet that signs with a state, or did, asks the node for the transactions its mempool
-     * refuses (pqSpendRefused). Nothing for any other wallet, and the node is not told which
-     * outputs this one holds.
-     */
-    void ListenForRefusedPQSpends() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /**
      * Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA
      * is retired, and what spends from it. Why it was put aside is recorded with it.
      */
@@ -765,9 +756,14 @@ public:
     /**
      * On a chain where ECDSA is not retired, what AbandonLostToEcdsaRetirement put aside is a
      * payment again: a reorganisation has undone the retirement. It is taken up again and
-     * sent to the node. If the chain retires ECDSA anew, it is put aside anew.
+     * sent to the node, which may not take it yet (it may not be final on the shorter chain).
+     * Why it was put aside stays on record until it is in the mempool or in a block, so that it
+     * is put aside anew if the chain retires ECDSA anew before that. Called at every block that
+     * is connected or disconnected.
      */
     void ReviveLostToEcdsaRetirement() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** What a block that is connected or disconnected means for the wallet's payments that rest on ECDSA: taken up if the retirement is undone, put aside if it is there again. */
+    void FollowEcdsaRetirement() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */
     bool SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsTxChainLocked(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -937,7 +933,15 @@ public:
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress);
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
-    void pqSpendRefused(const CTransactionRef& tx, const std::vector<std::optional<CTxOut>>& node_outputs) override;
+    void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override;
+    /**
+     * The height a scan has to start at, or before, for the post-quantum keys that were made
+     * after the wallet was allowed to sign with a state to sign with one; nullopt if no key
+     * waits for a scan.
+     */
+    std::optional<int> PQStatefulScanStart() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Runs that scan, to the tip. False if there is nothing to scan, another scan runs, or it did not complete. */
+    bool ScanForPQStatefulKeys();
     /** Set the next time this wallet should resend transactions to 1-3hours from now, ~2 hours on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
     /** Return true if all conditions for periodically resending transactions are met. */

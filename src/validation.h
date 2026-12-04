@@ -37,6 +37,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -46,6 +47,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -370,6 +372,30 @@ public:
 static_assert(std::is_nothrow_move_assignable_v<CScriptCheck>);
 static_assert(std::is_nothrow_move_constructible_v<CScriptCheck>);
 static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
+
+/**
+ * The outputs that the last blocks of the chain spent, in the transactions among them that
+ * spend a post-quantum output. A transaction that spends such an output again is refused, and
+ * to verify a signature in it (CheckRefusedPQSpend) takes every output it spends, which the
+ * chain state no longer has. Nothing here depends on a wallet, and nothing in consensus or in
+ * what the mempool accepts depends on it. It is empty after a start and for blocks connected
+ * during the initial download.
+ */
+class PQRecentlySpent
+{
+public:
+    //! A second signer whose wallet has seen the block of the first spend does not sign; the
+    //! blocks that matter are the ones its payment raced.
+    static constexpr size_t MAX_BLOCKS{6};
+
+    void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);
+    void BlockDisconnected(const uint256& block);
+    const CTxOut* Find(const COutPoint& outpoint) const;
+
+private:
+    std::deque<std::pair<uint256, std::vector<COutPoint>>> m_blocks;
+    std::unordered_map<COutPoint, CTxOut, SaltedOutpointHasher> m_outputs;
+};
 
 /** Initializes the script-execution cache */
 [[nodiscard]] bool InitScriptExecutionCache(size_t max_size_bytes);
@@ -718,7 +744,11 @@ public:
 
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** pq_spent, if given, receives what PQRecentlySpent keeps of the block. */
+    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false,
+                      std::vector<std::pair<COutPoint, CTxOut>>* pq_spent = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! See PQRecentlySpent
+    PQRecentlySpent m_pq_recently_spent GUARDED_BY(::cs_main);
 
     /** Dash: the coinbase may pay out at most the block reward plus, on a
      *  triggered superblock, the payments governance expects at that height. */
@@ -1118,9 +1148,6 @@ public:
     /** Best header we've seen so far (used for getheaders queries' starting points). */
     CBlockIndex* m_best_header GUARDED_BY(::cs_main){nullptr};
 
-    //! How many wallets want to see the transactions that the mempool refuses (wallets that
-    //! sign with a state, or did). Nothing is done for such a transaction while this is 0.
-    std::atomic<int> m_pq_refused_spend_listeners{0};
     //! Since this node started, three peers that it chose itself, in different parts
     //! of the network, have each shown a block with at least the work of the tip. A node that
     //! was put back from a copy has nothing else to tell it that the chain it has is the

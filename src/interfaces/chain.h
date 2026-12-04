@@ -42,6 +42,9 @@ struct InstantSendLock;
 namespace node {
 struct NodeContext;
 } // namespace node
+namespace pqsig {
+struct VerifiedStatefulSignature;
+} // namespace pqsig
 
 typedef std::shared_ptr<const CTransaction> CTransactionRef;
 
@@ -253,11 +256,6 @@ public:
     //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
     virtual bool refusedForEcdsaRetirement(const CTransactionRef& tx) = 0;
 
-    //! A wallet that signs with a state, or did, listens for the transactions that the mempool
-    //! refuses (Notifications::pqSpendRefused) from this call with true to one with false.
-    //! The node is not told what the wallet holds.
-    virtual void pqListenForRefusedSpends(bool listen) = 0;
-
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;
 
@@ -363,14 +361,12 @@ public:
         virtual ~Notifications() {}
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
-        //! The mempool refused a transaction shaped like a spend of a post-quantum output,
-        //! for whatever reason. Nothing in it can be taken as validated. Only for a wallet
-        //! that listens (pqListenForRefusedSpends). node_outputs has, for each input, the
-        //! output it spends if that is an output of a transaction in the mempool or an
-        //! unspent one in the chain: the node looks all of them up when it refuses such a
-        //! transaction, whatever a wallet holds. It is empty for a transaction with more
-        //! inputs than a payment can have.
-        virtual void pqSpendRefused(const CTransactionRef& tx, const std::vector<std::optional<CTxOut>>& node_outputs) {}
+        //! SHRINCS signatures made with a state that the node verified, each under the key
+        //! named with it, in a transaction that it then refused because another spend of an
+        //! input is known. The node does this for every such transaction, whatever wallets
+        //! are loaded and whatever they hold, and tells every wallet the same. Called on a
+        //! background thread and not in order with the other notifications.
+        virtual void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}
         virtual void updatedBlockTip() {}

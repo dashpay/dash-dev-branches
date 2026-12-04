@@ -60,6 +60,7 @@
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pqsig/pqsig.h>
 #include <pqsig/retirement.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -1377,9 +1378,9 @@ public:
     {
         m_notifications->transactionRemovedFromMempool(tx, reason);
     }
-    void PQSpendRefused(const CTransactionRef& tx, const std::shared_ptr<const std::vector<std::optional<CTxOut>>>& spent) override
+    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override
     {
-        m_notifications->pqSpendRefused(tx, *spent);
+        m_notifications->pqStatefulSignaturesVerified(verified);
     }
     void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* index) override
     {
@@ -1651,7 +1652,6 @@ public:
         return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
                result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
     }
-    void pqListenForRefusedSpends(bool listen) override { chainman().m_pq_refused_spend_listeners += listen ? 1 : -1; }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;

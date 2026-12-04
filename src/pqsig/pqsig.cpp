@@ -4,11 +4,13 @@
 
 #include <pqsig/pqsig.h>
 
+#include <hash.h>
 #include <support/cleanse.h>
 
 #include <slh_dsa.h>
 
 #include <algorithm>
+#include <string>
 
 namespace pqsig {
 
@@ -70,6 +72,11 @@ bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint6
     }
     }
     return false;
+}
+
+uint256 SignatureId(Span<const uint8_t> signature)
+{
+    return (HashWriter{} << std::string{"DashPQ/seen signature"} << signature).GetSHA256();
 }
 
 } // namespace pqsig

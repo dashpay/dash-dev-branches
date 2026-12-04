@@ -92,6 +92,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 using kernel::CCoinsStats;
@@ -1886,36 +1887,219 @@ std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const C
     return any_rests_on_ecdsa_alone;
 }
 
+void PQRecentlySpent::BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent)
+{
+    std::vector<COutPoint> outpoints;
+    outpoints.reserve(spent.size());
+    for (auto& [outpoint, output] : spent) {
+        outpoints.push_back(outpoint);
+        m_outputs.insert_or_assign(outpoint, std::move(output));
+    }
+    m_blocks.emplace_back(block, std::move(outpoints));
+    while (m_blocks.size() > MAX_BLOCKS) {
+        for (const COutPoint& outpoint : m_blocks.front().second) m_outputs.erase(outpoint);
+        m_blocks.pop_front();
+    }
+}
+
+void PQRecentlySpent::BlockDisconnected(const uint256& block)
+{
+    // The outputs are in the chain state again. A block that is not the last one here was
+    // connected when nothing was kept.
+    if (m_blocks.empty() || m_blocks.back().first != block) return;
+    for (const COutPoint& outpoint : m_blocks.back().second) m_outputs.erase(outpoint);
+    m_blocks.pop_back();
+}
+
+const CTxOut* PQRecentlySpent::Find(const COutPoint& outpoint) const
+{
+    const auto it{m_outputs.find(outpoint)};
+    return it == m_outputs.end() ? nullptr : &it->second;
+}
+
+namespace {
 /**
- * The outputs that a refused transaction spends, as far as the mempool or the chain has them,
- * for the wallets that are told of it (CValidationInterface::PQSpendRefused): the message of a
- * post-quantum signature commits to all of them. They are looked up for every such
- * transaction, whatever a wallet holds, and here, so that whoever sends such transactions
- * waits for it as for any other work a transaction makes. Nothing is kept in the cache of the
- * chain state for it. Nothing for a transaction with more inputs than a transaction of
- * standard size has when each carries a signature; an input that spends a post-quantum
- * output is several times larger than that.
+ * The signature checks that passed in CheckRefusedPQSpend. One signature can stand in any
+ * number of transactions (hash type NONE|ANYONECANPAY), and each of them would cost a
+ * verification. It is kept apart from the signature cache of the mempool and of blocks,
+ * which a transaction that is refused neither fills nor empties.
  */
-static std::shared_ptr<const std::vector<std::optional<CTxOut>>> SpentOutputsOfRefused(Chainstate& active_chainstate, const CTxMemPool& pool, const CTransaction& tx)
+class RefusedSpendSignatureCache
+{
+public:
+    bool Contains(const uint256& entry) const { return m_entries.count(entry) > 0; }
+    void Insert(const uint256& entry)
+    {
+        if (!m_entries.insert(entry).second) return;
+        m_order.push_back(entry);
+        if (m_order.size() > MAX_ENTRIES) {
+            m_entries.erase(m_order.front());
+            m_order.pop_front();
+        }
+    }
+
+private:
+    static constexpr size_t MAX_ENTRIES{4096};
+    std::unordered_set<uint256, SaltedTxidHasher> m_entries;
+    std::deque<uint256> m_order;
+};
+
+RefusedSpendSignatureCache g_refused_spend_signatures GUARDED_BY(::cs_main);
+
+/**
+ * Verifies signatures for CheckRefusedPQSpend: a bounded number of them for one transaction,
+ * not counting those known to have passed before, and keeps the SHRINCS signatures made with a
+ * state that passed.
+ */
+class RefusedSpendSignatureChecker final : public TransactionSignatureChecker
+{
+public:
+    struct Shared {
+        RefusedSpendSignatureCache& cache;
+        unsigned int checks_left;
+        bool out_of_checks{false};
+        std::vector<pqsig::VerifiedStatefulSignature> stateful{};
+    };
+
+    RefusedSpendSignatureChecker(const CTransaction* tx, unsigned int in, const CAmount& amount, const PrecomputedTransactionData& txdata, Shared& shared)
+        : TransactionSignatureChecker{tx, in, amount, txdata, MissingDataBehavior::FAIL}, m_shared{shared} {}
+
+protected:
+    bool VerifySignature(const std::vector<unsigned char>& sig, const CPubKey& pubkey, const uint256& sighash) const override
+    {
+        const uint256 entry{(HashWriter{} << uint8_t{0} << sighash << Span{pubkey} << sig).GetSHA256()};
+        return Passes(entry, [&] { return TransactionSignatureChecker::VerifySignature(sig, pubkey, sighash); });
+    }
+
+    bool VerifyPQSignature(uint8_t key_type, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& sighash) const override
+    {
+        const uint256 id{pqsig::SignatureId(sig)};
+        const uint256 entry{(HashWriter{} << key_type << sighash << pubkey << id).GetSHA256()};
+        if (!Passes(entry, [&] { return TransactionSignatureChecker::VerifyPQSignature(key_type, sig, pubkey, sighash); })) return false;
+        if (key_type == pqsig::KEY_TYPE_SHRINCS && sig.size() <= shrincs::STATEFUL_SIG_SIZE_MAX) {
+            pqsig::VerifiedStatefulSignature verified;
+            verified.pubkey.reserve(1 + pubkey.size());
+            verified.pubkey.push_back(key_type);
+            verified.pubkey.insert(verified.pubkey.end(), pubkey.begin(), pubkey.end());
+            verified.signature.assign(sig.begin(), sig.end());
+            verified.id = id;
+            m_shared.stateful.push_back(std::move(verified));
+        }
+        return true;
+    }
+
+private:
+    Shared& m_shared;
+
+    template <typename Verify>
+    bool Passes(const uint256& entry, Verify&& verify) const
+    {
+        if (m_shared.cache.Contains(entry)) return true;
+        if (m_shared.checks_left == 0) {
+            m_shared.out_of_checks = true;
+            return false;
+        }
+        --m_shared.checks_left;
+        if (!verify()) return false;
+        m_shared.cache.Insert(entry);
+        return true;
+    }
+};
+} // namespace
+
+/**
+ * The mempool refused a transaction. On develop nothing more is looked at in it. But the
+ * payment of a second signer with the keys of a wallet that signs with a state is such a
+ * transaction when the wallet's own payment came first, or when it is refused for a reason of
+ * its own (a fee that this node does not take, a lock time one block ahead), and it is then in
+ * no mempool and no block that the wallet is shown.
+ *
+ * So the node runs the scripts of the inputs of such a transaction that spend a
+ * post-quantum output and may carry a SHRINCS signature made with a state, by the rules of
+ * the next block. It does this for every such transaction, whatever wallets are loaded and
+ * whatever they hold, before anything is told to a wallet: no peer can tell from what a node
+ * does, or how long it takes, which node has the wallet of an address. A script that fails is
+ * scored as CheckInputScripts scores it, which is returned. The SHRINCS signatures made with a
+ * state that verified go to the wallets (CValidationInterface::PQStatefulSignaturesVerified),
+ * which compare them with what they signed and verify nothing.
+ *
+ * Not for a transaction that the node has (in its mempool or in a block), whose scripts it
+ * has run and found failing, or that it could not judge.
+ *
+ * What a transaction that pays no fee can make the node do is bounded: it is done only when
+ * every output the transaction spends is at hand (in the mempool, unspent in the chain, or
+ * spent by one of the last blocks: the signature hash commits to all of them), for a
+ * transaction no larger than a standard one with no more inputs than such a one has when
+ * each carries a signature, and for MAX_SIGNATURE_CHECKS signature checks that did not pass
+ * before. When those are used up the rest is left unlooked at and the transaction is not
+ * scored.
+ */
+static std::optional<TxValidationState> CheckRefusedPQSpend(Chainstate& active_chainstate, const CTxMemPool& pool, const CTransaction& tx, const TxValidationState& refused)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     static constexpr size_t MAX_INPUTS{MAX_STANDARD_TX_SIZE / 148};
-    auto outputs{std::make_shared<std::vector<std::optional<CTxOut>>>()};
-    if (tx.vin.size() > MAX_INPUTS) return outputs;
-    outputs->reserve(tx.vin.size());
+    static constexpr unsigned int MAX_SIGNATURE_CHECKS{4};
+
+    if (!pqsig::AreOutputsActiveAtTip() || tx.IsCoinBase() || tx.GetTotalSize() > MAX_STANDARD_TX_SIZE || tx.vin.size() > MAX_INPUTS) return std::nullopt;
+    const bool judged_by_its_scripts{refused.GetResult() == TxValidationResult::TX_CONSENSUS || refused.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE};
+    const bool node_has_it{refused.GetResult() == TxValidationResult::TX_CONFLICT &&
+                           (refused.GetRejectReason() == "txn-already-in-mempool" || refused.GetRejectReason() == "txn-already-known")};
+    if (!refused.IsInvalid() || judged_by_its_scripts || node_has_it) return std::nullopt;
+    const auto may_carry{[](const CTxIn& txin) { return pqsig::HasPQSpendShape(txin) && pqsig::MayCarryStatefulSignature(txin.scriptSig); }};
+    if (std::none_of(tx.vin.begin(), tx.vin.end(), may_carry)) return std::nullopt;
+
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(tx.vin.size());
     CCoinsViewCache& coins{active_chainstate.CoinsTip()};
     for (const CTxIn& txin : tx.vin) {
-        std::optional<CTxOut> txout;
         if (const CTransactionRef parent{pool.get(txin.prevout.hash)}) {
-            if (txin.prevout.n < parent->vout.size()) txout = parent->vout[txin.prevout.n];
-        } else {
-            const bool was_cached{coins.HaveCoinInCache(txin.prevout)};
-            if (const Coin& coin{coins.AccessCoin(txin.prevout)}; !coin.IsSpent()) txout = coin.out;
-            if (!was_cached) coins.Uncache(txin.prevout);
+            if (txin.prevout.n >= parent->vout.size()) return std::nullopt;
+            spent_outputs.push_back(parent->vout[txin.prevout.n]);
+            continue;
         }
-        outputs->push_back(std::move(txout));
+        // Nothing is kept in the cache of the chain state for a transaction that is refused
+        const bool was_cached{coins.HaveCoinInCache(txin.prevout)};
+        const Coin& coin{coins.AccessCoin(txin.prevout)};
+        const bool unspent{!coin.IsSpent()};
+        if (unspent) spent_outputs.push_back(coin.out);
+        if (!was_cached) coins.Uncache(txin.prevout);
+        if (unspent) continue;
+        const CTxOut* recent{active_chainstate.m_pq_recently_spent.Find(txin.prevout)};
+        if (!recent) {
+            // An output nobody knows: its transaction has not arrived, or a block spent it long ago
+            LogPrint(BCLog::MEMPOOL, "%s: %s spends %s, which is not at hand: its scripts are not run\n", __func__, tx.GetHash().ToString(),
+                     txin.prevout.ToStringShort());
+            return std::nullopt;
+        }
+        spent_outputs.push_back(*recent);
     }
-    return outputs;
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
+
+    const unsigned int flags{GetNextBlockScriptFlags(active_chainstate.m_chain.Tip(), active_chainstate.m_chainman)};
+    RefusedSpendSignatureChecker::Shared shared{g_refused_spend_signatures, MAX_SIGNATURE_CHECKS};
+    std::optional<TxValidationState> failed;
+    unsigned int scripts_run{0};
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const CTxOut& spent{txdata.m_spent_outputs[i]};
+        if (!spent.scriptPubKey.IsPayToMerkleRoot() || !may_carry(tx.vin[i])) continue;
+        ScriptError error{SCRIPT_ERR_UNKNOWN_ERROR};
+        ++scripts_run;
+        if (VerifyScript(tx.vin[i].scriptSig, spent.scriptPubKey, flags, RefusedSpendSignatureChecker{&tx, i, spent.nValue, txdata, shared}, &error)) continue;
+        if (!shared.out_of_checks) {
+            // As CheckInputScripts has it for these flags, none of which is a matter of policy
+            failed.emplace();
+            failed->Invalid(error == SCRIPT_ERR_ECDSA_RETIRED ? TxValidationResult::TX_RECENT_CONSENSUS_CHANGE : TxValidationResult::TX_CONSENSUS,
+                            strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(error)));
+        }
+        break;
+    }
+    LogPrint(BCLog::MEMPOOL, "%s: %s: %u scripts run with %u signature checks that had not passed before, %u signatures made with a state verified%s%s\n", __func__,
+             tx.GetHash().ToString(), scripts_run, MAX_SIGNATURE_CHECKS - shared.checks_left, shared.stateful.size(),
+             shared.out_of_checks ? ", the rest left unlooked at" : "", failed ? ", a script failed" : "");
+    // A signature that verified was made by a holder of its key, whatever else the transaction holds
+    if (!shared.stateful.empty()) GetMainSignals().PQStatefulSignaturesVerified(std::move(shared.stateful));
+    return failed;
 }
 
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
@@ -1929,7 +2113,7 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
 
     std::vector<COutPoint> coins_to_uncache;
     auto args = MemPoolAccept::ATMPArgs::SingleAccept(chainparams, accept_time, bypass_limits, coins_to_uncache, test_accept);
-    MempoolAcceptResult result = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    const auto accept{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         try {
             return MemPoolAccept(pool, active_chainstate).AcceptSingleTransaction(tx, args);
         } catch (const evo::LocalStateError& e) {
@@ -1939,21 +2123,18 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
             state.Error(strprintf("evo-local-unavailable: %s", e.what()));
             return MempoolAcceptResult::Failure(state);
         }
+    }};
+    MempoolAcceptResult result = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        MempoolAcceptResult accepted{accept()};
+        if (accepted.m_result_type == MempoolAcceptResult::ResultType::INVALID) {
+            // Also when the transaction was only being tried
+            if (auto failed{CheckRefusedPQSpend(active_chainstate, pool, *tx, accepted.m_state)}) return MempoolAcceptResult::Failure(*failed);
+        }
+        return accepted;
     }();
     if (result.m_result_type != MempoolAcceptResult::ResultType::VALID || test_accept) {
         if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
             LogPrint(BCLog::MEMPOOL, "%s: %s %s (%s)\n", __func__, tx->GetHash().ToString(), result.m_state.GetRejectReason(), result.m_state.GetDebugMessage());
-            // The transaction of a second signer with a wallet's keys loses against the
-            // wallet's own and is in no mempool and no block the wallet is ever shown. So
-            // wallets that listen are handed what is refused, also when it was only being
-            // tried, with the outputs it spends, and look at it themselves, later and on
-            // another thread. Whether one of them holds an output the transaction names plays
-            // no part here: a peer must not be able to tell.
-            if (active_chainstate.m_chainman.m_pq_refused_spend_listeners > 0 && pqsig::AreOutputsActiveAtTip() &&
-                !tx->IsCoinBase() && tx->GetTotalSize() <= MAX_STANDARD_TX_SIZE &&
-                std::any_of(tx->vin.begin(), tx->vin.end(), pqsig::HasPQSpendShape)) {
-                GetMainSignals().PQSpendRefused(tx, SpentOutputsOfRefused(active_chainstate, pool, *tx));
-            }
         }
 
         // Remove coins that were not present in the coins cache before calling;
@@ -2908,7 +3089,7 @@ bool Chainstate::IsBlockPayeeValid(const CBlock& block, const CBlockIndex* pinde
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck)
+                               CCoinsViewCache& view, bool fJustCheck, std::vector<std::pair<COutPoint, CTxOut>>* pq_spent)
 {
     const auto time_start{SteadyClock::now()};
     const CChainParams& params{m_chainman.GetParams()};
@@ -3319,6 +3500,16 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
              Ticks<MillisecondsDouble>(m_chainman.time_dash_specific) / m_chainman.num_blocks_total);
 
     // END DASH
+
+    if (pq_spent) {
+        for (size_t i = 1; i < block.vtx.size() && i <= blockundo.vtxundo.size(); ++i) {
+            const CTransaction& tx{*block.vtx[i]};
+            const std::vector<Coin>& coins{blockundo.vtxundo[i - 1].vprevout};
+            if (coins.size() != tx.vin.size()) continue;
+            if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
+            for (size_t j = 0; j < coins.size(); ++j) pq_spent->emplace_back(tx.vin[j].prevout, coins[j].out);
+        }
+    }
 
     if (fJustCheck)
         return true;
@@ -3734,6 +3925,7 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        m_pq_recently_spent.BlockDisconnected(pindexDelete->GetBlockHash());
     } catch (const evo::LocalStateError& e) {
         return LocalEvoStateError(m_chainman, e, state);
     }
@@ -4007,8 +4199,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
 
         CCoinsViewCache view(&CoinsTip());
         bool rv{false};
+        std::vector<std::pair<COutPoint, CTxOut>> pq_spent;
+        // (PQRecentlySpent: nothing while post-quantum outputs are not active, or the node is catching up)
+        const bool keep_spent{pqsig::AreOutputsActiveAtTip() && !m_chainman.IsInitialBlockDownload()};
         try {
-            rv = ConnectBlock(blockConnecting, state, pindexNew, view);
+            rv = ConnectBlock(blockConnecting, state, pindexNew, view, /*fJustCheck=*/false, keep_spent ? &pq_spent : nullptr);
         } catch (const evo::LocalStateError& e) {
             rv = LocalEvoStateError(m_chainman, e, state);
         }
@@ -4033,6 +4228,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        if (keep_spent) m_pq_recently_spent.BlockConnected(pindexNew->GetBlockHash(), std::move(pq_spent));
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;
