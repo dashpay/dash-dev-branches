@@ -14,6 +14,8 @@ may end the node, which the address index RPCs once did.
 """
 
 import json
+import os
+import pathlib
 import subprocess
 import sys
 import time
@@ -212,14 +214,50 @@ class PQAddressRPCTest(BitcoinTestFramework):
         indexed.dumptxoutset(str(snapshot))
         scanner = self.config["environment"]["SRCDIR"] + "/contrib/pqsig/scan_utxo_snapshot.py"
         lines = subprocess.run([sys.executable, scanner, str(snapshot)], check=True, capture_output=True, text=True).stdout.splitlines()
-        assert_equal(len(lines), len(scan["unspents"]) + 1)
-        assert_equal({line.split()[0] for line in lines[:-1]}, {f"{u['txid']}:{u['vout']}" for u in scan["unspents"]})
-        assert_equal(sum(Decimal(line.split()[3]) for line in lines[:-1]), scan["total_amount"])
-        assert lines[-1].startswith(f"{len(scan['unspents'])} outputs with an OP_2 <32 bytes> script")
-        # As one command, which has the node write the snapshot
+        found = len(scan["unspents"])
+        assert_equal({line.split()[0] for line in lines[:found]}, {f"{u['txid']}:{u['vout']}" for u in scan["unspents"]})
+        assert_equal(sum(Decimal(line.split()[3]) for line in lines[:found]), scan["total_amount"])
+        base = indexed.getbestblockhash()
+        coins = indexed.gettxoutsetinfo()["txouts"]
+        assert_equal(lines[found], f"{found} outputs with an OP_2 <32 bytes> script, {scan['total_amount']:.8f} in all, among {coins} coins at block {base}")
+        # The file does not say which network it is of: the operator is given the block to compare
+        assert f"SCANNED: a snapshot made at block {base}; its newest coin is of height {indexed.getblockcount()}." in lines[found + 1:]
+        # A file that is cut short, or longer than it says, is an error and gives no list
+        whole = snapshot.read_bytes()
+        damaged = indexed.datadir_path / "utxo-damaged.dat"
+        for content, message in ((whole[:-5], f"is cut short: it announces {coins} coins and ends in coin {coins}"),
+                                 (whole[:len(whole) // 2], "is cut short"),
+                                 (whole[:20], "is too short to be a snapshot"),
+                                 (whole + b"\x00", f"is longer than the {coins} coins it announces")):
+            damaged.write_bytes(content)
+            result = subprocess.run([sys.executable, scanner, str(damaged)], capture_output=True, text=True)
+            assert_equal((result.returncode, result.stdout), (1, ""))
+            assert message in result.stderr, result.stderr
+        result = subprocess.run([sys.executable, scanner, str(indexed.datadir_path / "none.dat")], capture_output=True, text=True)
+        assert_equal((result.returncode, result.stdout), (1, ""))
+        assert "cannot read" in result.stderr and "Traceback" not in result.stderr, result.stderr
+        # As one command, which has the node write the snapshot, with the chain, the block and
+        # its height for the operator to compare. Not into a directory that is kept in memory
+        # unless the operator says so.
         cli = [self.options.bitcoincli, f"-datadir={indexed.datadir_path}"]
-        assert_equal(subprocess.run([sys.executable, scanner, "--dump"] + cli, check=True, capture_output=True, text=True).stdout.splitlines(), lines)
-        assert_equal(subprocess.run([sys.executable, scanner], capture_output=True).returncode, 1)
+        on_disk = dict(os.environ, TMPDIR=str(indexed.datadir_path))
+        mounts = pathlib.Path("/proc/self/mounts")
+        if mounts.exists() and any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in mounts.read_text(encoding="utf8").splitlines()):
+            result = subprocess.run([sys.executable, scanner, "--dump"] + cli, capture_output=True, text=True, env=dict(os.environ, TMPDIR="/dev/shm"))
+            assert_equal((result.returncode, result.stdout), (1, ""))
+            assert "is kept in memory (tmpfs)" in result.stderr, result.stderr
+            on_disk = dict(os.environ, TMPDIR="/dev/shm")
+        dumped = subprocess.run([sys.executable, scanner, "--allow-tmpfs", "--dump"] + cli, check=True, capture_output=True, text=True, env=on_disk).stdout.splitlines()
+        assert_equal(dumped[:found + 1], lines[:found + 1])
+        assert f'SCANNED: chain "regtest", block {base}, height {indexed.getblockcount()}.' in dumped[found + 1:]
+        assert_equal(list(pathlib.Path(on_disk["TMPDIR"]).glob("pq-utxo-scan-*")), [])
+        # A masternode validates and signs nothing while it writes a snapshot: not there
+        answers_anything = [sys.executable, "-c", "pass"]
+        result = subprocess.run([sys.executable, scanner, "--dump"] + answers_anything, capture_output=True, text=True)
+        assert_equal((result.returncode, result.stdout), (1, ""))
+        assert "This node is a masternode" in result.stderr, result.stderr
+        assert_equal(subprocess.run([sys.executable, scanner], capture_output=True).returncode, 2)
+        assert_equal(subprocess.run([sys.executable, scanner, "--dump"], capture_output=True).returncode, 2)
 
         self.log.info("What the wallet knows of its post-quantum addresses does not depend on how far the node's chain has come")
         labelled = active.pqgetnewaddress("pqlabel")
