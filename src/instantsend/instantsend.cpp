@@ -538,6 +538,14 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetKeptLockByTxid(const uin
     return db.GetKeptLockByTxid(txid);
 }
 
+instantsend::InstantSendLockPtr CInstantSendManager::GetKeptLockBesideOf(const instantsend::InstantSendLock& islock) const
+{
+    if (!bls24::Enabled() || islock.nVersion != instantsend::InstantSendLock::BLS24_VERSION || m_bls12_locks_final) {
+        return nullptr;
+    }
+    return db.GetKeptLockByTxid(islock.txid);
+}
+
 bool CInstantSendManager::Binds(uint8_t version, int switch_height, int block_height) const
 {
     return instantsend::InstantSendLock::Binds(version, switch_height, block_height) &&

@@ -678,7 +678,8 @@ public:
     void PeerRelayDSQ(const CCoinJoinQueue& queue) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void PeerRelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
-    void PeerAskForLocksOfTxs(const std::vector<uint256>& txids) override;
+    std::vector<LockSource> PeerLockSources() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint256>& txids) override;
     void PeerAskPeersForTransaction(const uint256& txid) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
     size_t PeerGetRequestedObjectCount(NodeId nodeid) const override
@@ -883,8 +884,6 @@ private:
 
     /** The height of the best chain */
     std::atomic<int> m_best_height{-1};
-    /** The peer that was last asked for locks by their transactions (PeerAskForLocksOfTxs) */
-    std::atomic<NodeId> m_asked_for_locks_last{-1};
     /** The time of the best chain tip block */
     std::atomic<std::chrono::seconds> m_best_block_time{0s};
 
@@ -3119,6 +3118,12 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
             if (m_isman.GetInstantSendLockByHash(inv.hash, o) || m_isman.GetBls24LockOfTx(inv.hash, o)) {
                 MakeAndPushMessage(pfrom, NetMsgType::ISDLOCK, o);
                 push = true;
+                // With the lock of BLS24-509, the lock of BLS12-381 that is kept beside it, for as long as one
+                // of that curve is taken: on a chain that does not decide the switch it is the one that binds,
+                // and a node that came late, or that lost it, has no other way to it
+                if (const auto kept{m_isman.GetKeptLockBesideOf(o)}) {
+                    MakeAndPushMessage(pfrom, NetMsgType::ISDLOCK, *kept);
+                }
             }
         }
         if (!push && inv.type == MSG_DSQ) {
@@ -5905,13 +5910,18 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
-        LOCK(m_object_request_mutex);
-        for (CInv &inv : vInv) {
-            if (inv.IsKnownType()) {
-                // If we receive a NOTFOUND message for an inv we requested, mark the announcement
-                // as completed, so a fallback peer can be tried.
-                m_object_request.ReceivedResponse(pfrom.GetId(), inv);
+        {
+            LOCK(m_object_request_mutex);
+            for (CInv& inv : vInv) {
+                if (inv.IsKnownType()) {
+                    // If we receive a NOTFOUND message for an inv we requested, mark the announcement
+                    // as completed, so a fallback peer can be tried.
+                    m_object_request.ReceivedResponse(pfrom.GetId(), inv);
+                }
             }
+        }
+        for (const auto& handler : m_handlers) {
+            handler->ProcessNotFound(pfrom.GetId(), vInv);
         }
         return;
     }
@@ -7149,28 +7159,30 @@ void PeerManagerImpl::PeerForgetObjectRequest(const CInv& inv)
     WITH_LOCK(m_object_request_mutex, m_object_request.ForgetTxHash(inv));
 }
 
-void PeerManagerImpl::PeerAskForLocksOfTxs(const std::vector<uint256>& txids)
+std::vector<PeerManagerInternal::LockSource> PeerManagerImpl::PeerLockSources()
 {
-    if (txids.empty()) return;
-    std::vector<NodeId> peers;
+    std::vector<LockSource> sources;
     m_connman.ForEachNode([&](const CNode* pnode) {
-        // A peer that relays transactions and their locks; one that takes blocks alone has none to give
-        if (pnode->CanRelay() && !pnode->IsBlockOnlyConn()) peers.push_back(pnode->GetId());
+        // A peer that relays transactions and their locks. One that takes blocks alone, or that asked for no
+        // transactions, has none to give, and neither has a connection kept for quorum messages.
+        if (!pnode->CanRelay() || pnode->IsBlockOnlyConn()) return;
+        const PeerRef peer{GetPeerRef(pnode->GetId())};
+        if (peer == nullptr) return;
+        const auto* tx_relay{peer->GetTxRelay()};
+        if (tx_relay == nullptr || !WITH_LOCK(tx_relay->m_bloom_filter_mutex, return tx_relay->m_relay_txs)) return;
+        sources.push_back({.id = pnode->GetId(), .chosen = pnode->IsFullOutboundConn() || pnode->IsManualConn()});
     });
-    if (peers.empty()) return;
-    std::sort(peers.begin(), peers.end());
-    // The peer after the one that was asked last
-    const NodeId last{m_asked_for_locks_last.load()};
-    const auto next{std::upper_bound(peers.begin(), peers.end(), last)};
-    const NodeId chosen{next != peers.end() ? *next : peers.front()};
-    m_asked_for_locks_last = chosen;
+    return sources;
+}
 
+bool PeerManagerImpl::PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint256>& txids)
+{
     std::vector<CInv> invs;
     invs.reserve(txids.size());
     for (const uint256& txid : txids) {
         invs.emplace_back(MSG_ISDLOCK, txid);
     }
-    m_connman.ForNode(chosen, [&](CNode* pnode) {
+    return m_connman.ForNode(peer, [&](CNode* pnode) {
         MakeAndPushMessage(*pnode, NetMsgType::GETDATA, invs);
         return true;
     });

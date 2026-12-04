@@ -63,6 +63,7 @@ public:
     }
     void ProcessMessage(CNode& pfrom, const std::string& msg_type, DataStream& vRecv) override
         EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    void ProcessNotFound(NodeId from, const std::vector<CInv>& invs) override EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
     void Start() override;
     void Stop() override;
@@ -111,9 +112,13 @@ private:
     void RelockStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Asks a peer for the locks of BLS24-509 of the next of them
     void FetchStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! A lock of BLS24-509 on this transaction was not taken, or not verified, because of the peer it came from
-    //! (no room, a peer that has just sent a lock no quorum signed): it is asked for from other peers
-    void WantLockOf(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Unverified locks of BLS24-509 on these transactions were dropped with the source that sent them. Those
+    //! that this node has in its mempool are listed with what it asks its peers for, whatever the height.
+    void ListAgain(const std::vector<uint256>& txids) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! The peer sent the lock of this transaction, or said that it has none: a request it was sent is answered
+    void FetchAnswered(NodeId from, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Whether the node has the transaction in its mempool without a lock of BLS24-509
+    [[nodiscard]] bool WaitsForBls24Lock(const uint256& txid) const;
 
     struct RelockInFlight {
         int64_t started{0};
@@ -138,20 +143,27 @@ private:
     //! (CInstantSendManager::MAX_PENDING_BLS24_LOCKS_OF_SOURCE, 64), or the rest would be refused.
     static constexpr size_t FETCH_BATCH{48};
     static constexpr int64_t FETCH_INTERVAL_SECONDS{2};
+    //! The one list of what is asked for: transactions of this node's mempool, in the order of their hashes.
+    //! Nothing is asked for, kept or queued under a transaction that only a peer has named.
     std::vector<uint256> m_fetch_queue GUARDED_BY(cs_relock);
-    //! WantLockOf: a transaction whose lock was not taken, or not verified, for the peer it came from, and how
-    //! often its lock was asked for since. As many as the queue of unverified locks takes four times over. What
-    //! a peer can put here it puts for nothing, so a transaction that this node has, for which its peers can have
-    //! a lock, is never put out or kept waiting by one that it has not.
-    static constexpr size_t MAX_FETCH_LOST{4096};
-    static constexpr int FETCH_LOST_ATTEMPTS{3};
-    struct WantedLock {
-        int attempts{0};
-        uint64_t order{0};
+    //! ListAgain: transactions of the mempool whose unverified lock was dropped with its source, and how many
+    //! answered requests have named each since. After this many the peers have no lock of it. A subset of the
+    //! mempool: an entry goes when its transaction does, at the next list.
+    static constexpr int LIST_AGAIN_ANSWERS{3};
+    Uint256HashMap<int> m_list_again GUARDED_BY(cs_relock);
+    //! A request that a peer has not answered yet. A peer answers with a lock that was asked for, or with
+    //! notfound; one that has done neither after FETCH_ANSWER_SECONDS is not asked again for
+    //! FETCH_SILENT_SECONDS, and what it was asked for is asked of another peer first.
+    struct FetchAsk {
+        std::vector<uint256> txids; //!< sorted
+        int64_t asked_at{0};
     };
-    Uint256HashMap<WantedLock> m_fetch_lost GUARDED_BY(cs_relock);
-    std::map<uint64_t, uint256> m_fetch_lost_order GUARDED_BY(cs_relock); //!< oldest first
-    uint64_t m_fetch_lost_seq GUARDED_BY(cs_relock){0};
+    static constexpr int64_t FETCH_ANSWER_SECONDS{10};
+    static constexpr int64_t FETCH_SILENT_SECONDS{600};
+    std::map<NodeId, FetchAsk> m_fetch_asks GUARDED_BY(cs_relock);
+    std::map<NodeId, int64_t> m_fetch_silent_until GUARDED_BY(cs_relock);
+    std::vector<uint256> m_fetch_unanswered GUARDED_BY(cs_relock);
+    NodeId m_fetch_last_peer GUARDED_BY(cs_relock){-1};
     size_t m_fetch_next GUARDED_BY(cs_relock){0};
     //! The last transaction of the list that was asked for: the list is in the order of the hashes
     uint256 m_fetch_cursor GUARDED_BY(cs_relock);

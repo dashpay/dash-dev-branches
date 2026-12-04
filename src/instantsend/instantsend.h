@@ -270,6 +270,9 @@ public:
     bool GetBls24LockOfTx(const uint256& txid, instantsend::InstantSendLock& ret) const;
     //! The lock of BLS12-381 that is kept beside the lock of BLS24-509 on the transaction, if there is one
     instantsend::InstantSendLockPtr GetKeptLockByTxid(const uint256& txid) const;
+    //! The same for a lock that is sent to a peer, to send with it: none for a lock of BLS12-381, and none once
+    //! a lock of that curve is taken no more
+    instantsend::InstantSendLockPtr GetKeptLockBesideOf(const instantsend::InstantSendLock& islock) const;
 
     void TransactionIsRemoved(const CTransactionRef& tx)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);

@@ -25,6 +25,7 @@
 #include <util/thread.h>
 #include <validation.h>
 
+#include <algorithm>
 #include <chrono>
 #include <set>
 
@@ -291,11 +292,9 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
     for (const auto* pending : refused) {
         // No honest peer relays a lock that the quorum of its cycle did not sign: that says something about
         // the source, where a lock that this node has no quorum for says something about this node. What the
-        // source has waiting is not verified for it, and is asked for again from other peers, which have it if
-        // it is a lock: the source may have relayed locks it did not make.
-        for (const uint256& txid : m_is_manager.DiscreditSource(*pending)) {
-            WantLockOf(txid);
-        }
+        // source has waiting is not verified for it. The source may have relayed locks it did not make: of those
+        // on transactions that this node has, it asks its peers.
+        ListAgain(m_is_manager.DiscreditSource(*pending));
     }
 
     return badISLocks;
@@ -337,6 +336,7 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     uint256 hash = ::SerializeHash(*islock);
 
     WITH_LOCK(::cs_main, m_peer_manager->PeerEraseObjectRequest(from, CInv{MSG_ISDLOCK, hash}));
+    FetchAnswered(from, islock->txid);
 
     // On a network with BLS24-509 the version of a lock names the curve of the quorum that signed
     // it. A version this network has no quorums for is dropped here, without a score, as a version
@@ -390,9 +390,9 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     }
 
     if (bls24_lock && m_is_manager.IsDiscredited(from, masternode)) {
-        // A lock of this source was just refused on its own signature. Nothing of it is verified for a while;
-        // the lock, if it is one, is asked for from another peer
-        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash})) WantLockOf(islock->txid);
+        // A lock of this source was just refused on its own signature. Nothing of it is verified for a while,
+        // and nothing is remembered of what it names. A lock that it relays is announced by the peers that
+        // have it, and they are asked for it.
         return;
     }
 
@@ -401,13 +401,16 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         // a block behind them. What a lock binds is a rule of block heights, never of the tip at
         // which it arrived, so the lock is not dropped: it is kept and judged again when the tip
         // changes. A lock of BLS12-381 is taken at any tip, for the blocks it binds.
+        //
+        // Only for a transaction that this node has, with the inputs that the lock names: nothing is kept
+        // under a transaction that only a peer has named. The lock of a transaction that comes later is one
+        // that the node asks for when its chain decides, as it does for every lock that found no room here.
         if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash})) {
-            if (m_is_manager.HoldLock(from, hash, std::move(islock), limited, masternode)) {
+            const CTransactionRef tx{m_mempool.get(islock->txid)};
+            if (tx != nullptr && islock->inputs == instantsend::GetLockInputs(*tx) &&
+                m_is_manager.HoldLock(from, hash, std::move(islock), limited, masternode)) {
                 WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
             }
-            // If there was no room it is not known: the peers that announce it are still asked for it, and when
-            // the chain decides the node asks for the lock of what waits in its mempool. Not before: a lock that
-            // came back now could not be held either.
         }
         return;
     }
@@ -416,39 +419,55 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend -- ISDLOCK txid=%s, islock=%s: received islock, peer=%d\n",
                  islock->txid.ToString(), hash.ToString(), from);
 
-        const uint256 txid{islock->txid};
         if (m_is_manager.EnqueueInstantSendLock(from, hash, std::move(islock), limited, masternode)) {
             // Enqueued locks count as AlreadyHave, no need to request them from anyone anymore.
             WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
-        } else if (bls24_lock) {
-            // The queue is full, or this source's share of it. The lock is not known: the peers that announced
-            // it are still asked for it, and it is asked for by its transaction
-            WantLockOf(txid);
         }
+        // If the queue is full, or this source's share of it, the lock is not known: the peers that announce
+        // it are still asked for it
     }
 }
 
-void NetInstantSend::WantLockOf(const uint256& txid)
+void NetInstantSend::ProcessNotFound(NodeId from, const std::vector<CInv>& invs)
 {
-    const bool have_transaction{m_mempool.exists(txid)};
+    if (WITH_LOCK(cs_relock, return m_fetch_asks.count(from) == 0)) return;
+    for (const CInv& inv : invs) {
+        if (inv.type == MSG_ISDLOCK) FetchAnswered(from, inv.hash);
+    }
+}
+
+bool NetInstantSend::WaitsForBls24Lock(const uint256& txid) const
+{
+    if (!m_mempool.exists(txid)) return false;
+    const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
+    return islock == nullptr || islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION;
+}
+
+void NetInstantSend::ListAgain(const std::vector<uint256>& txids)
+{
+    bool added{false};
+    for (const uint256& txid : txids) {
+        if (!WaitsForBls24Lock(txid)) continue;
+        // One that is listed already keeps its count
+        added |= WITH_LOCK(cs_relock, return m_list_again.try_emplace(txid, 0).second);
+    }
+    // The work thread makes the list anew at its next step
+    if (added) m_listed_waiting_at = 0;
+}
+
+void NetInstantSend::FetchAnswered(NodeId from, const uint256& txid)
+{
     LOCK(cs_relock);
-    if (const auto it{m_fetch_lost.find(txid)}; it != m_fetch_lost.end()) {
-        // A lock of it came again and was not taken: a peer has one
-        it->second.attempts = 0;
+    const auto ask{m_fetch_asks.find(from)};
+    if (ask == m_fetch_asks.end() || !std::binary_search(ask->second.txids.begin(), ask->second.txids.end(), txid)) {
         return;
     }
-    if (m_fetch_lost.size() >= MAX_FETCH_LOST) {
-        // Full, which only a peer that names transactions for nothing makes it. One that this node does not have
-        // is not taken then, and one that it has takes the place of the oldest that it has not.
-        if (!have_transaction) return;
-        auto victim{std::ranges::find_if(m_fetch_lost_order,
-                                         [&](const auto& entry) { return !m_mempool.exists(entry.second); })};
-        if (victim == m_fetch_lost_order.end()) victim = m_fetch_lost_order.begin();
-        m_fetch_lost.erase(victim->second);
-        m_fetch_lost_order.erase(victim);
+    for (const uint256& asked : ask->second.txids) {
+        if (const auto it{m_list_again.find(asked)}; it != m_list_again.end() && ++it->second >= LIST_AGAIN_ANSWERS) {
+            m_list_again.erase(it);
+        }
     }
-    m_fetch_lost.emplace(txid, WantedLock{.attempts = 0, .order = m_fetch_lost_seq});
-    m_fetch_lost_order.emplace(m_fetch_lost_seq++, txid);
+    m_fetch_asks.erase(ask);
 }
 
 void NetInstantSend::Start()
@@ -797,6 +816,8 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     // Every node lists what it has no lock of BLS24-509 for, and asks its peers for those locks (FetchStep): a
     // lock that it could not hold, that it held and lost at a restart, or that never reached it, is one that its
     // peers have. From the switch on, for one window more, it lists what still has a lock of BLS12-381 alone.
+    // At any height it lists the transactions whose unverified lock it dropped with its source (ListAgain).
+    // Every entry is a transaction of this node's own mempool.
     m_listed_waiting_at = GetTime<std::chrono::seconds>().count();
     std::vector<uint256> relock;
     std::vector<uint256> fetch;
@@ -814,9 +835,18 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
             }
         }
         std::sort(relock.begin(), relock.end());
-        std::sort(fetch.begin(), fetch.end());
     }
     LOCK(cs_relock);
+    for (auto it = m_list_again.begin(); it != m_list_again.end();) {
+        if (WaitsForBls24Lock(it->first)) {
+            fetch.push_back(it->first);
+            ++it;
+        } else {
+            it = m_list_again.erase(it);
+        }
+    }
+    std::sort(fetch.begin(), fetch.end());
+    fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
     m_relock_queue = std::move(relock);
     m_relock_next = 0;
     m_relock_deferred = false;
@@ -828,57 +858,80 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
 
 void NetInstantSend::FetchStep()
 {
+    const int64_t now{GetTime<std::chrono::seconds>().count()};
+    {
+        LOCK(cs_relock);
+        // A peer that has not answered is left alone for a while, and what it was asked for is asked for first
+        for (auto it = m_fetch_asks.begin(); it != m_fetch_asks.end();) {
+            if (now - it->second.asked_at < FETCH_ANSWER_SECONDS) {
+                ++it;
+                continue;
+            }
+            LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- no answer of peer=%d to a request for locks\n",
+                     __func__, it->first);
+            m_fetch_silent_until[it->first] = now + FETCH_SILENT_SECONDS;
+            m_fetch_unanswered.insert(m_fetch_unanswered.end(), it->second.txids.begin(), it->second.txids.end());
+            it = m_fetch_asks.erase(it);
+        }
+        std::erase_if(m_fetch_silent_until, [&](const auto& entry) { return entry.second <= now; });
+        if (m_fetch_queue.empty() && m_fetch_unanswered.empty()) return;
+        if (now - m_fetch_asked < FETCH_INTERVAL_SECONDS) return;
+    }
+    const auto sources{m_peer_manager->PeerLockSources()};
+
+    NodeId peer{-1};
     std::vector<uint256> txids;
     {
         LOCK(cs_relock);
-        if (m_fetch_queue.empty() && m_fetch_lost.empty()) return;
-        const int64_t now{GetTime<std::chrono::seconds>().count()};
-        if (now - m_fetch_asked < FETCH_INTERVAL_SECONDS) return;
-        // First what was not taken, or not verified, for the peer it came from: a few times each, of a peer each,
-        // the oldest first, and the transactions that this node has before those it has not
-        std::vector<uint256> without_transaction;
-        for (auto it = m_fetch_lost_order.begin(); it != m_fetch_lost_order.end();) {
-            const uint256 txid{it->second};
-            WantedLock& wanted{m_fetch_lost.at(txid)};
-            const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
-            if ((islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) ||
-                wanted.attempts >= FETCH_LOST_ATTEMPTS) {
-                m_fetch_lost.erase(txid);
-                it = m_fetch_lost_order.erase(it);
-                continue;
-            }
-            ++it;
-            if (!m_mempool.exists(txid)) {
-                without_transaction.push_back(txid);
-            } else if (txids.size() < FETCH_BATCH) {
-                txids.push_back(txid);
-                ++wanted.attempts;
+        // Of the peers this node chose to connect to, the next after the one asked last that owes no answer.
+        // Of those that connected to it only where it has none of the others to ask: who is on an inbound
+        // connection, and how many of them, is for anyone to decide.
+        bool has_chosen{false};
+        for (const auto& source : sources) {
+            has_chosen |= source.chosen && m_fetch_silent_until.count(source.id) == 0;
+        }
+        std::vector<NodeId> free;
+        for (const auto& source : sources) {
+            if (source.chosen == has_chosen && m_fetch_silent_until.count(source.id) == 0 &&
+                m_fetch_asks.count(source.id) == 0) {
+                free.push_back(source.id);
             }
         }
-        for (const uint256& txid : without_transaction) {
-            if (txids.size() >= FETCH_BATCH) break;
-            txids.push_back(txid);
-            ++m_fetch_lost.at(txid).attempts;
+        if (free.empty()) return;
+        std::sort(free.begin(), free.end());
+        const auto next{std::upper_bound(free.begin(), free.end(), m_fetch_last_peer)};
+        peer = next != free.end() ? *next : free.front();
+
+        while (!m_fetch_unanswered.empty() && txids.size() < FETCH_BATCH) {
+            if (WaitsForBls24Lock(m_fetch_unanswered.back())) txids.push_back(m_fetch_unanswered.back());
+            m_fetch_unanswered.pop_back();
         }
         // Through the list from where the last request ended, and around once at most
         for (size_t looked{0}; looked < m_fetch_queue.size() && txids.size() < FETCH_BATCH; ++looked) {
             if (m_fetch_next >= m_fetch_queue.size()) m_fetch_next = 0;
             const uint256& txid{m_fetch_queue[m_fetch_next++]};
-            const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
-            if (islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) continue;
-            if (!m_mempool.exists(txid)) continue;
+            if (!WaitsForBls24Lock(txid)) continue;
             txids.push_back(txid);
             m_fetch_cursor = txid;
         }
+        std::sort(txids.begin(), txids.end());
+        txids.erase(std::unique(txids.begin(), txids.end()), txids.end());
         if (txids.empty()) {
             m_fetch_queue.clear();
             return;
         }
         m_fetch_asked = now;
+        m_fetch_last_peer = peer;
+        m_fetch_asks[peer] = {.txids = txids, .asked_at = now};
     }
-    LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- asking a peer for the locks of BLS24-509 of %d transactions\n",
-             __func__, txids.size());
-    m_peer_manager->PeerAskForLocksOfTxs(txids);
+    LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- asking peer=%d for the locks of BLS24-509 of %d transactions\n",
+             __func__, peer, txids.size());
+    if (!m_peer_manager->PeerAskForLocksOfTxs(peer, txids)) {
+        // It left since it was listed
+        LOCK(cs_relock);
+        m_fetch_asks.erase(peer);
+        m_fetch_unanswered.insert(m_fetch_unanswered.end(), txids.begin(), txids.end());
+    }
 }
 
 void NetInstantSend::RelockStep()
