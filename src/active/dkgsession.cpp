@@ -661,6 +661,18 @@ std::optional<CDKGPrematureCommitment> ActiveDKGSession::SendCommitment()
     }
     t1.stop();
 
+    if (params.bls24) {
+        // Each member's commitment is checked against that member's public key share, a sum over the threshold
+        // that costs 1.2 to 4.9 G instructions on BLS24-509. They are started on the worker pool now, where they
+        // run side by side while the commitments come in, and not one after the other on this thread as each
+        // commitment is read (CDKGSession::ReceiveMessage looks them up under the same key).
+        for (const auto& m : members) {
+            if (qc.validMembers[m->idx]) {
+                cache.PrecomputePubKeyShare(::SerializeHash(std::make_pair(memberIndexes, m->id)), vvec, m->id);
+            }
+        }
+    }
+
     cxxtimer::Timer t2(true);
     CBLSSecretKey skShare = cache.AggregateSecretKeys(::SerializeHash(memberIndexes), skContributions);
     if (!skShare.IsValid()) {

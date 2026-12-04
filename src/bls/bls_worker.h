@@ -101,6 +101,8 @@ public:
 
     // Calculate public key share from public key vector and id. Not parallelized
     static CBLSPublicKey BuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id);
+    // The same on the worker pool
+    std::future<CBLSPublicKey> AsyncBuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id);
 
     // Number of contributions aggregated into one batch by AsyncVerifyContributionShares
     static constexpr size_t CONTRIBUTION_VERIFY_BATCH_SIZE{8};
@@ -174,6 +176,15 @@ public:
         return GetOrBuild(cacheKey, publicKeyShareCache, [&vvec, &id]() {
             return CBLSWorker::BuildPubKeyShare(vvec, id);
         });
+    }
+    //! Starts a public key share on the worker pool, where BuildPubKeyShare finds it under the same key and waits
+    //! for it. A share costs a sum over the threshold: one for each member whose commitment is checked, and
+    //! computed where it is asked for they all run on the thread that asks.
+    void PrecomputePubKeyShare(const uint256& cacheKey, const BLSVerificationVectorPtr& vvec, const CBLSId& id)
+    {
+        std::lock_guard lock{cacheCs};
+        if (publicKeyShareCache.count(cacheKey) != 0) return;
+        publicKeyShareCache.emplace(cacheKey, worker.AsyncBuildPubKeyShare(vvec, id).share());
     }
 
 private:

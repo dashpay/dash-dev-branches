@@ -5,9 +5,11 @@
 #include <bench/bench.h>
 
 #include <bls/bls.h>
+#include <bls/bls_worker.h>
 #include <random.h>
 #include <streams.h>
 
+#include <memory>
 #include <vector>
 
 // The operations of a quorum on both curves, each as one function run for BLS12-381 and for
@@ -103,6 +105,46 @@ void PublicKeyShare(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t
         const bool ok{share.PublicKeyShare(quorum.verification_vector, quorum.ids[member++ % size])};
         assert(ok);
     });
+}
+
+//! What a member does with the premature commitments of the others in the commitment phase of a DKG:
+//! for each, that member's public key share and one verification against it. With `on_pool` the
+//! shares are started on a pool of four workers first, as the member does when it sends its own
+//! commitment, and the calling thread waits for each: what the counters of this thread show is then
+//! the part that stays serial.
+void DkgCheckCommitments(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold, bool on_pool)
+{
+    Quorum quorum{curve, size, threshold};
+    const uint256 hash{GetRandHash()};
+    std::vector<CBLSSignature> signatures;
+    for (size_t member{0}; member < size; member++) {
+        signatures.push_back(quorum.Share(member).Sign(hash));
+    }
+    const auto vvec{std::make_shared<std::vector<CBLSPublicKey>>(quorum.verification_vector)};
+    CBLSWorker worker;
+    if (on_pool) worker.Start(4);
+    bench.minEpochIterations(1).epochs(1).epochIterations(1).run([&] {
+        CBLSWorkerCache cache{worker};
+        if (on_pool) {
+            for (size_t member{1}; member < size; member++) {
+                cache.PrecomputePubKeyShare(quorum.ids[member].GetHash(), vvec, quorum.ids[member]);
+            }
+        }
+        for (size_t member{1}; member < size; member++) {
+            const CBLSPublicKey share{cache.BuildPubKeyShare(quorum.ids[member].GetHash(), vvec, quorum.ids[member])};
+            const bool ok{signatures[member].VerifyInsecure(share, hash)};
+            assert(ok);
+        }
+    });
+    if (on_pool) worker.Stop();
+}
+void DkgCheckCommitmentsSerial(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    DkgCheckCommitments(bench, curve, size, threshold, /*on_pool=*/false);
+}
+void DkgCheckCommitmentsOnPool(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    DkgCheckCommitments(bench, curve, size, threshold, /*on_pool=*/true);
 }
 
 //! One recovered signature from a threshold of verified shares
@@ -294,3 +336,5 @@ BLS_QUORUM_SHAPES(DkgAggregateVerificationVectors, DkgAggregateVerificationVecto
 BLS_QUORUM_SHAPES(DkgDecodeContribution, DkgDecodeContribution)
 BLS_QUORUM_SHAPES(DkgAuthenticateContribution, DkgAuthenticateContribution)
 BLS_QUORUM_SHAPES(CommitmentSignatures, CommitmentSignatures)
+BLS_QUORUM_SHAPES(DkgCheckCommitmentsSerial, DkgCheckCommitmentsSerial)
+BLS_QUORUM_SHAPES(DkgCheckCommitmentsOnPool, DkgCheckCommitmentsOnPool)
