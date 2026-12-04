@@ -5253,9 +5253,11 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         if (!HaveChain()) return "the wallet has no node to ask";
         const interfaces::Chain::PQState state{chain().pqState()};
         if (state.initial_download) return "the node is still downloading the chain";
-        if (!state.peer_reached_tip) {
-            return "since the node started, no peer that it connected to has shown the block at its tip or a later one; a "
-                   "node that was put back from a copy cannot tell that it is behind until a peer says so";
+        if (!state.peers_reached_tip) {
+            return "since the node started, fewer than three peers that it chose itself, in different parts of the network, "
+                   "have shown the block at its tip or a later one (peers named with -connect or -addnode, block-relay-only "
+                   "peers, peers that connected to this node and peers in a private network do not count); a node that was "
+                   "put back from a copy cannot tell that it is behind until its peers say so";
         }
         if (state.blocks_ahead) return "the node has headers of blocks that it does not have yet";
         if (m_last_block_processed_height < state.height) return "the wallet has not yet processed the block at the node's tip";

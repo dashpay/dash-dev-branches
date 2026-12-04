@@ -552,9 +552,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             wallet.unloadwallet()
             self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.nodes))
 
-    def stateless_until_a_peer_has_shown_the_tip(self, node, other):
-        self.log.info("After a start a wallet signs stateless until a peer that the node connected to has shown the block at its tip")
-        waiting = "no peer that it connected to has shown the block at its tip"
+    def stateless_until_peers_have_shown_the_tip(self, node, other):
+        self.log.info("After a start a wallet signs stateless until three peers of the node's own choosing have shown the block at its tip")
+        waiting = "fewer than three peers that it chose itself"
         wallet = self.stateful_wallet(node, "started")
         address = wallet.pqgetnewaddress()
         coins = self.fund(address, 3)
@@ -572,6 +572,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.restart_node(0, extra_args=[arg for arg in PQ_ARGS if arg != PEERLESS])
         node.loadwallet("started")
         wallet = node.get_wallet_rpc("started")
+        at_tip = msg_headers([from_hex(CBlockHeader(), node.getblockheader(tip, False))])
 
         def stateless(reason):
             info = wallet.pqgetwalletinfo()
@@ -586,22 +587,40 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         stateless(waiting)
         # A peer that connected to this node says what it likes: it may be whoever keeps the node behind
         inbound = node.add_p2p_connection(P2PInterface())
-        inbound.send_and_ping(msg_headers([from_hex(CBlockHeader(), node.getblockheader(tip, False))]))
+        inbound.send_and_ping(at_tip)
         stateless(waiting)
-        # A peer that this node connected to and that says nothing
-        silent = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=0)
-        silent.sync_with_ping()
+        # A peer that the operator named, at the same tip: it may be another copy of this node
+        self.connect_nodes(0, 1)
+        self.wait_until(lambda: any(peer["synced_headers"] == node.getblockcount() for peer in node.getpeerinfo() if peer["connection_type"] == "manual"))
+        stateless(waiting)
+        # A peer that this node chose and that takes no transactions, at the tip
+        blocks_only = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=0, connection_type="block-relay-only")
+        blocks_only.send_and_ping(at_tip)
+        stateless(waiting)
+        # A peer that this node chose, and that says nothing
+        first = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=1)
+        first.sync_with_ping()
         stateless(waiting)
         # One that is behind
-        silent.send_and_ping(msg_headers([from_hex(CBlockHeader(), behind)]))
+        first.send_and_ping(msg_headers([from_hex(CBlockHeader(), behind)]))
         stateless(waiting)
-        # One that has the block at the tip
-        silent.send_and_ping(msg_headers([from_hex(CBlockHeader(), node.getblockheader(tip, False))]))
+        # One that has the block at the tip is one: it may be a copy, or it may be the only peer that is not honest
+        first.send_and_ping(at_tip)
+        stateless(waiting)
+        # The same peer again is still one
+        first.send_and_ping(at_tip)
+        second = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=2)
+        second.send_and_ping(at_tip)
+        stateless(waiting)
+        # Three of them
+        third = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=3)
+        third.send_and_ping(at_tip)
         self.wait_until(lambda: "stateful_waiting" not in wallet.pqgetwalletinfo())
         assert_equal(wallet.pqgetwalletinfo()["warnings"], [])
         assert_equal(state_of(shrincs_signature(node, self.spend(wallet, coins[1]))), 1)
         # That holds for as long as the node runs
         node.disconnect_p2ps()
+        self.disconnect_nodes(0, 1)
         assert_equal(state_of(shrincs_signature(node, self.spend(wallet, coins[2]))), 2)
         wallet.unloadwallet()
         self.restart_node(0, extra_args=PQ_ARGS)
@@ -868,7 +887,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.nothing_a_peer_sends_keeps_a_second_signer_from_the_wallet(node, other)
         self.a_valid_spend_is_told_of_once(node)
         self.a_second_signer_seen_only_in_a_block(node, other)
-        self.stateless_until_a_peer_has_shown_the_tip(node, other)
+        self.stateless_until_peers_have_shown_the_tip(node, other)
         self.a_refused_load_changes_nothing(node, pruned)
 
         self.log.info("A copy of the whole data directory is what the wallet cannot see: both sign with state 0")

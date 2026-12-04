@@ -1130,10 +1130,11 @@ public:
 
     //! What wallets that sign with a state asked the node to watch in what it refuses
     pqsig::SpendWatch m_pq_spend_watch;
-    //! Since this node started, a peer it connected to has shown a block with at least the work
-    //! of the tip. A node that was put back from a copy has nothing else to tell it that the
-    //! chain it has is the chain there is.
-    std::atomic<bool> m_pq_peer_reached_tip{false};
+    //! Since this node started, three peers that it chose itself, in different parts
+    //! of the network, have each shown a block with at least the work of the tip. A node that
+    //! was put back from a copy has nothing else to tell it that the chain it has is the
+    //! chain there is, and one peer may be another copy, or whoever keeps the node behind.
+    std::atomic<bool> m_pq_peers_reached_tip{false};
 
     /** The last header for which a headerTip notification was issued. */
     CBlockIndex* m_last_notified_header GUARDED_BY(::cs_main){nullptr};

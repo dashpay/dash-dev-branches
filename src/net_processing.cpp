@@ -558,6 +558,11 @@ struct CNodeState {
     //! Whether this peer is an inbound connection
     const bool m_is_inbound;
 
+    //! Set if what this peer shows of its chain counts for ChainstateManager::m_pq_peers_reached_tip:
+    //! what tells it from the other peers that count (PeerManagerImpl::PQTipWitness)
+    const std::optional<std::pair<bool, uint64_t>> m_pq_tip_witness;
+
+
     //! The GETDATA-only objects (see IsGetDataOnlyObject) we have recently asked this peer for. The
     //! tracker cannot answer "did we ever ask?" on its own: an announcement is erased once it
     //! expires as the sole one for its hash, or once the object is accepted from anywhere.
@@ -569,7 +574,7 @@ struct CNodeState {
     unordered_lru_cache<uint256, RequestedObject, StaticSaltedHasher, MAX_RECENT_OBJECT_REQUESTS>
         m_recent_object_requests;
 
-    CNodeState(bool is_inbound) : m_is_inbound(is_inbound) {}
+    CNodeState(bool is_inbound, std::optional<std::pair<bool, uint64_t>> pq_tip_witness) : m_is_inbound(is_inbound), m_pq_tip_witness(pq_tip_witness) {}
 };
 
 class PeerManagerImpl final : public PeerManager
@@ -920,8 +925,21 @@ private:
 
     /** Check whether the last unknown block a peer advertised is not yet known. */
     void ProcessBlockAvailability(NodeId nodeid) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    /** Records for ChainstateManager::m_pq_peer_reached_tip what a peer has shown. */
+    /** Records for ChainstateManager::m_pq_peers_reached_tip what a peer has shown. */
     void NotePeerReachedTip(const CNodeState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /**
+     * Whether what a peer shows of its chain counts for ChainstateManager::m_pq_peers_reached_tip,
+     * and if so, what tells the peer from the others that count. It counts if this node chose
+     * it by its own rules and exchanges transactions and blocks with it. Not: a peer that
+     * connected to this node, one the operator named (-connect, -addnode, the RPCs), a
+     * block-relay-only peer, a feeler, a connection made to a masternode for a quorum, or a
+     * peer on this machine or in a private network, where a copy of this node may run. Two
+     * peers in the same group of addresses count as one, as they do when the node picks its
+     * peers. On regtest every peer is on this machine, and each counts for itself.
+     */
+    std::optional<std::pair<bool, uint64_t>> PQTipWitness(const CNode& node) const;
+    //! The peers that count and have shown a block with at least the work of the tip, since the node started
+    std::set<std::pair<bool, uint64_t>> m_pq_tip_witnesses GUARDED_BY(cs_main);
     /** Update tracking information about which blocks a peer is assumed to have. */
     void UpdateBlockAvailability(NodeId nodeid, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool CanDirectFetch() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1513,11 +1531,24 @@ void PeerManagerImpl::ProcessBlockAvailability(NodeId nodeid)
 
 void PeerManagerImpl::NotePeerReachedTip(const CNodeState& state)
 {
-    // A peer this node chose to connect to shows a block with at least the work of the tip:
-    // what a wallet waits for before it signs with a state (interfaces::Chain::PQState)
-    if (state.m_is_inbound || state.pindexBestKnownBlock == nullptr || m_chainman.m_pq_peer_reached_tip) return;
+    // Enough peers of this node's own choosing show a block with at least the work of the
+    // tip: what a wallet waits for before it signs with a state (interfaces::Chain::PQState).
+    // One is not enough. It may be another copy of this node, or whoever keeps the node
+    // behind, and it need only answer before an honest peer does.
+    static constexpr size_t PQ_PEERS_AT_TIP{3};
+    if (!state.m_pq_tip_witness || state.pindexBestKnownBlock == nullptr || m_chainman.m_pq_peers_reached_tip) return;
     const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
-    if (tip != nullptr && state.pindexBestKnownBlock->nChainWork >= tip->nChainWork) m_chainman.m_pq_peer_reached_tip = true;
+    if (tip == nullptr || state.pindexBestKnownBlock->nChainWork < tip->nChainWork) return;
+    m_pq_tip_witnesses.insert(*state.m_pq_tip_witness);
+    if (m_pq_tip_witnesses.size() >= PQ_PEERS_AT_TIP) m_chainman.m_pq_peers_reached_tip = true;
+}
+
+std::optional<std::pair<bool, uint64_t>> PeerManagerImpl::PQTipWitness(const CNode& node) const
+{
+    if (!node.IsFullOutboundConn() || node.m_masternode_connection || node.m_masternode_probe_connection) return std::nullopt;
+    if (node.addr.IsRoutable()) return std::pair{true, node.nKeyedNetGroup};
+    if (m_chainparams.GetChainType() == ChainType::REGTEST) return std::pair{false, static_cast<uint64_t>(node.GetId())};
+    return std::nullopt;
 }
 
 void PeerManagerImpl::UpdateBlockAvailability(NodeId nodeid, const uint256 &hash)
@@ -1813,7 +1844,7 @@ void PeerManagerImpl::InitializeNode(CNode& node, ServiceFlags our_services) {
     NodeId nodeid = node.GetId();
     {
         LOCK(cs_main);
-        m_node_states.emplace_hint(m_node_states.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(node.IsInboundConn()));
+        m_node_states.emplace_hint(m_node_states.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(node.IsInboundConn(), PQTipWitness(node)));
         assert(WITH_LOCK(m_object_request_mutex, return m_object_request.Count(nodeid)) == 0);
     }
 

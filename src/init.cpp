@@ -872,7 +872,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     argsman.AddArg("-blockmaxsize=<n>", strprintf("Set maximum block size in bytes (default: %d)", DEFAULT_BLOCK_MAX_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockmintxfee=<amt>", strprintf("Set lowest fee rate (in %s/kB) for transactions to be included in block creation. (default: %s)", CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
-    argsman.AddArg("-pqstatefulwithoutpeer", "Let wallets sign with a state before a peer that this node connected to has shown the block at the node's tip (regtest only). A node that was put back from a copy cannot tell that it is behind until a peer says so.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-pqstatefulwithoutpeer", "Let wallets sign with a state before three peers of this node's own choosing have shown the block at the node's tip (regtest and devnets only). A node that was put back from a copy cannot tell that it is behind until its peers say so.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-pqtestuntracked", "Do not record which blocks hold a post-quantum tripwire proof, as a version without that code does not (regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-pqlockdownsignal", "Signal for the miner lockdown, which retires ECDSA-only spending, in blocks this node creates (default: 0). See setpqlockdownsignal.", ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
@@ -1564,8 +1564,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     ValidationCacheSizes validation_cache_sizes{};
     ApplyArgsManOptions(args, validation_cache_sizes);
     pqsig::SetLockdownSignal(args.GetBoolArg("-pqlockdownsignal", false));
-    if (args.GetBoolArg("-pqstatefulwithoutpeer", false) && chainparams.GetChainType() != ChainType::REGTEST) {
-        return InitError(Untranslated("-pqstatefulwithoutpeer is for regtest only"));
+    if (args.GetBoolArg("-pqstatefulwithoutpeer", false) && chainparams.GetChainType() != ChainType::REGTEST && chainparams.GetChainType() != ChainType::DEVNET) {
+        return InitError(Untranslated("-pqstatefulwithoutpeer is for regtest and devnets only"));
     }
     if (args.GetBoolArg("-pqtestuntracked", false)) {
         if (chainparams.GetChainType() != ChainType::REGTEST) {
@@ -2334,7 +2334,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // were connected under another tripwire key or deployment schedule, are disconnected
         // now. They are connected again with the blocks that arrive.
         LOCK(::cs_main);
-        if (args.GetBoolArg("-pqstatefulwithoutpeer", false)) chainman.m_pq_peer_reached_tip = true;
+        if (args.GetBoolArg("-pqstatefulwithoutpeer", false)) chainman.m_pq_peers_reached_tip = true;
         if (const CBlockIndex* tip{chainman.ActiveChain().Tip()}) {
             pqsig::SetOutputsActiveAtTip(GetPQRetirementState(tip, chainman).pq_active);
         }
