@@ -89,8 +89,10 @@ public:
     void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
     //! Signs for a transaction that waits with a lock of BLS12-381, with the quorum type that signs
-    //! now. `retry` signs again where a vote was cast before and its session ran out.
-    void Relock(const CTransaction& tx, bool retry) EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests, !cs_creating);
+    //! now. `retry` signs again where a vote was cast before and its session ran out. False if the
+    //! transaction cannot be signed for now: a parent of it in the mempool has no final lock yet.
+    [[nodiscard]] bool Relock(const CTransaction& tx, bool retry)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests, !cs_creating);
 
 private:
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;

@@ -62,6 +62,18 @@ void CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& has
                                                                              .limited = limited});
 }
 
+void CInstantSendManager::DropLimitedLocksOf(NodeId from)
+{
+    LOCK(cs_pendingLocks);
+    std::erase_if(pendingInstantSendLocks, [&](const auto& entry) {
+        return entry.second.limited && !entry.second.verified && entry.second.node_id == from;
+    });
+    for (auto it = m_held_locks.begin(); it != m_held_locks.end();) {
+        const auto current{it++};
+        if (current->second.pending.limited && current->second.pending.node_id == from) EraseHeldLock(current);
+    }
+}
+
 void CInstantSendManager::SetFetchPendingActive(bool active)
 {
     LOCK(cs_pendingLocks);
@@ -520,7 +532,7 @@ void CInstantSendManager::ReleaseHeldLocks()
     AssertLockHeld(cs_pendingLocks);
     // The chain has decided: a held lock is checked like one that arrives now. Those that find no
     // room wait for the ones before them to be checked.
-    while (!m_held_locks.empty() && pendingInstantSendLocks.size() < MAX_PENDING_INSTANTSEND_LOCKS) {
+    while (!m_held_locks.empty() && pendingInstantSendLocks.size() < MAX_PENDING_FROM_HELD) {
         const auto first{m_held_locks.begin()};
         pendingInstantSendLocks.try_emplace(first->second.islock_hash, first->second.pending);
         EraseHeldLock(first);

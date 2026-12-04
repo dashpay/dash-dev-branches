@@ -117,9 +117,13 @@ private:
     static constexpr size_t RELOCK_SESSION_BUDGET{24};
     //! A session that has not given a signature after this long has run out (CSigSharesManager::SESSION_NEW_SHARES_TIMEOUT)
     static constexpr int64_t RELOCK_RETRY_SECONDS{65};
+    //! How often the list is gone through again for the transactions whose parents had to be locked first
+    static constexpr int64_t RELOCK_RESTART_SECONDS{5};
     mutable Mutex cs_relock;
     std::vector<uint256> m_relock_queue GUARDED_BY(cs_relock);
     size_t m_relock_next GUARDED_BY(cs_relock){0};
+    bool m_relock_deferred GUARDED_BY(cs_relock){false};
+    int64_t m_relock_restarted GUARDED_BY(cs_relock){0};
     std::map<uint256, RelockInFlight> m_relock_in_flight GUARDED_BY(cs_relock);
 
     Uint256HashSet ProcessPendingInstantSendLocks(

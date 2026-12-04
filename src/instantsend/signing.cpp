@@ -396,10 +396,13 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
     TrySignInstantSendLock(tx);
 }
 
-void InstantSendSigner::Relock(const CTransaction& tx, bool retry)
+bool InstantSendSigner::Relock(const CTransaction& tx, bool retry)
 {
-    if (!IsInstantSendMempoolSigningEnabled()) return;
+    if (!IsInstantSendMempoolSigningEnabled()) return false;
+    // Not while a parent in the mempool has no lock that is final: signing would be refused, and nothing started
+    if (!CheckCanLock(tx, /*printDebug=*/false, Params().GetConsensus())) return false;
     ProcessTx(tx, /*fRetroactive=*/retry, Params().GetConsensus());
+    return true;
 }
 
 bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroactive, Consensus::LLMQType llmqType,

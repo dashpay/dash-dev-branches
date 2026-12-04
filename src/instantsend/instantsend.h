@@ -102,6 +102,8 @@ private:
     Uint256HashSet m_held_lock_hashes GUARDED_BY(cs_pendingLocks);
     std::map<NodeId, HeldFromPeer> m_held_from_peer GUARDED_BY(cs_pendingLocks);
     size_t m_held_lock_inputs GUARDED_BY(cs_pendingLocks){0};
+    //! Held locks are checked as room appears, and leave this much of the room to the locks that arrive meanwhile
+    static constexpr size_t MAX_PENDING_FROM_HELD{MAX_PENDING_INSTANTSEND_LOCKS / 2};
     void EraseHeldLock(Uint256HashMap<HeldLock>::iterator it) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
     void ReleaseHeldLocks() EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
     // Regtest-only: when false, FetchPendingLocks() hands out nothing so tests can queue a deterministic batch
@@ -203,6 +205,9 @@ public:
     //! `limited`: see PendingISLockFromPeer
     void EnqueueInstantSendLock(NodeId from, const uint256& hash, std::shared_ptr<instantsend::InstantSendLock> islock,
                                 bool limited = false) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    //! A lock of BLS24-509 of this peer, which proved no masternode key, failed its verification: the others it
+    //! has waiting or held, unverified, are not checked. By the peer's id, whether it is still connected or not.
+    void DropLimitedLocksOf(NodeId from) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void SetFetchPendingActive(bool active) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     [[nodiscard]] std::vector<CTransactionRef> PrepareTxToRetry()
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry);

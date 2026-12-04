@@ -122,14 +122,13 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
         auto nodeId = pending.node_id;
         const auto& islock = pending.islock;
 
-        if (llmq_params.bls24 && nodeId != -1 && m_peer_manager->PeerDiscreditedBls24(nodeId)) {
-            // Queued before another lock of the peer failed: not checked
-            continue;
-        }
         CBLSSignature sig = islock->sig.Get();
         if (!sig.IsValid()) {
             data->batchVerifier.badSources.emplace(nodeId);
-            if (llmq_params.bls24 && nodeId != -1) m_peer_manager->PeerDiscreditBls24(nodeId);
+            if (llmq_params.bls24 && nodeId != -1) {
+                m_peer_manager->PeerDiscreditBls24(nodeId);
+                if (pending.limited) m_is_manager.DropLimitedLocksOf(nodeId);
+            }
             continue;
         }
 
@@ -241,6 +240,10 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
                 // The score stays what it is for an unlucky peer. A batch of BLS24-509 costs fifteen
                 // times one of BLS12-381, so this was the one batch checked for the peer.
                 m_peer_manager->PeerDiscreditBls24(nodeId);
+                // And what it has waiting is not checked, whether it is still connected or not. Only of a peer
+                // that proved no masternode key: a masternode relays many locks, and one that fails here,
+                // because this node sees other quorums for its cycle, says nothing about the others.
+                if (pending.limited) m_is_manager.DropLimitedLocksOf(nodeId);
             }
             if (message_bad) {
                 badISLocks.emplace(hash);
@@ -328,8 +331,8 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     // Members and masternodes relay over connections that proved a masternode key; of any other peer few locks of
     // BLS24-509 are verified together (CInstantSendManager::MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH)
     const bool limited{bls24_lock && pfrom.GetVerifiedProRegTxHash().IsNull()};
-    if (bls24_lock && m_peer_manager->PeerDiscreditedBls24(from)) {
-        // A lock of BLS24-509 from this peer failed its verification; the others are learnt from another
+    if (limited && m_peer_manager->PeerDiscreditedBls24(from)) {
+        // A lock of BLS24-509 from this peer just failed its verification; for a while they are learnt from another
         return;
     }
     if (!bls24_lock && tip != nullptr && !TakesBls12Locks(tip)) {
@@ -740,6 +743,7 @@ void NetInstantSend::RelockForBls24(const CBlockIndex* pindex)
     LOCK(cs_relock);
     m_relock_queue = std::move(queue);
     m_relock_next = 0;
+    m_relock_deferred = false;
     if (m_relock_queue.empty()) m_relock_in_flight.clear();
 }
 
@@ -754,6 +758,9 @@ void NetInstantSend::RelockStep()
         const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
         return islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION;
     };
+    // The sessions that are open: those of the transactions that were started and have not run out. A
+    // transaction is started or started again while they are fewer than the budget, whatever its own number,
+    // so that one with more inputs than the budget has its turn too.
     size_t sessions{0};
     for (auto it = m_relock_in_flight.begin(); it != m_relock_in_flight.end();) {
         const CTransactionRef tx{waits_for_bls24(it->first) ? m_mempool.get(it->first) : nullptr};
@@ -762,9 +769,13 @@ void NetInstantSend::RelockStep()
             it = m_relock_in_flight.erase(it);
             continue;
         }
-        if (now - it->second.started >= RELOCK_RETRY_SECONDS && sessions + it->second.sessions <= RELOCK_SESSION_BUDGET) {
-            // Its signing sessions ran out (a member was not there, an announcement was dropped): once more
-            m_signer->Relock(*tx, /*retry=*/true);
+        if (now - it->second.started >= RELOCK_RETRY_SECONDS) {
+            // Its signing sessions ran out (a member was not there, an announcement was dropped): once more,
+            // when there is room
+            if (sessions >= RELOCK_SESSION_BUDGET || !m_signer->Relock(*tx, /*retry=*/true)) {
+                ++it;
+                continue;
+            }
             it->second.started = now;
         }
         sessions += it->second.sessions;
@@ -778,11 +789,22 @@ void NetInstantSend::RelockStep()
         if (m_relock_in_flight.count(txid) != 0 || !waits_for_bls24(txid)) continue;
         const CTransactionRef tx{m_mempool.get(txid)};
         if (tx == nullptr) continue;
+        if (!m_signer->Relock(*tx, /*retry=*/false)) {
+            // A parent of it in the mempool waits for its own lock of BLS24-509, and the list is in the order
+            // of the hashes: it opens no session and takes none of the budget, and its turn comes again
+            m_relock_deferred = true;
+            continue;
+        }
         // An input lock for each input and the lock itself
         const size_t tx_sessions{instantsend::GetLockInputs(*tx).size() + 1};
-        m_signer->Relock(*tx, /*retry=*/false);
         m_relock_in_flight.emplace(txid, RelockInFlight{now, tx_sessions});
         sessions += tx_sessions;
+    }
+    if (m_relock_next >= m_relock_queue.size() && m_relock_deferred && now - m_relock_restarted >= RELOCK_RESTART_SECONDS) {
+        // Through the list once more, for the children of what has been locked meanwhile
+        m_relock_next = 0;
+        m_relock_deferred = false;
+        m_relock_restarted = now;
     }
 }
 
