@@ -1742,11 +1742,17 @@ public:
         const CBlockIndex* const tip{chainman().ActiveChain().Tip()};
         const pqsig::RetirementState state{GetPQRetirementState(tip, chainman())};
         const CBlockIndex* const best_header{chainman().m_best_header};
+        const bool initial_download{tip == nullptr || chainman().IsInitialBlockDownload()};
+        const bool peer_reached_tip{chainman().m_pq_peer_reached_tip};
+        const bool blocks_ahead{pqsig::HeadersShowBlocksAhead(tip, best_header, GetTime())};
         return {.active = state.pq_active,
                 .retirement_scheduled = state.retirement_height.has_value(),
                 .ecdsa_retired = state.ecdsa_retired,
                 .height = tip ? tip->nHeight : -1,
-                .synced = tip != nullptr && !chainman().IsInitialBlockDownload() && !pqsig::HeadersShowBlocksAhead(tip, best_header),
+                .initial_download = initial_download,
+                .peer_reached_tip = peer_reached_tip,
+                .blocks_ahead = blocks_ahead,
+                .synced = !initial_download && peer_reached_tip && !blocks_ahead,
                 .instantsend_cutoff = pqsig::IsInstantSendCutoffAtTip()};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }

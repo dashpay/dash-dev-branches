@@ -189,6 +189,7 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::BOOL, "ecdsa_retired", /*optional=*/true, "Whether spends that rest on ECDSA alone are invalid"},
                 {RPCResult::Type::BOOL, "stateful_allowed", /*optional=*/true, "Whether SHRINCS keys that have states left sign on their stateful path. Off unless turned on with pqsetstateful"},
                 {RPCResult::Type::STR, "stateful_ended", /*optional=*/true, "Why stateful signing ended in this wallet, if it did. It cannot start again"},
+                {RPCResult::Type::STR, "stateful_waiting", /*optional=*/true, "Why SHRINCS keys sign on the stateless path for now although stateful signing is allowed: what the wallet waits for"},
                 {RPCResult::Type::ARR, "warnings", /*optional=*/true, "What needs attention", {{RPCResult::Type::STR, "", ""}}},
                 {RPCResult::Type::BOOL, "change_is_post_quantum", /*optional=*/true, "Whether change goes to a post-quantum address"},
                 {RPCResult::Type::OBJ_DYN, "types", /*optional=*/true, "Per address type",
@@ -232,6 +233,7 @@ RPCHelpMan pqgetwalletinfo()
     result.pushKV("ecdsa_retired", chain_state.ecdsa_retired);
     result.pushKV("stateful_allowed", man->IsStatefulAllowed());
     if (const auto ended{man->GetStatefulEnded()}) result.pushKV("stateful_ended", ended->reason);
+    if (const std::string waiting{man->StatefulWaitingReason()}; !waiting.empty()) result.pushKV("stateful_waiting", waiting);
     UniValue warnings(UniValue::VARR);
     for (const std::string& warning : man->Warnings()) warnings.push_back(warning);
     result.pushKV("warnings", warnings);

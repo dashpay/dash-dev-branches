@@ -207,6 +207,10 @@ public:
      * signatures, which is the state a restored snapshot of the machine is in.
      */
     void SetCaughtUpCheck(std::function<bool()> caught_up);
+    /** Why the wallet does not count as caught up, for the user. Empty if it does. */
+    void SetWaitingReason(std::function<std::string()> waiting_reason);
+    /** Why stateful signing waits although it is allowed, or empty. */
+    std::string StatefulWaitingReason() const;
     /**
      * The seed of this wallet was generated in this session, by this wallet, which is the only
      * time it is known not to exist anywhere else. Not recorded: a wallet loaded from a file
@@ -350,6 +354,7 @@ private:
     std::optional<bool> m_caught_up_in_estimate;
     PQChainState m_chain_state;
     std::function<bool()> m_caught_up;
+    std::function<std::string()> m_waiting_reason;
     //! What FinishLoad() decided and CommitLoad() has yet to record.
     bool m_load_is_copy{false};
     //! The keys this wallet signed statefully with are marked as reused. None is added after that.

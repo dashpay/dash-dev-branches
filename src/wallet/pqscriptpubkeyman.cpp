@@ -380,6 +380,20 @@ void PQScriptPubKeyMan::SetCaughtUpCheck(std::function<bool()> caught_up)
     m_caught_up = std::move(caught_up);
 }
 
+void PQScriptPubKeyMan::SetWaitingReason(std::function<std::string()> waiting_reason)
+{
+    LOCK(m_wallet_mutex);
+    m_waiting_reason = std::move(waiting_reason);
+}
+
+std::string PQScriptPubKeyMan::StatefulWaitingReason() const
+{
+    LOCK(m_wallet_mutex);
+    if (!IsStatefulAllowed() || CaughtUp()) return {};
+    std::string reason{m_waiting_reason ? m_waiting_reason() : std::string{}};
+    return reason.empty() ? "the wallet has not caught up with the chain" : reason;
+}
+
 bool PQScriptPubKeyMan::CaughtUp() const
 {
     // One answer for a transaction that is sized and then signed: a header that arrives in
@@ -1194,8 +1208,8 @@ std::vector<std::string> PQScriptPubKeyMan::Warnings() const
     if (m_ended && m_ended->another_signer) {
         out.push_back(strprintf("Another wallet signs with this wallet's seed (%s).", m_ended->reason));
     }
-    if (IsStatefulWaiting()) {
-        out.push_back("SHRINCS keys sign on the stateless path until this wallet has caught up with the chain: it may not have seen every signature made with its keys.");
+    if (const std::string waiting{StatefulWaitingReason()}; !waiting.empty()) {
+        out.push_back(strprintf("SHRINCS keys sign on the stateless path until this wallet has caught up with the chain (%s): it may not have seen every signature made with its keys.", waiting));
     }
     return out;
 }

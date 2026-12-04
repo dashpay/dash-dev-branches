@@ -114,13 +114,23 @@ bool IsEcdsaRetiredAtTip();
 /** Record what the questions above answer for the block that follows the one state is for. */
 void SetStateAtTip(const RetirementState& state);
 
+//! How far ahead of this node's clock a header may be dated and still count in HeadersShowBlocksAhead()
+static constexpr int64_t HEADER_CLOCK_TOLERANCE{2 * 60};
+
 /**
- * Whether best_header shows blocks beyond tip that a wallet has to see before it signs with a
- * state: more than one block, or one that took work to make. A single header of next to no
- * work is what a peer makes for nothing where the rules allow a block of the least difficulty,
- * and it stays the best header for as long as its block does not come.
+ * Whether the headers this node has show blocks beyond tip that a wallet has to see before it
+ * signs with a state. Headers at the top of the best chain of headers that are dated ahead of
+ * the clock (now, in seconds) are left out first; what remains counts if it has more work than
+ * the tip.
+ *
+ * A header stays the best one for as long as its block does not come, so whoever makes one
+ * and keeps the block holds every such wallet on large signatures. A header that counts
+ * therefore has to cost what a block costs at that moment. Where the rules let a block that
+ * is dated long enough after the one before it have less work, a header can claim that date
+ * before the time has come, and such a header is dated ahead of the clock. A block that an
+ * honest miner has just made is not.
  */
-bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header);
+bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header, int64_t now);
 
 /**
  * Whether this node records which blocks hold a tripwire proof, which it always does. A test

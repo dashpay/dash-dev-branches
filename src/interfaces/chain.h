@@ -322,7 +322,14 @@ public:
         bool ecdsa_retired{false};
         //! Height of the tip, -1 without one.
         int height{-1};
-        //! The node is not in initial block download and knows of no header beyond its tip.
+        //! The node is in initial block download.
+        bool initial_download{false};
+        //! Since the node started, a peer it connected to has shown a block with at least the
+        //! work of the tip.
+        bool peer_reached_tip{false};
+        //! The node has headers of blocks beyond its tip (pqsig::HeadersShowBlocksAhead).
+        bool blocks_ahead{false};
+        //! None of the three stands in the way: as far as the node can tell, its tip is the chain's.
         bool synced{false};
         //! The retirement is so close that masternodes no longer lock transactions it makes invalid.
         bool instantsend_cutoff{false};

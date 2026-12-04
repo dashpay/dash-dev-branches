@@ -925,6 +925,8 @@ private:
 
     /** Check whether the last unknown block a peer advertised is not yet known. */
     void ProcessBlockAvailability(NodeId nodeid) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Records for ChainstateManager::m_pq_peer_reached_tip what a peer has shown. */
+    void NotePeerReachedTip(const CNodeState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Update tracking information about which blocks a peer is assumed to have. */
     void UpdateBlockAvailability(NodeId nodeid, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     bool CanDirectFetch() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1511,6 +1513,16 @@ void PeerManagerImpl::ProcessBlockAvailability(NodeId nodeid)
             state->hashLastUnknownBlock.SetNull();
         }
     }
+    NotePeerReachedTip(*state);
+}
+
+void PeerManagerImpl::NotePeerReachedTip(const CNodeState& state)
+{
+    // A peer this node chose to connect to shows a block with at least the work of the tip:
+    // what a wallet waits for before it signs with a state (interfaces::Chain::PQState)
+    if (state.m_is_inbound || state.pindexBestKnownBlock == nullptr || m_chainman.m_pq_peer_reached_tip) return;
+    const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
+    if (tip != nullptr && state.pindexBestKnownBlock->nChainWork >= tip->nChainWork) m_chainman.m_pq_peer_reached_tip = true;
 }
 
 void PeerManagerImpl::UpdateBlockAvailability(NodeId nodeid, const uint256 &hash)
@@ -1526,6 +1538,7 @@ void PeerManagerImpl::UpdateBlockAvailability(NodeId nodeid, const uint256 &hash
         if (state->pindexBestKnownBlock == nullptr || pindex->nChainWork >= state->pindexBestKnownBlock->nChainWork) {
             state->pindexBestKnownBlock = pindex;
         }
+        NotePeerReachedTip(*state);
     } else {
         // An unknown block was announced; just assume that the latest one is the best one.
         state->hashLastUnknownBlock = hash;

@@ -8,6 +8,7 @@
 #include <key.h>
 #include <key_io.h>
 #include <policy/policy.h>
+#include <pow.h>
 #include <pqsig/pqscript.h>
 #include <pqsig/pqsig.h>
 #include <pqsig/retirement.h>
@@ -318,47 +319,98 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
 {
-    // A wallet does not sign with a state while headers show blocks it has not seen. A single
-    // header of next to no work does not count: where a block of the least difficulty is
-    // allowed, a peer makes one for nothing and never sends the block.
-    const auto block{[](const CBlockIndex* prev, uint32_t bits) {
+    // A wallet does not sign with a state while headers show blocks it has not seen. A header
+    // counts if it costs what a block costs at that moment: one that is dated ahead of the
+    // clock, to claim less work than a block needs now, does not.
+    const auto block{[](const CBlockIndex* prev, uint32_t bits, int64_t time) {
         auto index{std::make_unique<CBlockIndex>()};
         index->pprev = const_cast<CBlockIndex*>(prev);
         index->nHeight = prev ? prev->nHeight + 1 : 0;
         index->nBits = bits;
+        index->nTime = static_cast<uint32_t>(time);
         index->nChainWork = (prev ? prev->nChainWork : arith_uint256{}) + GetBlockProof(*index);
         return index;
     }};
     constexpr uint32_t HARD{0x1b0404cb};
     constexpr uint32_t EASY{0x1e0fffff};
-    const auto genesis{block(nullptr, HARD)};
-    const auto tip{block(genesis.get(), HARD)};
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), nullptr));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(nullptr, tip.get()));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), tip.get()));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), genesis.get()));
+    constexpr int64_t T{1'800'000'000};
+    constexpr int64_t TOLERANCE{pqsig::HEADER_CLOCK_TOLERANCE};
+    const auto genesis{block(nullptr, HARD, T - 150)};
+    const auto tip{block(genesis.get(), HARD, T)};
+    const int64_t now{T + 30};
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), nullptr, now));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(nullptr, tip.get(), now));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), tip.get(), now));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), genesis.get(), now));
 
-    // A block as hard as the tip, or two thirds as hard, is one to wait for
-    const auto next{block(tip.get(), HARD)};
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), next.get()));
-    const auto easier{block(tip.get(), 0x1b060730)};
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), easier.get()));
-    // A rival of the tip with a little more work is not a block ahead
-    const auto rival{block(genesis.get(), 0x1b0404ca)};
+    // One block made now is one to wait for, whatever work it has: also a third of the tip's,
+    // which is what the next block may have after a long gap, and also the least there is
+    for (const uint32_t bits : {HARD, uint32_t{0x1b0c0e61}, EASY}) {
+        const auto next{block(tip.get(), bits, now)};
+        BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), next.get(), now));
+        // A miner's clock may be a little ahead of this node's
+        const auto ahead{block(tip.get(), bits, now + TOLERANCE)};
+        BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), ahead.get(), now));
+        const auto too_far{block(tip.get(), bits, now + TOLERANCE + 1)};
+        BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), too_far.get(), now));
+        // When the clock has caught up with its date it is a block that could have been made
+        BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), too_far.get(), now + 1));
+    }
+    // A rival of the tip with more work is a chain to move to
+    const auto rival{block(genesis.get(), 0x1b0404ca, T)};
     BOOST_REQUIRE(rival->nChainWork > tip->nChainWork);
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), rival.get()));
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), rival.get(), now));
 
-    // One header of the least difficulty on a tip that took work is not
-    const auto cheap{block(tip.get(), EASY)};
-    BOOST_REQUIRE(cheap->nChainWork > tip->nChainWork);
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), cheap.get()));
-    // Two of them are: the second cannot be had for nothing while the tip is recent
-    const auto cheap_again{block(cheap.get(), EASY)};
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), cheap_again.get()));
-    // Where every block is of the least difficulty, as on a regtest chain, each one counts
-    const auto easy_tip{block(genesis.get(), EASY)};
-    const auto easy_next{block(easy_tip.get(), EASY)};
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(easy_tip.get(), easy_next.get()));
+    // Headers dated ahead of the clock on top of each other do not count, however many
+    std::vector<std::unique_ptr<CBlockIndex>> chain;
+    const CBlockIndex* top{tip.get()};
+    for (int i = 0; i < 12; ++i) {
+        top = chain.emplace_back(block(top, EASY, T + 601 * (i + 1))).get();
+        BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), top, now));
+    }
+    // Nor does one of them hide a block that was made now and that they stand on
+    const auto real{block(tip.get(), HARD, now)};
+    const auto on_real{block(real.get(), EASY, now + 601)};
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), on_real.get(), now));
+
+    // What that is for, with the rules of the test network, which let a block that is dated
+    // more than ten minutes after the one before it have a tenth of its work, and one dated
+    // more than two hours after it the least there is. A chain of blocks made as fast as they
+    // should be, at the difficulty of the test network's first years:
+    const auto testnet{CreateChainParams(*m_node.args, ChainType::TESTNET)};
+    const Consensus::Params& consensus{testnet->GetConsensus()};
+    BOOST_REQUIRE(consensus.fPowAllowMinDifficultyBlocks);
+    std::vector<std::unique_ptr<CBlockIndex>> testnet_chain;
+    const CBlockIndex* testnet_tip{nullptr};
+    const int first_height{consensus.nPowDGWHeight + 100};
+    for (int i = 0; i < 30; ++i) {
+        auto index{block(testnet_tip, HARD, T + i * consensus.nPowTargetSpacing)};
+        index->nHeight = first_height + i;
+        testnet_tip = testnet_chain.emplace_back(std::move(index)).get();
+    }
+    const int64_t tip_time{testnet_tip->GetBlockTime()};
+    const auto header_at{[&](int64_t time) {
+        CBlockHeader header;
+        header.nTime = static_cast<uint32_t>(time);
+        return block(testnet_tip, GetNextWorkRequired(testnet_tip, &header, consensus), time);
+    }};
+    const arith_uint256 full_work{GetBlockProof(*header_at(tip_time + 1))};
+    // With the tip half a minute old, the cheaper headers are all dated ahead of the clock:
+    // whoever wants one that counts pays for a block
+    const auto tenth{header_at(tip_time + 4 * consensus.nPowTargetSpacing + 1)};
+    const auto least{header_at(tip_time + 2 * 60 * 60 + 1)};
+    BOOST_CHECK(GetBlockProof(*tenth) < full_work / 5);
+    BOOST_CHECK(GetBlockProof(*least) < GetBlockProof(*tenth));
+    const int64_t testnet_now{tip_time + 30};
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), testnet_now));
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, least.get(), testnet_now));
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, header_at(testnet_now).get(), testnet_now));
+    BOOST_CHECK(GetBlockProof(*header_at(testnet_now)) == full_work);
+    // Two of them on top of each other, which was enough under the rule before
+    const auto second{block(tenth.get(), EASY, tenth->GetBlockTime() + 601)};
+    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, second.get(), testnet_now));
+    // When the chain has stood still for ten minutes, a block costs a tenth, and so does a header
+    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), tenth->GetBlockTime()));
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

@@ -5163,6 +5163,18 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         const interfaces::Chain::PQState state{chain().pqState()};
         return state.synced && m_last_block_processed_height >= state.height;
     });
+    m_pq_spk_man->SetWaitingReason([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::string {
+        if (!HaveChain()) return "the wallet has no node to ask";
+        const interfaces::Chain::PQState state{chain().pqState()};
+        if (state.initial_download) return "the node is still downloading the chain";
+        if (!state.peer_reached_tip) {
+            return "since the node started, no peer that it connected to has shown the block at its tip or a later one; a "
+                   "node that was put back from a copy cannot tell that it is behind until a peer says so";
+        }
+        if (state.blocks_ahead) return "the node has headers of blocks that it does not have yet";
+        if (m_last_block_processed_height < state.height) return "the wallet has not yet processed the block at the node's tip";
+        return {};
+    });
     return m_pq_spk_man.get();
 }
 
