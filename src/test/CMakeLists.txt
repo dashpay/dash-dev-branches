@@ -184,6 +184,7 @@ target_json_data_sources(test_bitcoin
 )
 target_json_data_sources(test_bitcoin
   data/bip39_vectors.json
+  data/bls24_vectors.json
   data/proposals_invalid.json
   data/proposals_valid.json
   data/trivially_invalid.json

@@ -9,9 +9,13 @@
 #include <bls24/fr.h>
 #include <random.h>
 #include <streams.h>
+#include <test/data/bls24_vectors.json.h>
+#include <test/util/json.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
+
+#include <univalue.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -386,6 +390,101 @@ BOOST_AUTO_TEST_CASE(reference_vectors)
     bls24::G1 g1;
     BOOST_REQUIRE(g1.Decode(ParseHex(G1_GENERATOR)));
     BOOST_CHECK(bls24::InSubgroupByOrder(g1));
+}
+
+BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_rejection)
+{
+    // src/test/data/bls24_vectors.json is written by contrib/bls24/reference.py --json, which verifies with a pairing of
+    // its own and decodes with a decoder of its own: what it accepts and rejects is what this code accepts and rejects
+    const UniValue all{read_json(json_tests::bls24_vectors)};
+    BOOST_REQUIRE_EQUAL(all.size(), 1U);
+    const UniValue& vectors{all[0]};
+    const auto g1 = [](const UniValue& hex) {
+        bls24::G1 point;
+        BOOST_REQUIRE(point.Decode(ParseHex(hex.get_str())));
+        return point;
+    };
+    const auto g2 = [](const UniValue& hex) {
+        bls24::G2 point;
+        BOOST_REQUIRE(point.Decode(ParseHex(hex.get_str())));
+        return point;
+    };
+
+    BOOST_REQUIRE_EQUAL(vectors["verification"].size(), 5U);
+    for (const UniValue& vector : vectors["verification"].getValues()) {
+        BOOST_CHECK_MESSAGE(bls24::Verify(g2(vector["public_key"]), uint256{ParseHex(vector["message"].get_str())},
+                                          g1(vector["signature"])) == vector["valid"].get_bool(),
+                            vector["case"].get_str());
+    }
+
+    const UniValue& recovery{vectors["recovery"]};
+    const uint256 message{ParseHex(recovery["message"].get_str())};
+    std::vector<bls24::G1> shares;
+    std::vector<uint256> ids;
+    for (size_t i{0}; i < recovery["ids"].size(); i++) {
+        ids.emplace_back(ParseHex(recovery["ids"][i].get_str()));
+        shares.push_back(g1(recovery["signature_shares"][i]));
+    }
+    const auto recover = [&](const UniValue& members) {
+        std::vector<const bls24::G1*> member_shares;
+        std::vector<uint256> member_ids;
+        for (const UniValue& member : members.getValues()) {
+            member_shares.push_back(&shares[member.getInt<int>()]);
+            member_ids.push_back(ids[member.getInt<int>()]);
+        }
+        bls24::G1 recovered;
+        BOOST_REQUIRE(bls24::Recover(recovered, member_shares, member_ids));
+        return recovered;
+    };
+    BOOST_REQUIRE_EQUAL(recovery["members"].size(), 3U);
+    for (const UniValue& members : recovery["members"].getValues()) {
+        const bls24::G1 recovered{recover(members)};
+        BOOST_CHECK_EQUAL(HexStr(Encoded(recovered)), recovery["recovered"].get_str());
+        BOOST_CHECK(bls24::Verify(g2(recovery["public_key"]), message, recovered));
+    }
+    const bls24::G1 too_few{recover(recovery["too_few"]["members"])};
+    BOOST_CHECK_EQUAL(HexStr(Encoded(too_few)), recovery["too_few"]["result"].get_str());
+    BOOST_CHECK(!bls24::Verify(g2(recovery["public_key"]), message, too_few));
+
+    const UniValue& aggregate{vectors["aggregate"]};
+    std::vector<bls24::G2> keys;
+    std::vector<bls24::G1> signatures;
+    for (size_t i{0}; i < aggregate["public_keys"].size(); i++) {
+        keys.push_back(g2(aggregate["public_keys"][i]));
+        signatures.push_back(g1(aggregate["signatures"][i]));
+    }
+    std::vector<const bls24::G2*> key_pointers;
+    std::vector<const bls24::G1*> signature_pointers;
+    for (size_t i{0}; i < keys.size(); i++) {
+        key_pointers.push_back(&keys[i]);
+        signature_pointers.push_back(&signatures[i]);
+    }
+    const std::vector<bls24::Scalar> factors{bls24::SecureAggregationFactors(key_pointers)};
+    const bls24::G2 aggregate_key{bls24::WeightedSum(key_pointers, factors)};
+    const bls24::G1 aggregate_signature{bls24::WeightedSum(signature_pointers, factors)};
+    BOOST_CHECK_EQUAL(HexStr(Encoded(aggregate_key)), aggregate["aggregate_key"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(aggregate_signature)), aggregate["aggregate_signature"].get_str());
+    BOOST_CHECK(bls24::Verify(g2(aggregate["aggregate_key"]), uint256{ParseHex(aggregate["message"].get_str())},
+                              g1(aggregate["aggregate_signature"])));
+
+    BOOST_REQUIRE_EQUAL(vectors["rejected"].size(), 18U);
+    for (const UniValue& vector : vectors["rejected"].getValues()) {
+        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
+        bls24::G1 point1;
+        bls24::G2 point2;
+        const bool decoded{vector["group"].get_str() == "G1" ? point1.Decode(encoding) : point2.Decode(encoding)};
+        BOOST_CHECK_MESSAGE(!decoded, vector["group"].get_str() + ": " + vector["case"].get_str());
+    }
+    BOOST_REQUIRE_EQUAL(vectors["accepted"].size(), 6U);
+    for (const UniValue& vector : vectors["accepted"].getValues()) {
+        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
+        bls24::G1 point1;
+        bls24::G2 point2;
+        const bool is_g1{vector["group"].get_str() == "G1"};
+        BOOST_CHECK_MESSAGE(is_g1 ? point1.Decode(encoding) : point2.Decode(encoding), vector["case"].get_str());
+        BOOST_CHECK_EQUAL(is_g1 ? point1.IsInfinity() : point2.IsInfinity(), vector["infinity"].get_bool());
+        BOOST_CHECK_EQUAL(is_g1 ? HexStr(Encoded(point1)) : HexStr(Encoded(point2)), vector["encoding"].get_str());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(secret_scalar_bounds)

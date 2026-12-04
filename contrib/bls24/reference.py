@@ -17,13 +17,21 @@ every constant from the curve seed and reproduces
     public key, the weights of a secure aggregate, the key that encrypts a DKG share and the
     proof of possession of an operator key for a masternode on a chain.
 
-Run it to print the vectors that src/test/bls24_tests.cpp checks. It does not
-implement the pairing.
+  - decoding, with every encoding a decoder has to reject,
+  - verification, by its own pairing: the ate pairing computed in F_p[w]/(w^24 - 2*w^12 + 2)
+    with the final exponentiation as one power, a few seconds a verification,
+  - the recovery of a signature from signature shares and a secure aggregate.
 
-  reference.py                 the vectors, as the tests have them
-  reference.py --markdown      the same with every input in full, as a section of a document
-  reference.py --update FILE   writes that section into FILE, between the two marker lines
-  reference.py --check FILE    fails if the section of FILE is not what --update would write
+Run it to print the vectors that src/test/bls24_tests.cpp checks.
+
+  reference.py                   the vectors, as the tests have them
+  reference.py --markdown        the same with every input in full, and the vectors of verification,
+                                 recovery, aggregation and rejection, as a section of a document
+  reference.py --update FILE     writes that section into FILE, between the two marker lines
+  reference.py --check FILE      fails if the section of FILE is not what --update would write
+  reference.py --json FILE       writes the vectors of verification, recovery, aggregation and
+                                 rejection as src/test/data/bls24_vectors.json has them
+  reference.py --check-json FILE fails if FILE is not what --json would write
 """
 
 import hashlib
@@ -332,6 +340,176 @@ def share_encryption_key(secret, public):
     return hashlib.sha256(b"\x09BLS24-IES" + encode(shared, 256)).digest()
 
 
+def field_sqrt(field, a):
+    """A square root of a in F_p or in one of its extensions here, or None if a has none.
+    In F(sqrt(n)), with a = a0 + a1*sqrt(n) and s a root of the norm a0^2 - n*a1^2 in F:
+    x^2 = (a0 + s) / 2 or (a0 - s) / 2, whichever is a square in F, and the root is
+    x + (a1 / (2*x))*sqrt(n)."""
+    if field.base is None:
+        return sqrt(a) if is_square(a) else None
+    f = field.base
+    a0, a1 = a
+    if f.is_zero(a1):
+        root = field_sqrt(f, a0)
+        if root is not None:
+            return (root, f.zero())
+        # Not a square in F: then a0 / n is one, and its root times sqrt(n) is a root of a0
+        root = field_sqrt(f, f.mul(a0, f.inv(field.non_residue)))
+        return None if root is None else (f.zero(), root)
+    s = field_sqrt(f, f.sub(f.mul(a0, a0), f.mul(f.mul(a1, a1), field.non_residue)))
+    if s is None:
+        return None
+    half = f.inv(f.add(f.one(), f.one()))
+    for candidate in (f.mul(f.add(a0, s), half), f.mul(f.sub(a0, s), half)):
+        x = field_sqrt(f, candidate)
+        if x is not None and not f.is_zero(x):
+            root = (x, f.mul(a1, f.inv(f.add(x, x))))
+            if field.mul(root, root) == a:
+                return root
+    return None
+
+
+def decode(data, size):
+    """The point an encoding of 64 (G1) or 256 (G2) bytes stands for, None for the point at
+    infinity. Raises ValueError with the reason for every encoding a decoder has to reject."""
+    if len(data) != size:
+        raise ValueError("not the size of a point")
+    flags = data[0] & 0xe0
+    if not flags & 0x80:
+        raise ValueError("the compression bit is clear")
+    body = bytes([data[0] & 0x1f]) + data[1:]
+    if flags & 0x40:
+        if flags & 0x20 or any(body):
+            raise ValueError("the point at infinity with another bit set")
+        return None
+    coordinates = [int.from_bytes(body[i:i + 64], "big") for i in range(0, size, 64)]
+    if any(c >= P for c in coordinates):
+        raise ValueError("a coordinate is not below p")
+    curve, x = (E1, coordinates[0]) if size == 64 else (E2, ((coordinates[0], coordinates[1]), (coordinates[2], coordinates[3])))
+    f = curve.f
+    y = field_sqrt(f, f.add(f.mul(f.mul(x, x), x), curve.b))
+    if y is None:
+        raise ValueError("no point has this x")
+    if f.is_zero(y):
+        if flags & 0x20:
+            raise ValueError("the sign bit is set for y = 0")
+    elif sign_of(y) != bool(flags & 0x20):
+        y = f.neg(y)
+    if curve.mul((x, y), R) is not None:
+        raise ValueError("the point is outside the group of order r")
+    return (x, y)
+
+
+# The pairing. F_p24 = F_p4[w] / (w^6 - v): with u = w^12 - 1 and v = w^6 that is
+# F_p[w] / (w^24 - 2*w^12 + 2), and an element is its 24 coefficients, lowest first. The twist
+# E' maps to the curve over F_p24 by (x, y) -> (x*w^2, y*w^3), since b' = b / v.
+SLOT = 2 * P.bit_length() + 8
+SLOT_MASK = (1 << SLOT) - 1
+FP24_ONE = [1] + [0] * 23
+
+
+def fp24_mul(a, b):
+    """The product of two polynomials through one product of integers: each coefficient has a
+    slot wide enough for a coefficient of the product, which is a sum of 24 products below p^2"""
+    product = sum(c << (i * SLOT) for i, c in enumerate(a)) * sum(c << (i * SLOT) for i, c in enumerate(b))
+    c = [(product >> (k * SLOT)) & SLOT_MASK for k in range(47)]
+    for k in range(46, 23, -1):
+        # w^24 = 2*w^12 - 2
+        c[k - 12] += 2 * c[k]
+        c[k - 24] -= 2 * c[k]
+    return [x % P for x in c[:24]]
+
+
+def fp24_pow(a, e):
+    result = FP24_ONE
+    for bit in bin(e)[2:]:
+        result = fp24_mul(result, result)
+        if bit == "1":
+            result = fp24_mul(result, a)
+    return result
+
+
+def fp4_times_power_of_w(a, power, scale=1):
+    """(a0 + a1*u) + (b0 + b1*u)*v, times an integer, times w^power, as an element of F_p24:
+    (a0 - a1) + (b0 - b1)*w^6 + a1*w^12 + b1*w^18, shifted"""
+    (a0, a1), (b0, b1) = a
+    out = [0] * 24
+    for index, c in ((0, a0 - a1), (6, b0 - b1), (12, a1), (18, b1)):
+        out[index + power] = c * scale % P
+    return out
+
+
+def miller_loop(q, p):
+    """The Miller function of the ate pairing: of length |x|, on a point q of the twist, at a
+    point p of the curve over F_p. A line through the image of t with the slope lam*w takes the
+    value y_p - lam*x_p*w + (lam*x_t - y_t)*w^3 at p. Lines that are vertical have their value
+    in a subfield and are left out, as the final exponentiation takes them to one."""
+    f4 = FP4
+
+    def line_and_next(t, other):
+        if other is None:
+            lam = f4.mul(f4.mul(f4.add(f4.add(t[0], t[0]), t[0]), t[0]), f4.inv(f4.add(t[1], t[1])))
+            other = t
+        else:
+            lam = f4.mul(f4.sub(other[1], t[1]), f4.inv(f4.sub(other[0], t[0])))
+        value = [(a + b + c) % P for a, b, c in zip([p[1]] + [0] * 23, fp4_times_power_of_w(f4.neg(lam), 1, p[0]),
+                                                 fp4_times_power_of_w(f4.sub(f4.mul(lam, t[0]), t[1]), 3))]
+        x = f4.sub(f4.sub(f4.mul(lam, lam), t[0]), other[0])
+        return value, (x, f4.sub(f4.mul(lam, f4.sub(t[0], x)), t[1]))
+
+    f, t = FP24_ONE, q
+    for bit in bin(abs(X))[3:]:
+        value, t = line_and_next(t, None)
+        f = fp24_mul(fp24_mul(f, f), value)
+        if bit == "1":
+            value, t = line_and_next(t, q)
+            f = fp24_mul(f, value)
+    return f
+
+
+def pairing_product_is_one(pairs):
+    """Whether the product of e(p, q) over the pairs (q on the twist, p on the curve) is one. The
+    loop runs over |x| for a negative x, which inverts every factor alike."""
+    f = FP24_ONE
+    for q, p in pairs:
+        f = fp24_mul(f, miller_loop(q, p))
+    return fp24_pow(f, (P**24 - 1) // R) == FP24_ONE
+
+
+def verify(public, message_hash, signature, dst=SIG_DST):
+    """e(signature, g2) == e(H(m), public key). Neither may be the point at infinity."""
+    if public is None or signature is None:
+        return False
+    hashed = hash_to_g1(message_hash, dst)
+    return pairing_product_is_one([(G2_GENERATOR, signature), (public, (hashed[0], -hashed[1] % P))])
+
+
+def recover(shares):
+    """The signature of the polynomial's constant coefficient from signature shares, given as
+    (member id, share): the Lagrange interpolation at zero over the ids as numbers"""
+    xs = [id_scalar(member_id) for member_id, _ in shares]
+    result = None
+    for i, (_, share) in enumerate(shares):
+        numerator = denominator = 1
+        for j, x in enumerate(xs):
+            if j != i:
+                numerator = numerator * x % R
+                denominator = denominator * (x - xs[i]) % R
+        result = E1.add(result, E1.mul(share, numerator * pow(denominator, -1, R) % R))
+    return result
+
+
+def aggregate_secure(public_keys, signatures):
+    """The aggregate key and the aggregate signature of signatures of one message, each key and
+    its signature times the key's weight"""
+    weights = aggregation_weights(public_keys)
+    key = signature = None
+    for weight, public, sig in zip(weights, public_keys, signatures):
+        key = E2.add(key, E2.mul(public, weight))
+        signature = E1.add(signature, E1.mul(sig, weight))
+    return key, signature
+
+
 def main():
     print(f"p = {P:#x}")
     print(f"r = {R:#x}")
@@ -502,6 +680,149 @@ def markdown():
         lines += [f"secret  = {secret_hex(secret)}", f"context = {context.hex()}",
                   f"proof   = {g1(prove_possession(secret, context))}"]
     out += block(*lines)
+    return "\n".join(out) + "\n" + further_markdown(further_vectors())
+
+
+def further_vectors():
+    """Verification, recovery, a secure aggregate and the encodings to reject, as a structure
+    that the DIP's section is written from and that src/test/data/bls24_vectors.json is"""
+    def g1(point):
+        return encode(point, 64).hex()
+
+    def g2(point):
+        return encode(point, 256).hex()
+
+    secret = TEST_SECRETS[3]
+    message = hashlib.sha256(b"dash bls24 test message 3").digest()
+    public, signature = public_key(secret), sign(secret, message)
+    negated = (signature[0], -signature[1] % P)
+    verification = [
+        ("the signature of the key over the message", public, message, signature),
+        ("the same over the message reversed", public, message[::-1], signature),
+        ("the same under the public key of the secret 2", public_key(TEST_SECRETS[1]), message, signature),
+        ("the signature with the other y", public, message, negated),
+        ("the signature of the secret 2 over the message", public, message, sign(TEST_SECRETS[1], message)),
+    ]
+    out = {"verification": [{"case": case, "public_key": g2(pk), "message": msg.hex(), "signature": g1(sig),
+                             "valid": verify(pk, msg, sig)} for case, pk, msg, sig in verification]}
+    assert [v["valid"] for v in out["verification"]] == [True, False, False, False, False]
+
+    coefficients = TEST_SECRETS[1:]
+    ids = [bytes(range(32)), bytes([0xff] * 32), hashlib.sha256(b"dash bls24 test id").digest(),
+           hashlib.sha256(b"dash bls24 test id 2").digest(), hashlib.sha256(b"dash bls24 test id 3").digest()]
+    shares = [sign(secret_share(coefficients, member_id), message) for member_id in ids]
+    recovered = sign(coefficients[0], message)
+    for members in ((0, 1, 2), (2, 3, 4), (4, 0, 3)):
+        assert recover([(ids[i], shares[i]) for i in members]) == recovered
+    assert recover([(ids[i], shares[i]) for i in (0, 1)]) != recovered
+    assert verify(public_key(coefficients[0]), message, recovered)
+    out["recovery"] = {"message": message.hex(), "ids": [member_id.hex() for member_id in ids],
+                       "signature_shares": [g1(share) for share in shares], "members": [[0, 1, 2], [2, 3, 4], [4, 0, 3]],
+                       "public_key": g2(public_key(coefficients[0])), "recovered": g1(recovered),
+                       "too_few": {"members": [0, 1], "result": g1(recover([(ids[i], shares[i]) for i in (0, 1)]))}}
+
+    order = (3, 0, 2, 1)
+    aggregate_message = hashlib.sha256(b"dash bls24 test message aggregate").digest()
+    keys = [public_key(TEST_SECRETS[i]) for i in order]
+    signatures = [sign(TEST_SECRETS[i], aggregate_message) for i in order]
+    aggregate_key, aggregate_signature = aggregate_secure(keys, signatures)
+    assert verify(aggregate_key, aggregate_message, aggregate_signature)
+    assert not verify(aggregate_key, message, aggregate_signature)
+    out["aggregate"] = {"message": aggregate_message.hex(), "public_keys": [g2(key) for key in keys],
+                        "signatures": [g1(sig) for sig in signatures], "aggregate_key": g2(aggregate_key),
+                        "aggregate_signature": g1(aggregate_signature)}
+
+    def flagged(encoding, clear=0, set_=0):
+        return bytes([(encoding[0] & ~clear) | set_]) + encoding[1:]
+
+    def first_x(curve, size, wanted):
+        """The encoding with the smallest x counted from 1, in the first coordinate, that is `wanted`:
+        "no point", or "outside" for a point of the curve that is not in the group"""
+        f = curve.f
+        for k in range(1, 1000):
+            x = k if size == 64 else ((k, 0), (0, 0))
+            y = field_sqrt(f, f.add(f.mul(f.mul(x, x), x), curve.b))
+            if y is None and wanted == "no point":
+                return bytes([0x80]) + bytes(62) + bytes([k]) + bytes(size - 64)
+            if y is not None and wanted == "outside" and curve.mul((x, y), R) is not None:
+                return encode((x, y), size)
+        raise AssertionError
+
+    p_bytes = P.to_bytes(64, "big")
+    g1_valid, g2_valid = encode(signature, 64), encode(public, 256)
+    rejected = [
+        ("G1", "the compression bit is clear", flagged(g1_valid, clear=0x80)),
+        ("G1", "all bytes zero, which is \"not set\"", bytes(64)),
+        ("G1", "the point at infinity with the sign bit", bytes([0xe0]) + bytes(63)),
+        ("G1", "the point at infinity with a bit of x", bytes([0xc0]) + bytes(62) + bytes([1])),
+        ("G1", "x = p", flagged(p_bytes, set_=0x80)),
+        ("G1", "x = 2^509 - 1", bytes([0x9f]) + bytes([0xff] * 63)),
+        ("G1", "no point has this x", first_x(E1, 64, "no point")),
+        ("G1", "x = p - 1, where y = 0, with the sign bit", flagged((P - 1).to_bytes(64, "big"), set_=0xa0)),
+        ("G1", "x = p - 1, where y = 0: a point of order 2", flagged((P - 1).to_bytes(64, "big"), set_=0x80)),
+        ("G1", "a point of the curve outside the group", first_x(E1, 64, "outside")),
+        ("G2", "the compression bit is clear", flagged(g2_valid, clear=0x80)),
+        ("G2", "all bytes zero, which is \"not set\"", bytes(256)),
+        ("G2", "the point at infinity with the sign bit", bytes([0xe0]) + bytes(255)),
+        ("G2", "the point at infinity with a bit of x", bytes([0xc0]) + bytes(254) + bytes([1])),
+        ("G2", "c0 = p", flagged(p_bytes, set_=0x80) + g2_valid[64:]),
+        ("G2", "c3 = p", g2_valid[:192] + p_bytes),
+        ("G2", "no point has this x", first_x(E2, 256, "no point")),
+        ("G2", "a point of the twist outside the group", first_x(E2, 256, "outside")),
+    ]
+    out["rejected"] = []
+    for group, case, encoding in rejected:
+        try:
+            decode(encoding, len(encoding))
+            raise AssertionError(case)
+        except ValueError as reason:
+            out["rejected"].append({"group": group, "case": case, "encoding": encoding.hex(), "reason": str(reason)})
+    # What decodes, for comparison: a point with either root, and the point at infinity
+    accepted = [("G1", "the signature above", g1_valid), ("G1", "the same x with the other root", encode(negated, 64)),
+                ("G1", "the point at infinity, which decodes and is no signature", bytes([0xc0]) + bytes(63)),
+                ("G2", "the public key above", g2_valid),
+                ("G2", "the same x with the other root", encode((public[0], FP4.neg(public[1])), 256)),
+                ("G2", "the point at infinity, which decodes and is no key", bytes([0xc0]) + bytes(255))]
+    out["accepted"] = []
+    for group, case, encoding in accepted:
+        point = decode(encoding, len(encoding))
+        out["accepted"].append({"group": group, "case": case, "encoding": encoding.hex(), "infinity": point is None})
+    return out
+
+
+def further_markdown(vectors):
+    out = ["", "**Verification** with the fourth key above and its message: each case is a public key, a message and a",
+           "signature, and whether a verifier accepts. Computed by this script's own pairing (the ate pairing over",
+           "`F_p[w]/(w^24 - 2*w^12 + 2)`, with the final exponentiation as one power), which shares no code with RELIC."]
+    for case in vectors["verification"]:
+        out += ["", *block(f"case       = {case['case']}", f"public key = {case['public_key']}", f"message    = {case['message']}",
+                           f"signature  = {case['signature']}", f"accepted   = {'yes' if case['valid'] else 'no'}")]
+    recovery = vectors["recovery"]
+    out += ["", "**Recovery.** The polynomial of the shares above at five ids: the three above, then",
+            "`SHA-256(\"dash bls24 test id 2\")` and `SHA-256(\"dash bls24 test id 3\")`. Each member's signature share is the",
+            "signature of its secret share over the message. Any three recover the signature of the constant coefficient,",
+            "which verifies under that coefficient's public key; two give another point.", ""]
+    lines = [f"message = {recovery['message']}"]
+    for index, (member_id, share) in enumerate(zip(recovery["ids"], recovery["signature_shares"])):
+        lines += [f"id {index}    = {member_id}", f"share {index} = {share}"]
+    lines += [f"recovered from {', '.join(map(str, members))} = {recovery['recovered']}" for members in recovery["members"]]
+    lines += [f"public key = {recovery['public_key']}",
+              f"from {', '.join(map(str, recovery['too_few']['members']))} alone = {recovery['too_few']['result']}"]
+    out += block(*lines)
+    aggregate = vectors["aggregate"]
+    out += ["", "**Secure aggregate** of the four keys in the order of the weights above (fourth, first, third, second), each",
+            "signing `SHA-256(\"dash bls24 test message aggregate\")`: the signatures in that order, the aggregate key and the",
+            "aggregate signature, which verifies under the aggregate key.", ""]
+    lines = [f"message = {aggregate['message']}"]
+    lines += [f"signature {index} = {sig}" for index, sig in enumerate(aggregate["signatures"])]
+    lines += [f"aggregate key = {aggregate['aggregate_key']}", f"aggregate signature = {aggregate['aggregate_signature']}"]
+    out += block(*lines)
+    out += ["", "**Encodings a decoder rejects**, each with the reason, for G1 (64 bytes) and for G2 (256 bytes):"]
+    for case in vectors["rejected"]:
+        out += ["", *block(f"{case['group']}: {case['case']}", f"rejected: {case['reason']}", case["encoding"])]
+    out += ["", "**Encodings that decode**, for comparison:"]
+    for case in vectors["accepted"]:
+        out += ["", *block(f"{case['group']}: {case['case']}", case["encoding"])]
     return "\n".join(out) + "\n"
 
 
@@ -515,6 +836,15 @@ if __name__ == "__main__":
         sys.exit(main())
     if sys.argv[1:] == ["--markdown"]:
         sys.stdout.write(markdown())
+    elif len(sys.argv) == 3 and sys.argv[1] in ("--json", "--check-json"):
+        import json
+        # In a list of one: the unit tests' reader of JSON data takes an array
+        written = json.dumps([further_vectors()], indent=1) + "\n"
+        if sys.argv[1] == "--check-json":
+            with open(sys.argv[2], encoding="utf8") as f:
+                sys.exit(0 if f.read() == written else f"{sys.argv[2]}: the vectors are not those of this script")
+        with open(sys.argv[2], "w", encoding="utf8") as f:
+            f.write(written)
     elif len(sys.argv) == 3 and sys.argv[1] in ("--update", "--check"):
         with open(sys.argv[2], encoding="utf8") as f:
             document = f.read()
