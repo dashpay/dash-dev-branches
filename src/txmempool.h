@@ -535,6 +535,11 @@ public:
      *  allows: to another script than the one committed, or as a registration that the
      *  masternode's lattice owner key did not sign for. */
     void removeLockedCollateralSpends(const CDeterministicMNList& tip_list) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Whether tx and a transaction in the mempool are about one masternode in a way that makes
+     *  one of them invalid behind the other in a block: a ProUpPqTx next to any other provider
+     *  transaction of its masternode, or a provider transaction of a masternode next to the
+     *  registration that takes its collateral over (CProRegTx::pqMoveAuth). */
+    bool existsPqmnConflict(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that

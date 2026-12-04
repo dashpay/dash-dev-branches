@@ -1762,8 +1762,74 @@ bool CTxMemPool::existsProviderTxCrossSchemeConflict(const CTransaction& tx) con
     return false;
 }
 
+template <typename Payload>
+static std::optional<uint256> ProTxHashOf(const CTransaction& tx)
+{
+    const auto payload{GetTxPayload<Payload>(tx)};
+    if (!payload) return std::nullopt;
+    return payload->proTxHash;
+}
+
+/** The registered masternode a provider transaction is about, for the types that name one. */
+static std::optional<uint256> ProviderUpdateTarget(const CTransaction& tx)
+{
+    switch (tx.nType) {
+    case TRANSACTION_PROVIDER_UPDATE_SERVICE: return ProTxHashOf<CProUpServTx>(tx);
+    case TRANSACTION_PROVIDER_UPDATE_REGISTRAR: return ProTxHashOf<CProUpRegTx>(tx);
+    case TRANSACTION_PROVIDER_UPDATE_REVOKE: return ProTxHashOf<CProUpRevTx>(tx);
+    case TRANSACTION_PROVIDER_UPDATE_SHARE: return ProTxHashOf<CProUpShareTx>(tx);
+    case TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR: return ProTxHashOf<CProUpSharedRegTx>(tx);
+    case TRANSACTION_PROVIDER_DISSOLVE: return ProTxHashOf<CProDisTx>(tx);
+    case TRANSACTION_PROVIDER_UPDATE_PQ: return ProTxHashOf<CProUpPqTx>(tx);
+    default: return std::nullopt;
+    }
+}
+
+static bool IsCollateralMove(const CTransaction& tx)
+{
+    if (tx.nType != TRANSACTION_PROVIDER_REGISTER) return false;
+    const auto payload{GetTxPayload<CProRegTx>(tx)};
+    return payload && !payload->pqMoveAuth.IsNull();
+}
+
+bool CTxMemPool::existsPqmnConflict(const CTransaction& tx) const
+{
+    AssertLockHeld(cs);
+    if (IsCollateralMove(tx)) {
+        // The masternode a registration takes the collateral from leaves the list with it: what
+        // waits for that masternode would follow it in a block and find none
+        const auto tip_list{DMNManager().GetListAtChainTip()};
+        for (const auto& in : tx.vin) {
+            if (const auto dmn{tip_list.GetMNByCollateral(in.prevout)}; dmn && mapProTxRefs.count(dmn->proTxHash)) return true;
+        }
+        return false;
+    }
+    const auto target{ProviderUpdateTarget(tx)};
+    if (!target) return false;
+    // A ProUpPqTx changes which keys sign for a masternode. It is alone in the mempool for its
+    // masternode, so that a block built from the mempool never has a transaction behind it that
+    // was signed for the masternode as it was.
+    const bool is_pq_update{tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ};
+    bool has_pq_update{false};
+    bool has_other{false};
+    for (auto its = mapProTxRefs.equal_range(*target); its.first != its.second; ++its.first) {
+        const auto txit{mapTx.find(its.first->second)};
+        if (txit == mapTx.end() || txit->GetTx().GetHash() == tx.GetHash()) continue;
+        (txit->GetTx().nType == TRANSACTION_PROVIDER_UPDATE_PQ ? has_pq_update : has_other) = true;
+    }
+    if (has_pq_update || (is_pq_update && has_other)) return true;
+    if (!is_pq_update && mapNextTx.empty()) return false;
+    const auto dmn{DMNManager().GetListAtChainTip().GetMN(*target)};
+    if (!dmn) return is_pq_update; // i.e. failed to find validated ProTx == conflict
+    // A registration that replaces the masternode on its collateral, or takes the collateral
+    if (is_pq_update && mapProTxCollaterals.count(dmn->collateralOutpoint)) return true;
+    const auto spender{mapNextTx.find(dmn->collateralOutpoint)};
+    return spender != mapNextTx.end() && IsCollateralMove(*spender->second);
+}
+
 bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {
     LOCK(cs);
+    if (existsPqmnConflict(tx)) return true;
 
     auto hasKeyChangeInMempool = [&](const uint256& proTxHash) EXCLUSIVE_LOCKS_REQUIRED(cs) {
         AssertLockHeld(cs);
@@ -1981,19 +2047,6 @@ bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {
                     return true;
                 }
             }
-        }
-    }
-    if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
-        const auto opt_proTx = GetTxPayload<CProUpPqTx>(tx);
-        if (!opt_proTx) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return true; // i.e. can't decode payload == conflict
-        }
-        // One at a time for a masternode: a second one was checked against the masternode as it
-        // is, not as the first one leaves it
-        for (auto its = mapProTxRefs.equal_range(opt_proTx->proTxHash); its.first != its.second; ++its.first) {
-            const auto txit = mapTx.find(its.first->second);
-            if (txit != mapTx.end() && txit->GetTx().nType == TRANSACTION_PROVIDER_UPDATE_PQ) return true;
         }
     }
     return false;
