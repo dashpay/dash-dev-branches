@@ -115,6 +115,7 @@ BASE_SCRIPTS = [
     'feature_pq_masternodes.py --descriptors',
     'feature_pq_instantsend.py --descriptors',
     'feature_pq_retired_locks.py --descriptors',
+    'feature_pq_retired_locks.py --descriptors --reorg',
     'feature_pq_downgrade.py --descriptors',
     'wallet_pq_stateful.py --descriptors',
     'rpc_pq_addresses.py --descriptors',

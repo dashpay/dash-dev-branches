@@ -2028,11 +2028,12 @@ std::optional<CTxMemPool::txiter> CTxMemPool::GetIter(const uint256& txid) const
     return std::nullopt;
 }
 
-bool CTxMemPool::RestsOnEcdsaAlone(const uint256& txid) const
+std::optional<bool> CTxMemPool::RestsOnEcdsaAlone(const uint256& txid) const
 {
     AssertLockHeld(cs);
     const auto it{GetIter(txid)};
-    return it && (*it)->GetPQFacts().rests_on_ecdsa_alone;
+    if (!it) return std::nullopt;
+    return (*it)->GetPQFacts().rests_on_ecdsa_alone;
 }
 
 bool CTxMemPool::LeavesAtEcdsaRetirement(const uint256& txid) const

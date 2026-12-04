@@ -3124,14 +3124,26 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
         // Where ECDSA is retired for this block, the lock of a transaction that can no longer be
-        // in a block binds nothing. Whether a lock is one of those is the same for every node
-        // that holds it, and a node that does not hold it accepts the block as well: no block
-        // is valid for one and invalid for the other because of a lock that only one of them
-        // can ever have. Asked only for an output that this block can spend.
+        // in a block binds nothing. No node takes such a lock for binding, whatever it saw of
+        // the transaction and when (CInstantSendManager::IsVoidAtEcdsaRetirement): no block is
+        // invalid for a node that holds the lock and valid for one that never can.
         const bool ecdsa_retired{GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired};
-        const auto have_coin{[&](const COutPoint& outpoint) { return view.HaveCoin(outpoint); }};
-        const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) {
-            return ecdsa_retired && have_coin(outpoint) && m_isman->IsVoidAtEcdsaRetirement(islock, have_coin);
+        // The view has the outputs of this block and has lost what the block spends. A lock is
+        // judged by the coins as they were before the block.
+        std::optional<std::pair<std::set<COutPoint>, std::set<uint256>>> spent_and_made;
+        const auto had_coin{[&](const COutPoint& outpoint) {
+            if (!spent_and_made) {
+                spent_and_made.emplace();
+                for (const auto& tx : block.vtx) {
+                    spent_and_made->second.insert(tx->GetHash());
+                    for (const CTxIn& txin : tx->vin) spent_and_made->first.insert(txin.prevout);
+                }
+            }
+            if (spent_and_made->second.count(outpoint.hash) > 0) return false;
+            return spent_and_made->first.count(outpoint) > 0 || view.HaveCoin(outpoint);
+        }};
+        const auto disregard_lock{[&](const COutPoint&, const instantsend::InstantSendLock& islock) {
+            return ecdsa_retired && m_isman->IsVoidAtEcdsaRetirement(islock, had_coin);
         }};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;

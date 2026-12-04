@@ -80,6 +80,8 @@ private:
         const CBlockIndex* pindexMined{nullptr};
         CTransactionRef tx;
         Uint256HashSet children;
+        //! What the mempool recorded of it while it was there, for a lock that comes when it is in a block
+        std::optional<bool> rests_on_ecdsa_alone;
     };
 
     mutable Mutex cs_nonLocked;
@@ -129,21 +131,35 @@ public:
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
         const CTransaction& tx, const DisregardLock& disregard = {}) const;
     /**
-     * Whether the transaction of this lock can no longer be in a block of a chain on which
-     * ECDSA is retired, so that the lock binds nothing there. That is so if the transaction
-     * rests on ECDSA alone in one of its inputs (recorded with the lock, see
-     * NoteRestsOnEcdsaAlone), or if it spends an output that is not in the chain (have_coin)
-     * of a transaction whose lock is void in the same way, or of one this node has no lock for.
+     * Whether this lock binds nothing on a chain on which ECDSA is retired. It binds there
+     * only if this node recorded that no input of its transaction rests on ECDSA alone (see
+     * NoteRestsOnEcdsaAlone), and if every output it spends that is not in the chain
+     * (have_coin) is of a transaction whose lock this node has and which binds in the same way.
      *
-     * Every node that holds the lock has had the transaction and so the same record, and
-     * what is in the chain is the same for all of them: they come to the same answer, which
-     * is also that of a node that never held the lock. The caller asks only where ECDSA is
-     * retired for the block in question, and only for a lock on an output that exists.
+     * The answer errs to one side only. A lock of a transaction that the retirement makes
+     * invalid is void on every node that holds it, whatever that node saw and when: nothing
+     * records that such a transaction is sound. So no node refuses, for such a lock, a block
+     * that a node without the lock accepts. A lock of a transaction that stays valid is void
+     * on a node that never had the transaction in its mempool; that node then decides as one
+     * that does not have the lock. The caller asks only where ECDSA is retired for the block in
+     * question, and only for a lock on an output that exists.
      */
     bool IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock,
-                                 const std::function<bool(const COutPoint&)>& have_coin, int depth = 0) const;
-    /** The node has this transaction and its scripts say that an input rests on ECDSA alone. */
-    void NoteRestsOnEcdsaAlone(const uint256& txid);
+                                 const std::function<bool(const COutPoint&)>& have_coin) const;
+    /**
+     * With ECDSA retired: removes every lock that binds nothing by the above and whose
+     * transaction is neither in a block of the chain nor in the mempool. Such a lock is of a
+     * transaction that no block can hold any more, or of one this node cannot vouch for.
+     */
+    size_t RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    /**
+     * What the mempool recorded of this transaction: whether an input rests on ECDSA alone.
+     * Nothing if it is not in the mempool; what was noted of it before then stands, for as long
+     * as it waits for its lock.
+     */
+    void NoteRestsOnEcdsaAlone(const uint256& txid, std::optional<bool> rests_on_ecdsa_alone)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */

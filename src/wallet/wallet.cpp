@@ -1500,7 +1500,7 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
 void CWallet::AbandonLostToEcdsaRetirement(const uint256& txid)
 {
     AssertLockHeld(cs_wallet);
-    RecursiveUpdateTxState(txid, [this](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+    RecursiveUpdateTxState(txid, [](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
         if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || wtx.isAbandoned()) return TxUpdate::UNCHANGED;
         // An InstantSend lock it had binds nothing from here on: no node holds an input for a
         // transaction that no block can hold. What it spent is the wallet's again.

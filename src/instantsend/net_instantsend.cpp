@@ -487,7 +487,7 @@ void NetInstantSend::NoteRestsOnEcdsaAlone(const uint256& txid)
 {
     // What a transaction rests on is known from its scripts, which the node has run if the
     // transaction is in its mempool. It is recorded with the lock, which outlives the mempool.
-    if (WITH_LOCK(m_mempool.cs, return m_mempool.RestsOnEcdsaAlone(txid))) m_is_manager.NoteRestsOnEcdsaAlone(txid);
+    m_is_manager.NoteRestsOnEcdsaAlone(txid, WITH_LOCK(m_mempool.cs, return m_mempool.RestsOnEcdsaAlone(txid)));
 }
 
 void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_t, uint64_t mempool_sequence)
@@ -512,6 +512,9 @@ void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_
     } else {
         RemoveMempoolConflictsForLock(::SerializeHash(*islock), *islock);
     }
+    // For a lock that was waiting for the transaction and is stored now, and for one that is
+    // still to come, perhaps when a block has taken the transaction out of the mempool
+    NoteRestsOnEcdsaAlone(tx->GetHash());
 }
 
 void NetInstantSend::ClearConflicting(const Uint256HashMap<CTransactionRef>& to_delete)
@@ -623,6 +626,10 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         m_is_manager.RetryUnminedAssetUnlocks();
     }
     m_is_manager.WriteBlockISLocks(pblock, pindex);
+    // What binds nothing is not kept: a lock that is reported is one that binds
+    if (pqsig::IsEcdsaRetiredAtTip()) {
+        m_is_manager.RemoveLocksVoidAtEcdsaRetirement([&](const uint256& txid) { return m_mempool.exists(txid); });
+    }
 }
 
 void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected)
