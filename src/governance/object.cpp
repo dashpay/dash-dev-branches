@@ -552,6 +552,7 @@ bool CGovernanceObject::CheckSignature(const CBLSPublicKey& pubKey) const
     sig.SetBytes(m_obj.vchSig, pubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
     if (!sig.VerifyInsecure(pubKey, GetSignatureHash())) {
         LogPrintf("CGovernanceObject::CheckSignature -- VerifyInsecure() failed\n");
+        m_signature_refused = true;
         return false;
     }
     return true;

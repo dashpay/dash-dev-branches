@@ -202,7 +202,9 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
         } else {
             // apply node's ban score
             m_peer_manager->PeerMisbehaving(peer.GetId(), 20);
-            if (bls24_object) m_peer_manager->PeerDiscreditBls24(peer.GetId());
+            // Only where a verification on the curve was paid for: an object that is refused for anything else
+            // (a masternode this node does not know yet, a rate, its data) says nothing that the next one would cost
+            if (bls24_object && govobj.SignatureRefused()) m_peer_manager->PeerDiscreditBls24(peer.GetId());
         }
     }
 
@@ -284,7 +286,13 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             }
             if ((exception.GetNodePenalty() != 0) && m_node_sync.IsSynced()) {
                 m_peer_manager->PeerMisbehaving(peer.GetId(), exception.GetNodePenalty());
-                if (bls24_vote) m_peer_manager->PeerDiscreditBls24(peer.GetId());
+                // Only where the signature was verified and refused: a vote of a masternode that this node does
+                // not know yet, or with a signal it does not take, cost no verification, and an honest peer relays one
+                const auto voter{tip_mn_list.GetMNByCollateral(vote.GetMasternodeOutpoint())};
+                if (bls24_vote && voter != nullptr &&
+                    vote.GetMemoisedVerdict(voter->pdmnState->OperatorAuthKey()) == std::optional<bool>{false}) {
+                    m_peer_manager->PeerDiscreditBls24(peer.GetId());
+                }
             }
         }
     }
