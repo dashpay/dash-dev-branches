@@ -216,6 +216,10 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal({line.split()[0] for line in lines[:-1]}, {f"{u['txid']}:{u['vout']}" for u in scan["unspents"]})
         assert_equal(sum(Decimal(line.split()[3]) for line in lines[:-1]), scan["total_amount"])
         assert lines[-1].startswith(f"{len(scan['unspents'])} outputs with an OP_2 <32 bytes> script")
+        # As one command, which has the node write the snapshot
+        cli = [self.options.bitcoincli, f"-datadir={indexed.datadir_path}"]
+        assert_equal(subprocess.run([sys.executable, scanner, "--dump"] + cli, check=True, capture_output=True, text=True).stdout.splitlines(), lines)
+        assert_equal(subprocess.run([sys.executable, scanner], capture_output=True).returncode, 1)
 
 
 if __name__ == '__main__':

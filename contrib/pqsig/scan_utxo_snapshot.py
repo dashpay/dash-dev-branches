@@ -11,9 +11,18 @@ chain before the outputs are scheduled on it:
 
     dash-cli dumptxoutset /path/to/utxo.dat
     contrib/pqsig/scan_utxo_snapshot.py /path/to/utxo.dat
+
+or have it ask a running node for the snapshot, with the command that
+reaches the node (the node writes the file, so it has to be on this machine;
+the file is removed afterwards):
+
+    contrib/pqsig/scan_utxo_snapshot.py --dump dash-cli -testnet
 """
 
+import os
+import subprocess
 import sys
+import tempfile
 
 
 def read_varint(f):
@@ -50,11 +59,23 @@ SPECIAL_SCRIPT_SIZES = (20, 20, 32, 32, 32, 32)
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--dump":
+        # In a directory of its own that the node can write to: the node refuses a file that exists
+        with tempfile.TemporaryDirectory(prefix="pq-utxo-scan-") as directory:
+            os.chmod(directory, 0o777)
+            snapshot = os.path.join(directory, "utxo.dat")
+            subprocess.run(sys.argv[2:] + ["dumptxoutset", snapshot], check=True, stdout=subprocess.DEVNULL)
+            scan(snapshot)
+    elif len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
+        scan(sys.argv[1])
+    else:
         sys.exit(__doc__)
+
+
+def scan(path):
     found = 0
     total = 0
-    with open(sys.argv[1], "rb") as f:
+    with open(path, "rb") as f:
         base = f.read(32)[::-1].hex()
         count = int.from_bytes(f.read(8), "little")
         for _ in range(count):
