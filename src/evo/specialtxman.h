@@ -14,6 +14,7 @@
 #include <sync.h>
 #include <threadsafety.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -63,6 +64,12 @@ struct SpecialTxRules {
     //! Scheme for operator signatures in provider transactions. Commitment signatures are derived
     //! by the quorum block processor from BLSSchemeAfter.
     BLSScheme bls_scheme{BLSScheme::Basic};
+    //! DEPLOYMENT_PQMN: lattice masternode keys and the collateral lock
+    bool pqmn{false};
+    //! A registration must carry the masternode's lattice keys
+    bool pqmn_keys_required{false};
+    //! The deadline for lattice keys has passed: a banned masternode is revived only with them
+    bool pqmn_deadline_passed{false};
 };
 
 /** The ChainLock a block's coinbase certifies, as far as this node can tell. */
@@ -148,6 +155,20 @@ public:
                               const CDeterministicMNList& prevList, const CCoinsViewCache& view, bool debugLogs,
                               BlockValidationState& state, CDeterministicMNList& mnListRet,
                               CDeterministicMNCPtr* payeeRet = nullptr);
+
+    /** CheckCollateralLockSpends() against the masternode list of pindexPrev: for a
+     *  transaction that would be in the block after it. */
+    bool CheckCollateralLockSpends(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
+                                   TxValidationState& state) const;
+    /** Whether an input of `tx` is a collateral that the masternode list of pindexPrev has as locked. */
+    bool SpendsLockedCollateral(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev) const;
+    /** For the block after pindexPrev: which outpoints are locked collaterals. An InstantSend
+     *  lock decides nothing about such an input: where it may go is its masternode's lock, and
+     *  a quorum's signature must not be able to hold it back. Empty (no outpoint is) where
+     *  DEPLOYMENT_PQMN is not active. */
+    [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
+    /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
+    bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
 
     /** Return a canonical hash of the deterministic MN list derived at a block. */
     uint256 GetDeterministicMNListHash(gsl::not_null<const CBlockIndex*> pindex) const;
@@ -238,7 +259,7 @@ private:
 template <typename ProTx>
 std::optional<ProTx> GetValidatedPayload(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                                          const Consensus::Params& consensus_params, bool is_v24_active,
-                                         TxValidationState& state);
+                                         TxValidationState& state, bool is_pqmn_active = false);
 
 /** Validates the bestCLSignature / bestCLHeightDiff fields embedded in a CbTx payload. */
 bool CheckCbTxBestChainlock(const CCbTx& cbTx, const CBlockIndex* pindex, const Consensus::Params& consensus_params,
@@ -254,6 +275,9 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
 bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                      const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs);
+bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
+                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                    TxValidationState& state, bool check_sigs);
 bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs);

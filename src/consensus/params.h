@@ -44,10 +44,31 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_V24,         // Deployment of doubling withdrawal limit, extended addresses
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
+    DEPLOYMENT_PQMN,        // Deployment of lattice masternode keys and the collateral lock
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
 constexpr bool ValidDeployment(DeploymentPos dep) { return dep < MAX_VERSION_BITS_DEPLOYMENTS; }
+
+/** Heights of DEPLOYMENT_PQMN (lattice masternode keys and the collateral lock). */
+struct PQMNParams {
+    //! No height configured: the stage is never reached.
+    static constexpr int NEVER{-1};
+
+    //! Devnet and regtest only: the height from which the deployment is active whatever its
+    //! version bit says, or NEVER. A devnet evaluates no version bit below MinBIP9WarningHeight.
+    int activationHeight{NEVER};
+    //! The height from which a ProRegTx must carry the masternode's lattice keys, or NEVER
+    int registrationHeight{NEVER};
+    //! The height at which every masternode without its lattice keys is banned, and from which
+    //! a banned masternode is revived only with them, or NEVER
+    int deadlineHeight{NEVER};
+
+    [[nodiscard]] bool ActiveByHeight(int height) const { return activationHeight != NEVER && height >= activationHeight; }
+    [[nodiscard]] bool KeysRequiredAt(int height) const { return registrationHeight != NEVER && height >= registrationHeight; }
+    [[nodiscard]] bool IsDeadline(int height) const { return deadlineHeight != NEVER && height == deadlineHeight; }
+    [[nodiscard]] bool DeadlinePassedAt(int height) const { return deadlineHeight != NEVER && height >= deadlineHeight; }
+};
 
 /**
  * Struct for each individual consensus rule change using BIP9.
@@ -205,6 +226,15 @@ struct Params {
     LLMQType llmqTypeDIP0024InstantSend{LLMQType::LLMQ_NONE};
     LLMQType llmqTypePlatform{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
+
+    PQMNParams pqmn;
+    //! Whether DEPLOYMENT_PQMN can ever be active on this chain. Where it cannot, nothing of
+    //! it exists: its transaction type is unknown and no payload is larger than it ever was.
+    [[nodiscard]] bool PqmnCanActivate() const
+    {
+        return pqmn.activationHeight != PQMNParams::NEVER ||
+               vDeployments[DEPLOYMENT_PQMN].nStartTime != BIP9Deployment::NEVER_ACTIVE;
+    }
 
     int DeploymentHeight(BuriedDeployment dep) const
     {

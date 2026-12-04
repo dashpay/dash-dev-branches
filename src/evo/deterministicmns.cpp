@@ -34,6 +34,7 @@
 static const std::string DB_LIST_SNAPSHOT = "dmn_S3";
 static const std::string DB_LIST_DIFF = "dmn_D4";        // Bumped for nVersion-first format
 static const std::string DB_LIST_DIFF_LEGACY = "dmn_D3"; // Legacy format key
+static const std::string DB_PQ_KEY = "dmn_PQ";        // lattice masternode key by identifier
 static const std::string DB_LIST_REPAIRED = "dmn_R1";
 
 uint64_t CDeterministicMN::GetInternalId() const
@@ -1697,4 +1698,95 @@ void CDeterministicMNManager::WriteRepairedDiffs(
 
     LogPrintf("CDeterministicMNManager::%s -- Successfully repaired %d diffs (caches cleared)\n", __func__,
               recalculated_diffs.size());
+}
+
+void CDeterministicMNManager::StorePqKeys(const CTransaction& tx)
+{
+    if (!tx.IsSpecialTxVersion()) return;
+    const std::vector<pqmn::CKeyEntry>* keys{nullptr};
+    std::optional<CProRegTx> reg_tx;
+    std::optional<CProUpPqTx> up_tx;
+    if (tx.nType == TRANSACTION_PROVIDER_REGISTER) {
+        if ((reg_tx = GetTxPayload<CProRegTx>(tx))) keys = &reg_tx->pqKeys;
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        if ((up_tx = GetTxPayload<CProUpPqTx>(tx))) keys = &up_tx->keys;
+    }
+    if (keys == nullptr) return;
+    for (const auto& key : *keys) {
+        if (!key.IsWellFormed()) continue;
+        const uint256 key_id{key.GetKeyId()};
+        // An identical entry may be there from another branch or another masternode
+        if (!m_evoDb.Exists(std::make_pair(DB_PQ_KEY, key_id))) {
+            m_evoDb.Write(std::make_pair(DB_PQ_KEY, key_id), key.pubKey);
+        }
+        LOCK(m_pq_keys_mutex);
+        if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
+        m_pq_keys.insert_or_assign(key_id, std::make_shared<const std::vector<uint8_t>>(key.pubKey));
+    }
+}
+
+std::shared_ptr<const std::vector<uint8_t>> CDeterministicMNManager::GetPqKey(const uint256& key_id)
+{
+    if (key_id.IsNull()) return nullptr;
+    {
+        LOCK(m_pq_keys_mutex);
+        if (const auto it{m_pq_keys.find(key_id)}; it != m_pq_keys.end()) return it->second;
+    }
+    std::vector<uint8_t> pubkey;
+    if (!m_evoDb.Read(std::make_pair(DB_PQ_KEY, key_id), pubkey)) return nullptr;
+    auto ptr{std::make_shared<const std::vector<uint8_t>>(std::move(pubkey))};
+    LOCK(m_pq_keys_mutex);
+    if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
+    m_pq_keys.insert_or_assign(key_id, ptr);
+    return ptr;
+}
+
+bool CDeterministicMNManager::AddPqKey(pqmn::Role role, const uint256& key_id, Span<const uint8_t> pubkey)
+{
+    if (pubkey.size() != pqmn::RolePubKeySize(role) || pqmn::KeyId(role, pubkey) != key_id) return false;
+    // Outside of a block's EvoDB transaction a write would not be committed: such a key is
+    // kept for as long as the node runs, and is written when a block of this node carries it
+    LOCK(m_pq_keys_mutex);
+    if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
+    m_pq_keys.insert_or_assign(key_id, std::make_shared<const std::vector<uint8_t>>(pubkey.begin(), pubkey.end()));
+    return true;
+}
+
+bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNList& prev_list, TxValidationState& state)
+{
+    if (tx.IsCoinBase()) return true;
+    // Per destination, what the locked collaterals among the inputs are worth
+    std::map<CScript, CAmount> owed;
+    for (const auto& in : tx.vin) {
+        const auto dmn{prev_list.GetMNByCollateral(in.prevout)};
+        if (!dmn || !dmn->pdmnState->pq.IsLocked()) continue;
+        owed[dmn->pdmnState->pq.scriptLock] += GetMnType(dmn->nType).collat_amount;
+    }
+    for (const auto& [script, amount] : owed) {
+        CAmount paid{0};
+        for (const auto& out : tx.vout) {
+            if (out.scriptPubKey == script) paid += out.nValue;
+        }
+        if (paid < amount) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-collateral-lock-dest");
+        }
+    }
+    return true;
+}
+
+bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list)
+{
+    for (const auto& in : tx.vin) {
+        const auto dmn{mn_list.GetMNByCollateral(in.prevout)};
+        if (dmn && dmn->pdmnState->pq.IsLocked()) return true;
+    }
+    return false;
+}
+
+std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list)
+{
+    return [mn_list](const COutPoint& outpoint) {
+        const auto dmn{mn_list.GetMNByCollateral(outpoint)};
+        return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
+    };
 }

@@ -160,6 +160,32 @@ RPCResult CCbTx::GetJsonHelp(const std::string& key, bool optional)
 }
 
 // CDeterministicMN::ToJson() defined in rpc/evo.cpp
+//! `pq` in a masternode state or state diff: present once the masternode has a lattice key or a locked collateral
+static RPCResult PqStateHelp()
+{
+    return {RPCResult::Type::OBJ, "pq", /*optional=*/true, "Lattice (ML-DSA) keys and the collateral lock of the masternode",
+    {
+        {RPCResult::Type::STR_HEX, "ownerKeyId", /*optional=*/true, "Identifier of the ML-DSA-87 owner key"},
+        {RPCResult::Type::STR_HEX, "votingKeyId", /*optional=*/true, "Identifier of the ML-DSA-44 voting key"},
+        {RPCResult::Type::STR_HEX, "operatorKeyId", /*optional=*/true, "Identifier of the ML-DSA-65 operator key"},
+        {RPCResult::Type::BOOL, "collateralLocked", "Whether a spend of the collateral must pay a committed destination"},
+        {RPCResult::Type::STR_HEX, "lockScript", /*optional=*/true, "The script a spend of the collateral must pay"},
+        {RPCResult::Type::STR, "lockAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
+    }};
+}
+
+static RPCResult PqKeyEntriesHelp(bool optional)
+{
+    return {RPCResult::Type::ARR, "pqKeys", optional, "Lattice keys the transaction registers",
+    {
+        {RPCResult::Type::OBJ, "", "",
+        {
+            {RPCResult::Type::STR, "role", "owner, voting or operator"},
+            {RPCResult::Type::STR_HEX, "keyId", /*optional=*/true, "Identifier of the key"},
+        }},
+    }};
+}
+
 RPCResult CDeterministicMN::GetJsonHelp(const std::string& key, bool optional)
 {
     return {RPCResult::Type::OBJ, key, optional, key.empty() ? "" : "The masternode's details",
@@ -200,6 +226,7 @@ RPCResult CDeterministicMNState::GetJsonHelp(const std::string& key, bool option
         GetRpcResult("earlyPenalty", /*optional=*/true),
         GetRpcResult("pubKeyOperator"),
         GetRpcResult("operatorPayoutAddress", /*optional=*/true),
+        PqStateHelp(),
     }};
 }
 
@@ -231,6 +258,7 @@ RPCResult CDeterministicMNStateDiff::GetJsonHelp(const std::string& key, bool op
         GetRpcResult("platformP2PPort", /*optional=*/true),
         GetRpcResult("platformHTTPPort", /*optional=*/true),
         GetRpcResult("addresses", /*optional=*/true),
+        PqStateHelp(),
     }};
 }
 
@@ -256,6 +284,23 @@ RPCResult CProRegTx::GetJsonHelp(const std::string& key, bool optional)
         GetRpcResult("platformNodeID", /*optional=*/true),
         GetRpcResult("platformP2PPort", /*optional=*/true),
         GetRpcResult("platformHTTPPort", /*optional=*/true),
+        GetRpcResult("inputsHash"),
+        PqKeyEntriesHelp(/*optional=*/true),
+        {RPCResult::Type::STR_HEX, "pqMoveAuthKeyId", /*optional=*/true, "Identifier of the lattice owner key of the masternode whose collateral this registration takes over"},
+    }};
+}
+
+RPCResult CProUpPqTx::GetJsonHelp(const std::string& key, bool optional)
+{
+    return {RPCResult::Type::OBJ, key, optional, key.empty() ? "" : "The masternode lattice key and collateral lock special transaction",
+    {
+        GetRpcResult("version"),
+        GetRpcResult("proTxHash"),
+        {RPCResult::Type::NUM, "auth", "Who authorises: 1 the ECDSA owner key, 2 the lattice owner key, 3 the operator"},
+        PqKeyEntriesHelp(/*optional=*/false),
+        {RPCResult::Type::NUM, "lockOp", "Collateral lock operation: 0 none, 1 commit a destination, 2 remove the commitment"},
+        {RPCResult::Type::STR_HEX, "lockScript", /*optional=*/true, "The script a spend of the collateral must pay"},
+        {RPCResult::Type::STR, "lockAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
         GetRpcResult("inputsHash"),
     }};
 }

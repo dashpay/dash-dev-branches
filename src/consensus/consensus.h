@@ -20,6 +20,11 @@ inline unsigned int MaxBlockSigOps(bool fDIP0001Active = true)
 }
 /** The maximum allowed size of version 3 extra payload */
 static const unsigned int MAX_TX_EXTRA_PAYLOAD = 10000;
+/** The same for a masternode registration (special transaction type 1) and a lattice key update
+ *  (type 19) where the pqmn deployment is active: their payloads carry up to three ML-DSA keys
+ *  with proofs of possession and a signature of the owner's key, 23,560 bytes at most. Where the
+ *  deployment is not active the limit is the one above for every type. */
+static const unsigned int MAX_TX_EXTRA_PAYLOAD_PQMN = 24000;
 /** Coinbase transaction outputs can only be spent after this number of new blocks (network rule) */
 static const int COINBASE_MATURITY = 100;
 

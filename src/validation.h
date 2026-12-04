@@ -20,6 +20,7 @@
 #include <node/blockstorage.h>
 #include <policy/feerate.h>
 #include <policy/packages.h>
+#include <pqmn/deployment.h>
 #include <policy/policy.h>
 #include <script/script_error.h>
 #include <serialize.h>

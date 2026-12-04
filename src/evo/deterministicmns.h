@@ -844,6 +844,11 @@ private:
     const CBlockIndex* tipIndex GUARDED_BY(cs) {nullptr};
     const CBlockIndex* m_initial_snapshot_index GUARDED_BY(cs) {nullptr};
 
+    //! Keys read from or written to the table since the node started
+    static constexpr size_t MAX_CACHED_PQ_KEYS{16384};
+    Mutex m_pq_keys_mutex;
+    Uint256HashMap<std::shared_ptr<const std::vector<uint8_t>>> m_pq_keys GUARDED_BY(m_pq_keys_mutex);
+
 public:
     CDeterministicMNManager() = delete;
     CDeterministicMNManager(const CDeterministicMNManager&) = delete;
@@ -884,6 +889,20 @@ public:
         return GetListForBlockInternal(pindex);
     };
     CDeterministicMNList GetListAtChainTip() EXCLUSIVE_LOCKS_REQUIRED(!cs);
+
+    /** The table of lattice masternode keys (DEPLOYMENT_PQMN). The masternode list names each
+     *  key by its identifier; the key itself is in the transaction that registered it, and is
+     *  kept here for what verifies a signature that carries no key (votes, mnauth). An entry
+     *  is addressed by its content and is never removed. */
+    //! Store the keys a provider transaction registers. Inside the EvoDB transaction of its block.
+    void StorePqKeys(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
+    //! Store a key that came from elsewhere (a peer) after checking it against its identifier
+    //! and its size. Returns whether the node has the key afterwards.
+    bool AddPqKey(pqmn::Role role, const uint256& key_id, Span<const uint8_t> pubkey)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
+    //! The key with this identifier, or nullptr if the node does not have it
+    [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> GetPqKey(const uint256& key_id)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
 
     void SetListForBlockForTesting(const CDeterministicMNList& list) EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
@@ -943,4 +962,16 @@ private:
     void WriteRepairedDiffs(const std::vector<std::pair<uint256, CDeterministicMNListDiff>>& recalculated_diffs)
         EXCLUSIVE_LOCKS_REQUIRED(!cs);
 };
+class TxValidationState;
+
+/** Consensus rule (DEPLOYMENT_PQMN): a transaction that spends the collateral of a masternode
+ *  whose entry in `prev_list` (the list of the block before the transaction's) commits a
+ *  destination pays at least the collateral's value to that script. Applies to every
+ *  transaction; callers gate on the deployment. */
+bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNList& prev_list, TxValidationState& state);
+/** Whether an input of `tx` is the collateral of a masternode that `mn_list` has as locked. */
+bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list);
+/** Which outpoints `mn_list` has as locked collaterals. */
+[[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list);
+
 #endif // BITCOIN_EVO_DETERMINISTICMNS_H

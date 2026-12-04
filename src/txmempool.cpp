@@ -719,6 +719,9 @@ void CTxMemPool::addUncheckedProTx(indexed_transaction_set::iterator& newit, con
         if (dmn->pdmnState->pubKeyOperator != proTx.pubKeyOperator) {
             newit->isKeyChangeProTx = true;
         }
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        auto proTx = *Assert(GetTxPayload<CProUpPqTx>(tx));
+        mapProTxRefs.emplace(proTx.proTxHash, tx_hash);
     }
 }
 
@@ -850,6 +853,9 @@ void CTxMemPool::removeUncheckedProTx(const CTransaction& tx)
         auto proTx = *Assert(GetTxPayload<CProUpSharedRegTx>(tx));
         eraseProTxRef(proTx.proTxHash, tx_hash);
         mapProTxBlsPubKeyHashes.erase(proTx.OperatorKey().GetHash());
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        auto proTx = *Assert(GetTxPayload<CProUpPqTx>(tx));
+        eraseProTxRef(proTx.proTxHash, tx_hash);
     }
 }
 
@@ -1350,6 +1356,39 @@ void CTxMemPool::removeProTxConflicts(const CTransaction& tx, const CDeterminist
                                                 TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR);
             }
         }
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        const auto opt_proTx = GetTxPayload<CProUpPqTx>(tx);
+        if (!opt_proTx) {
+            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
+            return;
+        }
+        // Which keys sign for the masternode may have changed with this transaction: what was
+        // pending for it was signed for the masternode as it was, and is sent again by whoever
+        // still can
+        removeProTxReferences(opt_proTx->proTxHash);
+    }
+}
+
+void CTxMemPool::removeLockedCollateralSpends(const CDeterministicMNList& tip_list)
+{
+    AssertLockHeld(cs);
+    if (mapNextTx.empty()) return;
+    std::vector<CTransactionRef> stale;
+    tip_list.ForEachMN(/*onlyValid=*/false, [&](const CDeterministicMN& dmn) {
+        if (!dmn.pdmnState->pq.IsLocked()) return;
+        const auto it{mapNextTx.find(dmn.collateralOutpoint)};
+        if (it == mapNextTx.end()) return;
+        const CTransaction& spender{*it->second};
+        TxValidationState state;
+        bool valid{CheckCollateralLockSpends(spender, tip_list, state)};
+        if (valid && spender.IsSpecialTxVersion() && spender.nType == TRANSACTION_PROVIDER_REGISTER) {
+            const auto opt_proTx{GetTxPayload<CProRegTx>(spender)};
+            valid = opt_proTx && !opt_proTx->pqMoveAuth.IsNull();
+        }
+        if (!valid) stale.push_back(get(spender.GetHash()));
+    });
+    for (const auto& tx : stale) {
+        if (tx) removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
     }
 }
 
@@ -1942,6 +1981,19 @@ bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {
                     return true;
                 }
             }
+        }
+    }
+    if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        const auto opt_proTx = GetTxPayload<CProUpPqTx>(tx);
+        if (!opt_proTx) {
+            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
+            return true; // i.e. can't decode payload == conflict
+        }
+        // One at a time for a masternode: a second one was checked against the masternode as it
+        // is, not as the first one leaves it
+        for (auto its = mapProTxRefs.equal_range(opt_proTx->proTxHash); its.first != its.second; ++its.first) {
+            const auto txit = mapTx.find(its.first->second);
+            if (txit != mapTx.end() && txit->GetTx().nType == TRANSACTION_PROVIDER_UPDATE_PQ) return true;
         }
     }
     return false;

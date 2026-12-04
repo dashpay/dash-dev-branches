@@ -310,13 +310,15 @@ void CInstantSendManager::TryEmplacePendingLock(const uint256& hash, const NodeI
 }
 
 std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> CInstantSendManager::RetrieveISConflicts(
-    const uint256& islockHash, const instantsend::InstantSendLock& islock)
+    const uint256& islockHash, const instantsend::InstantSendLock& islock,
+    const std::function<bool(const COutPoint&)>& exempt)
 {
     // Lets first collect all non-locked TXs which conflict with the given ISLOCK
     std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> conflicts;
     {
         LOCK(cs_nonLocked);
         for (const auto& in : islock.inputs) {
+            if (exempt && exempt(in)) continue;
             auto it = nonLockedTxsByOutpoints.find(in);
             if (it != nonLockedTxsByOutpoints.end()) {
                 auto& conflictTxid = it->second;
@@ -434,13 +436,15 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
     return false;
 }
 
-instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx) const
+instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(
+    const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt) const
 {
     if (!IsInstantSendEnabled()) {
         return nullptr;
     }
 
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
+        if (exempt && exempt(outpoint)) continue;
         auto otherIsLock = db.GetInstantSendLockByInput(outpoint);
         if (!otherIsLock) {
             continue;
@@ -454,9 +458,9 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
 }
 
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
-    const CTransaction& tx) const
+    const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt) const
 {
-    const auto islock = GetConflictingLock(tx);
+    const auto islock = GetConflictingLock(tx, exempt);
     if (!islock) return std::nullopt;
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }

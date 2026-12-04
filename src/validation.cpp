@@ -301,10 +301,18 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
     return (nPrevoutHeight > -1 && active_chainstate.m_chain.Tip()) ? active_chainstate.m_chain.Height() - nPrevoutHeight + 1 : -1;
 }
 
-static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
+/** `pqmn_active`: whether DEPLOYMENT_PQMN is active for the block after pindexPrev. Until it is,
+ *  special transaction type 19 is an unknown type and no payload is larger than it ever was. */
+static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool pqmn_active)
 {
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
+
+    // CheckBlock() cannot know whether the deployment is active and lets the larger payload
+    // through on a chain where it can ever be
+    if (!pqmn_active && tx.vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
+    }
 
     if (fDIP0003Active_context) {
         // check version 3 transaction types
@@ -321,7 +329,8 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_ASSET_UNLOCK &&
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
-                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
+                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
+                !(pqmn_active && tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -429,7 +438,12 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     // Also updates valid entries' cached LockPoints if needed.
     // If false, the tx is still valid and its lockpoints are updated.
     // If true, the tx would be invalid in the next block; remove this entry and all of its descendants.
-    const auto filter_final_and_mature = [this](CTxMemPool::txiter it)
+    // The list whose collateral locks a transaction of the next block answers to, if any can be
+    std::optional<CDeterministicMNList> lock_list;
+    if (m_chain.Tip() != nullptr && IsPqmnActiveAfter(m_chain.Tip(), m_chainman)) {
+        lock_list = m_special_tx.DeterministicMNManager().GetListForBlock(m_chain.Tip());
+    }
+    const auto filter_final_and_mature = [this, &lock_list](CTxMemPool::txiter it)
         EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs, ::cs_main) {
         AssertLockHeld(m_mempool->cs);
         AssertLockHeld(::cs_main);
@@ -437,6 +451,11 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
+
+        // A spend of a collateral must still go where the new tip's list has it locked to
+        if (lock_list.has_value()) {
+            if (TxValidationState state; !CheckCollateralLockSpends(tx, *lock_list, state)) return true;
+        }
 
         if (IsProviderTx(tx)) {
             const CBlockIndex* tip{m_chain.Tip()};
@@ -818,11 +837,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     TxValidationState& state = ws.m_state;
     std::unique_ptr<CTxMemPoolEntry>& entry = ws.m_entry;
 
-    if (!CheckTransaction(tx, state)) {
+    // Whether the rules of DEPLOYMENT_PQMN hold for the next block. Until they do, what exists
+    // only with them is refused where and how a node without the deployment refuses it.
+    const bool pqmn_active{IsPqmnActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    if (!CheckTransaction(tx, state, pqmn_active)) {
         return false; // state filled in by CheckTransaction
     }
 
-    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip())) {
+    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(), pqmn_active)) {
         LogError("%s: ContextualCheckTransaction: %s, %s\n", __func__, hash.ToString(), state.ToString());
         return false;
     }
@@ -863,7 +885,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx) : std::nullopt; conflictLockOpt.has_value()) {
+    // An InstantSend lock decides nothing about an input that is a locked masternode collateral
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, m_special_tx.LockedCollateralFilter(m_active_chainstate.m_chain.Tip())) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -988,6 +1011,13 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         if (!CheckSharedCollateralTemplateOutputs(tx, state)) {
             return false; // state filled in by CheckSharedCollateralTemplateOutputs
         }
+    }
+
+    // So does the collateral lock: a locked collateral goes to the destination its masternode
+    // committed in the list of the tip, whatever kind of transaction spends it
+    if (pqmn_active &&
+        !m_special_tx.CheckCollateralLockSpends(tx, gsl::not_null{m_active_chainstate.m_chain.Tip()}, state)) {
+        return false; // state filled in by CheckCollateralLockSpends
     }
 
     if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view)) {
@@ -2951,9 +2981,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        // An InstantSend lock decides nothing about an input that the list of the previous
+        // block has as a locked masternode collateral
+        const auto lock_exempt{special_tx_rules.pqmn ? LockedCollateralFilterFor(mnlist_updates.old_list)
+                                                     : std::function<bool(const COutPoint&)>{}};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, lock_exempt)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
@@ -3596,6 +3630,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     if (m_mempool) {
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew->pprev);
         m_mempool->removeExpiredAssetUnlock(pindexNew->nHeight);
+        // A block that locks a collateral, or commits another destination for it, leaves a
+        // pending spend of that collateral that no block can include any more
+        if (IsPqmnActiveAfter(pindexNew, m_chainman)) {
+            m_mempool->removeLockedCollateralSpends(m_special_tx.DeterministicMNManager().GetListForBlock(pindexNew));
+        }
         disconnectpool.removeForBlock(blockConnecting.vtx);
     }
     // Update m_chain & related variables.
@@ -4542,9 +4581,13 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
 
     // Check transactions
     // Must check for duplicate inputs (see CVE-2018-17144)
+    // Without the chain there is no telling whether DEPLOYMENT_PQMN is active for this block:
+    // ContextualCheckBlock() applies the limit of its height. Where the deployment never can
+    // be active, no payload is larger than it ever was.
+    const bool pqmn_payload{consensusParams.PqmnCanActivate()};
     for (const auto& tx : block.vtx) {
         TxValidationState tx_state;
-        if (!CheckTransaction(*tx, tx_state)) {
+        if (!CheckTransaction(*tx, tx_state, pqmn_payload)) {
             // CheckBlock() does context-free validation checks. The only
             // possible failures are consensus failures.
             assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
@@ -4695,12 +4738,13 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Check that all transactions are finalized and not over-sized
     // Also count sigops
     unsigned int nSigOps = 0;
+    const bool pqmn_active{IsPqmnActiveAfter(pindexPrev, chainman)};
     for (const auto& tx : block.vtx) {
         if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
         }
         TxValidationState tx_state;
-        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev)) {
+        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev, pqmn_active)) {
             // ContextCheckTransaction() does validation checks than only should
             // fails as consensus failures.
             assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
@@ -7047,13 +7091,28 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
     return false;
 }
 
+bool IsPqmnActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    const Consensus::Params& params{chainman.GetConsensus()};
+    // Where the deployment cannot activate no version bit state is computed for it, so that a
+    // chain without it does what it always did
+    if (!params.PqmnCanActivate()) return false;
+    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
+    return params.pqmn.ActiveByHeight(height) || DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQMN);
+}
+
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
+    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
+    const bool pqmn{IsPqmnActiveAfter(pindexPrev, chainman)};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
+        .pqmn = pqmn,
+        .pqmn_keys_required = pqmn && chainman.GetConsensus().pqmn.KeysRequiredAt(height),
+        .pqmn_deadline_passed = pqmn && chainman.GetConsensus().pqmn.DeadlinePassedAt(height),
     };
 }
 

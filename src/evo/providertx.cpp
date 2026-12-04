@@ -537,6 +537,62 @@ std::string CProUpRevTx::ToString() const
         nVersion, proTxHash.ToString(), nReason);
 }
 
+bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
+{
+    if (nVersion != CURRENT_VERSION) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-version");
+    }
+    if (!pqmn::IsValidLockOp(lockOp)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-lock");
+    }
+    const auto lock_op{static_cast<pqmn::LockOp>(lockOp)};
+    if (keys.empty() && lock_op == pqmn::LockOp::NONE) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-empty");
+    }
+    if (!pqmn::AreKeyEntriesWellFormed(keys)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-key");
+    }
+    if (lock_op == pqmn::LockOp::SET && !pqmn::IsLockDestination(scriptLock)) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock-dest");
+    }
+    // Each way to authorise has its signatures and nothing else, so that a transaction has one
+    // encoding per meaning
+    switch (nAuth) {
+    case AUTH_ECDSA_OWNER:
+        // gives the masternode its first lattice owner key, and may commit a destination with it
+        if (vchSig.size() != CPubKey::COMPACT_SIGNATURE_SIZE || !pqAuth.IsNull() || lock_op == pqmn::LockOp::CLEAR) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+        }
+        break;
+    case AUTH_PQ_OWNER:
+        if (!vchSig.empty() || pqAuth.IsNull()) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+        }
+        break;
+    case AUTH_OPERATOR:
+        // an operator sets its own lattice key and nothing else
+        if (vchSig.size() != CBLSSignature::SerSize || keys.size() != 1 ||
+            keys[0].GetRole() != pqmn::Role::OPERATOR || lock_op != pqmn::LockOp::NONE) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+        }
+        break;
+    default:
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+    }
+    return true;
+}
+
+std::string CProUpPqTx::ToString() const
+{
+    std::string roles;
+    for (const auto& key : keys) {
+        if (!roles.empty()) roles += ",";
+        roles += pqmn::IsValidRole(key.role) ? std::string{pqmn::RoleName(key.GetRole())} : "?";
+    }
+    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], lockOp=%d, scriptLock=%s)", nVersion,
+                     proTxHash.ToString(), nAuth, roles, lockOp, HexStr(scriptLock));
+}
+
 uint256 CProDisTx::MakeSignHash(const CTransaction& tx, uint8_t sig_count) const
 {
     // The digest commits to the transaction's actual input(s) and outputs directly; the payload

@@ -1,0 +1,244 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#ifndef BITCOIN_PQMN_KEYS_H
+#define BITCOIN_PQMN_KEYS_H
+
+#include <pqmn/mldsa.h>
+#include <script/script.h>
+#include <serialize.h>
+#include <span.h>
+#include <support/allocators/secure.h>
+#include <uint256.h>
+
+#include <array>
+#include <concepts>
+#include <cstdint>
+#include <ios>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+class UniValue;
+namespace Consensus {
+struct Params;
+} // namespace Consensus
+
+/** Lattice (ML-DSA) keys of a masternode: the roles, what each key signs, and the records
+ *  that provider transactions and the masternode state carry. */
+namespace pqmn {
+
+/** The role a key has for its masternode. Numbered as on the wire. */
+enum class Role : uint8_t {
+    OWNER = 1,    //!< ML-DSA-87
+    VOTING = 2,   //!< ML-DSA-44
+    OPERATOR = 3, //!< ML-DSA-65, next to the BLS operator key
+};
+//! Reserved for the operator's BLS24-509 key, which is not registered by this code
+inline constexpr uint8_t ROLE_RESERVED_BLS24{4};
+
+[[nodiscard]] constexpr bool IsValidRole(uint8_t value) { return value >= 1 && value <= 3; }
+[[nodiscard]] constexpr MlDsa RoleAlgorithm(Role role)
+{
+    switch (role) {
+    case Role::OWNER:
+        return MlDsa::LEVEL_87;
+    case Role::VOTING:
+        return MlDsa::LEVEL_44;
+    case Role::OPERATOR:
+        return MlDsa::LEVEL_65;
+    }
+    return MlDsa::LEVEL_65;
+}
+[[nodiscard]] constexpr size_t RolePubKeySize(Role role) { return GetMlDsaSizes(RoleAlgorithm(role)).pubkey; }
+[[nodiscard]] constexpr size_t RoleSigSize(Role role) { return GetMlDsaSizes(RoleAlgorithm(role)).sig; }
+[[nodiscard]] std::string_view RoleName(Role role);
+[[nodiscard]] std::optional<Role> RoleFromName(std::string_view name);
+/** The FIPS 204 context string of every signature a key of this role makes. */
+[[nodiscard]] Span<const uint8_t> RoleContext(Role role);
+
+/** SHA256d(algorithm id || CompactSize(len) || public key). */
+[[nodiscard]] uint256 KeyId(MlDsa algorithm, Span<const uint8_t> pubkey);
+[[nodiscard]] inline uint256 KeyId(Role role, Span<const uint8_t> pubkey) { return KeyId(RoleAlgorithm(role), pubkey); }
+
+/** The network a signature is for: the devnet genesis block of a devnet, else the genesis block. */
+[[nodiscard]] uint256 ChainId(const Consensus::Params& params);
+
+/** What a proof of possession names the key as registered for. */
+enum class Anchor : uint8_t {
+    PROTX = 1,        //!< the ProTx hash of an existing masternode
+    REGISTRATION = 2, //!< the classical keys of a registration (RegistrationAnchor)
+};
+/** SHA256d(keyIDOwner || operator BLS key (48 bytes, basic scheme) || keyIDVoting). */
+[[nodiscard]] uint256 RegistrationAnchor(const uint160& key_id_owner, Span<const uint8_t> bls_operator_key,
+                                         const uint160& key_id_voting);
+
+/** The 32-byte messages that are signed. Each is a tagged hash that names its purpose, the
+ *  network, the role of the signing key and the masternode. */
+[[nodiscard]] uint256 PopMessage(const uint256& chain_id, Role role, Anchor anchor_type, const uint256& anchor,
+                                 const uint256& key_id);
+[[nodiscard]] uint256 ProTxMessage(const uint256& chain_id, Role role, uint16_t tx_type, const uint256& pro_tx_hash,
+                                   const uint256& sig_hash);
+[[nodiscard]] uint256 VoteMessage(const uint256& chain_id, Role role, const uint256& pro_tx_hash,
+                                  const uint256& vote_sig_hash);
+[[nodiscard]] uint256 GovernanceObjectMessage(const uint256& chain_id, const uint256& pro_tx_hash,
+                                              const uint256& object_sig_hash);
+[[nodiscard]] uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const uint256& sign_hash);
+
+/** Verifies a signature of a key of `role` over a 32-byte message. Wrong sizes fail. */
+[[nodiscard]] bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig);
+
+/** A secret key: the 32-byte seed it is made from and what the seed expands to. */
+class CSecretKey
+{
+    Role m_role{Role::OWNER};
+    std::vector<uint8_t, secure_allocator<uint8_t>> m_seed;
+    std::vector<uint8_t> m_pubkey;
+    SecureVector m_seckey;
+    uint256 m_key_id;
+
+public:
+    CSecretKey() = default;
+    /** Expands a seed. Returns nullopt for a seed that is not 32 bytes. */
+    [[nodiscard]] static std::optional<CSecretKey> FromSeed(Role role, Span<const uint8_t> seed);
+    /** A key from 32 fresh random bytes. */
+    [[nodiscard]] static CSecretKey Generate(Role role);
+
+    [[nodiscard]] bool IsValid() const { return !m_pubkey.empty(); }
+    [[nodiscard]] Role GetRole() const { return m_role; }
+    [[nodiscard]] Span<const uint8_t> Seed() const { return m_seed; }
+    [[nodiscard]] const std::vector<uint8_t>& PubKey() const { return m_pubkey; }
+    [[nodiscard]] const uint256& GetKeyId() const { return m_key_id; }
+    /** Hedged signature over a 32-byte message. */
+    [[nodiscard]] bool Sign(const uint256& message, std::vector<uint8_t>& sig) const;
+};
+
+/** A key as it is registered: role, public key, proof of possession. */
+class CKeyEntry
+{
+public:
+    uint8_t role{0};
+    std::vector<uint8_t> pubKey;
+    std::vector<uint8_t> pop;
+
+    SERIALIZE_METHODS(CKeyEntry, obj) { READWRITE(obj.role, obj.pubKey, obj.pop); }
+
+    //! A known role, and a key and a proof of the sizes of its algorithm
+    [[nodiscard]] bool IsWellFormed() const;
+    [[nodiscard]] Role GetRole() const { return static_cast<Role>(role); }
+    //! Only for a well-formed entry
+    [[nodiscard]] uint256 GetKeyId() const { return KeyId(GetRole(), pubKey); }
+    [[nodiscard]] bool VerifyPop(const uint256& chain_id, Anchor anchor_type, const uint256& anchor) const;
+
+    friend bool operator==(const CKeyEntry& a, const CKeyEntry& b) = default;
+};
+
+//! Roles strictly ascending (so none twice) and every entry well formed
+[[nodiscard]] bool AreKeyEntriesWellFormed(const std::vector<CKeyEntry>& keys);
+[[nodiscard]] const CKeyEntry* FindKeyEntry(const std::vector<CKeyEntry>& keys, Role role);
+[[nodiscard]] CKeyEntry MakeKeyEntry(const CSecretKey& key, const uint256& chain_id, Anchor anchor_type,
+                                     const uint256& anchor);
+
+/** A lattice signature with the public key that made it. The masternode state holds the
+ *  identifier of the key, so the key travels with the signature. */
+class CAuth
+{
+public:
+    std::vector<uint8_t> pubKey;
+    std::vector<uint8_t> sig;
+
+    SERIALIZE_METHODS(CAuth, obj) { READWRITE(obj.pubKey, obj.sig); }
+
+    [[nodiscard]] bool IsNull() const { return pubKey.empty() && sig.empty(); }
+    //! The key has the identifier `key_id` and its signature over `message` verifies
+    [[nodiscard]] bool Verify(Role role, const uint256& key_id, const uint256& message) const;
+
+    friend bool operator==(const CAuth& a, const CAuth& b) = default;
+};
+[[nodiscard]] CAuth MakeAuth(const CSecretKey& key, const uint256& message);
+
+/** Whether a stream that is being read has bytes left. Streams that cannot tell have none. */
+template <typename Stream>
+[[nodiscard]] bool HasTrailingBytes(Stream& s)
+{
+    if constexpr (requires {
+                      { s.empty() } -> std::convertible_to<bool>;
+                  }) {
+        return !s.empty();
+    } else {
+        return false;
+    }
+}
+
+/** Reads or writes a section that follows the fields a payload always had: absent when
+ *  `is_null(value)`, so that a payload without it has the bytes it always had. A section that
+ *  is present and null is refused when read, so that every payload has one encoding. */
+template <typename Stream, typename T, typename IsNullFn>
+void SerTrailingSection(Stream& s, const T& value, ActionSerialize, IsNullFn is_null)
+{
+    if (!is_null(value)) s << value;
+}
+template <typename Stream, typename T, typename IsNullFn>
+void SerTrailingSection(Stream& s, T& value, ActionUnserialize, IsNullFn is_null)
+{
+    value = T{};
+    if (!HasTrailingBytes(s)) return;
+    s >> value;
+    if (is_null(value)) throw std::ios_base::failure("empty trailing section");
+}
+
+/** The lock operations of a ProUpPqTx. */
+enum class LockOp : uint8_t {
+    NONE = 0,
+    SET = 1,   //!< commit a destination, or replace the committed one
+    CLEAR = 2, //!< remove the commitment
+};
+[[nodiscard]] constexpr bool IsValidLockOp(uint8_t value) { return value <= 2; }
+
+/** What a masternode's state holds of its lattice keys and its collateral lock. */
+class CMnState
+{
+public:
+    uint256 ownerKeyId;
+    uint256 votingKeyId;
+    uint256 operatorKeyId;
+    //! The one script a spend of the collateral must pay, or empty: the collateral lock
+    CScript scriptLock;
+
+    SERIALIZE_METHODS(CMnState, obj)
+    {
+        READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock);
+    }
+
+    [[nodiscard]] bool IsNull() const
+    {
+        return ownerKeyId.IsNull() && votingKeyId.IsNull() && operatorKeyId.IsNull() && scriptLock.empty();
+    }
+    [[nodiscard]] bool HasOwnerKey() const { return !ownerKeyId.IsNull(); }
+    [[nodiscard]] bool HasVotingKey() const { return !votingKeyId.IsNull(); }
+    [[nodiscard]] bool HasOperatorKey() const { return !operatorKeyId.IsNull(); }
+    [[nodiscard]] const uint256& KeyIdOf(Role role) const;
+    void SetKeyId(Role role, const uint256& key_id);
+    //! Every key a masternode must have at the deadline: all three, or the operator key alone
+    //! for a shared masternode, which has no owner key of any kind
+    [[nodiscard]] bool HasFullSet(bool shared) const
+    {
+        return HasOperatorKey() && (shared || (HasOwnerKey() && HasVotingKey()));
+    }
+    [[nodiscard]] bool IsLocked() const { return !scriptLock.empty(); }
+
+    [[nodiscard]] std::string ToString() const;
+    [[nodiscard]] UniValue ToJson() const;
+
+    friend bool operator==(const CMnState& a, const CMnState& b) = default;
+};
+
+/** Whether a script may be the destination a collateral is locked to: a standard output script
+ *  that holds funds (pay to public key, to public key hash, to script hash, bare multisig). */
+[[nodiscard]] bool IsLockDestination(const CScript& script);
+
+} // namespace pqmn
+
+#endif // BITCOIN_PQMN_KEYS_H

@@ -20,6 +20,8 @@
 #include <llmq/quorumsman.h>
 #include <llmq/utils.h>
 #include <messagesigner.h>
+#include <pqmn/deployment.h>
+#include <pqmn/keys.h>
 
 #include <chainparams.h>
 #include <coins.h>
@@ -111,6 +113,9 @@ static bool AddNetInfoEntries(const std::shared_ptr<NetInfoInterface>& net_info,
     }
     return true;
 }
+
+static bool PqAuthMatchesState(const pqmn::CAuth& auth, pqmn::Role role, const uint256& key_id);
+static CDeterministicMNCPtr FindMovedMasternode(const CTransaction& tx, const CDeterministicMNList& mn_list, bool& ok);
 
 // Raising a masternode's state version out of the legacy BLS scheme re-encodes its operator key and
 // moves it to a new scheme-dependent unique-property slot; the collision guards key off this.
@@ -318,6 +323,10 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             return CheckProUpShareTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR:
             return CheckProUpSharedRegTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
+        case TRANSACTION_PROVIDER_UPDATE_PQ:
+            // Without the deployment this is an unknown type
+            if (!rules.pqmn) break;
+            return CheckProUpPqTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_COINBASE: {
             if (!tx.IsCoinBase()) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-invalid");
@@ -417,6 +426,20 @@ CDeterministicMNList CSpecialTxProcessor::BeginListForBlock(gsl::not_null<const 
 
     newList.DecreaseScores();
 
+    // The deadline for lattice keys: every masternode without its keys is banned in this block,
+    // before the block's own transactions are looked at
+    if (m_consensus_params.pqmn.IsDeadline(nHeight) && IsPqmnActiveAfter(pindexPrev, m_chainman)) {
+        std::vector<uint256> without_keys;
+        newList.ForEachMN(/*onlyValid=*/true, [&](const CDeterministicMN& dmn) {
+            if (!dmn.pdmnState->pq.HasFullSet(dmn.pdmnState->IsShared())) without_keys.push_back(dmn.proTxHash);
+        });
+        for (const uint256& proTxHash : without_keys) {
+            auto newState = std::make_shared<CDeterministicMNState>(*newList.GetMN(proTxHash)->pdmnState);
+            newState->BanIfNotBanned(nHeight);
+            newList.UpdateMN(proTxHash, newState);
+        }
+    }
+
     return newList;
 }
 
@@ -462,7 +485,28 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             }
         }
 
+        if (!proTx.pqMoveAuth.IsNull()) {
+            // The registration takes over the collateral of a masternode, whose lattice owner
+            // key signed for it against the list of the previous block. The key that signed
+            // must still be that masternode's; the masternode then leaves the list here, with
+            // the transaction that spends its collateral, and frees what it holds.
+            bool ok{false};
+            const auto moved{FindMovedMasternode(tx, newList, ok)};
+            if (!ok || !PqAuthMatchesState(proTx.pqMoveAuth, pqmn::Role::OWNER, moved->pdmnState->pq.ownerKeyId)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-move");
+            }
+            newList.RemoveMN(moved->proTxHash);
+            if (debugLogs) {
+                LogPrintf("%s -- MN %s removed from list because its collateral moved into ProRegTx %s. nHeight=%d\n",
+                          __func__, moved->proTxHash.ToString(), tx.GetHash().ToString(), nHeight);
+            }
+        }
+
         auto replacedDmn = newList.GetMNByCollateral(dmn->collateralOutpoint);
+        if (replacedDmn != nullptr && replacedDmn->pdmnState->pq.HasOwnerKey()) {
+            // A transaction earlier in this block gave the masternode a lattice owner key
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-owned");
+        }
         if (replacedDmn != nullptr) {
             // This might only happen with a ProRegTx that refers an external collateral
             // In that case the new ProRegTx will replace the old one. This means the old one is removed
@@ -559,6 +603,10 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         if (opt_proTx->nType != dmn->nType) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-type-mismatch");
         }
+        // The operator's lattice key may have been set, replaced or cleared earlier in this block
+        if (!PqAuthMatchesState(opt_proTx->pqAuth, pqmn::Role::OPERATOR, dmn->pdmnState->pq.operatorKeyId)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-auth");
+        }
 
         auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
         const uint16_t current_version{static_cast<uint16_t>(newState->nVersion)};
@@ -571,7 +619,9 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             // only revive when all keys are set (a shared masternode has a null keyIDOwner;
             // its share owner keys are immutable and always set)
             if (newState->pubKeyOperator != CBLSLazyPublicKey() && !newState->keyIDVoting.IsNull() &&
-                (newState->IsShared() || !newState->keyIDOwner.IsNull())) {
+                (newState->IsShared() || !newState->keyIDOwner.IsNull()) &&
+                // from the deadline for lattice keys on, also only with those
+                (newState->pq.HasFullSet(newState->IsShared()) || !PqmnDeadlinePassed(pindexPrev))) {
                 newState->Revive(nHeight);
                 if (debugLogs) {
                     LogPrintf("%s -- MN %s revived at height %d\n", __func__, opt_proTx->proTxHash.ToString(), nHeight);
@@ -607,6 +657,11 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         if (dmn->pdmnState->IsShared()) {
             // shared masternodes are updated via ProUpShareTx / ProUpSharedRegTx exclusively
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-shared-mn");
+        }
+        // The masternode may have been given a lattice owner key, or another one, earlier in
+        // this block: then the key this update was signed with signs for it no more
+        if (!PqAuthMatchesState(opt_proTx->pqAuth, pqmn::Role::OWNER, dmn->pdmnState->pq.ownerKeyId)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-auth");
         }
         auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
         const uint16_t old_version{static_cast<uint16_t>(newState->nVersion)};
@@ -668,6 +723,9 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         auto dmn = newList.GetMN(opt_proTx->proTxHash);
         if (!dmn) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-hash");
+        }
+        if (!PqAuthMatchesState(opt_proTx->pqAuth, pqmn::Role::OPERATOR, dmn->pdmnState->pq.operatorKeyId)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-auth");
         }
         auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
         const uint16_t old_version{static_cast<uint16_t>(newState->nVersion)};
@@ -769,6 +827,69 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         if (debugLogs) {
             LogPrintf("%s -- MN %s updated shared registrar at height %d: %s\n", __func__,
                       opt_proTx->proTxHash.ToString(), nHeight, opt_proTx->ToString());
+        }
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        const auto opt_proTx = GetTxPayload<CProUpPqTx>(tx);
+        if (!opt_proTx) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-payload");
+        }
+        const CProUpPqTx& proTx{*opt_proTx};
+
+        auto dmn = newList.GetMN(proTx.proTxHash);
+        if (!dmn) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-hash");
+        }
+        // CheckProUpPqTx ran against pindexPrev, so transactions earlier in this same block are
+        // invisible to it. Whoever authorised this one must still be who can: a masternode is
+        // given its first lattice owner key once, a lattice key that signed must still be the
+        // masternode's, and an operator must still be the operator.
+        const pqmn::CMnState& pq{dmn->pdmnState->pq};
+        const bool sets_owner_key{pqmn::FindKeyEntry(proTx.keys, pqmn::Role::OWNER) != nullptr};
+        bool authorised{false};
+        switch (proTx.nAuth) {
+        case CProUpPqTx::AUTH_ECDSA_OWNER:
+            authorised = !pq.HasOwnerKey() && !dmn->pdmnState->IsShared() && sets_owner_key;
+            break;
+        case CProUpPqTx::AUTH_PQ_OWNER:
+            authorised = pq.HasOwnerKey() && PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OWNER, pq.ownerKeyId);
+            break;
+        case CProUpPqTx::AUTH_OPERATOR: {
+            const auto prev_dmn{m_dmnman.GetListForBlock(pindexPrev).GetMN(proTx.proTxHash)};
+            authorised = prev_dmn != nullptr && prev_dmn->pdmnState->pubKeyOperator == dmn->pdmnState->pubKeyOperator &&
+                         PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId);
+            break;
+        }
+        }
+        if (!authorised) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-auth");
+        }
+
+        auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
+        for (const auto& key : proTx.keys) {
+            newState->pq.SetKeyId(key.GetRole(), key.GetKeyId());
+        }
+        switch (static_cast<pqmn::LockOp>(proTx.lockOp)) {
+        case pqmn::LockOp::NONE:
+            break;
+        case pqmn::LockOp::SET:
+            if (!newState->pq.HasOwnerKey()) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-lock");
+            }
+            newState->pq.scriptLock = proTx.scriptLock;
+            break;
+        case pqmn::LockOp::CLEAR:
+            if (!newState->pq.IsLocked()) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-lock");
+            }
+            newState->pq.scriptLock.clear();
+            break;
+        }
+
+        newList.UpdateMN(proTx.proTxHash, newState);
+
+        if (debugLogs) {
+            LogPrintf("%s -- MN %s lattice keys or collateral lock updated at height %d: %s\n", __func__,
+                      proTx.proTxHash.ToString(), nHeight, proTx.ToString());
         }
     } else if (tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
         const auto opt_qc = m_qblockman.GetCommitmentTxPayload(tx);
@@ -927,6 +1048,28 @@ bool CMNListBuilder::Finish(const CBlock& block, BlockValidationState& state, CD
                                            mnListRet);
 }
 
+bool CSpecialTxProcessor::PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const
+{
+    return m_consensus_params.pqmn.DeadlinePassedAt(pindexPrev->nHeight + 1) && IsPqmnActiveAfter(pindexPrev, m_chainman);
+}
+
+bool CSpecialTxProcessor::CheckCollateralLockSpends(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
+                                                    TxValidationState& state) const
+{
+    return ::CheckCollateralLockSpends(tx, m_dmnman.GetListForBlock(pindexPrev), state);
+}
+
+std::function<bool(const COutPoint&)> CSpecialTxProcessor::LockedCollateralFilter(const CBlockIndex* pindexPrev) const
+{
+    if (pindexPrev == nullptr || !IsPqmnActiveAfter(pindexPrev, m_chainman)) return {};
+    return LockedCollateralFilterFor(m_dmnman.GetListForBlock(pindexPrev));
+}
+
+bool CSpecialTxProcessor::SpendsLockedCollateral(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev) const
+{
+    return ::SpendsLockedCollateral(tx, m_dmnman.GetListForBlock(pindexPrev));
+}
+
 uint256 CSpecialTxProcessor::GetDeterministicMNListHash(gsl::not_null<const CBlockIndex*> pindex) const
 {
     return SerializeHash(m_dmnman.GetListForBlock(pindex));
@@ -1061,10 +1204,28 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
             // ConnectBlock validates masternode payments against the list at the
             // previous block, also under fJustCheck where ProcessBlock is skipped.
             updatesRet.old_list = m_dmnman.GetListForBlock(pindex->pprev);
+            if (rules.pqmn) {
+                // A locked collateral goes to the destination its masternode's entry committed
+                // in the list of the previous block, which is the list the mempool judged by
+                for (const auto& ptr_tx : block.vtx) {
+                    if (TxValidationState tx_state; !::CheckCollateralLockSpends(*ptr_tx, updatesRet.old_list, tx_state)) {
+                        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
+                                             strprintf("Collateral lock check failed (tx hash %s) %s",
+                                                       ptr_tx->GetHash().ToString(), tx_state.GetDebugMessage()));
+                    }
+                }
+            }
             if (!RebuildListFromBlock(block, pindex->pprev, rules.v24, updatesRet.old_list, view, true, state, mn_list,
                                       &updatesRet.payee)) {
                 // pass the state returned by the function above
                 return false;
+            }
+            if (rules.pqmn && !fJustCheck) {
+                // The list holds identifiers. The keys of this block go where votes and
+                // connections, which carry no key, find them.
+                for (const auto& ptr_tx : block.vtx) {
+                    m_dmnman.StorePqKeys(*ptr_tx);
+                }
             }
             mn_list.SetBlockHash(pindex->GetBlockHash());
 
@@ -1240,10 +1401,23 @@ static bool CheckHashSig(const ProTx& proTx, const CBLSPublicKey& pubKey, const 
     return true;
 }
 
+//! Whether a payload ends in a section that exists only with DEPLOYMENT_PQMN
+template <typename ProTx>
+static bool HasPqSection(const ProTx& ptx)
+{
+    if constexpr (requires { ptx.HasPqSection(); }) {
+        return ptx.HasPqSection();
+    } else if constexpr (requires { ptx.pqAuth; }) {
+        return !ptx.pqAuth.IsNull();
+    } else {
+        return false;
+    }
+}
+
 template <typename ProTx>
 std::optional<ProTx> GetValidatedPayload(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                                          const Consensus::Params& consensus_params, bool is_v24_active,
-                                         TxValidationState& state)
+                                         TxValidationState& state, bool is_pqmn_active)
 {
     if (tx.nType != ProTx::SPECIALTX_TYPE) {
         state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-type");
@@ -1251,7 +1425,9 @@ std::optional<ProTx> GetValidatedPayload(const CTransaction& tx, gsl::not_null<c
     }
 
     auto opt_ptx = GetTxPayload<ProTx>(tx);
-    if (!opt_ptx) {
+    // Without the deployment a payload ends where it always ended: bytes after that are a
+    // payload that does not parse
+    if (!opt_ptx || (!is_pqmn_active && HasPqSection(*opt_ptx))) {
         state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payload");
         return std::nullopt;
     }
@@ -1291,11 +1467,76 @@ static bool IsVersionChangeValid(const uint16_t state_version, const uint16_t tx
     return true;
 }
 
+/** The lattice signature a provider transaction carries for a masternode that has a lattice key
+ *  of `role`: the key that signs is the one the state names, and its signature is over the
+ *  payload as every other signature of the transaction is. */
+template <typename ProTx>
+static bool CheckPqAuth(const pqmn::CAuth& auth, const ProTx& ptx, const uint256& pro_tx_hash, pqmn::Role role,
+                        const uint256& key_id, const Consensus::Params& consensus_params, bool check_sigs,
+                        TxValidationState& state)
+{
+    if (key_id.IsNull() || auth.pubKey.size() != pqmn::RolePubKeySize(role) ||
+        auth.sig.size() != pqmn::RoleSigSize(role) || pqmn::KeyId(role, auth.pubKey) != key_id) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+    }
+    if (check_sigs &&
+        !pqmn::Verify(role, auth.pubKey,
+                      pqmn::ProTxMessage(pqmn::ChainId(consensus_params), role, ProTx::SPECIALTX_TYPE, pro_tx_hash,
+                                         ::SerializeSigHash(ptx)),
+                      auth.sig)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-sig");
+    }
+    return true;
+}
+
+/** What the operator of a masternode signs alone needs its lattice key next to its BLS key
+ *  once the masternode has one. Without one a lattice signature has no place. */
+template <typename ProTx>
+static bool CheckOperatorPqAuth(const ProTx& ptx, const CDeterministicMN& dmn, const Consensus::Params& consensus_params,
+                                bool check_sigs, TxValidationState& state)
+{
+    const pqmn::CMnState& pq{dmn.pdmnState->pq};
+    if (!pq.HasOperatorKey()) {
+        if (!ptx.pqAuth.IsNull()) return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+        return true;
+    }
+    return CheckPqAuth(ptx.pqAuth, ptx, dmn.proTxHash, pqmn::Role::OPERATOR, pq.operatorKeyId, consensus_params,
+                       check_sigs, state);
+}
+
+/** The same question against the list a block has built so far, for which a transaction's
+ *  signatures were not checked: whether the key that signed is still the masternode's. */
+static bool PqAuthMatchesState(const pqmn::CAuth& auth, pqmn::Role role, const uint256& key_id)
+{
+    if (key_id.IsNull()) return auth.IsNull();
+    return auth.pubKey.size() == pqmn::RolePubKeySize(role) && pqmn::KeyId(role, auth.pubKey) == key_id;
+}
+
+/** The masternode whose collateral a registration takes over, if the registration says so
+ *  (CProRegTx::pqMoveAuth): the one masternode with a lattice owner key that has its collateral
+ *  among the inputs. nullptr with `ok` false when there is not exactly one. */
+static CDeterministicMNCPtr FindMovedMasternode(const CTransaction& tx, const CDeterministicMNList& mn_list, bool& ok)
+{
+    CDeterministicMNCPtr moved;
+    ok = true;
+    for (const auto& in : tx.vin) {
+        const auto dmn{mn_list.GetMNByCollateral(in.prevout)};
+        if (!dmn || !dmn->pdmnState->pq.HasOwnerKey()) continue;
+        if (moved) {
+            ok = false;
+            return nullptr;
+        }
+        moved = dmn;
+    }
+    ok = moved != nullptr;
+    return moved;
+}
+
 bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
                    TxValidationState& state, bool check_sigs)
 {
-    const auto opt_ptx = GetValidatedPayload<CProRegTx>(tx, pindexPrev, consensus_params, rules.v24, state);
+    const auto opt_ptx = GetValidatedPayload<CProRegTx>(tx, pindexPrev, consensus_params, rules.v24, state, rules.pqmn);
     if (!opt_ptx) {
         // pass the state returned by the function above
         return false;
@@ -1375,18 +1616,83 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
                              collateralTxDest, opt_ptx->keyIDOwner, opt_ptx->keyIDVoting,
                              opt_ptx->nVersion >= ProTxVersion::ExtAddr, state)) return false;
 
+    if (rules.pqmn) {
+        if (!pqmn::AreKeyEntriesWellFormed(opt_ptx->pqKeys)) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-key");
+        }
+        // A shared masternode has no owner key of any kind, and its voting key is set by its
+        // share owners: the operator's key is the one lattice key it can have
+        if (opt_ptx->IsShared() &&
+            (opt_ptx->pqKeys.size() > 1 || (opt_ptx->pqKeys.size() == 1 && opt_ptx->pqKeys[0].GetRole() != pqmn::Role::OPERATOR))) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-shared");
+        }
+        if (rules.pqmn_keys_required) {
+            pqmn::CMnState keys;
+            for (const auto& key : opt_ptx->pqKeys) {
+                keys.SetKeyId(key.GetRole(), key.GetKeyId());
+            }
+            if (!keys.HasFullSet(opt_ptx->IsShared())) {
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-keys-required");
+            }
+        }
+        if (check_sigs && !opt_ptx->pqKeys.empty()) {
+            const uint256 anchor{pqmn::RegistrationAnchor(opt_ptx->keyIDOwner,
+                                                          opt_ptx->pubKeyOperator.Get().ToBytes(BLSScheme::Basic),
+                                                          opt_ptx->keyIDVoting)};
+            for (const auto& key : opt_ptx->pqKeys) {
+                if (!key.VerifyPop(pqmn::ChainId(consensus_params), pqmn::Anchor::REGISTRATION, anchor)) {
+                    return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-pop");
+                }
+            }
+        }
+    }
+
     if (pindexPrev) {
         auto mnList = dmnman.GetListForBlock(pindexPrev);
+
+        // With lattice keys the key of a collateral is not the root of its masternode
+        CDeterministicMNCPtr moved;
+        if (rules.pqmn) {
+            // A masternode that has a lattice owner key is not replaced by a registration that
+            // names its collateral, whoever signs it
+            if (const auto replaced{mnList.GetMNByCollateral(collateralOutpoint)};
+                replaced && replaced->pdmnState->pq.HasOwnerKey()) {
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-owned");
+            }
+            if (!opt_ptx->pqMoveAuth.IsNull()) {
+                // The move of a collateral into this registration: its own collateral, taken
+                // from one masternode, whose lattice owner key signs for it
+                bool ok{false};
+                moved = FindMovedMasternode(tx, mnList, ok);
+                if (!ok || !opt_ptx->collateralOutpoint.hash.IsNull() || opt_ptx->IsShared()) {
+                    return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-move");
+                }
+                if (!CheckPqAuth(opt_ptx->pqMoveAuth, *opt_ptx, moved->proTxHash, pqmn::Role::OWNER,
+                                 moved->pdmnState->pq.ownerKeyId, consensus_params, check_sigs, state)) {
+                    return false;
+                }
+            } else if (SpendsLockedCollateral(tx, mnList)) {
+                // Whoever holds only the key of a locked collateral can send it to the
+                // destination its owner committed, and cannot register a masternode on it
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-move-auth");
+            }
+        }
+        // The masternode a registration takes over leaves the list with the same transaction:
+        // what it holds is free for the registration
+        const auto held_by_other = [&](const auto& property) {
+            if (!mnList.HasUniqueProperty(property)) return false;
+            return !moved || mnList.GetUniquePropertyMN(property)->proTxHash != moved->proTxHash;
+        };
 
         // only allow reusing of addresses when it's for the same collateral (which replaces the old MN)
         for (const auto& entry : opt_ptx->netInfo->GetEntries()) {
             if (const auto service_opt{entry.GetAddrPort()}) {
-                if (mnList.HasUniqueProperty(*service_opt) &&
+                if (held_by_other(*service_opt) &&
                     mnList.GetUniquePropertyMN(*service_opt)->collateralOutpoint != collateralOutpoint) {
                     return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-netinfo-entry");
                 }
             } else if (const auto domain_opt{entry.GetDomainPort()}) {
-                if (mnList.HasUniqueProperty(*domain_opt) &&
+                if (held_by_other(*domain_opt) &&
                     mnList.GetUniquePropertyMN(*domain_opt)->collateralOutpoint != collateralOutpoint) {
                     return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-netinfo-entry");
                 }
@@ -1407,7 +1713,7 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
             if (mnList.HasUniqueProperty(opt_ptx->OperatorKey())) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
             }
-        } else if (mnList.HasUniqueProperty(opt_ptx->keyIDOwner) || mnList.HasUniqueProperty(opt_ptx->OperatorKey())) {
+        } else if (held_by_other(opt_ptx->keyIDOwner) || held_by_other(opt_ptx->OperatorKey())) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
         }
 
@@ -1416,13 +1722,14 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         // proves ownership of the operator key, so that gap lets anyone claim a masternode's key.
         // Nothing is excluded here: a duplicate key is never allowed, even for a ProTx replacing an
         // existing masternode.
-        if (rules.v24 && mnList.HasOperatorKeyUnderAnyScheme(opt_ptx->pubKeyOperator.Get(), /*self=*/uint256())) {
+        if (rules.v24 && mnList.HasOperatorKeyUnderAnyScheme(opt_ptx->pubKeyOperator.Get(),
+                                                             /*self=*/moved ? moved->proTxHash : uint256())) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
         }
 
         // never allow duplicate platformNodeIds for EvoNodes
         if (opt_ptx->nType == MnType::Evo) {
-            if (mnList.HasUniqueProperty(opt_ptx->platformNodeID)) {
+            if (held_by_other(opt_ptx->platformNodeID)) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-platformnodeid");
             }
         }
@@ -1471,7 +1778,7 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
                       CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                       TxValidationState& state, bool check_sigs)
 {
-    const auto opt_ptx = GetValidatedPayload<CProUpServTx>(tx, pindexPrev, consensus_params, rules.v24, state);
+    const auto opt_ptx = GetValidatedPayload<CProUpServTx>(tx, pindexPrev, consensus_params, rules.v24, state, rules.pqmn);
     if (!opt_ptx) {
         // pass the state returned by the function above
         return false;
@@ -1569,6 +1876,10 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
         // pass the state returned by the function above
         return false;
     }
+    if (!CheckOperatorPqAuth(*opt_ptx, *dmn, consensus_params, check_sigs, state)) {
+        // pass the state returned by the function above
+        return false;
+    }
 
     return true;
 }
@@ -1577,7 +1888,7 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
                      const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs)
 {
-    const auto opt_ptx = GetValidatedPayload<CProUpRegTx>(tx, pindexPrev, consensus_params, rules.v24, state);
+    const auto opt_ptx = GetValidatedPayload<CProUpRegTx>(tx, pindexPrev, consensus_params, rules.v24, state, rules.pqmn);
     if (!opt_ptx) {
         // pass the state returned by the function above
         return false;
@@ -1667,6 +1978,22 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
         // pass the state returned by the function above
         return false;
     }
+    if (dmn->pdmnState->pq.HasOwnerKey()) {
+        // The owner of this masternode signs with its lattice key, and its ECDSA key signs for
+        // the masternode no more
+        if (!opt_ptx->vchSig.empty()) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-ecdsa-retired");
+        }
+        if (!CheckPqAuth(opt_ptx->pqAuth, *opt_ptx, dmn->proTxHash, pqmn::Role::OWNER, dmn->pdmnState->pq.ownerKeyId,
+                         consensus_params, check_sigs, state)) {
+            // pass the state returned by the function above
+            return false;
+        }
+        return true;
+    }
+    if (!opt_ptx->pqAuth.IsNull()) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+    }
     if (check_sigs && !CheckHashSig(*opt_ptx, PKHash(dmn->pdmnState->keyIDOwner), state)) {
         // pass the state returned by the function above
         return false;
@@ -1679,7 +2006,7 @@ bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs)
 {
-    const auto opt_ptx = GetValidatedPayload<CProUpRevTx>(tx, pindexPrev, consensus_params, rules.v24, state);
+    const auto opt_ptx = GetValidatedPayload<CProUpRevTx>(tx, pindexPrev, consensus_params, rules.v24, state, rules.pqmn);
     if (!opt_ptx) {
         // pass the state returned by the function above
         return false;
@@ -1703,6 +2030,132 @@ bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
     if (check_sigs && !CheckHashSig(*opt_ptx, dmn->pdmnState->pubKeyOperator.Get(), rules.bls_scheme, state)) {
         // pass the state returned by the function above
         return false;
+    }
+    if (!CheckOperatorPqAuth(*opt_ptx, *dmn, consensus_params, check_sigs, state)) {
+        // pass the state returned by the function above
+        return false;
+    }
+
+    return true;
+}
+
+bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
+                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                    TxValidationState& state, bool check_sigs)
+{
+    const auto opt_ptx = GetValidatedPayload<CProUpPqTx>(tx, pindexPrev, consensus_params, rules.v24, state, rules.pqmn);
+    if (!opt_ptx) {
+        // pass the state returned by the function above
+        return false;
+    }
+    const CProUpPqTx& ptx{*opt_ptx};
+
+    const auto mnList = dmnman.GetListForBlock(pindexPrev);
+    const auto dmn = mnList.GetMN(ptx.proTxHash);
+    if (!dmn) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-hash");
+    }
+    const CDeterministicMNState& mn_state{*dmn->pdmnState};
+    const pqmn::CMnState& pq{mn_state.pq};
+    const bool sets_owner_key{pqmn::FindKeyEntry(ptx.keys, pqmn::Role::OWNER) != nullptr};
+
+    switch (ptx.nAuth) {
+    case CProUpPqTx::AUTH_ECDSA_OWNER:
+        // The one thing the ECDSA owner key can still do for a masternode: give it its first
+        // lattice owner key, and with that end its own authority
+        if (mn_state.IsShared() || pq.HasOwnerKey()) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
+        }
+        if (!sets_owner_key) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-bootstrap");
+        }
+        break;
+    case CProUpPqTx::AUTH_PQ_OWNER:
+        if (!pq.HasOwnerKey()) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
+        }
+        break;
+    case CProUpPqTx::AUTH_OPERATOR:
+        // An operator that was revoked or replaced and not appointed anew has no key to sign with
+        if (!mn_state.pubKeyOperator.Get().IsValid()) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
+        }
+        break;
+    default:
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+    }
+
+    switch (static_cast<pqmn::LockOp>(ptx.lockOp)) {
+    case pqmn::LockOp::NONE:
+        break;
+    case pqmn::LockOp::SET: {
+        // IsTriviallyValid() left this to the owner. A lock is the lattice owner key's, so the
+        // masternode has one or gets one here.
+        if (mn_state.IsShared() || !(pq.HasOwnerKey() || sets_owner_key)) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock");
+        }
+        Coin coin;
+        if (!view.GetCoin(dmn->collateralOutpoint, coin) || coin.IsSpent()) {
+            // this should never happen (there would be no dmn otherwise)
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-collateral");
+        }
+        // A collateral locked to its own script would be locked to the key the lock is there
+        // to take out of the picture
+        if (coin.out.scriptPubKey == ptx.scriptLock) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock-dest");
+        }
+        break;
+    }
+    case pqmn::LockOp::CLEAR:
+        if (!pq.IsLocked()) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-lock");
+        }
+        break;
+    }
+
+    if (!CheckInputsHash(tx, ptx, state)) {
+        // pass the state returned by the function above
+        return false;
+    }
+
+    if (check_sigs) {
+        const uint256 chain_id{pqmn::ChainId(consensus_params)};
+        for (const auto& key : ptx.keys) {
+            if (!key.VerifyPop(chain_id, pqmn::Anchor::PROTX, ptx.proTxHash)) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-pop");
+            }
+        }
+    }
+
+    switch (ptx.nAuth) {
+    case CProUpPqTx::AUTH_ECDSA_OWNER:
+        if (check_sigs && !CheckHashSig(ptx, PKHash(mn_state.keyIDOwner), state)) {
+            // pass the state returned by the function above
+            return false;
+        }
+        break;
+    case CProUpPqTx::AUTH_PQ_OWNER:
+        if (!CheckPqAuth(ptx.pqAuth, ptx, ptx.proTxHash, pqmn::Role::OWNER, pq.ownerKeyId, consensus_params, check_sigs,
+                         state)) {
+            // pass the state returned by the function above
+            return false;
+        }
+        break;
+    case CProUpPqTx::AUTH_OPERATOR: {
+        if (check_sigs) {
+            CBLSSignature sig;
+            sig.SetBytes(ptx.vchSig, rules.bls_scheme);
+            if (!sig.IsValid() ||
+                !sig.VerifyInsecure(mn_state.pubKeyOperator.Get(), ::SerializeSigHash(ptx), rules.bls_scheme)) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-sig");
+            }
+        }
+        if (!CheckOperatorPqAuth(ptx, *dmn, consensus_params, check_sigs, state)) {
+            // pass the state returned by the function above
+            return false;
+        }
+        break;
+    }
     }
 
     return true;

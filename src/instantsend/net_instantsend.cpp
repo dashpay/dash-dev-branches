@@ -10,6 +10,7 @@
 #include <consensus/params.h>
 #include <cxxtimer.hpp>
 #include <evo/snapshot_types.h>
+#include <evo/specialtxman.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
 #include <instantsend/signing.h>
@@ -509,14 +510,24 @@ void NetInstantSend::ClearConflicting(const Uint256HashMap<CTransactionRef>& to_
     }
 }
 
+std::function<bool(const COutPoint&)> NetInstantSend::LockedCollateralFilter() const
+{
+    LOCK(::cs_main);
+    const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+    return chainstate.m_special_tx.LockedCollateralFilter(chainstate.m_chain.Tip());
+}
+
 void NetInstantSend::RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock)
 {
     Uint256HashMap<CTransactionRef> toDelete;
+    // A lock holds nothing back on an input that is a locked masternode collateral
+    const auto exempt{LockedCollateralFilter()};
 
     {
         LOCK(m_mempool.cs);
 
         for (const auto& in : islock.inputs) {
+            if (exempt && exempt(in)) continue;
             auto it = m_mempool.mapNextTx.find(in);
             if (it == m_mempool.mapNextTx.end()) {
                 continue;
@@ -620,7 +631,7 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
-    auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
+    auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock, LockedCollateralFilter());
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block
     bool hasChainLockedConflict = false;

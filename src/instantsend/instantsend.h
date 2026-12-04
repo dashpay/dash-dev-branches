@@ -15,6 +15,7 @@
 #include <threadsafety.h>
 #include <unordered_lru_cache.h>
 
+#include <functional>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -116,14 +117,18 @@ public:
     instantsend::InstantSendLockPtr AttachISLockToTx(const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> RetrieveISConflicts(
-        const uint256& islockHash, const instantsend::InstantSendLock& islock)
+        const uint256& islockHash, const instantsend::InstantSendLock& islock,
+        const std::function<bool(const COutPoint&)>& exempt = {})
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks);
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool IsLocked(const uint256& txHash) const;
     bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx) const;
-    std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(const CTransaction& tx) const;
+    //! `exempt`: inputs for which a lock decides nothing (locked masternode collaterals)
+    instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx,
+                                                       const std::function<bool(const COutPoint&)>& exempt = {}) const;
+    std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
+        const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt = {}) const;
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */

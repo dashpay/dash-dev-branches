@@ -32,6 +32,7 @@
 #include <node/transaction.h>
 #include <node/utxo_snapshot.h>
 #include <merkleblock.h>
+#include <pqmn/deployment.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
@@ -1655,6 +1656,8 @@ const std::vector<RPCResult> RPCHelpForDeployment{
         }},
         {RPCResult::Type::STR, "signalling", /*optional=*/true, "indicates blocks that signalled with a # and blocks that did not with a -"},
     }},
+    {RPCResult::Type::NUM, "registration_height", /*optional=*/true, "(pqmn only) the height from which a masternode registration must carry lattice keys, -1 for never"},
+    {RPCResult::Type::NUM, "deadline_height", /*optional=*/true, "(pqmn only) the height at which masternodes without lattice keys are banned, -1 for never"},
 };
 
 UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signals& ehf_signals, const ChainstateManager& chainman)
@@ -1684,6 +1687,24 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
                              Consensus::DEPLOYMENT_EVO_SHARES,
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
+    }
+    // Lattice masternode keys and the collateral lock, where the chain can have them at all.
+    // With its own heights: the one from which registrations must carry the keys, and the one
+    // at which masternodes without them are banned (-1: never).
+    if (const Consensus::Params& consensus{chainman.GetConsensus()}; blockindex != nullptr && consensus.PqmnCanActivate()) {
+        UniValue rv(UniValue::VOBJ);
+        if (consensus.pqmn.activationHeight != Consensus::PQMNParams::NEVER) {
+            rv.pushKV("type", "buried");
+            rv.pushKV("height", consensus.pqmn.activationHeight);
+            rv.pushKV("active", IsPqmnActiveAfter(blockindex, chainman));
+        } else {
+            UniValue by_bit(UniValue::VOBJ);
+            SoftForkDescPushBack(blockindex, ehf_signals, by_bit, chainman, Consensus::DEPLOYMENT_PQMN);
+            rv = by_bit[DeploymentName(Consensus::DEPLOYMENT_PQMN)];
+        }
+        rv.pushKV("registration_height", consensus.pqmn.registrationHeight);
+        rv.pushKV("deadline_height", consensus.pqmn.deadlineHeight);
+        softforks.pushKV(DeploymentName(Consensus::DEPLOYMENT_PQMN), rv);
     }
     return softforks;
 }

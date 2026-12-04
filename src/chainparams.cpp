@@ -24,9 +24,27 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <vector>
+
+static void ReadPQMNArgs(const ArgsManager& args, CChainParams::PQMNOptions& options)
+{
+    const auto read_height = [&](const std::string& name, std::optional<int>& out) {
+        if (!args.IsArgSet(name)) return;
+        int32_t parsed;
+        if (!ParseInt32(args.GetArg(name, ""), &parsed) || parsed < -1) {
+            throw std::runtime_error(strprintf("Invalid %s (%s): expecting a block height, or -1 for never", name,
+                                               args.GetArg(name, "")));
+        }
+        out = parsed;
+        LogPrintf("Setting %s to %d\n", name.substr(1), parsed);
+    };
+    read_height("-pqmnactivationheight", options.activation_height);
+    read_height("-pqmnregheight", options.registration_height);
+    read_height("-pqmndeadlineheight", options.deadline_height);
+}
 
 static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
 {
@@ -215,6 +233,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
     ReadRegTestLLMQInstantSendDIP0024Args(args, options);
+    ReadPQMNArgs(args, options.pqmn);
 }
 
 static void ReadDevNetSubsidyAndDiffArgs(const ArgsManager& args, CChainParams::DevNetOptions& options)
@@ -295,6 +314,7 @@ void ReadDevNetArgs(const ArgsManager& args, CChainParams::DevNetOptions& option
     }
     ReadDevNetLLMQDevnetParamsArgs(args, options);
     ReadDevNetPowTargetSpacingArgs(args, options);
+    ReadPQMNArgs(args, options.pqmn);
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;
@@ -349,6 +369,9 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-llmqtestparams=<size>:<threshold>", "Override the default LLMQ size for the LLMQ_TEST quorum (default: 3:2, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqtestplatformparams=<size>:<threshold>", "Override the default LLMQ size for the LLMQ_TEST_PLATFORM quorum (default: 3:2, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-minimumdifficultyblocks=<n>", "The number of blocks that can be mined with the minimum difficulty at the start of a chain (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmnactivationheight=<n>", "Activate the pqmn deployment (lattice masternode keys and the collateral lock) at this block height instead of by its version bit (default: -1, never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmnregheight=<n>", "The block height from which a masternode registration must carry lattice keys (default: -1, never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmndeadlineheight=<n>", "The block height at which masternodes without lattice keys are banned (default: -1, never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-powtargetspacing=<n>", "Override the default PowTargetSpacing value in seconds (default: 2.5 minutes, devnet-only)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-testactivationheight=name@height.", "Set the activation height of 'name' (bip147, bip34, dersig, cltv, csv, brr, dip0001, dip0008, dip0024, v19, v20, mn_rr, ipv4_optional). (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-vbparams=<deployment>:<start>:<end>(:min_activation_height(:<window>:<threshold/thresholdstart>(:<thresholdmin>:<falloffcoeff>:<mnactivation>)))",

@@ -164,6 +164,30 @@ std::optional<Consensus::LLMQParams> CChainParams::GetLLMQ(Consensus::LLMQType l
     return std::nullopt;
 }
 
+static void ApplyPQMNOptions(Consensus::PQMNParams& pqmn, const CChainParams::PQMNOptions& opts)
+{
+    if (opts.activation_height) pqmn.activationHeight = *opts.activation_height;
+    if (opts.registration_height) pqmn.registrationHeight = *opts.registration_height;
+    if (opts.deadline_height) pqmn.deadlineHeight = *opts.deadline_height;
+    constexpr int NEVER{Consensus::PQMNParams::NEVER};
+    if (pqmn.activationHeight != NEVER && pqmn.activationHeight < 1) {
+        throw std::runtime_error("pqmn: the activation height must be a block height above the genesis block");
+    }
+    // A registration that must carry keys, and a ban of everything without keys, need a
+    // deployment that is active by then
+    if (pqmn.activationHeight != NEVER) {
+        if (pqmn.registrationHeight != NEVER && pqmn.registrationHeight < pqmn.activationHeight) {
+            throw std::runtime_error("pqmn: the registration height must not lie below the activation height");
+        }
+        if (pqmn.deadlineHeight != NEVER && pqmn.deadlineHeight <= pqmn.activationHeight) {
+            throw std::runtime_error("pqmn: the deadline height must lie above the activation height");
+        }
+    }
+    if (pqmn.registrationHeight != NEVER && pqmn.deadlineHeight != NEVER && pqmn.deadlineHeight < pqmn.registrationHeight) {
+        throw std::runtime_error("pqmn: the deadline height must not lie below the registration height");
+    }
+}
+
 /**
  * Main network on which people trade goods and services.
  */
@@ -239,6 +263,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nThresholdMin = 2420;       // 60% of 4032
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -451,6 +479,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
 
@@ -635,6 +667,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -700,6 +736,7 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
+        ApplyPQMNOptions(consensus.pqmn, opts.pqmn);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -931,6 +968,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -1118,6 +1159,7 @@ private:
                 consensus.vDeployments[deployment_pos].useEHF = version_bits_params.use_ehf > 0;
             }
         }
+        ApplyPQMNOptions(consensus.pqmn, opts.pqmn);
     }
 
     /**

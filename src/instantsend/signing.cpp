@@ -187,6 +187,20 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
         // can't lock TXs without inputs (e.g. quorum commitments)
         return false;
     }
+    {
+        // Where a locked masternode collateral goes is decided by its lock, and no quorum
+        // signature has a say in it: a spend of one is confirmed by a block
+        LOCK(::cs_main);
+        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        if (const auto locked{chainstate.m_special_tx.LockedCollateralFilter(chainstate.m_chain.Tip())};
+            locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); })) {
+            if (printDebug) {
+                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: spends a locked masternode collateral\n", __func__,
+                         tx.GetHash().ToString());
+            }
+            return false;
+        }
+    }
 
     return std::ranges::all_of(tx.vin, [&](const auto& in) {
         return CheckCanLock(in.prevout, printDebug, tx.GetHash(), params);

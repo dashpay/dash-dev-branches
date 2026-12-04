@@ -531,6 +531,10 @@ public:
     void removeProTxConflicts(const CTransaction& tx, const CDeterministicMNList& prev_mn_list) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** @param[in] pindex_prev  Block that tx is mined on top of; nullptr for the genesis block. */
     void removeProTxConflicts(const CTransaction& tx, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Remove what spends a locked masternode collateral in a way the list of the tip no longer
+     *  allows: to another script than the one committed, or as a registration that the
+     *  masternode's lattice owner key did not sign for. */
+    void removeLockedCollateralSpends(const CDeterministicMNList& tip_list) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that

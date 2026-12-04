@@ -9,6 +9,7 @@
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -96,6 +97,8 @@ private:
     void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
+    //! Which outpoints are locked masternode collaterals at the tip; empty if none can be
+    [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter() const;
 
     Uint256HashSet ProcessPendingInstantSendLocks(
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,

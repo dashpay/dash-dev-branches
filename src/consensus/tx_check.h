@@ -16,6 +16,10 @@ class CTransaction;
 class TxValidationState;
 
 /** Context-independent validity checks */
-bool CheckTransaction(const CTransaction& tx, TxValidationState& state);
+/** `pqmn_payload`: whether a masternode registration (special transaction type 1) and a lattice
+ *  key update (type 19) may carry up to MAX_TX_EXTRA_PAYLOAD_PQMN bytes of payload. True only
+ *  where the caller knows that the pqmn deployment is active for the transaction, or cannot
+ *  know and checks again where it can. */
+bool CheckTransaction(const CTransaction& tx, TxValidationState& state, bool pqmn_payload = false);
 
 #endif // BITCOIN_CONSENSUS_TX_CHECK_H
