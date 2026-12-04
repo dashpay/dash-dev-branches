@@ -114,6 +114,7 @@ add_executable(test_bitcoin
   pool_tests.cpp
   pow_tests.cpp
   pqmn_mldsa_tests.cpp
+  pqmn_keys_tests.cpp
   prevector_tests.cpp
   raii_event_tests.cpp
   quorum_proofs_tests.cpp
