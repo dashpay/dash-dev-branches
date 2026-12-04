@@ -218,6 +218,7 @@ public:
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
+        std::optional<int> ehf_active_quorum_height{};
     };
 
     /**

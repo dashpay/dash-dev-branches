@@ -1676,6 +1676,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
                          Consensus::DEPLOYMENT_V20,
                          Consensus::DEPLOYMENT_MN_RR,
                          Consensus::DEPLOYMENT_WITHDRAWALS,
+                         Consensus::DEPLOYMENT_EHF_ACTIVE_QUORUM,
                         }) {
         SoftForkDescPushBack(blockindex, softforks, chainman, deploy);
     }
