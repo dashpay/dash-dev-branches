@@ -252,7 +252,6 @@ struct Params {
         return valid > 0 && registered * 100 >= valid * static_cast<size_t>(nBls24MinKeyPercent);
     }
 
-    //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
     //! The heights from which a mined commitment of a quorum type on BLS24-509 penalises the members it
     //! leaves out, for the types where that is not the default of the type (LLMQParams::dkgPoSePenalty). A
     //! negative height turns the penalty off for the type. A release that has measured a shape names its type
@@ -265,6 +264,7 @@ struct Params {
         }
         return params.dkgPoSePenalty;
     }
+    //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
     [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
     {
         return bls24_signing && llmqTypeChainLocksBls24 != LLMQType::LLMQ_NONE ? llmqTypeChainLocksBls24 : llmqTypeChainLocks;

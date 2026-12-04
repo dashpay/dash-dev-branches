@@ -196,9 +196,9 @@ public:
         return quorumSig;
     }
 
-    //! The curve of the quorum that signed, by the version of the payload
     //! The size of the payload of the versions before SCHEME_VERSION, whose signature is one of BLS12-381
     static constexpr size_t BLS12_381_PAYLOAD_SIZE{1 + 8 + 4 + 4 + 32 + 96};
+    //! The curve of the quorum that signed, by the version of the payload
     bool IsBls24() const { return nVersion >= SCHEME_VERSION; }
 
     // used by mempool to know when possible to drop a transaction as expired
