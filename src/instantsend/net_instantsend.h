@@ -115,7 +115,8 @@ private:
     //! Unverified locks of BLS24-509 on these transactions were dropped with the source that sent them. Those
     //! that this node has in its mempool are listed with what it asks its peers for, whatever the height.
     void ListAgain(const std::vector<uint256>& txids) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! The peer sent the lock of this transaction, or said that it has none: a request it was sent is answered
+    //! The peer sent the lock of this transaction, or said that it has none: the request it was sent is answered
+    //! for this transaction
     void FetchAnswered(NodeId from, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Whether the node has the transaction in its mempool without a lock of BLS24-509
     [[nodiscard]] bool WaitsForBls24Lock(const uint256& txid) const;
@@ -157,9 +158,10 @@ private:
     //! mempool: an entry goes when its transaction does, at the next list.
     static constexpr int LIST_AGAIN_ANSWERS{3};
     Uint256HashMap<int> m_list_again GUARDED_BY(cs_relock);
-    //! A request that a peer has not answered yet. A peer answers with a lock that was asked for, or with
-    //! notfound; one that has done neither after FETCH_ANSWER_SECONDS is not asked again for
-    //! FETCH_SILENT_SECONDS, and what it was asked for is asked of another peer first.
+    //! What a peer was asked for and has not answered yet. It answers for a transaction with its lock or by
+    //! naming it in a notfound, and is asked again when it has answered for each. One that has not after
+    //! FETCH_ANSWER_SECONDS is not asked again for FETCH_SILENT_SECONDS, and what is left is asked of another
+    //! peer first.
     struct FetchAsk {
         std::vector<uint256> txids; //!< sorted
         int64_t asked_at{0};

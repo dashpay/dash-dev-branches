@@ -15,7 +15,8 @@ BLS12-381 alone, one peer that has their locks of BLS24-509, and peers that:
   finds no room;
 - come, send a batch of worthless locks and leave, for as long as the node is looked at;
 - fill the queue of unverified locks from sixteen connections;
-- connect fifty times and answer nothing, where the node has eight peers of its own choice that do.
+- connect fifty times and answer nothing, where the node has eight peers of its own choice that do;
+- are a peer of the node's own choice and answer nothing, where the node has one more that does.
 
 Each node ends with its four locks and refuses the block at the switch that spends an input of one of them
 otherwise. The time each takes is logged, in seconds of the nodes' clock.
@@ -218,6 +219,10 @@ class Bls24DeliveryTest(Bls24OverlapTest):
         self.bump_mocktime(61)
         self.refused_once(n, attacker, worthless(mine[0]))
         self.send_many(attacker, self.junk_locks(self.lock2[other], JUNK))
+        self.let_work(4)
+        if not self.options.measure:
+            asked = set(attacker.asked) | set(honest.asked)
+            assert_equal(asked - {int(txid, 16) for txid in n.getrawmempool()}, set())
 
         self.log.info("Connections that send 64 worthless locks and leave, one every two seconds for as long as the node is looked at")
         n, mine = victims["hit_and_run"], own["hit_and_run"]
@@ -270,6 +275,31 @@ class Bls24DeliveryTest(Bls24OverlapTest):
         if not self.options.measure:
             assert_equal(asked_silent, 0)
             assert_greater_than(10, seconds)
+        n.disconnect_p2ps()
+
+        self.log.info("A peer that the node chose answers nothing: it is passed over after ten seconds, and what it was asked for is asked of the next")
+        # On a node that is done with its own case, with transactions that are new to it: the ports of thirteen
+        # nodes and eight peers that a node connects to would overlap
+        n = victims["held"]
+        mine = [self.pay_from_deep(node.getnewaddress()) for _ in range(OWN)]
+        self.wait_for_instantlock(*mine, nodes=self.connected, timeout=120)
+        for txid in mine:
+            self.lock2[txid] = node.getislocks([txid])[0]
+            assert_equal(self.lock2[txid]["hex"][:2], "02")
+            n.sendrawtransaction(node.getrawtransaction(txid))
+        mute = n.add_outbound_p2p_connection(LockPeer(answers=False), p2p_idx=0, connection_type="outbound-full-relay")
+        honest = self.honest_peer(n, mine, outbound_index=1)
+        force_finish_mnsync(n)
+        seconds = self.seconds_to_locks(n, mine)
+        self.log.info(f"RESULT unanswered: the peer that answers nothing was asked for {len(set(mute.asked))} transactions, the other for {len(set(honest.asked))}")
+        self.check("unanswered", n, mine, seconds, [mute, honest])
+        if not self.options.measure:
+            assert_equal(set(mute.asked), {int(txid, 16) for txid in mine})
+            assert_equal(set(honest.asked), {int(txid, 16) for txid in mine})
+            # Ten seconds for the first to answer, after the node has listed what is new in its mempool, which it
+            # does once a minute
+            assert_greater_than(seconds, 9)
+            assert_greater_than(90, seconds)
         n.disconnect_p2ps()
 
         self.log.info("At the switch each node refuses the block that spends an input of a transaction it has the lock of")

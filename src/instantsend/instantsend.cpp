@@ -540,7 +540,7 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetKeptLockByTxid(const uin
 
 instantsend::InstantSendLockPtr CInstantSendManager::GetKeptLockBesideOf(const instantsend::InstantSendLock& islock) const
 {
-    if (!bls24::Enabled() || islock.nVersion != instantsend::InstantSendLock::BLS24_VERSION || m_bls12_locks_final) {
+    if (!bls24::Enabled() || islock.nVersion != instantsend::InstantSendLock::BLS24_VERSION || !TakesBls12Locks()) {
         return nullptr;
     }
     return db.GetKeptLockByTxid(islock.txid);

@@ -265,8 +265,9 @@ struct Params {
         }
         return params.dkgPoSePenalty;
     }
-    //! The height from which that is so, as this node was started, or the switch if that comes later: -1 for
-    //! never. Nodes of one network must agree on it, as on any chain parameter, and nothing in the protocol tells
+    //! The height from which that is so by the parameters this node was started with, -1 for never; the switch
+    //! of the block's chain comes on top of it (llmq::CommitmentPenalisesMembers). Nodes of one network must
+    //! agree on it, as on any chain parameter, and nothing in the protocol tells
     //! them when they do not: it is logged at the start and shown by getdeploymentinfo, for an operator or a
     //! harness to compare.
     [[nodiscard]] int Bls24DkgPoSeHeight(const LLMQParams& params) const

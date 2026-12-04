@@ -459,15 +459,17 @@ void NetInstantSend::FetchAnswered(NodeId from, const uint256& txid)
 {
     LOCK(cs_relock);
     const auto ask{m_fetch_asks.find(from)};
-    if (ask == m_fetch_asks.end() || !std::binary_search(ask->second.txids.begin(), ask->second.txids.end(), txid)) {
-        return;
+    if (ask == m_fetch_asks.end()) return;
+    auto& txids{ask->second.txids};
+    const auto named{std::lower_bound(txids.begin(), txids.end(), txid)};
+    if (named == txids.end() || *named != txid) return;
+    // Answered for this transaction and for no other of the request: the peer owes the rest until it has named
+    // each, or the time for an answer is over
+    txids.erase(named);
+    if (const auto it{m_list_again.find(txid)}; it != m_list_again.end() && ++it->second >= LIST_AGAIN_ANSWERS) {
+        m_list_again.erase(it);
     }
-    for (const uint256& asked : ask->second.txids) {
-        if (const auto it{m_list_again.find(asked)}; it != m_list_again.end() && ++it->second >= LIST_AGAIN_ANSWERS) {
-            m_list_again.erase(it);
-        }
-    }
-    m_fetch_asks.erase(ask);
+    if (txids.empty()) m_fetch_asks.erase(ask);
 }
 
 void NetInstantSend::Start()
