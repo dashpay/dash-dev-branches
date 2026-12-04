@@ -73,10 +73,11 @@ class PQMasternodesTest(DashTestFramework):
                 self.wait_until(lambda: have_trigger_for_height(self.nodes, superblock), timeout=30)
 
     def mine_to_before_superblock(self):
-        """Mine up to the block before the next superblock that has a full maturity window ahead. Returns its height."""
+        """Mine up to the block before the next superblock whose maturity window has not begun, so that
+        its first trigger appears in a block that mine() makes. Returns its height."""
         height = self.nodes[0].getblockcount()
         superblock = height - height % SB_CYCLE + SB_CYCLE
-        if superblock - height < 10:
+        if superblock - height <= 10:
             superblock += SB_CYCLE
         self.mine(superblock - 1 - height)
         self.wait_until(lambda: have_trigger_for_height(self.nodes, superblock), timeout=30)
