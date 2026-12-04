@@ -17,7 +17,7 @@ the block that locks the retirement in, whatever height was set for it.
 feature_pq_lockdown.py covers the provider transactions.
 """
 
-import time
+import json
 
 from test_framework.governance import have_trigger_for_height, prepare_object
 from test_framework.masternodes import check_punished
@@ -50,25 +50,27 @@ class PQMasternodesTest(DashTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
-    def triggers_agree(self, height):
-        have = [have_trigger_for_height([n], height) for n in self.nodes]
-        return all(have) or not any(have)
+    def trigger_seen(self, height):
+        """Whether any node has a trigger for the superblock at that height, voted in or not."""
+        return any(json.loads(trigger["DataString"])["event_block_height"] == height
+                   for node in self.nodes for trigger in node.gobject("list", "valid", "triggers").values())
 
     def mine(self, count=1):
         for _ in range(count):
             self.bump_mocktime(1)
-            height = self.nodes[0].getblockcount() + 1
-            if height % SB_CYCLE == 0:
-                # What a block at this height has to pay is decided by the trigger each node has.
-                # Triggers and votes travel between nodes while blocks are made: every node has the
-                # trigger before the block is made, or none has and none is on its way.
-                self.wait_until(lambda: self.triggers_agree(height), timeout=30)
-                time.sleep(1)
-                self.wait_until(lambda: self.triggers_agree(height), timeout=30)
+            superblock = (self.nodes[0].getblockcount() + 1) // SB_CYCLE * SB_CYCLE + SB_CYCLE
+            seen_before = self.trigger_seen(superblock)
             self.generate(self.nodes[0], 1, sync_fun=self.sync_blocks)
             # Masternodes make and vote on triggers when they are told of a new tip
             for node in self.nodes:
                 node.syncwithvalidationinterfacequeue()
+            # The masternode that a block pays makes the trigger of the coming superblock if it
+            # knows of none, and each masternode votes for one trigger. Blocks made faster than a
+            # trigger travels give several masternodes a trigger of their own, and then none is
+            # voted in, or one is on some nodes and not yet on others when the superblock comes.
+            # So the first trigger is on every node before the next block is made.
+            if not seen_before and self.trigger_seen(superblock):
+                self.wait_until(lambda: have_trigger_for_height(self.nodes, superblock), timeout=30)
 
     def mine_to_before_superblock(self):
         """Mine up to the block before the next superblock that has a full maturity window ahead. Returns its height."""
@@ -121,8 +123,9 @@ class PQMasternodesTest(DashTestFramework):
         assert_equal(info["active"], True)
         assert_equal(info["ecdsa_retired"], False)
 
-        # Before there is a proposal to pay: a DKG is mined several blocks at a time, across
-        # superblock heights, with no pause for a trigger to reach every node
+        # Before there is a proposal to pay: a DKG is mined several blocks at a time, with no
+        # pause for a trigger to reach every node (see mine()). The DKG after the retirement is
+        # mined the same way, where no block pays a superblock whatever trigger a node has.
         self.log.info("Before the retirement a masternode that misbehaves in a DKG is punished")
         early_cloners = self.mninfo[:2]
         self.clone_contributions(early_cloners)
