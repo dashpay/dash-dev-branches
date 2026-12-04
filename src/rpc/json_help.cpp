@@ -182,6 +182,7 @@ static RPCResult PqKeyEntriesHelp(bool optional)
         {
             {RPCResult::Type::STR, "role", "owner, voting or operator"},
             {RPCResult::Type::STR_HEX, "keyId", /*optional=*/true, "Identifier of the key"},
+            {RPCResult::Type::STR_HEX, "publicKey", /*optional=*/true, "The key"},
         }},
     }};
 }

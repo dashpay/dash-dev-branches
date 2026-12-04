@@ -336,7 +336,10 @@ static UniValue PqKeyEntriesToJson(const std::vector<pqmn::CKeyEntry>& keys)
     for (const auto& key : keys) {
         UniValue obj(UniValue::VOBJ);
         obj.pushKV("role", pqmn::IsValidRole(key.role) ? std::string{pqmn::RoleName(key.GetRole())} : "unknown");
-        if (key.IsWellFormed()) obj.pushKV("keyId", key.GetKeyId().ToString());
+        if (key.IsWellFormed()) {
+            obj.pushKV("keyId", key.GetKeyId().ToString());
+            obj.pushKV("publicKey", HexStr(key.pubKey));
+        }
         arr.push_back(obj);
     }
     return arr;
