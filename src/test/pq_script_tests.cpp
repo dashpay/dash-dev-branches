@@ -294,7 +294,7 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // A parameter these rules do not read sends no node back over its chain
     BOOST_CHECK(!changed([](Consensus::Params& p) { p.vDeployments[Consensus::DEPLOYMENT_V24].nStartTime = 0; }));
     BOOST_CHECK(!changed([](Consensus::Params& p) { p.nPowTargetSpacing += 1; }));
-    BOOST_CHECK(!changed([](Consensus::Params& p) { p.IPv4OptionalHeight += 1; }));
+    BOOST_CHECK(!changed([](Consensus::Params& p) { p.IPv4OptionalHeight = 7; }));
 
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
