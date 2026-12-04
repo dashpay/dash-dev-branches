@@ -36,6 +36,8 @@ constexpr uint8_t ROLE_SLHDSA{2};
 constexpr uint8_t ROLE_ECDSA{3};
 
 const std::string KEY_DERIVATION_TAG{"DashPQ/key"};
+const std::string ROOT_DERIVATION_TAG{"DashPQ/root"};
+const std::string SEED_ID_TAG{"DashPQ/seedid"};
 
 bool HasShrincs(PQAddressType type) { return type != PQAddressType::SLHDSA; }
 bool HasSlhDsa(PQAddressType type) { return type == PQAddressType::SLHDSA; }
@@ -169,8 +171,8 @@ public:
     bool GetKey(const CKeyID& keyid, CKey& key) const override { return m_with_secrets && m_man.GetEcdsaKey(keyid, key); }
 };
 
-PQScriptPubKeyMan::PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, DeriveFn derive, uint32_t coin_type, unsigned int keypool_size, fs::path permit_dir)
-    : ScriptPubKeyMan{storage}, m_wallet_mutex{wallet_mutex}, m_derive{std::move(derive)}, m_coin_type{coin_type}, m_keypool_size{keypool_size}, m_permit_dir{std::move(permit_dir)}
+PQScriptPubKeyMan::PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, uint32_t coin_type, unsigned int keypool_size, fs::path permit_dir)
+    : ScriptPubKeyMan{storage}, m_wallet_mutex{wallet_mutex}, m_seed{std::move(seed)}, m_coin_type{coin_type}, m_keypool_size{keypool_size}, m_permit_dir{std::move(permit_dir)}
 {
 }
 
@@ -180,50 +182,71 @@ uint256 PQScriptPubKeyMan::GetID() const
 }
 
 namespace {
-platformkeys::Path BranchPath(uint32_t coin_type)
+constexpr size_t BIP39_SEED_SIZE{64};
+using Root = std::array<unsigned char, CHMAC_SHA512::OUTPUT_SIZE>;
+
+/**
+ * The 64 bytes every post-quantum secret of a wallet on one network derives from:
+ * HMAC-SHA512(key = "DashPQ/root", BIP39 seed | coin type). The BIP32 master key is another
+ * HMAC of the same seed, under another key, so neither gives the other.
+ */
+bool RootOf(const PQScriptPubKeyMan::SeedFn& seed_fn, uint32_t coin_type, Root& root)
 {
-    using platformkeys::PathElement;
-    return {PathElement::Hardened(platformkeys::FEATURE_PURPOSE), PathElement::Hardened(coin_type),
-            PathElement::Hardened(PQ_DERIVATION_FEATURE), PathElement::Hardened(0)};
+    SecureVector seed;
+    if (!seed_fn(seed) || seed.size() != BIP39_SEED_SIZE) return false;
+    unsigned char coin[4];
+    WriteBE32(coin, coin_type);
+    CHMAC_SHA512(reinterpret_cast<const unsigned char*>(ROOT_DERIVATION_TAG.data()), ROOT_DERIVATION_TAG.size())
+        .Write(seed.data(), seed.size())
+        .Write(coin, sizeof(coin))
+        .Finalize(root.data());
+    return true;
 }
 
-uint256 SeedIdOfBranch(const platformkeys::ExtKey256& branch)
+uint256 SeedIdOfRoot(const Root& root)
 {
-    const CPubKey pubkey{branch.key.GetPubKey()};
-    return (HashWriter{} << std::string{"DashPQ/seedid"} << Span{pubkey}).GetSHA256();
+    Root id;
+    CHMAC_SHA512(root.data(), root.size())
+        .Write(reinterpret_cast<const unsigned char*>(SEED_ID_TAG.data()), SEED_ID_TAG.size())
+        .Finalize(id.data());
+    const uint256 seed_id{(HashWriter{} << SEED_ID_TAG << Span{id}).GetSHA256()};
+    memory_cleanse(id.data(), id.size());
+    return seed_id;
 }
 } // namespace
 
-std::optional<uint256> PQScriptPubKeyMan::ComputeSeedId(const DeriveFn& derive, uint32_t coin_type)
+std::optional<uint256> PQScriptPubKeyMan::ComputeSeedId(const SeedFn& seed, uint32_t coin_type)
 {
-    platformkeys::ExtKey256 branch;
-    if (!derive(BranchPath(coin_type), branch) || !branch.key.IsValid()) return std::nullopt;
-    return SeedIdOfBranch(branch);
+    Root root;
+    if (!RootOf(seed, coin_type, root)) return std::nullopt;
+    const uint256 id{SeedIdOfRoot(root)};
+    memory_cleanse(root.data(), root.size());
+    return id;
 }
 
 std::optional<uint256> PQScriptPubKeyMan::SeedId() const
 {
-    return ComputeSeedId(m_derive, m_coin_type);
+    return ComputeSeedId(m_seed, m_coin_type);
 }
 
 std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id) const
 {
-    platformkeys::ExtKey256 branch;
-    if (!m_derive(BranchPath(m_coin_type), branch) || !branch.key.IsValid()) return std::nullopt;
+    Root root;
+    if (!RootOf(m_seed, m_coin_type, root)) return std::nullopt;
 
-    if (seed_id) *seed_id = SeedIdOfBranch(branch);
+    if (seed_id) *seed_id = SeedIdOfRoot(root);
 
-    // HMAC-SHA512(branch key, tag | branch chain code | address type | index | role)
+    // HMAC-SHA512(root, tag | address type | index | role)
     unsigned char message_tail[6];
     message_tail[0] = static_cast<uint8_t>(type);
     WriteBE32(message_tail + 1, index);
     message_tail[5] = role;
     std::array<unsigned char, 64> out;
-    CHMAC_SHA512(UCharCast(branch.key.begin()), branch.key.size())
+    CHMAC_SHA512(root.data(), root.size())
         .Write(reinterpret_cast<const unsigned char*>(KEY_DERIVATION_TAG.data()), KEY_DERIVATION_TAG.size())
-        .Write(branch.chaincode.begin(), branch.chaincode.size())
         .Write(message_tail, sizeof(message_tail))
         .Finalize(out.data());
+    memory_cleanse(root.data(), root.size());
     return out;
 }
 
@@ -232,7 +255,7 @@ bool PQScriptPubKeyMan::EnsureMeta(bilingual_str& error)
     uint256 seed_id;
     auto secret = DeriveSecret(PQAddressType::SHRINCS, 0, ROLE_SHRINCS, &seed_id);
     if (!secret) {
-        error = _("Post-quantum addresses derive from the wallet seed: the wallet must be unlocked, and must be a descriptor wallet with private keys");
+        error = _("Post-quantum addresses derive from the wallet's mnemonic: the wallet must be unlocked, and must be a descriptor wallet that holds its mnemonic");
         return false;
     }
     memory_cleanse(secret->data(), secret->size());
@@ -1208,7 +1231,7 @@ util::Result<void> PQScriptPubKeyMan::EnableStateful(const std::string& promise)
     // seed at one moment: when this wallet has just made it.
     const auto seed_id{SeedId()};
     if (!seed_id) {
-        return util::Error{_("Post-quantum addresses derive from the wallet seed: the wallet must be unlocked, and must be a descriptor wallet with private keys")};
+        return util::Error{_("Post-quantum addresses derive from the wallet's mnemonic: the wallet must be unlocked, and must be a descriptor wallet that holds its mnemonic")};
     }
     if (!m_seed_generated_here || *m_seed_generated_here != *seed_id) {
         return util::Error{_("Stateful signing can only be turned on for a wallet in the session that created it with a new seed: a wallet that was loaded from a file, restored, or created from an existing seed cannot know that it is the only one")};

@@ -11,7 +11,6 @@
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
 #include <test/util/setup_common.h>
-#include <wallet/platformkeys.h>
 #include <wallet/pqscriptpubkeyman.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
@@ -41,7 +40,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
     CWallet wallet{g_setup->m_node.chain.get(), "", CreateMockableWalletDatabase()};
     PQScriptPubKeyMan man{wallet, wallet.cs_wallet,
-                          [](const platformkeys::Path&, platformkeys::ExtKey256&) { return false; },
+                          [](SecureVector&) { return false; },
                           /*coin_type=*/1, /*keypool_size=*/2, gArgs.GetDataDirBase() / "pqpermits"};
 
     LIMITED_WHILE(provider.ConsumeBool(), 30)

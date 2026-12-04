@@ -16,7 +16,6 @@
 #include <util/fs.h>
 #include <util/string.h>
 #include <util/translation.h>
-#include <wallet/platformkeys.h>
 #include <wallet/pqscriptpubkeyman.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
@@ -81,13 +80,10 @@ struct TestWallet {
           seed_byte{seed_byte_in},
           permit_dir{permit_dir_in ? *permit_dir_in : NewPermitDir()},
           man{wallet, wallet.cs_wallet,
-              [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
+              [this](SecureVector& seed) {
                   if (!unlocked) return false;
-                  std::array<std::byte, 32> seed;
-                  seed.fill(std::byte{seed_byte});
-                  CExtKey master;
-                  master.SetSeed(seed);
-                  return platformkeys::DeriveExtKey(master, path, out);
+                  seed.assign(64, seed_byte);
+                  return true;
               },
               /*coin_type=*/1, TEST_KEYPOOL, permit_dir}
     {

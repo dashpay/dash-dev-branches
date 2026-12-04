@@ -1049,25 +1049,46 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(node, self.spend(saved, saved_coins[1]))), None)
         saved.unloadwallet()
 
-        self.log.info("A seed that is brought in after the wallet was told is not the seed it was told for")
+        self.log.info("The extended private keys of another wallet give none of its post-quantum keys, which come from its words")
         giver = self.stateful_wallet(node, "giver")
-        taker = self.stateful_wallet(node, "taker")
+        giver_address = giver.pqgetnewaddress()
+        giver_legacy = giver.getnewaddress()
+        # What a copy of the giver's wallet file gives to whoever can compute a secp256k1 private key
+        # from a public key: its master private key, and with it every key of its BIP 32 tree
         brought = [{"desc": d["desc"], "timestamp": "now", "active": True, "internal": d.get("internal", False)}
                    for d in giver.listdescriptors(True)["descriptors"] if d["active"]]
-        assert all(r["success"] for r in taker.importdescriptors(brought))
-        shared_address = giver.pqgetnewaddress()
-        assert_equal(taker.pqgetnewaddress(), shared_address)
-        assert_equal(giver.pqgetwalletinfo()["stateful_allowed"], True)
-        info = taker.pqgetwalletinfo(True)
-        assert_equal(info["stateful_allowed"], False)
-        assert "not the one stateful signing was turned on for" in info["stateful_ended"]
-        assert all(a["shrincs_stateful_left"] == 0 for a in info["addresses"])
-        shared_coins = self.fund(shared_address, 2)
-        assert_equal(state_of(shrincs_signature(node, self.spend(giver, shared_coins[0]))), 0)
-        assert_equal(state_of(shrincs_signature(node, self.spend(taker, shared_coins[1]))), None)
-        assert_raises_rpc_error(-4, "cannot start again", taker.pqsetstateful, True, PROMISE)
+        giver_coins = self.fund(giver_address, 3)
+        node.createwallet("keys_only", blank=True)
+        keys_only = node.get_wallet_rpc("keys_only")
+        taker = self.stateful_wallet(node, "taker")
+        taker_address = taker.pqgetnewaddress()
+        taker_coins = self.fund(taker_address, 1)
+        taker_own = [{"desc": d["desc"], "timestamp": "now", "active": True, "internal": d.get("internal", False)}
+                     for d in taker.listdescriptors(True)["descriptors"] if d["active"]]
+        for wallet in (keys_only, taker):
+            assert all(r["success"] for r in wallet.importdescriptors(brought))
+            assert_equal(wallet.getaddressinfo(giver_legacy)["ismine"], True)
+            assert_equal(wallet.getaddressinfo(giver_address)["ismine"], False)
+            raw = wallet.createrawtransaction([giver_coins[1]], {self.dest: Decimal("1.99")})
+            assert_equal(wallet.signrawtransactionwithwallet(raw)["complete"], False)
+        # A wallet with those keys and no words makes no post-quantum address at all
+        assert_raises_rpc_error(-12, "derive from the wallet's mnemonic", keys_only.pqgetnewaddress)
+        assert_raises_rpc_error(-4, "", keys_only.pqsetstateful, True, PROMISE)
+        # A wallet that was told about its own seed and now has other keys in front of it gives out
+        # the addresses it had ready, which are its own, and never the giver's
+        ready = {taker.pqgetnewaddress() for _ in range(3)}
+        assert giver_address not in ready and not ready & {giver.pqgetnewaddress() for _ in range(3)}
+        # While the keys in front are not its own it signs for none of its post-quantum coins, so it
+        # uses no state; with its own keys in front again it goes on where it was
+        raw = taker.createrawtransaction([taker_coins[0]], {self.dest: Decimal("1.99")})
+        assert_equal(taker.signrawtransactionwithwallet(raw)["complete"], False)
+        assert all(r["success"] for r in taker.importdescriptors(taker_own))
+        assert_equal(taker.pqgetwalletinfo()["stateful_allowed"], True)
+        assert_equal(state_of(shrincs_signature(node, self.spend(taker, taker_coins[0]))), 0)
+        assert_equal(state_of(shrincs_signature(node, self.spend(giver, giver_coins[0]))), 0)
         giver.unloadwallet()
         taker.unloadwallet()
+        keys_only.unloadwallet()
 
         self.log.info("Fees for many inputs from one address, also where its states run out")
         fees = self.stateful_wallet(node, "fees")

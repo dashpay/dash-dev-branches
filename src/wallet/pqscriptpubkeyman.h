@@ -9,10 +9,10 @@
 #include <pubkey.h>
 #include <script/script.h>
 #include <serialize.h>
+#include <support/allocators/secure.h>
 #include <sync.h>
 #include <uint256.h>
 #include <util/fs.h>
-#include <wallet/platformkeys.h>
 #include <wallet/scriptpubkeyman.h>
 
 #include <array>
@@ -54,8 +54,6 @@ inline constexpr uint64_t PQ_SIGNATURE_SIZE_STATE_HEADROOM{8};
 inline constexpr std::chrono::seconds PQ_SWEEP_RETRY_INTERVAL{600};
 /** What pqsetstateful must be told, word for word, before a wallet signs statefully. */
 inline const std::string PQ_STATEFUL_PROMISE{"this is the only copy and it will never be restored from a copy"};
-/** DIP-9 feature index of the branch the post-quantum keys derive from: m/9'/coin'/64'/0'. */
-inline constexpr uint32_t PQ_DERIVATION_FEATURE{64};
 
 /** The public half of one address: its typed public keys. Absent keys are empty. */
 struct PQKeyRecord {
@@ -165,21 +163,27 @@ struct PQChainState {
 /**
  * Keys and scripts of the wallet's post-quantum addresses.
  *
- * Every secret is derived from the wallet's seed when it is needed, so nothing
- * secret is stored here and a wallet restored from its seed has the same
- * addresses. There is no public derivation: making a new address needs the
- * seed, which is why unused addresses are kept ready.
+ * Every secret is derived from the BIP39 seed of the wallet's mnemonic when it is
+ * needed, so nothing secret is stored here and a wallet restored from its words
+ * has the same addresses. Not from the BIP32 master key that the same seed
+ * gives: a descriptor wallet keeps the public half of that key and its chain
+ * code unencrypted, so whoever can compute a secp256k1 private key from its
+ * public key has the master private key from a copy of the wallet file, and
+ * with it every key below it. The seed has no public form. There is no public
+ * derivation: making a new address needs the seed, which is why unused
+ * addresses are kept ready.
  *
  * All methods take the wallet's own lock.
  */
 class PQScriptPubKeyMan : public ScriptPubKeyMan
 {
 public:
-    using DeriveFn = std::function<bool(const platformkeys::Path&, platformkeys::ExtKey256&)>;
+    /** Gives the 64 bytes of the BIP39 seed, or false while the wallet is locked or if it holds no mnemonic. */
+    using SeedFn = std::function<bool(SecureVector&)>;
     using KeyId = std::pair<PQAddressType, uint32_t>;
 
     /** permit_dir is where the files that stateful signing needs outside the wallet file are kept. */
-    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, DeriveFn derive, uint32_t coin_type, unsigned int keypool_size, fs::path permit_dir);
+    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, uint32_t coin_type, unsigned int keypool_size, fs::path permit_dir);
 
     //! Loading from the wallet database
     void LoadKey(PQAddressType type, uint32_t index, const PQKeyRecord& record);
@@ -229,7 +233,7 @@ public:
     void SetSeedGeneratedHere(const uint256& seed_id);
     /** Identifies the seed the keys derive from now, or nullopt without the seed. */
     std::optional<uint256> SeedId() const;
-    static std::optional<uint256> ComputeSeedId(const DeriveFn& derive, uint32_t coin_type);
+    static std::optional<uint256> ComputeSeedId(const SeedFn& seed, uint32_t coin_type);
 
     /** A new address of the given type. Needs the seed unless an unused address is ready. */
     util::Result<CTxDestination> GetNewPQDestination(PQAddressType type);
@@ -347,7 +351,7 @@ private:
     };
 
     RecursiveMutex& m_wallet_mutex;
-    const DeriveFn m_derive;
+    const SeedFn m_seed;
     const uint32_t m_coin_type;
     const unsigned int m_keypool_size;
     const fs::path m_permit_dir;

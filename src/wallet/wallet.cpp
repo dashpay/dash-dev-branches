@@ -4570,6 +4570,15 @@ PlatformKeyStatus CWallet::DerivePlatformKey(const platformkeys::Path& path, pla
     return source->DerivePlatformKey(path, out);
 }
 
+PlatformKeyStatus CWallet::GetMnemonicSeed(SecureVector& seed) const
+{
+    AssertLockHeld(cs_wallet);
+    const ScriptPubKeyMan* source{nullptr};
+    const auto status{GetPlatformKeySource(source)};
+    if (status != PlatformKeyStatus::SUCCESS) return status;
+    return source->MnemonicSeed(seed);
+}
+
 PlatformKeyStatus CWallet::DerivePlatformKey(const PlatformKeyRequest& request, platformkeys::ExtKey256& out) const
 {
     AssertLockHeld(cs_wallet);
@@ -5252,12 +5261,12 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
         return nullptr;
     }
-    const auto derive = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
+    const auto seed = [this](SecureVector& out) {
         LOCK(cs_wallet);
-        return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
+        return GetMnemonicSeed(out) == PlatformKeyStatus::SUCCESS;
     };
     const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
-    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, derive, static_cast<uint32_t>(Params().ExtCoinType()),
+    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
     // A stateful signature needs the wallet to have seen everything the chain holds: a wallet
     // that is behind, as one restored from a snapshot of the machine is, has not yet seen the
@@ -5412,10 +5421,10 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const SecureString& mnemonic_arg, 
         // can let the SHRINCS keys derived from it keep state. It is known now and never
         // again, so it is not written down: the user has this session to ask for it.
         if (mnemonic_arg.empty()) {
-            const auto derive = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
-                return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
+            const auto seed = [this](SecureVector& out) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+                return GetMnemonicSeed(out) == PlatformKeyStatus::SUCCESS;
             };
-            m_pq_seed_generated_here = PQScriptPubKeyMan::ComputeSeedId(derive, static_cast<uint32_t>(Params().ExtCoinType()));
+            m_pq_seed_generated_here = PQScriptPubKeyMan::ComputeSeedId(seed, static_cast<uint32_t>(Params().ExtCoinType()));
             if (m_pq_spk_man && m_pq_seed_generated_here) m_pq_spk_man->SetSeedGeneratedHere(*m_pq_seed_generated_here);
         }
     } else {
