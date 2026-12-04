@@ -26,7 +26,7 @@ def rows(text):
 
 
 def main():
-    root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip()
+    root = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], encoding="utf8").strip()
     with open(os.path.join(root, TABLE), encoding="utf8") as table_file:
         current = rows(table_file.read())
     if not current:
@@ -44,13 +44,13 @@ def main():
     # No step on the way here changed or removed a row that was there before it: not the commits
     # being checked, each against the one before it, and not what is in the working tree
     def rows_at(commit):
-        shown = subprocess.run(["git", "show", f"{commit}:{TABLE}"], capture_output=True, text=True, cwd=root)
+        shown = subprocess.run(["git", "show", f"{commit}:{TABLE}"], capture_output=True, encoding="utf8", cwd=root)
         return rows(shown.stdout) if shown.returncode == 0 else None
 
     commit_range = os.getenv("COMMIT_RANGE")
     commits = []
     if commit_range:
-        commits = subprocess.check_output(["git", "rev-list", "--reverse", commit_range, "--", TABLE], text=True, cwd=root).split()
+        commits = subprocess.check_output(["git", "rev-list", "--reverse", commit_range, "--", TABLE], encoding="utf8", cwd=root).split()
     steps = [(f"{commit}~", rows_at(f"{commit}~"), commit, rows_at(commit)) for commit in commits]
     steps.append(("HEAD", rows_at("HEAD"), "the working tree", current))
     for name_before, before, name_after, after in steps:
