@@ -181,6 +181,11 @@ public:
 // can legitimately relay recovered sigs faster than we drain them during a burst.
 static constexpr size_t MAX_PENDING_RECSIGS_PER_NODE{1000};
 static constexpr size_t MAX_PENDING_RECSIGS_TOTAL{10000};
+//! A batch of recovered signatures is verified together and a bad one fails it for its peer. On
+//! BLS24-509 each costs 54 M instructions in the batch and again when the batch is split by peer,
+//! against 12 M on BLS12-381: a peer that proved no masternode key has two in a batch, which is
+//! what 32 of BLS12-381 cost.
+static constexpr size_t MAX_PENDING_BLS24_RECSIGS_OUTSIDER{2};
 
 class CSigningManager
 {
@@ -215,7 +220,9 @@ public:
     bool AlreadyHave(const CInv& inv) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pending);
     bool GetRecoveredSigForGetData(const uint256& hash, CRecoveredSig& ret) const;
 
-    void VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recovered_sig)
+    //! `limited`: from a peer that proved no masternode key, for a quorum type on BLS24-509. Only
+    //! MAX_PENDING_BLS24_RECSIGS_OUTSIDER of such a peer wait at a time.
+    void VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recovered_sig, bool limited = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pending);
 
     // This is called when a recovered signature was was reconstructed from another P2P message and is known to be valid

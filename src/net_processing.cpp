@@ -250,6 +250,9 @@ struct Peer {
     /** Same id as the CNode object for this peer */
     const NodeId m_id{0};
 
+    /** An object of this peer failed a verification on BLS24-509 (PeerManagerInternal::PeerDiscreditBls24) */
+    std::atomic<bool> m_bls24_discredited{false};
+
     /** Services we offered to this peer.
      *
      *  This is supplied by CConnman during peer initialization. It's const
@@ -655,6 +658,8 @@ public:
     bool PeerShouldBeDiscouraged(const NodeId node_id) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void PeerEraseObjectRequest(const NodeId nodeid, const CInv& inv) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, ::cs_main);
+    void PeerDiscreditBls24(NodeId nodeid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool PeerDiscreditedBls24(NodeId nodeid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, ::cs_main);
     GetDataResponse PeerConsumeGetDataResponse(NodeId nodeid, const CInv& inv) override
@@ -2517,7 +2522,8 @@ bool PeerManagerImpl::AlreadyHave(const CInv& inv)
         return false;
 
     case MSG_QUORUM_FINAL_COMMITMENT:
-        return m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(inv.hash);
+        return m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(inv.hash) ||
+               m_chainman.ActiveEvo().quorum_block_processor->HasRefusedCommitment(inv.hash);
     case MSG_QUORUM_RECOVERED_SIG:
     // TODO: move it to NetSigning
         return m_llmq_ctx.sigman->AlreadyHave(inv);
@@ -3651,6 +3657,8 @@ enum class DSTXValidationScore : int {
     UNKNOWN_MASTERNODE = 1,
     PREMATURE = 1, // deliberately shares UNKNOWN_MASTERNODE's weight: both are tip-skew tolerances
     INVALID = 10,
+    //! A signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse: one for a connection
+    INVALID_BLS24 = 100,
 };
 
 //! Whether a DSTX may be announced as MSG_DSTX to a peer at the given negotiated protocol
@@ -3754,7 +3762,7 @@ static DSTXValidationResult ValidateDSTX(CDeterministicMNManager& dmnman, CDSTXM
 
     if (!dstx.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
         LogPrint(BCLog::COINJOIN, "DSTX -- CheckSignature() failed for %s\n", hashTx.ToString());
-        return {DSTXValidationScore::INVALID, true};
+        return {dmn->pdmnState->OperatorAuthKey().IsBls24() ? DSTXValidationScore::INVALID_BLS24 : DSTXValidationScore::INVALID, true};
     }
 
     LogPrint(BCLog::COINJOIN, "DSTX -- Got Masternode transaction %s\n", hashTx.ToString());
@@ -5952,9 +5960,15 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     Misbehaving(*peer, UNREQUESTED_OBJECT_MISBEHAVIOR_SCORE, "unrequested clsig");
                     return;
                 }
-                PostProcessMessage(m_clhandler.ProcessNewChainLock(pfrom.GetId(), clsig, *m_chainman.ActiveEvo().qman,
-                                                                   clsig_inv.hash),
-                                   pfrom.GetId());
+                const bool bls24_clsig{clsig.getSig().IsBls24()};
+                if (bls24_clsig && peer->m_bls24_discredited) {
+                    // One invalid ChainLock on BLS24-509 was checked for this peer; the others are learnt from another
+                    return;
+                }
+                auto clsig_result{m_clhandler.ProcessNewChainLock(pfrom.GetId(), clsig, *m_chainman.ActiveEvo().qman,
+                                                                  clsig_inv.hash)};
+                if (bls24_clsig && clsig_result.m_error.has_value()) peer->m_bls24_discredited = true;
+                PostProcessMessage(std::move(clsig_result), pfrom.GetId());
             }
             return; // CLSIG
         }
@@ -7059,6 +7073,17 @@ void PeerManagerImpl::PeerEraseObjectRequest(const NodeId nodeid, const CInv& in
     // not stop us from fetching it from honest peers. Cleanup across peers happens once the object
     // is accepted and AlreadyHave(inv) turns true.
     WITH_LOCK(m_object_request_mutex, m_object_request.ReceivedResponse(nodeid, inv));
+}
+
+void PeerManagerImpl::PeerDiscreditBls24(NodeId nodeid)
+{
+    if (const PeerRef peer{GetPeerRef(nodeid)}) peer->m_bls24_discredited = true;
+}
+
+bool PeerManagerImpl::PeerDiscreditedBls24(NodeId nodeid)
+{
+    const PeerRef peer{GetPeerRef(nodeid)};
+    return peer != nullptr && peer->m_bls24_discredited;
 }
 
 bool PeerManagerImpl::PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv)

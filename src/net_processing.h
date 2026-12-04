@@ -105,6 +105,11 @@ public:
      *  announcement, so a second call without a re-announcement in between returns false.
      *  Requires ::cs_main (see the PeerManagerImpl override). */
     virtual bool PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv) = 0;
+    /** An object of this peer failed a verification on BLS24-509, which costs fifteen times what
+     *  one on BLS12-381 costs: nothing more of the peer is verified on that curve. Its score is
+     *  what the object's handler gives, as before. */
+    virtual void PeerDiscreditBls24(NodeId nodeid) = 0;
+    virtual bool PeerDiscreditedBls24(NodeId nodeid) = 0;
     /** Consume this peer's in-flight GETDATA for the inv and report how the object was authorised.
      *  Stricter than PeerConsumeObjectRequest: a bare announcement does not qualify, only a request
      *  we actually sent. Use for object types that are only ever sent in reply to a GETDATA, so a

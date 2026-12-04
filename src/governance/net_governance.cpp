@@ -247,6 +247,12 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             return;
         }
 
+        const bool bls24_vote{vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE};
+        if (bls24_vote && m_peer_manager->PeerDiscreditedBls24(peer.GetId())) {
+            // One vote with an invalid signature on BLS24-509 was checked for this peer; the others are learnt from another
+            return;
+        }
+
         CGovernanceException exception;
         uint256 hashToRequest;
         if (m_gov_manager.ProcessVote(vote, exception, hashToRequest)) {
@@ -274,6 +280,7 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             }
             if ((exception.GetNodePenalty() != 0) && m_node_sync.IsSynced()) {
                 m_peer_manager->PeerMisbehaving(peer.GetId(), exception.GetNodePenalty());
+                if (bls24_vote) m_peer_manager->PeerDiscreditBls24(peer.GetId());
             }
         }
     }

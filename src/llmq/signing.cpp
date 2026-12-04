@@ -476,7 +476,7 @@ bool CSigningManager::IsBls24Active() const
     return GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled;
 }
 
-void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recoveredSig)
+void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recoveredSig, bool limited)
 {
     auto llmq_type = recoveredSig->getLlmqType();
     const uint256& quorum_hash = recoveredSig->getQuorumHash();
@@ -521,7 +521,8 @@ void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<
         return;
     }
     if (auto it = pendingRecoveredSigs.find(from);
-        it != pendingRecoveredSigs.end() && it->second.size() >= MAX_PENDING_RECSIGS_PER_NODE) {
+        it != pendingRecoveredSigs.end() &&
+        it->second.size() >= (limited ? MAX_PENDING_BLS24_RECSIGS_OUTSIDER : MAX_PENDING_RECSIGS_PER_NODE)) {
         LogPrint(BCLog::LLMQ, "CSigningManager::%s -- per-node pending recovered sigs cap reached (%d), dropping sig from node=%d\n",
                  __func__, MAX_PENDING_RECSIGS_PER_NODE, from);
         return;

@@ -122,9 +122,14 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
         auto nodeId = pending.node_id;
         const auto& islock = pending.islock;
 
+        if (llmq_params.bls24 && nodeId != -1 && m_peer_manager->PeerDiscreditedBls24(nodeId)) {
+            // Queued before another lock of the peer failed: not checked
+            continue;
+        }
         CBLSSignature sig = islock->sig.Get();
         if (!sig.IsValid()) {
             data->batchVerifier.badSources.emplace(nodeId);
+            if (llmq_params.bls24 && nodeId != -1) m_peer_manager->PeerDiscreditBls24(nodeId);
             continue;
         }
 
@@ -232,6 +237,11 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
                 // an old lock which does not validate anymore due to changed quorums
                 m_peer_manager->PeerMisbehaving(nodeId, OLD_ACTIVE_SET_FAILURE_MISBEHAVIOR_SCORE);
             }
+            if (ban && llmq_params.bls24 && source_bad && nodeId != -1) {
+                // The score stays what it is for an unlucky peer. A batch of BLS24-509 costs fifteen
+                // times one of BLS12-381, so this was the one batch checked for the peer.
+                m_peer_manager->PeerDiscreditBls24(nodeId);
+            }
             if (message_bad) {
                 badISLocks.emplace(hash);
             }
@@ -312,6 +322,10 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
             // BLS12-381 and finds the message too short: it ends here as it ends there
             throw std::ios_base::failure("DataStream::read(): end of data");
         }
+        return;
+    }
+    if (bls24_lock && m_peer_manager->PeerDiscreditedBls24(from)) {
+        // A lock of BLS24-509 from this peer failed its verification; the others are learnt from another
         return;
     }
     if (!bls24_lock && m_is_manager.Bls12LocksFinal()) {

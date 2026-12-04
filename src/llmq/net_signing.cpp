@@ -52,8 +52,13 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
         auto recoveredSig = std::make_shared<CRecoveredSig>();
         vRecv >> *recoveredSig;
 
-        WITH_LOCK(cs_main, m_peer_manager->PeerEraseObjectRequest(pfrom.GetId(), CInv{MSG_QUORUM_RECOVERED_SIG,
-                                                                                      recoveredSig->GetHash()}));
+        const bool bls24_sig{Consensus::IsBls24LLMQ(recoveredSig->getLlmqType())};
+        const CInv recsig_inv{MSG_QUORUM_RECOVERED_SIG, recoveredSig->GetHash()};
+        // For a quorum type on BLS24-509, whether this node asked the peer for it is asked below
+        const bool requested{bls24_sig ? WITH_LOCK(cs_main, return m_peer_manager->PeerConsumeGetDataResponse(pfrom.GetId(), recsig_inv)) !=
+                                             GetDataResponse::UNREQUESTED
+                                       : true};
+        if (!bls24_sig) WITH_LOCK(cs_main, m_peer_manager->PeerEraseObjectRequest(pfrom.GetId(), recsig_inv));
 
         if (!Params().GetLLMQ(recoveredSig->getLlmqType()).has_value()) {
             BanNode(pfrom.GetId(), /*mark_shares_banned=*/false);
@@ -70,7 +75,17 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
             return;
         }
 
-        m_sig_manager.VerifyAndProcessRecoveredSig(pfrom.GetId(), std::move(recoveredSig));
+        // A recovered signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse, and a
+        // batch of them is refused together. Members send theirs unasked, over connections that
+        // proved a masternode key. From a peer that proved none it is taken only if this node
+        // asked the peer for it, and two of that peer wait to be verified at a time.
+        const bool outsider{bls24_sig && pfrom.GetVerifiedProRegTxHash().IsNull()};
+        if (outsider && !requested) {
+            LogPrint(BCLog::LLMQ, "NetSigning::%s -- recovered signature on BLS24-509 that was not asked for, from a peer without MNAUTH, peer=%d\n",
+                     __func__, pfrom.GetId());
+            return;
+        }
+        m_sig_manager.VerifyAndProcessRecoveredSig(pfrom.GetId(), std::move(recoveredSig), /*limited=*/outsider);
     }
 
     if (m_shares_manager == nullptr) return;

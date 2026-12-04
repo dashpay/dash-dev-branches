@@ -5,6 +5,7 @@
 #ifndef BITCOIN_LLMQ_BLOCKPROCESSOR_H
 #define BITCOIN_LLMQ_BLOCKPROCESSOR_H
 
+#include <common/bloom.h>
 #include <bls/bls.h>
 #include <checkqueue.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
@@ -113,6 +114,16 @@ private:
     mutable Mutex minableCommitmentsCs;
     std::map<std::pair<Consensus::LLMQType, uint256>, uint256> minableCommitmentsByQuorum GUARDED_BY(minableCommitmentsCs);
     std::map<uint256, CFinalCommitment> minableCommitments GUARDED_BY(minableCommitmentsCs);
+    //! The hashes of the commitments of quorum types on BLS24-509 that failed their verification: not asked for again
+    mutable CRollingBloomFilter m_bls24_refused_commitments GUARDED_BY(minableCommitmentsCs){1000, 0.000001};
+    //! How many such commitments of each quorum came from peers that proved no masternode key. A
+    //! verification that fails costs 0.6 to 5.4 G instructions, and the commitment that makes it
+    //! fail costs its sender a signature: only this many are verified for such peers, of a quorum.
+    //! After that its commitment is taken from a masternode peer, or from a block.
+    static constexpr int MAX_BLS24_REFUSED_FROM_OUTSIDERS{2};
+    //! The quorums counted are those whose commitment is awaited, a few dozen: far below this
+    static constexpr size_t MAX_BLS24_REFUSED_QUORUMS{1024};
+    std::map<std::pair<Consensus::LLMQType, uint256>, int> m_bls24_refused_from_outsiders GUARDED_BY(minableCommitmentsCs);
 
     // Cache the block in which a commitment was mined. Membership in a
     // particular chain is checked on every call so reorgs need no cache flush.
@@ -202,6 +213,8 @@ public:
     //! it returns hash of commitment if it should be relay, otherwise nullopt
     std::optional<CInv> AddMineableCommitment(const CFinalCommitment& fqc) EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     bool HasMineableCommitment(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
+    //! Whether a commitment with this hash was verified and refused (quorum types on BLS24-509 only)
+    bool HasRefusedCommitment(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     bool GetMineableCommitmentByHash(const uint256& commitmentHash, CFinalCommitment& ret) const
         EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     std::optional<std::vector<CFinalCommitment>> GetMineableCommitments(const Consensus::LLMQParams& llmqParams,

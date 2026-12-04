@@ -807,7 +807,8 @@ CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const
     }
 
     if (!dsq.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
-        return {.misbehavior = 10};
+        // A signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse: one for a connection
+        return {.misbehavior = dmn->pdmnState->OperatorAuthKey().IsBls24() ? 100 : 10};
     }
 
     return {.dmn = std::move(dmn)};

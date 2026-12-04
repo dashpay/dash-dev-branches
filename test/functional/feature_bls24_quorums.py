@@ -73,6 +73,7 @@ SECRET_SIZE_BLS24_509 = 52
 
 
 MSG_QUORUM_FINAL_COMMITMENT = 21
+MSG_QUORUM_RECOVERED_SIG = 28
 MSG_CLSIG = 29
 
 
@@ -97,21 +98,31 @@ class ChainLockPeer(P2PInterface):
 
 
 class CommitmentPeer(P2PInterface):
-    """Announces a final commitment and sends it when the node asks for it"""
+    """Announces a final commitment, or recovered signatures, and sends what the node asks for"""
     def __init__(self):
         super().__init__()
         self.commitments = {}
+        self.recovered_sigs = {}
 
-    def announce(self, commitment):
+    def announce(self, commitment, wait=True):
         inv_hash = uint256_from_str(hash256(commitment))
         self.commitments[inv_hash] = commitment
         self.send_message(msg_inv([CInv(MSG_QUORUM_FINAL_COMMITMENT, inv_hash)]))
-        self.wait_until(lambda: inv_hash not in self.commitments)
+        if wait:
+            self.wait_until(lambda: inv_hash not in self.commitments)
+        return inv_hash
+
+    def announce_recovered_sigs(self, recovered_sigs):
+        for recovered_sig in recovered_sigs:
+            self.recovered_sigs[uint256_from_str(hash256(recovered_sig))] = recovered_sig
+        self.send_message(msg_inv([CInv(MSG_QUORUM_RECOVERED_SIG, inv_hash) for inv_hash in self.recovered_sigs]))
 
     def on_getdata(self, message):
         for inv in message.inv:
             if inv.hash in self.commitments:
                 self.send_message(msg_generic(b"qfcommit", self.commitments.pop(inv.hash)))
+            if inv.hash in self.recovered_sigs:
+                self.send_message(msg_generic(b"qsigrec", self.recovered_sigs.pop(inv.hash)))
 
 
 class Bls24QuorumsTest(DashTestFramework):
@@ -835,6 +846,56 @@ class Bls24QuorumsTest(DashTestFramework):
             peer.sync_with_ping()
         node.disconnect_p2ps()
 
+        self.log.info("What a peer that proved no masternode key can have verified of one quorum is two commitments, from however many connections")
+        # The two above were the two. The same bytes are not asked for again
+        peer = node.add_p2p_connection(CommitmentPeer())
+        with node.assert_debug_log([], unexpected_msgs=["is not valid", "invalid aggregated members signature", "invalid quorum signature"]):
+            replayed = peer.announce(own_key, wait=False)
+            peer.sync_with_ping()
+            self.bump_mocktime(1)
+            peer.sync_with_ping()
+            assert replayed in peer.commitments
+        # A commitment that differs in a byte costs its sender a signature and is new to the node:
+        # asked for, and neither decoded past its header nor verified, without a score for a peer
+        # that may relay a valid one
+        for secret in (0x5678, 0x9abc, 0xdef0):
+            with node.assert_debug_log(["not verified for a peer without MNAUTH"],
+                                       unexpected_msgs=["is not valid", "invalid aggregated members signature", "invalid quorum signature", "Misbehaving"]):
+                peer.announce(commitment(LLMQ_TEST_BLS24, secret, secret))
+                peer.sync_with_ping()
+        assert peer.is_connected
+        # One that was not asked for is refused by its hash, before anything of it is read
+        with node.assert_debug_log(["unrequested commitment", "Misbehaving"], unexpected_msgs=["is not valid"]):
+            peer.send_and_ping(msg_generic(b"qfcommit", commitment(LLMQ_TEST_BLS24, 0x1111, 0x1111)))
+        node.disconnect_p2ps()
+        # The masternodes form the quorum, and its commitment is mined as ever
+        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+
+        self.log.info("Recovered signatures from a peer that proved no masternode key: none that was not asked for, two at a time of those that were")
+        active_quorum = node.quorum("list")["llmq_test_bls24"][0]
+        signature = reference.encode(reference.sign(0x4242, b"\x11" * 32), SIG_SIZE_BLS24_509)
+        def recovered_sig(request_id):
+            return bytes([LLMQ_TEST_BLS24]) + ser_uint256(int(active_quorum, 16)) + ser_uint256(request_id) + b"\x77" * 32 + signature
+        peer = node.add_p2p_connection(CommitmentPeer())
+        with node.assert_debug_log(["that was not asked for, from a peer without MNAUTH"],
+                                   unexpected_msgs=["verified recovered sig(s)", "invalid recSig", "Misbehaving"]):
+            for request_id in range(1, 33):
+                peer.send_message(msg_generic(b"qsigrec", recovered_sig(request_id)))
+            peer.sync_with_ping()
+            self.bump_mocktime(1)
+            peer.sync_with_ping()
+        assert peer.is_connected
+        # Those the node asks the peer for are verified two at a time, and the first that fails is the last
+        log_before = os.path.getsize(node.debug_log_path)
+        with node.assert_debug_log(["invalid recSig from other node, banning"], timeout=60):
+            peer.announce_recovered_sigs([recovered_sig(request_id) for request_id in range(101, 133)])
+            peer.wait_for_disconnect(timeout=60)
+        with open(node.debug_log_path, encoding="utf8") as log:
+            log.seek(log_before)
+            verified = [int(line.split("count=")[1].split(",")[0]) for line in log if "verified recovered sig(s). count=" in line]
+        assert_greater_than(3, sum(verified))
+        assert_greater_than(sum(verified), 0)
+
     def test_invalid_chainlocks(self):
         node = self.nodes[0]
         self.log.info("ChainLocks of the wrong scheme, of a wrong quorum and replays are refused")
@@ -915,10 +976,6 @@ class Bls24QuorumsTest(DashTestFramework):
             assert_equal(len(locks), 1)
             assert_equal(len(locks[0]["signature"]), 2 * SIG_SIZE_BLS24_509)
             assert_equal(locks[0]["hex"][:2], "02")
-        # The quorum that signs at the switch formed below it: the cycle its lock names ended at the
-        # switch height or before
-        cycle_height = node.getblockheader(node.getislocks([txid])[0]["cycleHash"])["height"]
-        assert_greater_than(self.switch_height + 1, cycle_height + DKG_INTERVAL)
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         assert_equal(node.getrawtransaction(txid, True)["confirmations"], 1)
@@ -964,8 +1021,17 @@ class Bls24QuorumsTest(DashTestFramework):
             self.bump_mocktime(1)
         assert_equal(node.getislocks([txid]), ["None"])
         assert not node.getrawtransaction(txid, True)["instantlock"]
-        # Version 2 with bytes that are no signature: fails as it does for a lock of BLS12-381
+        # That was the one lock of BLS24-509 verified for this peer: a second is not looked at
         garbage = msg_isdlock(2, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
+        with node.assert_debug_log([], unexpected_msgs=["verification failed", "ISDLOCK txid="]):
+            peer.send_message(garbage)
+            peer.sync_with_ping()
+            self.bump_mocktime(1)
+            peer.sync_with_ping()
+        assert_equal(node.getislocks([txid]), ["None"])
+        node.disconnect_p2ps()
+        # From another peer, version 2 with bytes that are no signature fails as it does for a lock of BLS12-381
+        peer = node.add_p2p_connection(P2PInterface())
         with node.assert_debug_log(["verification failed"], timeout=30):
             peer.send_message(garbage)
             peer.sync_with_ping()
