@@ -807,8 +807,11 @@ CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const
     }
 
     if (!dsq.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
-        // A signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse: one for a connection
-        return {.misbehavior = dmn->pdmnState->OperatorAuthKey().IsBls24() ? 100 : 10};
+        // A signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse: one for a connection. One of
+        // BLS12-381 for a masternode that has since registered a key on BLS24-509 was refused by its size,
+        // and its sender may be a block behind
+        const bool verified_on_bls24{dmn->pdmnState->OperatorAuthKey().IsBls24() && dsq.vchSig.size() == BLS24_SIG_SIZE};
+        return {.misbehavior = verified_on_bls24 ? 100 : 10};
     }
 
     return {.dmn = std::move(dmn)};

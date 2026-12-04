@@ -3768,7 +3768,10 @@ static DSTXValidationResult ValidateDSTX(CDeterministicMNManager& dmnman, CDSTXM
 
     if (!dstx.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
         LogPrint(BCLog::COINJOIN, "DSTX -- CheckSignature() failed for %s\n", hashTx.ToString());
-        return {dmn->pdmnState->OperatorAuthKey().IsBls24() ? DSTXValidationScore::INVALID_BLS24 : DSTXValidationScore::INVALID, true};
+        // The higher score where a verification on BLS24-509 ran. A signature of BLS12-381 for a masternode
+        // that has since registered a key on BLS24-509 was refused by its size, and its sender may be a block behind
+        const bool verified_on_bls24{dmn->pdmnState->OperatorAuthKey().IsBls24() && dstx.vchSig.size() == BLS24_SIG_SIZE};
+        return {verified_on_bls24 ? DSTXValidationScore::INVALID_BLS24 : DSTXValidationScore::INVALID, true};
     }
 
     LogPrint(BCLog::COINJOIN, "DSTX -- Got Masternode transaction %s\n", hashTx.ToString());
@@ -5971,9 +5974,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                     // A ChainLock on BLS24-509 of this peer just failed; for a while they are learnt from another
                     return;
                 }
+                bool signature_refused{false};
                 auto clsig_result{m_clhandler.ProcessNewChainLock(pfrom.GetId(), clsig, *m_chainman.ActiveEvo().qman,
-                                                                  clsig_inv.hash)};
-                if (bls24_clsig && clsig_result.m_error.has_value()) peer->DiscreditBls24();
+                                                                  clsig_inv.hash, &signature_refused)};
+                // Only where a verification was paid for: a node that is behind has no quorum for an honest
+                // peer's ChainLock, and takes that peer's next
+                if (bls24_clsig && signature_refused) peer->DiscreditBls24();
                 PostProcessMessage(std::move(clsig_result), pfrom.GetId());
             }
             return; // CLSIG

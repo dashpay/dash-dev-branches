@@ -190,7 +190,8 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
 
         // An object that a masternode signed with a key on BLS24-509 (a trigger) costs a verification of that
         // curve to refuse, fifteen times one of BLS12-381, and the score lets a peer send five
-        const bool bls24_object{bls24::Enabled() && govobj.Object().vchSig.size() == CGovernanceVote::BLS24_SIG_SIZE};
+        const bool bls24_object{bls24::Enabled() && govobj.Object().vchSig.size() == CGovernanceVote::BLS24_SIG_SIZE &&
+                                m_gov_manager.IsBls24Active()};
         if (bls24_object && m_peer_manager->PeerDiscreditedBls24(peer.GetId())) {
             // One such object of this peer was refused; the others are learnt from another
             return;
@@ -217,18 +218,11 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
             return;
         }
-        if (vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE) {
-            // A signature of this size is one of an operator key on BLS24-509. Until a masternode
-            // has such a key, which none has before the deployment is active, it is the malformed
-            // vote it is without the curve.
-            bool has_bls24_key{false};
-            m_gov_manager.GetMNManager().GetListAtChainTip().ForEachMN(/*onlyValid=*/false, [&](const auto& dmn) {
-                has_bls24_key = has_bls24_key || dmn.pdmnState->HasBls24OperatorKey();
-            });
-            if (!has_bls24_key) {
-                m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
-                return;
-            }
+        if (vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE && !m_gov_manager.IsBls24Active()) {
+            // A signature of this size is one of an operator key on BLS24-509. Until the deployment is
+            // active it is the malformed vote it is without the curve.
+            m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
+            return;
         }
 
         uint256 nHash = vote.GetHash();
