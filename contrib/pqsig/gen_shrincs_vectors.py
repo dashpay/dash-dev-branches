@@ -110,9 +110,12 @@ def main():
         s = bytes.fromhex(v["signature"]) if sig is None else sig
         assert not ref.shrincs_verify(m, s, c, p), comment
         entry = {"base": base, "comment": comment}
-        if msg is not None: entry["message"] = m.hex()
-        if ctx is not None: entry["ctx"] = c.hex()
-        if pk is not None: entry["pubkey"] = p.hex()
+        if msg is not None:
+            entry["message"] = m.hex()
+        if ctx is not None:
+            entry["ctx"] = c.hex()
+        if pk is not None:
+            entry["pubkey"] = p.hex()
         if sig is not None:
             # Store mutated signatures as edits so the file stays small.
             if len(s) == len(bytes.fromhex(v["signature"])):
