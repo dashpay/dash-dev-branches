@@ -176,6 +176,9 @@ public:
      */
     InstantSendLockPtr GetInstantSendLockByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     //! The lock of BLS12-381 kept beside the lock of BLS24-509 that took its place (WriteNewInstantSendLock)
+    //! Whether the database, not its caches, has a lock of BLS24-509 on the transaction of this lock or on one of
+    //! its inputs: what a lock of BLS12-381 is kept beside
+    bool HasBls24LockBeside(const InstantSendLock& islock) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     InstantSendLockPtr GetKeptLockByTxid(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     InstantSendLockPtr GetKeptLockByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**

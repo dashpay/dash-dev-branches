@@ -7154,7 +7154,8 @@ void PeerManagerImpl::PeerAskForLocksOfTxs(const std::vector<uint256>& txids)
     if (txids.empty()) return;
     std::vector<NodeId> peers;
     m_connman.ForEachNode([&](const CNode* pnode) {
-        if (pnode->CanRelay()) peers.push_back(pnode->GetId());
+        // A peer that relays transactions and their locks; one that takes blocks alone has none to give
+        if (pnode->CanRelay() && !pnode->IsBlockOnlyConn()) peers.push_back(pnode->GetId());
     });
     if (peers.empty()) return;
     std::sort(peers.begin(), peers.end());

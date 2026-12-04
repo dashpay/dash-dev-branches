@@ -135,17 +135,28 @@ private:
     int64_t m_relock_restarted GUARDED_BY(cs_relock){0};
     std::map<uint256, RelockInFlight> m_relock_in_flight GUARDED_BY(cs_relock);
     //! Transactions asked for in one request, and the time between two requests: a request of 36 bytes for a
-    //! transaction, answered with the lock by a peer that has it. Every lock that comes back is verified, so the
-    //! batch stays below what the queue of unverified locks takes (CInstantSendManager::MAX_PENDING_INSTANTSEND_LOCKS).
-    static constexpr size_t FETCH_BATCH{400};
-    static constexpr int64_t FETCH_INTERVAL_SECONDS{10};
+    //! transaction, answered with the lock by a peer that has it. The locks that come back are unverified locks of
+    //! that one peer, so a request asks for fewer than a peer may have waiting
+    //! (CInstantSendManager::MAX_PENDING_BLS24_LOCKS_OF_SOURCE, 64), or the rest would be refused.
+    static constexpr size_t FETCH_BATCH{48};
+    static constexpr int64_t FETCH_INTERVAL_SECONDS{2};
     std::vector<uint256> m_fetch_queue GUARDED_BY(cs_relock);
-    //! WantLockOf: the transaction, and how often its lock was asked for. As many as the queue of unverified locks
-    //! takes four times over; the oldest goes for a new one.
+    //! WantLockOf: a transaction whose lock was not taken, or not verified, for the peer it came from, and how
+    //! often its lock was asked for since. As many as the queue of unverified locks takes four times over. What
+    //! a peer can put here it puts for nothing, so a transaction that this node has, for which its peers can have
+    //! a lock, is never put out or kept waiting by one that it has not.
     static constexpr size_t MAX_FETCH_LOST{4096};
     static constexpr int FETCH_LOST_ATTEMPTS{3};
-    std::map<uint256, int> m_fetch_lost GUARDED_BY(cs_relock);
+    struct WantedLock {
+        int attempts{0};
+        uint64_t order{0};
+    };
+    Uint256HashMap<WantedLock> m_fetch_lost GUARDED_BY(cs_relock);
+    std::map<uint64_t, uint256> m_fetch_lost_order GUARDED_BY(cs_relock); //!< oldest first
+    uint64_t m_fetch_lost_seq GUARDED_BY(cs_relock){0};
     size_t m_fetch_next GUARDED_BY(cs_relock){0};
+    //! The last transaction of the list that was asked for: the list is in the order of the hashes
+    uint256 m_fetch_cursor GUARDED_BY(cs_relock);
     int64_t m_fetch_asked GUARDED_BY(cs_relock){0};
     //! The list is made at each block, and again when it is this old
     static constexpr int64_t RELIST_SECONDS{60};

@@ -171,10 +171,7 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
         if (bls24_lock == (sameTxIsLock->nVersion == instantsend::InstantSendLock::BLS24_VERSION)) {
             return false;
         }
-        if (!bls24_lock) {
-            if (db.GetKeptLockByTxid(islock->txid) != nullptr) return false;
-            kept = true;
-        }
+        if (!bls24_lock) kept = true;
     }
     for (const auto& in : islock->inputs) {
         const auto sameOutpointIsLock = db.GetInstantSendLockByInput(in);
@@ -184,6 +181,13 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
             // The lock of BLS24-509 stands on the index whichever came first, on every node alike
             if (!bls24_lock && sameOutpointIsLock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) kept = true;
         }
+    }
+    if (!bls24_lock) {
+        // One lock of BLS12-381 is kept for a transaction, and only beside a lock of BLS24-509 that is there:
+        // one that went with its transaction is still in the caches the lookups above read, and a lock kept
+        // beside nothing would never be removed.
+        if (db.GetKeptLockByTxid(islock->txid) != nullptr) return false;
+        if (kept && !db.HasBls24LockBeside(*islock)) return false;
     }
     return true;
 }
@@ -256,8 +260,20 @@ void CInstantSendManager::RemoveBlockISLocks(const std::shared_ptr<const CBlock>
 instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTransactionRef& tx)
 {
     LOCK(cs_pendingLocks);
-    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end(); ++it) {
-        if (it->second.islock->txid != tx->GetHash()) continue;
+    // A transaction can have a lock of each curve waiting for it. Both are taken then: the one of BLS12-381 is
+    // kept beside the other, and a node that left it waiting would enforce less than its neighbours on a chain
+    // that has not decided the switch. Without one of BLS24-509 among them the first that is found is taken, as
+    // it always was.
+    const bool both_curves{std::ranges::any_of(pendingNoTxInstantSendLocks, [&](const auto& entry) {
+        return entry.second.islock->txid == tx->GetHash() &&
+               entry.second.islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION;
+    })};
+    instantsend::InstantSendLockPtr ret;
+    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
+        if (it->second.islock->txid != tx->GetHash()) {
+            ++it;
+            continue;
+        }
 
         // we received an islock earlier, let's put it back into pending and verify/lock
         LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s\n", __func__,
@@ -265,10 +281,12 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         auto islock = it->second.islock;
         // A copy that a peer sent meanwhile may already be queued.
         pendingInstantSendLocks.try_emplace(it->first, it->second).first->second.verified = true;
-        pendingNoTxInstantSendLocks.erase(it);
-        return islock;
+        it = pendingNoTxInstantSendLocks.erase(it);
+        // The transaction's lock is the one that makes it final
+        if (ret == nullptr || (!IsFinalVersion(ret->nVersion) && IsFinalVersion(islock->nVersion))) ret = islock;
+        if (!both_curves) break;
     }
-    return nullptr;
+    return ret;
 }
 
 void CInstantSendManager::AddNonLockedTx(const CTransactionRef& tx, const CBlockIndex* pindexMined)
@@ -529,7 +547,11 @@ bool CInstantSendManager::IsLocked(const uint256& txHash) const
     }
 
     const uint256 islock_hash{db.GetInstantSendLockHashByTxid(txHash)};
-    if (!db.KnownInstantSendLock(islock_hash)) return false;
+    if (!db.KnownInstantSendLock(islock_hash)) {
+        // A lock of BLS12-381 that is kept beside the lock of BLS24-509 of another transaction, on an input they
+        // share, is the transaction's only lock: it answers here as it does for a block (IsLocked below)
+        return KeptLocksBind(m_view_switch_height) && db.GetKeptLockByTxid(txHash) != nullptr;
+    }
     if (!bls24::Enabled()) return true;
     // A lock that is known and no longer kept was removed with its transaction in a ChainLocked block
     const auto islock{db.GetInstantSendLockByHash(islock_hash)};

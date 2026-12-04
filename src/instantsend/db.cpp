@@ -168,6 +168,21 @@ std::vector<uint256> CInstantSendDb::GetKeptLocksBeside(const uint256& hash, con
     return kept;
 }
 
+bool CInstantSendDb::HasBls24LockBeside(const InstantSendLock& islock) const
+{
+    LOCK(cs_db);
+    const auto names_bls24_lock = [&](std::string_view index, const auto& key) EXCLUSIVE_LOCKS_REQUIRED(cs_db) {
+        uint256 named;
+        if (!db->Read(std::make_tuple(index, key), named)) return false;
+        const auto lock{GetInstantSendLockByHashInternal(named, /*use_cache=*/false)};
+        return lock != nullptr && lock->nVersion == InstantSendLock::BLS24_VERSION;
+    };
+    if (names_bls24_lock(DB_HASH_BY_TXID, islock.txid)) return true;
+    return std::ranges::any_of(islock.inputs, [&](const COutPoint& in) EXCLUSIVE_LOCKS_REQUIRED(cs_db) {
+        return names_bls24_lock(DB_HASH_BY_OUTPOINT, in);
+    });
+}
+
 bool CInstantSendDb::IsKeptLock(const uint256& hash, const InstantSendLock& islock) const
 {
     AssertLockHeld(cs_db);
