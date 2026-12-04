@@ -5,6 +5,7 @@
 #ifndef BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
+#include <instantsend/relock_walk.h>
 #include <llmq/params.h>
 #include <net_processing.h>
 #include <util/threadinterrupt.h>
@@ -121,29 +122,9 @@ private:
     //! Whether the node has the transaction in its mempool without a lock of BLS24-509
     [[nodiscard]] bool WaitsForBls24Lock(const uint256& txid) const;
 
-    struct RelockInFlight {
-        int64_t started{0};
-        size_t sessions{0};
-    };
-    //! Signing sessions that the re-lock keeps open at a time, of the at least 100 that a member
-    //! takes from a peer for a quorum type
-    static constexpr size_t RELOCK_SESSION_BUDGET{24};
-    //! A session that has not given a signature after this long has run out (CSigSharesManager::SESSION_NEW_SHARES_TIMEOUT)
-    static constexpr int64_t RELOCK_RETRY_SECONDS{65};
-    //! How soon the walk through the list starts again from its beginning, at the earliest
-    static constexpr int64_t RELOCK_RESTART_SECONDS{5};
     mutable Mutex cs_relock;
-    //! The transactions to lock again, in the order of their hashes, walked as a ring: m_relock_next is the next
-    //! to look at, m_relock_cursor the last that was (to find the place again in a list that is made anew), and
-    //! m_relock_period the period of RELOCK_RETRY_SECONDS whose starting place the walk was last set to
-    std::vector<uint256> m_relock_queue GUARDED_BY(cs_relock);
-    size_t m_relock_next GUARDED_BY(cs_relock){0};
-    uint256 m_relock_cursor GUARDED_BY(cs_relock);
-    int64_t m_relock_period GUARDED_BY(cs_relock){-1};
-    int64_t m_relock_restarted GUARDED_BY(cs_relock){0};
-    std::map<uint256, RelockInFlight> m_relock_in_flight GUARDED_BY(cs_relock);
-    //! Those of the list that were signed for once already: signing again is asked for as such
-    Uint256HashSet m_relock_tried GUARDED_BY(cs_relock);
+    //! The transactions that wait with a lock of BLS12-381, and which of them this member signs for now
+    instantsend::RelockWalk m_relock GUARDED_BY(cs_relock);
     //! Transactions asked for in one request, and the time between two requests: a request of 36 bytes for a
     //! transaction, answered with the lock by a peer that has it. The locks that come back are unverified locks of
     //! that one peer, so a request asks for fewer than a peer may have waiting

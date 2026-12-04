@@ -356,7 +356,8 @@ void InstantSendSigner::HandleNewInstantSendLockRecoveredSig(const llmq::CRecove
     m_isman.TryEmplacePendingLock(/*hash=*/::SerializeHash(*islock), /*id=*/-1, islock);
 }
 
-void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
+void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params,
+                                  bool resign_lock)
 {
     if (!m_isman.IsInstantSendEnabled() || !m_mn_sync.IsBlockchainSynced()) {
         return;
@@ -393,15 +394,17 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
 
     // We might have received all input locks before we got the corresponding TX. In this case, we have to sign the
     // islock now instead of waiting for the input locks.
-    TrySignInstantSendLock(tx);
+    TrySignInstantSendLock(tx, resign_lock);
 }
 
-bool InstantSendSigner::Relock(const CTransaction& tx, bool retry)
+bool InstantSendSigner::Relock(const CTransaction& tx)
 {
     if (!IsInstantSendMempoolSigningEnabled()) return false;
     // Not while a parent in the mempool has no lock that is final: signing would be refused, and nothing started
     if (!CheckCanLock(tx, /*printDebug=*/false, Params().GetConsensus())) return false;
-    ProcessTx(tx, /*fRetroactive=*/retry, Params().GetConsensus());
+    // Signing again is allowed at both stages: this member may have signed before, in a session that ran out or
+    // before a restart, and a vote that is there is no reason to stay silent
+    ProcessTx(tx, /*fRetroactive=*/true, Params().GetConsensus(), /*resign_lock=*/true);
     return true;
 }
 
@@ -470,7 +473,7 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
     return true;
 }
 
-void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
+void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx, bool resign)
 {
     if (IsProviderTx(tx)) return;
 
@@ -512,12 +515,14 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
     {
         LOCK(cs_creating);
         auto e = creatingInstantSendLocks.emplace(id, std::move(islock));
-        if (!e.second) {
+        if (e.second) {
+            txToCreatingInstantSendLocks.emplace(tx.GetHash(), &e.first->second);
+        } else if (!resign) {
             return;
         }
-        txToCreatingInstantSendLocks.emplace(tx.GetHash(), &e.first->second);
     }
 
-    m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum->m_quorum_base_block_index->GetBlockHash());
+    m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum->m_quorum_base_block_index->GetBlockHash(),
+                                 /*allowReSign=*/resign);
 }
 } // namespace instantsend

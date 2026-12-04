@@ -849,13 +849,7 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     }
     std::sort(fetch.begin(), fetch.end());
     fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
-    m_relock_queue = std::move(relock);
-    // On from where the walk was (RelockStep), in the new list
-    m_relock_next = std::upper_bound(m_relock_queue.begin(), m_relock_queue.end(), m_relock_cursor) - m_relock_queue.begin();
-    std::erase_if(m_relock_tried, [&](const uint256& txid) {
-        return !std::binary_search(m_relock_queue.begin(), m_relock_queue.end(), txid);
-    });
-    if (m_relock_queue.empty()) m_relock_in_flight.clear();
+    m_relock.SetList(std::move(relock));
     m_fetch_queue = std::move(fetch);
     // On from where the last list was left: a list that is made anew every minute is longer than a minute's requests
     m_fetch_next = std::upper_bound(m_fetch_queue.begin(), m_fetch_queue.end(), m_fetch_cursor) - m_fetch_queue.begin();
@@ -943,59 +937,21 @@ void NetInstantSend::RelockStep()
 {
     if (m_signer == nullptr) return;
     LOCK(cs_relock);
-    if (m_relock_queue.empty() && m_relock_in_flight.empty()) return;
+    if (m_relock.Idle()) return;
 
-    const int64_t now{GetTime<std::chrono::seconds>().count()};
-    const auto waits_for_bls24 = [&](const uint256& txid) {
-        const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
-        return islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION;
-    };
-    // The sessions that are open: those of the transactions that were started and have neither given a lock nor
-    // run out. A transaction whose sessions ran out gives up its place and is signed for again when the walk
-    // below comes to it. It does not keep its place: two members that had started different transactions, each
-    // with its budget full, would each sign for its own again and again and wait for the other, for as long as
-    // the overlap lasts.
-    size_t sessions{0};
-    for (auto it = m_relock_in_flight.begin(); it != m_relock_in_flight.end();) {
-        if (now - it->second.started >= RELOCK_RETRY_SECONDS || !waits_for_bls24(it->first) || !m_mempool.exists(it->first)) {
-            it = m_relock_in_flight.erase(it);
-            continue;
-        }
-        sessions += it->second.sessions;
-        ++it;
-    }
-    // Where the walk through the list starts is the same on every member, and anew for each period of the time
-    // in which a session runs out: a place that the period names. Members whose lists differ in a few entries,
-    // or that were not all there when the walk began, are then at the same transactions again and not one
-    // budget behind each other all the way around.
-    if (const int64_t period{now / RELOCK_RETRY_SECONDS}; period != m_relock_period) {
-        m_relock_period = period;
-        m_relock_cursor = ::SerializeHash(period);
-        m_relock_next = std::upper_bound(m_relock_queue.begin(), m_relock_queue.end(), m_relock_cursor) - m_relock_queue.begin();
-    }
-    // New ones while there is room, on from the last one that was looked at and around. A signing session is
-    // counted per peer and quorum type by the members (GetMaxSessionsForPeer in llmq/signing_shares.cpp, at least
-    // 100): what is started here stays a fraction of that, and leaves the rest to the transactions that arrive.
-    for (size_t looked{0}; looked < m_relock_queue.size() && sessions < RELOCK_SESSION_BUDGET; ++looked) {
-        if (m_relock_next >= m_relock_queue.size()) {
-            if (now - m_relock_restarted < RELOCK_RESTART_SECONDS) break;
-            m_relock_next = 0;
-            m_relock_restarted = now;
-        }
-        const uint256& txid{m_relock_queue[m_relock_next++]};
-        m_relock_cursor = txid;
-        if (m_relock_in_flight.count(txid) != 0 || !waits_for_bls24(txid)) continue;
-        const CTransactionRef tx{m_mempool.get(txid)};
-        if (tx == nullptr) continue;
-        // A parent of it in the mempool may wait for its own lock of BLS24-509: then it opens no session and
-        // takes none of the budget, and its turn comes when the walk is around again
-        if (!m_signer->Relock(*tx, /*retry=*/m_relock_tried.count(txid) != 0)) continue;
-        m_relock_tried.insert(txid);
-        // An input lock for each input and the lock itself
-        const size_t tx_sessions{instantsend::GetLockInputs(*tx).size() + 1};
-        m_relock_in_flight.emplace(txid, RelockInFlight{now, tx_sessions});
-        sessions += tx_sessions;
-    }
+    m_relock.Step(
+        GetTime<std::chrono::seconds>().count(),
+        [&](const uint256& txid) {
+            const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
+            return islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION &&
+                   m_mempool.exists(txid);
+        },
+        [&](const uint256& txid) -> size_t {
+            const CTransactionRef tx{m_mempool.get(txid)};
+            if (tx == nullptr || !m_signer->Relock(*tx)) return 0;
+            // An input lock for each input and the lock itself
+            return instantsend::GetLockInputs(*tx).size() + 1;
+        });
 }
 
 void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected)

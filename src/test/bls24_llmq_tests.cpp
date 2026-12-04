@@ -21,6 +21,7 @@
 #include <hash.h>
 #include <instantsend/db.h>
 #include <instantsend/lock.h>
+#include <instantsend/relock_walk.h>
 #include <llmq/commitment.h>
 #include <llmq/dkgmessages.h>
 #include <llmq/dkgsession.h>
@@ -39,6 +40,9 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <array>
+#include <map>
+#include <set>
 #include <vector>
 
 // The structures that carry keys and signatures of the quorums on BLS24-509: what they are
@@ -858,6 +862,105 @@ BOOST_AUTO_TEST_CASE(instantsend_kept_lock_index)
         BOOST_REQUIRE(db.GetKeptLockByTxid(txid) != nullptr);
         BOOST_CHECK(::SerializeHash(*db.GetKeptLockByTxid(txid)) == hash1);
         BOOST_CHECK(db.GetInstantSendLockHashByTxid(txid) == hash2);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
+{
+    // Four members, each with its own walk through the transactions that wait (instantsend::RelockWalk), and what
+    // a lock takes: three of them signing for the transaction within the life of a signing session of each
+    // other. Nothing passes between the members but the locks that come of it.
+    using instantsend::RelockWalk;
+    constexpr int64_t SESSION_LIFE{60};
+    constexpr size_t SESSIONS_OF_A_TX{2};
+    // Ten seconds into a period of the clock
+    constexpr int64_t START{RelockWalk::RETRY_SECONDS * 1000 + 10};
+    std::vector<uint256> all;
+    for (int i{0}; i < 60; i++)
+        all.push_back(InsecureRand256());
+    std::sort(all.begin(), all.end());
+
+    struct Outcome {
+        size_t locked_before_first_retry{0};
+        int64_t all_locked_after{-1};
+    };
+    // first_lists: what each member has heard of when the walk begins; three seconds later, and every minute
+    // from then, each lists everything that still waits. ahead: how far each member's clock is ahead.
+    const auto run = [&](const std::array<std::vector<uint256>, 4>& first_lists, const std::array<int64_t, 4>& ahead) {
+        std::array<RelockWalk, 4> walks;
+        std::array<std::map<uint256, int64_t>, 4> signed_at;
+        std::set<uint256> locked;
+        Outcome outcome;
+        for (size_t m{0}; m < 4; m++)
+            walks[m].SetList(first_lists[m]);
+        for (int64_t elapsed{0}; elapsed < 400; elapsed++) {
+            if (elapsed == RelockWalk::RETRY_SECONDS) outcome.locked_before_first_retry = locked.size();
+            if (elapsed % 60 == 3) {
+                std::vector<uint256> waiting;
+                for (const uint256& txid : all) {
+                    if (locked.count(txid) == 0) waiting.push_back(txid);
+                }
+                for (auto& walk : walks)
+                    walk.SetList(waiting);
+            }
+            for (size_t m{0}; m < 4; m++) {
+                walks[m].Step(
+                    START + elapsed + ahead[m], [&](const uint256& txid) { return locked.count(txid) == 0; },
+                    [&](const uint256& txid) {
+                        signed_at[m][txid] = elapsed;
+                        return SESSIONS_OF_A_TX;
+                    });
+                BOOST_REQUIRE(walks[m].OpenSessions() <= RelockWalk::SESSION_BUDGET);
+            }
+            for (const uint256& txid : all) {
+                if (locked.count(txid) != 0) continue;
+                const auto signers{std::count_if(signed_at.begin(), signed_at.end(), [&](const auto& member) {
+                    const auto it{member.find(txid)};
+                    return it != member.end() && elapsed - it->second < SESSION_LIFE;
+                })};
+                if (signers >= 3) locked.insert(txid);
+            }
+            if (locked.size() == all.size()) {
+                outcome.all_locked_after = elapsed;
+                break;
+            }
+        }
+        return outcome;
+    };
+
+    // Members that begin with the same list lock everything in the time it takes to walk it
+    const Outcome together{run({all, all, all, all}, {0, 0, 0, 0})};
+    BOOST_CHECK(together.all_locked_after >= 0 && together.all_locked_after < 30);
+
+    // Two members have heard of every other transaction first, and two of the rest: each pair fills its budget
+    // with transactions that the other pair has not started, and no transaction has its three signers. That is
+    // where members stayed for good while a transaction kept its place until it was locked. Now each gives its
+    // places up when the sessions have run out, all four go on from the same point of the list, and everything
+    // is locked a few seconds later.
+    std::vector<uint256> even, odd, low, high;
+    for (size_t i{0}; i < all.size(); i++) {
+        (i % 2 == 0 ? even : odd).push_back(all[i]);
+        (i < all.size() / 2 ? low : high).push_back(all[i]);
+    }
+    const Outcome apart{run({even, even, odd, odd}, {0, 0, 0, 0})};
+    BOOST_CHECK_EQUAL(apart.locked_before_first_retry, 0U);
+    BOOST_CHECK(apart.all_locked_after >= RelockWalk::RETRY_SECONDS &&
+                apart.all_locked_after < RelockWalk::RETRY_SECONDS + 30);
+
+    // The same with the lower half of the list and the upper: members that were one stretch of the list behind
+    // each other, which a walk that only went on from where each member was would keep them
+    const Outcome behind{run({low, low, high, high}, {0, 0, 0, 0})};
+    BOOST_CHECK_EQUAL(behind.locked_before_first_retry, 0U);
+    BOOST_CHECK(behind.all_locked_after >= RelockWalk::RETRY_SECONDS &&
+                behind.all_locked_after < RelockWalk::RETRY_SECONDS + 30);
+
+    // And with clocks that are seconds apart, across the start of a period
+    for (const auto& ahead : {std::array<int64_t, 4>{0, 2, 4, 7}, std::array<int64_t, 4>{7, 0, 53, 57}}) {
+        const Outcome skewed{run({even, even, odd, odd}, ahead)};
+        BOOST_CHECK(skewed.all_locked_after >= 0 && skewed.all_locked_after < 3 * RelockWalk::RETRY_SECONDS);
+        const Outcome skewed_together{run({all, all, all, all}, ahead)};
+        BOOST_CHECK(skewed_together.all_locked_after >= 0 &&
+                    skewed_together.all_locked_after < 3 * RelockWalk::RETRY_SECONDS);
     }
 }
 
