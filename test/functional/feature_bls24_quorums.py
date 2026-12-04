@@ -732,8 +732,13 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(node.submitblock(miner.getblock(withheld, 0)), None)
         self.sync_blocks(connected)
         assert_equal(node.submitblock(miner.getblock(with_double_spend, 0)), "conflict-tx-lock")
-        # A node that has heard of the block from the first knows it as invalid already
-        assert self.recipient.submitblock(miner.getblock(with_double_spend, 0)) in ("conflict-tx-lock", "duplicate-invalid")
+        # A node that has heard of the block from the first knows it as invalid already. The first announces a
+        # block to its peers before it has connected it: a node that has the block from there and has not come to
+        # it yet answers "duplicate", and judges it in that call.
+        answer = self.recipient.submitblock(miner.getblock(with_double_spend, 0))
+        assert answer in ("conflict-tx-lock", "duplicate-invalid", "duplicate"), answer
+        for n in (node, self.recipient):
+            self.wait_until(lambda: any(tip["hash"] == with_double_spend and tip["status"] == "invalid" for tip in n.getchaintips()))
         for n in connected:
             assert_equal(n.getbestblockhash(), withheld)
             assert self.is_locked(n, merchant)
