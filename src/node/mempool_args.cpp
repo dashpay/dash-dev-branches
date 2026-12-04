@@ -81,6 +81,7 @@ std::optional<bilingual_str> ApplyArgsManOptions(const ArgsManager& argsman, con
     }
 
     mempool_opts.permit_bare_multisig = argsman.GetBoolArg("-permitbaremultisig", DEFAULT_PERMIT_BAREMULTISIG);
+    mempool_opts.permit_p2pk = argsman.GetBoolArg("-permitp2pk", DEFAULT_PERMIT_P2PK);
 
     if (argsman.GetBoolArg("-datacarrier", DEFAULT_ACCEPT_DATACARRIER)) {
         mempool_opts.max_datacarrier_bytes = argsman.GetIntArg("-datacarriersize", MAX_OP_RETURN_RELAY);
@@ -117,6 +118,7 @@ std::vector<std::string> GetStricterThanDefaultRelayPolicy(const MemPoolOptions&
     }
     if (!mempool_opts.permit_bare_multisig && defaults.permit_bare_multisig)
         stricter.emplace_back("-permitbaremultisig");
+    if (!mempool_opts.permit_p2pk && defaults.permit_p2pk) stricter.emplace_back("-permitp2pk");
     if (mempool_opts.limits.ancestor_count < defaults.limits.ancestor_count)
         stricter.emplace_back("-limitancestorcount");
     if (mempool_opts.limits.ancestor_size_vbytes < defaults.limits.ancestor_size_vbytes)

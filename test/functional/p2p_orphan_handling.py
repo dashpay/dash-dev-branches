@@ -98,7 +98,7 @@ class OrphanHandlingTest(BitcoinTestFramework):
         # parent that is already in a block (the node can serve it from the index), so confirmed
         # parents would never be requested. Turn it off to exercise the orphan parent fetching
         # logic the same way upstream does.
-        self.extra_args = [["-txindex=0"]]
+        self.extra_args = [["-txindex=0", "-permitp2pk"]]  # wallet_p2pk pays to P2PK outputs
 
     def create_parent_and_child(self):
         """Create package with 1 parent and 1 child, normal fees (no cpfp)."""

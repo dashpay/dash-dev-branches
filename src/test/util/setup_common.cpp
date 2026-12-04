@@ -179,6 +179,8 @@ BasicTestingSetup::BasicTestingSetup(const ChainType chainType, const std::vecto
             "-debug",
             "-debugexclude=libevent",
             "-debugexclude=leveldb",
+            // Test chains pay their coinbase key, a P2PK script, from mempool transactions.
+            "-permitp2pk",
         },
         extra_args);
     if (G_TEST_COMMAND_LINE_ARGUMENTS) {
