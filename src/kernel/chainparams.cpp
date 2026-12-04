@@ -123,6 +123,9 @@ bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
     if (nBit < 0 || nBit >= VERSIONBITS_NUM_BITS) return false;
 
     for (int index = 0; index < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++index) {
+        // Where pqmn cannot activate its bit is the unknown bit it was before the deployment
+        // was defined, so that a signal for it is judged as it always was
+        if (index == Consensus::DEPLOYMENT_PQMN && !consensus.PqmnCanActivate()) continue;
         if (consensus.vDeployments[index].bit == nBit) {
             auto& deployment = consensus.vDeployments[index];
             if (timePast > deployment.nTimeout || timePast < deployment.nStartTime) {
@@ -185,6 +188,11 @@ static void ApplyPQMNOptions(Consensus::PQMNParams& pqmn, const CChainParams::PQ
     }
     if (pqmn.registrationHeight != NEVER && pqmn.deadlineHeight != NEVER && pqmn.deadlineHeight < pqmn.registrationHeight) {
         throw std::runtime_error("pqmn: the deadline height must not lie below the registration height");
+    }
+    // A ban of everything without keys needs registrations that carry them by then, and an
+    // activation whose height is known, or masternodes would be banned for what they could not do
+    if (pqmn.deadlineHeight != NEVER && (pqmn.activationHeight == NEVER || pqmn.registrationHeight == NEVER)) {
+        throw std::runtime_error("pqmn: a deadline height needs an activation height and a registration height");
     }
 }
 

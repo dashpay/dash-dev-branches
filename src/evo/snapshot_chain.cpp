@@ -160,6 +160,11 @@ bool ContextUnchangedUntil(const ChainstateManager& chainman, const CBlockIndex*
     if ((base_height >= consensus.DIP0024QuorumsHeight) != (target_height >= consensus.DIP0024QuorumsHeight)) {
         return false;
     }
+    // The heights of pqmn: what a registration must carry, and which masternodes are banned
+    for (const int height : {consensus.pqmn.activationHeight, consensus.pqmn.registrationHeight, consensus.pqmn.deadlineHeight}) {
+        if (height == Consensus::PQMNParams::NEVER) continue;
+        if ((base_height + 1 >= height) != (target_height + 1 >= height)) return false;
+    }
     for (int pos{0}; pos < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++pos) {
         const auto dep{static_cast<Consensus::DeploymentPos>(pos)};
         // An active or failed deployment keeps its state.

@@ -1375,15 +1375,25 @@ void CTxMemPool::removeLockedCollateralSpends(const CDeterministicMNList& tip_li
     if (mapNextTx.empty()) return;
     std::vector<CTransactionRef> stale;
     tip_list.ForEachMN(/*onlyValid=*/false, [&](const CDeterministicMN& dmn) {
-        if (!dmn.pdmnState->pq.IsLocked()) return;
+        const pqmn::CMnState& pq{dmn.pdmnState->pq};
+        if (!pq.HasOwnerKey()) return;
         const auto it{mapNextTx.find(dmn.collateralOutpoint)};
         if (it == mapNextTx.end()) return;
         const CTransaction& spender{*it->second};
         TxValidationState state;
         bool valid{CheckCollateralLockSpends(spender, tip_list, state)};
         if (valid && spender.IsSpecialTxVersion() && spender.nType == TRANSACTION_PROVIDER_REGISTER) {
+            // A registration that takes the collateral over was signed for by the lattice owner
+            // key the masternode had then; one on a locked collateral needs that signature
             const auto opt_proTx{GetTxPayload<CProRegTx>(spender)};
-            valid = opt_proTx && !opt_proTx->pqMoveAuth.IsNull();
+            if (!opt_proTx) {
+                valid = false;
+            } else if (!opt_proTx->pqMoveAuth.IsNull()) {
+                valid = opt_proTx->pqMoveAuth.pubKey.size() == pqmn::RolePubKeySize(pqmn::Role::OWNER) &&
+                        pqmn::KeyId(pqmn::Role::OWNER, opt_proTx->pqMoveAuth.pubKey) == pq.ownerKeyId;
+            } else {
+                valid = !pq.IsLocked();
+            }
         }
         if (!valid) stale.push_back(get(spender.GetHash()));
     });

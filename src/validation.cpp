@@ -886,7 +886,10 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     }
 
     // An InstantSend lock decides nothing about an input that is a locked masternode collateral
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, m_special_tx.LockedCollateralFilter(m_active_chainstate.m_chain.Tip())) : std::nullopt; conflictLockOpt.has_value()) {
+    const auto locked_collateral{m_special_tx.LockedCollateralFilter(m_active_chainstate.m_chain.Tip())};
+    const bool spends_locked_collateral{
+        locked_collateral && std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) { return locked_collateral(in.prevout); })};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, locked_collateral) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -894,7 +897,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
-    if (m_isman && m_isman->IsWaitingForTx(hash)) {
+    // ... and a lock that waits for this transaction takes nothing out of the mempool for it
+    // if it spends one: which spend of such a collateral is valid is the block's to say
+    if (m_isman && m_isman->IsWaitingForTx(hash) && !spends_locked_collateral) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
         m_pool.removeAssetUnlockConflicts(tx);
@@ -7112,7 +7117,6 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
         .pqmn = pqmn,
         .pqmn_keys_required = pqmn && chainman.GetConsensus().pqmn.KeysRequiredAt(height),
-        .pqmn_deadline_passed = pqmn && chainman.GetConsensus().pqmn.DeadlinePassedAt(height),
     };
 }
 

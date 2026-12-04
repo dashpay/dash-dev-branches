@@ -1741,17 +1741,6 @@ std::shared_ptr<const std::vector<uint8_t>> CDeterministicMNManager::GetPqKey(co
     return ptr;
 }
 
-bool CDeterministicMNManager::AddPqKey(pqmn::Role role, const uint256& key_id, Span<const uint8_t> pubkey)
-{
-    if (pubkey.size() != pqmn::RolePubKeySize(role) || pqmn::KeyId(role, pubkey) != key_id) return false;
-    // Outside of a block's EvoDB transaction a write would not be committed: such a key is
-    // kept for as long as the node runs, and is written when a block of this node carries it
-    LOCK(m_pq_keys_mutex);
-    if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
-    m_pq_keys.insert_or_assign(key_id, std::make_shared<const std::vector<uint8_t>>(pubkey.begin(), pubkey.end()));
-    return true;
-}
-
 bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNList& prev_list, TxValidationState& state)
 {
     if (tx.IsCoinBase()) return true;

@@ -261,10 +261,8 @@ bool IsLockDestination(const CScript& script)
 {
     std::vector<std::vector<unsigned char>> solutions;
     switch (Solver(script, solutions)) {
-    case TxoutType::PUBKEY:
     case TxoutType::PUBKEYHASH:
     case TxoutType::SCRIPTHASH:
-    case TxoutType::MULTISIG:
         return true;
     default:
         return false;

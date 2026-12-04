@@ -410,6 +410,13 @@ uint256 CProRegTx::MakeSharedRegConsentHash(const CTransaction& tx) const
     }
     hw << nEarlyPeriodBlocks;
     hw << nEarlyPenalty;
+    // The lattice key of the operator the share owners consent to, where there is one
+    if (!pqKeys.empty()) {
+        hw << static_cast<uint8_t>(pqKeys.size());
+        for (const auto& key : pqKeys) {
+            hw << key;
+        }
+    }
     return hw.GetHash();
 }
 

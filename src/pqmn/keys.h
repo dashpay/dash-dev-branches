@@ -36,8 +36,7 @@ enum class Role : uint8_t {
     VOTING = 2,   //!< ML-DSA-44
     OPERATOR = 3, //!< ML-DSA-65, next to the BLS operator key
 };
-//! Reserved for the operator's BLS24-509 key, which is not registered by this code
-inline constexpr uint8_t ROLE_RESERVED_BLS24{4};
+// Role 4 is reserved for the operator's BLS24-509 key, which is not registered by this code.
 
 [[nodiscard]] constexpr bool IsValidRole(uint8_t value) { return value >= 1 && value <= 3; }
 [[nodiscard]] constexpr MlDsa RoleAlgorithm(Role role)
@@ -240,8 +239,9 @@ public:
     friend bool operator==(const CMnState& a, const CMnState& b) = default;
 };
 
-/** Whether a script may be the destination a collateral is locked to: a standard output script
- *  that holds funds (pay to public key, to public key hash, to script hash, bare multisig). */
+/** Whether a script may be the destination a collateral is locked to: pay to public key hash
+ *  or pay to script hash. Scripts that state their keys (pay to public key, bare multisig)
+ *  are not: an address that is to outlast the collateral's key must not publish its own. */
 [[nodiscard]] bool IsLockDestination(const CScript& script);
 
 } // namespace pqmn

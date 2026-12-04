@@ -855,8 +855,14 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             authorised = pq.HasOwnerKey() && PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OWNER, pq.ownerKeyId);
             break;
         case CProUpPqTx::AUTH_OPERATOR: {
-            const auto prev_dmn{m_dmnman.GetListForBlock(pindexPrev).GetMN(proTx.proTxHash)};
-            authorised = prev_dmn != nullptr && prev_dmn->pdmnState->pubKeyOperator == dmn->pdmnState->pubKeyOperator &&
+            // The BLS signature was checked against the operator of the previous block. The
+            // operator the block has by now must be who signed: checked against that key
+            // itself, so that nothing but the list being built is read.
+            CBLSSignature sig;
+            sig.SetBytes(proTx.vchSig, BLSScheme::Basic);
+            const CBLSPublicKey operator_key{dmn->pdmnState->pubKeyOperator.Get()};
+            authorised = operator_key.IsValid() && sig.IsValid() &&
+                         sig.VerifyInsecure(operator_key, ::SerializeSigHash(proTx), BLSScheme::Basic) &&
                          pq.OperatorSetsOwnKey() && PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId);
             break;
         }
@@ -2085,8 +2091,9 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         }
         break;
     case CProUpPqTx::AUTH_OPERATOR:
-        // An operator that was revoked or replaced and not appointed anew has no key to sign with
-        if (!mn_state.pubKeyOperator.Get().IsValid() || !pq.OperatorSetsOwnKey()) {
+        // An operator that was revoked or replaced and not appointed anew has no key to sign with.
+        // Its BLS signature is of the basic scheme: there are no lattice keys before v19.
+        if (rules.bls_scheme != BLSScheme::Basic || !mn_state.pubKeyOperator.Get().IsValid() || !pq.OperatorSetsOwnKey()) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
         }
         break;

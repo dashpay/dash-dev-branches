@@ -896,10 +896,6 @@ public:
      *  is addressed by its content and is never removed. */
     //! Store the keys a provider transaction registers. Inside the EvoDB transaction of its block.
     void StorePqKeys(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
-    //! Store a key that came from elsewhere (a peer) after checking it against its identifier
-    //! and its size. Returns whether the node has the key afterwards.
-    bool AddPqKey(pqmn::Role role, const uint256& key_id, Span<const uint8_t> pubkey)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
     //! The key with this identifier, or nullptr if the node does not have it
     [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> GetPqKey(const uint256& key_id)
         EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
