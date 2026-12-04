@@ -587,6 +587,13 @@ public:
      * or is an asset unlock.
      */
     bool LeavesAtEcdsaRetirement(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /**
+     * Whether a lock of the transaction would bind nothing once ECDSA is retired, as far as
+     * the mempool can tell: it leaves at the retirement (above), or it, or a transaction in
+     * the mempool that it spends from, spends an output that is not a post-quantum output
+     * (CInstantSendManager::IsVoidAtEcdsaRetirement, the test of the chain).
+     */
+    bool LockIsVoidAtEcdsaRetirement(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** Whether an input of this mempool transaction is authorised by ECDSA signatures and nothing else. Nothing for a transaction that is not in the mempool. */
     std::optional<bool> RestsOnEcdsaAlone(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 

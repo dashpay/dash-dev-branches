@@ -2036,6 +2036,20 @@ std::optional<bool> CTxMemPool::RestsOnEcdsaAlone(const uint256& txid) const
     return (*it)->GetPQFacts().rests_on_ecdsa_alone;
 }
 
+bool CTxMemPool::LockIsVoidAtEcdsaRetirement(const uint256& txid) const
+{
+    AssertLockHeld(cs);
+    const auto it{GetIter(txid)};
+    if (!it) return false;
+    const auto is_void{[](const CTxMemPoolEntry& entry) {
+        return entry.GetPQFacts().rests_on_ecdsa_alone || entry.GetPQFacts().spends_other_than_pq || entry.GetTx().IsPlatformTransfer();
+    }};
+    if (is_void(**it)) return true;
+    if ((*it)->GetCountWithAncestors() <= 1) return false;
+    const setEntries ancestors{AssumeCalculateMemPoolAncestors(__func__, **it, Limits::NoLimits(), /*fSearchForParents=*/false)};
+    return std::any_of(ancestors.begin(), ancestors.end(), [&](txiter ancestor) { return is_void(*ancestor); });
+}
+
 bool CTxMemPool::LeavesAtEcdsaRetirement(const uint256& txid) const
 {
     AssertLockHeld(cs);

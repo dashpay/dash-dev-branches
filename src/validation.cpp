@@ -898,18 +898,19 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         if (!pqsig::IsEcdsaRetiredAtTip() || m_pool.exists(islock.txid)) return false;
         CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
         const auto past_limits{[&] { return looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS || unconfirmed > MAX_UNCONFIRMED_FOR_VOID_LOCKS; }};
-        const auto have_coin{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        const auto chain_output{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
             // Past the limits nothing is looked up, and the answer that comes of it is not used
-            if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return true;
+            if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
             const bool was_cached{coins.HaveCoinInCache(which)};
-            const bool have{coins.HaveCoin(which)};
+            const Coin& coin{coins.AccessCoin(which)};
+            const auto kind{coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey)};
             if (!was_cached) coins.Uncache(which);
-            if (!have) ++unconfirmed;
-            return have;
+            if (kind == llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN) ++unconfirmed;
+            return kind;
         }};
         const CTransactionRef parent{m_pool.get(outpoint.hash)};
-        if (!(parent ? outpoint.n < parent->vout.size() : have_coin(outpoint))) return false;
-        const bool is_void{m_isman->IsVoidAtEcdsaRetirement(islock, have_coin)};
+        if (!(parent ? outpoint.n < parent->vout.size() : chain_output(outpoint) != llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN)) return false;
+        const bool is_void{m_isman->IsVoidAtEcdsaRetirement(islock, chain_output)};
         if (past_limits()) {
             LogPrint(BCLog::INSTANTSEND, "%s: the lock of %s was not found void within the limits of the mempool: it stands\n", __func__,
                      islock.txid.ToString());
@@ -1223,6 +1224,9 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     }
     facts.spends_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [this](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
         return m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
+    });
+    facts.spends_other_than_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [this](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+        return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
     });
     facts.creates_pq = std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return txout.scriptPubKey.IsPayToMerkleRoot(); });
     ws.m_entry->SetPQFacts(facts);
@@ -1762,6 +1766,27 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 }
 
 } // anon namespace
+
+std::optional<bool> RestsOnEcdsaAlone(const Chainstate& active_chainstate, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+{
+    AssertLockHeld(::cs_main);
+    if (spent_outputs.size() != tx.vin.size()) return std::nullopt;
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
+    // By the rules of the chain but for the retirement of ECDSA, which is what is asked about
+    const unsigned int flags{GetNextBlockScriptFlags(active_chainstate.m_chain.Tip(), active_chainstate.m_chainman) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
+    bool any_rests_on_ecdsa_alone{false};
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const CTxOut& txout{txdata.m_spent_outputs[i]};
+        bool rests_on_ecdsa_alone{false};
+        if (!VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
+                          TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL), nullptr, &rests_on_ecdsa_alone)) {
+            return std::nullopt;
+        }
+        any_rests_on_ecdsa_alone |= rests_on_ecdsa_alone;
+    }
+    return any_rests_on_ecdsa_alone;
+}
 
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
@@ -3086,21 +3111,28 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         // invalid for a node that holds the lock and valid for one that never can.
         const bool ecdsa_retired{GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired};
         // The view has the outputs of this block and has lost what the block spends. A lock is
-        // judged by the coins as they were before the block.
-        std::optional<std::pair<std::set<COutPoint>, std::set<uint256>>> spent_and_made;
-        const auto had_coin{[&](const COutPoint& outpoint) {
+        // judged by the coins as they were before the block: what the block spends is taken
+        // from its undo data, which is those coins.
+        std::optional<std::pair<std::map<COutPoint, llmq::CInstantSendManager::LockedOutput>, std::set<uint256>>> spent_and_made;
+        const auto chain_output_before{[&](const COutPoint& outpoint) {
             if (!spent_and_made) {
                 spent_and_made.emplace();
-                for (const auto& tx : block.vtx) {
-                    spent_and_made->second.insert(tx->GetHash());
-                    for (const CTxIn& txin : tx->vin) spent_and_made->first.insert(txin.prevout);
+                for (size_t i = 0; i < block.vtx.size(); ++i) {
+                    const CTransaction& tx{*block.vtx[i]};
+                    spent_and_made->second.insert(tx.GetHash());
+                    if (i == 0 || i > blockundo.vtxundo.size() || blockundo.vtxundo[i - 1].vprevout.size() != tx.vin.size()) continue;
+                    for (size_t j = 0; j < tx.vin.size(); ++j) {
+                        spent_and_made->first.emplace(tx.vin[j].prevout, llmq::CInstantSendManager::KindOfLockedOutput(blockundo.vtxundo[i - 1].vprevout[j].out.scriptPubKey));
+                    }
                 }
             }
-            if (spent_and_made->second.count(outpoint.hash) > 0) return false;
-            return spent_and_made->first.count(outpoint) > 0 || view.HaveCoin(outpoint);
+            if (spent_and_made->second.count(outpoint.hash) > 0) return llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN;
+            if (const auto it{spent_and_made->first.find(outpoint)}; it != spent_and_made->first.end()) return it->second;
+            const Coin& coin{view.AccessCoin(outpoint)};
+            return coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey);
         }};
         const auto disregard_lock{[&](const COutPoint&, const instantsend::InstantSendLock& islock) {
-            return ecdsa_retired && m_isman->IsVoidAtEcdsaRetirement(islock, had_coin);
+            return ecdsa_retired && m_isman->IsVoidAtEcdsaRetirement(islock, chain_output_before);
         }};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;

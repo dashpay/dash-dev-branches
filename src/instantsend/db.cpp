@@ -70,7 +70,7 @@ void CInstantSendDb::Upgrade(const util::DbWrapperParams& db_params)
 }
 
 void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
-                                             std::optional<int> mined_height)
+                                             std::optional<int> mined_height, bool holds_at_ecdsa_retirement)
 {
     LOCK(cs_db);
     CDBBatch batch(*db);
@@ -80,6 +80,7 @@ void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantS
         batch.Write(std::make_tuple(DB_HASH_BY_OUTPOINT, in), hash);
     }
     if (mined_height) WriteInstantSendLockMined(batch, hash, *mined_height);
+    if (holds_at_ecdsa_retirement) batch.Write(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, hash), true);
     db->WriteBatch(batch);
 
     islockCache.insert(hash, islock);
@@ -122,7 +123,7 @@ bool CInstantSendDb::HoldsAtEcdsaRetirement(const uint256& islock_hash) const
     return db->Exists(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, islock_hash));
 }
 
-std::vector<InstantSendLockPtr> CInstantSendDb::UnminedLocksNotHoldingAtEcdsaRetirement() const
+std::vector<InstantSendLockPtr> CInstantSendDb::UnminedLocks() const
 {
     LOCK(cs_db);
     Uint256HashSet mined;
@@ -140,7 +141,7 @@ std::vector<InstantSendLockPtr> CInstantSendDb::UnminedLocksNotHoldingAtEcdsaRet
         decltype(lock_key) key;
         if (!it->GetKey(key) || std::get<0>(key) != DB_ISLOCK_BY_HASH) break;
         const uint256& hash{std::get<1>(key)};
-        if (mined.count(hash) > 0 || db->Exists(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, hash))) continue;
+        if (mined.count(hash) > 0) continue;
         if (auto islock = GetInstantSendLockByHashInternal(hash, false)) found.push_back(std::move(islock));
     }
     return found;

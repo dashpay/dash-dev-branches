@@ -175,7 +175,7 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
 
 bool InstantSendSigner::IsLostToEcdsaRetirement(const CTransaction& tx) const
 {
-    return pqsig::IsInstantSendCutoffAtTip() && WITH_LOCK(m_mempool.cs, return m_mempool.LeavesAtEcdsaRetirement(tx.GetHash()));
+    return pqsig::IsInstantSendCutoffAtTip() && WITH_LOCK(m_mempool.cs, return m_mempool.LockIsVoidAtEcdsaRetirement(tx.GetHash()));
 }
 
 bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const

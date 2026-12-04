@@ -95,19 +95,21 @@ public:
      * @param islock The InstantSend Lock object itself
      * @param mined_height The height of the block that holds its transaction, if one does. Written
      *                     with the lock, so that nobody sees the lock of a mined transaction without it
+     * @param holds_at_ecdsa_retirement The record below, written with the lock for the same reason
      */
     void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
-                                 std::optional<int> mined_height = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+                                 std::optional<int> mined_height = std::nullopt,
+                                 bool holds_at_ecdsa_retirement = false) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Records for a lock that is stored that no input of its transaction rests on ECDSA alone,
-     * which a node knows from its mempool and from nowhere else. A lock without the record
-     * binds nothing once ECDSA is retired: see CInstantSendManager::IsVoidAtEcdsaRetirement.
-     * The record goes with the lock.
+     * which a node knows from the scripts of the transaction: it has run them. A lock without
+     * the record binds nothing once ECDSA is retired: see
+     * CInstantSendManager::IsVoidAtEcdsaRetirement. The record goes with the lock.
      */
     void WriteHoldsAtEcdsaRetirement(const uint256& islock_hash, bool holds) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     bool HoldsAtEcdsaRetirement(const uint256& islock_hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
-    /** The locks without that record whose transaction is in no block: there is no record of a height for them. */
-    std::vector<InstantSendLockPtr> UnminedLocksNotHoldingAtEcdsaRetirement() const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** The locks whose transaction is in no block: there is no record of a height for them. */
+    std::vector<InstantSendLockPtr> UnminedLocks() const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Archives and deletes all IS Locks which were mined into a block before nUntilHeight
      * @param nUntilHeight Removes all IS Locks confirmed up until nUntilHeight

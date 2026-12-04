@@ -209,6 +209,11 @@ struct PQOutputsKnownSetup : BasicTestingSetup {
     PQOutputsKnownSetup() { SetPQOutputsKnown(true); }
     ~PQOutputsKnownSetup() { SetPQOutputsKnown(false); }
 };
+//! The same with the node's managers, for the rules that ask the InstantSend manager
+struct PQOutputsKnownTestingSetup : TestingSetup {
+    PQOutputsKnownTestingSetup() { SetPQOutputsKnown(true); }
+    ~PQOutputsKnownTestingSetup() { SetPQOutputsKnown(false); }
+};
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(pq_script_tests, PQOutputsKnownSetup)
@@ -344,8 +349,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 2);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "5c265e652cc35837d8930d1dac2a33f80fecd4c03968e4236ab1ef6ef69818a3");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 3);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "6b0dedc4db5ea236d0a6b4db3a149382532edd793a83cfec3764678099dd980d");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -1238,6 +1243,123 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
     BOOST_CHECK(not_ctx.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_ECDSA_RETIRED) == SCRIPT_ERR_OK);
 }
 
+// The locks that CInstantSendManager::IsVoidAtEcdsaRetirement is asked about, here and in the
+// digest of the rules: that rule decides which blocks are valid once ECDSA is retired.
+struct LockCases {
+    explicit LockCases(llmq::CInstantSendManager& isman_in) : isman{isman_in} {}
+
+    llmq::CInstantSendManager& isman;
+    uint32_t made{0};
+    std::set<uint256> not_in_chain;
+    //! Transactions whose outputs in the chain are not post-quantum outputs
+    std::set<uint256> other_kind;
+    size_t looked_up{0};
+    instantsend::InstantSendLockPtr sound, unsound, unknown, other_sound, child_of_unsound, child_of_nothing, grandchild, child_of_sound, largest, top;
+    std::vector<instantsend::InstantSendLockPtr> package;
+
+    static uint256 TxidOf(uint32_t n) { return (HashWriter{} << std::string{"a transaction"} << n).GetSHA256(); }
+
+    llmq::CInstantSendManager::ChainOutput ChainOutput()
+    {
+        return [this](const COutPoint& outpoint) {
+            ++looked_up;
+            if (not_in_chain.count(outpoint.hash) > 0) return llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN;
+            return other_kind.count(outpoint.hash) > 0 ? llmq::CInstantSendManager::LockedOutput::OTHER : llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
+        };
+    }
+
+    /** A lock of a transaction that is in no block, with this many inputs: one output of each
+     *  of the parents, the rest outputs of the chain, post-quantum ones or of another kind. */
+    instantsend::InstantSendLockPtr LockOf(size_t inputs, const std::vector<uint256>& parents = {}, bool of_other_kind = false)
+    {
+        auto lock{std::make_shared<instantsend::InstantSendLock>()};
+        lock->txid = TxidOf(++made);
+        for (const uint256& parent : parents) lock->inputs.emplace_back(parent, 0);
+        const uint256 funding{TxidOf(++made)};
+        if (of_other_kind) other_kind.insert(funding);
+        while (lock->inputs.size() < inputs) lock->inputs.emplace_back(funding, static_cast<uint32_t>(lock->inputs.size()));
+        not_in_chain.insert(lock->txid);
+        return lock;
+    }
+
+    /** sound: what the scripts of its transaction showed, if the node ran them */
+    instantsend::InstantSendLockPtr Store(const instantsend::InstantSendLockPtr& lock, std::optional<bool> sound)
+    {
+        isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt, sound ? std::optional<bool>{!*sound} : std::nullopt);
+        return lock;
+    }
+
+    bool IsVoid(const instantsend::InstantSendLockPtr& lock)
+    {
+        looked_up = 0;
+        return isman.IsVoidAtEcdsaRetirement(*lock, ChainOutput());
+    }
+
+    std::vector<std::pair<std::string, bool>> Verdicts()
+    {
+        std::vector<std::pair<std::string, bool>> verdicts;
+        const auto judge{[&](const std::string& name, const instantsend::InstantSendLockPtr& lock) {
+            verdicts.emplace_back(name, IsVoid(lock));
+            return lock;
+        }};
+        // The record decides where the chain cannot: nothing says that a transaction with an
+        // ECDSA-only input is sound, and a lock the node has no record for is one of those as
+        // far as it can tell
+        sound = judge("sound", Store(LockOf(2), true));
+        unsound = judge("unsound", Store(LockOf(2), false));
+        unknown = judge("no record", Store(LockOf(2), std::nullopt));
+        // The chain decides where it can: an output of another kind than post-quantum
+        other_sound = judge("another kind of output, sound", Store(LockOf(2, {}, true), true));
+        judge("another kind of output, no record", Store(LockOf(2, {}, true), std::nullopt));
+        {
+            const auto mixed{LockOf(3)};
+            const uint256 other_funding{TxidOf(++made)};
+            other_kind.insert(other_funding);
+            mixed->inputs.emplace_back(other_funding, 0);
+            judge("one output of another kind among them, sound", Store(mixed, true));
+        }
+        // An output that is not in the chain: the lock binds if the lock above it does
+        child_of_sound = judge("child of sound", Store(LockOf(2, {sound->txid}), true));
+        child_of_unsound = judge("child of unsound", Store(LockOf(2, {unsound->txid}), true));
+        child_of_nothing = LockOf(2, {TxidOf(++made)});
+        not_in_chain.insert(child_of_nothing->inputs[0].hash);
+        judge("child of nothing", Store(child_of_nothing, true));
+        judge("child of another kind of output", Store(LockOf(2, {other_sound->txid}), true));
+        grandchild = judge("grandchild", Store(LockOf(2, {child_of_sound->txid, child_of_unsound->txid}), true));
+        // The largest transaction a block holds
+        largest = judge("the largest transaction", Store(LockOf(instantsend::InstantSendLock::MAX_INPUTS), true));
+        // The most a mempool holds under one transaction: DEFAULT_ANCESTOR_LIMIT transactions, itself
+        // included, that are DEFAULT_ANCESTOR_SIZE_LIMIT_KVB together, with the smallest inputs there are
+        constexpr size_t SMALLEST_INPUT{41};
+        constexpr size_t MOST_INPUTS{DEFAULT_ANCESTOR_SIZE_LIMIT_KVB * 1000 / SMALLEST_INPUT};
+        for (size_t i{0}; i < DEFAULT_ANCESTOR_LIMIT; ++i) {
+            package.push_back(Store(LockOf(MOST_INPUTS / DEFAULT_ANCESTOR_LIMIT, package.empty() ? std::vector<uint256>{} : std::vector<uint256>{package.back()->txid}), true));
+        }
+        judge("the top of the largest package", package.back());
+        // Thirty layers of two locks, each spending an output of both locks of the layer below
+        std::vector<uint256> layer;
+        for (int depth{0}; depth < 30; ++depth) {
+            std::vector<uint256> next;
+            for (int i{0}; i < 2; ++i) {
+                top = Store(LockOf(2, layer), true);
+                next.push_back(top->txid);
+            }
+            layer = next;
+        }
+        judge("the top of thirty layers", top);
+        // Past what any mempool holds the answer is the safe one: a chain of more transactions
+        // than four times the ancestor limit, or more outputs than one lock can name
+        std::vector<instantsend::InstantSendLockPtr> chain;
+        for (size_t i{0}; i < 4 * DEFAULT_ANCESTOR_LIMIT + 1; ++i) {
+            chain.push_back(Store(LockOf(1, chain.empty() ? std::vector<uint256>{} : std::vector<uint256>{chain.back()->txid}), true));
+        }
+        judge("the last lock within the limit", chain[4 * DEFAULT_ANCESTOR_LIMIT - 1]);
+        judge("the first lock past the limit", chain.back());
+        judge("above the largest transaction", Store(LockOf(2, {largest->txid}), true));
+        return verdicts;
+    }
+};
+
 // What the post-quantum rules decide on a fixed set of cases, as one value for each revision of
 // the rules (pqsig::PQ_RULES_REVISION). A change to what the rules accept changes the value, and
 // the test below fails until the revision is raised and a row is added for it: with another
@@ -1246,10 +1368,11 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
 // BEGIN PQ_RULES_DIGESTS
 const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {2, "c9057bb03e7be65b373a23e0aa65f4af65e7563894b2d3a7032ba9d0db77fd47"},
+    {3, "e3cb1553d471394416f5a24127d38256af34cd6b64247b8040605eb6f5083ec1"},
 };
 // END PQ_RULES_DIGESTS
 
-BOOST_AUTO_TEST_CASE(the_revision_of_the_rules_follows_the_rules)
+BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKnownTestingSetup)
 {
     HashWriter verdicts{};
     const auto note_state{[&](const pqsig::RetirementState& state) {
@@ -1345,6 +1468,10 @@ BOOST_AUTO_TEST_CASE(the_revision_of_the_rules_follows_the_rules)
             verdicts << (err == SCRIPT_ERR_OK) << (err == SCRIPT_ERR_ECDSA_RETIRED) << (with_nothing.Verify(in, flags) == SCRIPT_ERR_OK);
         }
     }
+
+    // Which InstantSend locks bind once ECDSA is retired: a block that spends what a binding
+    // lock names for another transaction is invalid until a ChainLock says otherwise
+    for (const auto& [name, is_void] : LockCases{*Assert(m_node.isman)}.Verdicts()) verdicts << name << is_void;
 
     const std::string digest{HexStr(verdicts.GetSHA256())};
     BOOST_REQUIRE(!PQ_RULES_DIGESTS.empty());
@@ -1484,118 +1611,68 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
 
 BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
 {
-    // CInstantSendManager::IsVoidAtEcdsaRetirement. A lock binds only with the node's record
-    // that its transaction is sound, and only if every output it spends is in the chain or
-    // comes from a transaction whose lock binds. No lock is void for what it costs to judge,
-    // if it is one that masternodes sign: of a transaction of any size, on top of as many
-    // unconfirmed transactions as a mempool holds.
+    // CInstantSendManager::IsVoidAtEcdsaRetirement. A lock that names an output in the chain
+    // which is not post-quantum binds nothing, whatever the node recorded. Any other binds only
+    // with the node's record that its transaction is sound, and only if every output it
+    // spends is in the chain or comes from a transaction whose lock binds. No lock is void for
+    // what it costs to judge, if it is one that masternodes sign: of a transaction of any size,
+    // on top of as many unconfirmed transactions as a mempool holds.
+    LockCases cases{*Assert(m_node.isman)};
+    const std::map<std::string, bool> expected{
+        {"sound", false}, {"unsound", true}, {"no record", true},
+        {"another kind of output, sound", true}, {"another kind of output, no record", true}, {"one output of another kind among them, sound", true},
+        {"child of sound", false}, {"child of unsound", true}, {"child of nothing", true}, {"child of another kind of output", true}, {"grandchild", true},
+        {"the largest transaction", false}, {"the top of the largest package", false}, {"the top of thirty layers", false},
+        {"the last lock within the limit", false}, {"the first lock past the limit", true}, {"above the largest transaction", true},
+    };
+    const auto verdicts{cases.Verdicts()};
+    BOOST_CHECK_EQUAL(verdicts.size(), expected.size());
+    for (const auto& [name, is_void] : verdicts) {
+        BOOST_REQUIRE_MESSAGE(expected.count(name) == 1, name);
+        BOOST_CHECK_MESSAGE(is_void == expected.at(name), name << ": void " << is_void);
+    }
     auto& isman{*Assert(m_node.isman)};
-    uint32_t made{0};
-    const auto txid_of{[](uint32_t n) { return (HashWriter{} << std::string{"a transaction"} << n).GetSHA256(); }};
-    std::set<uint256> not_in_chain;
-    size_t looked_up{0};
-    const auto have_coin{[&](const COutPoint& outpoint) {
-        ++looked_up;
-        return !not_in_chain.count(outpoint.hash);
-    }};
-    // A lock of a transaction that is in no block, with this many inputs: one output of each
-    // of the parents, the rest outputs of the chain
-    const auto lock_of{[&](size_t inputs, const std::vector<uint256>& parents = {}) {
-        auto lock{std::make_shared<instantsend::InstantSendLock>()};
-        lock->txid = txid_of(++made);
-        for (const uint256& parent : parents) lock->inputs.emplace_back(parent, 0);
-        const uint256 funding{txid_of(++made)};
-        while (lock->inputs.size() < inputs) lock->inputs.emplace_back(funding, static_cast<uint32_t>(lock->inputs.size()));
-        not_in_chain.insert(lock->txid);
-        return lock;
-    }};
-    const auto store{[&](const instantsend::InstantSendLockPtr& lock, bool sound) {
-        isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt);
-        isman.NoteRestsOnEcdsaAlone(lock->txid, !sound);
-    }};
-    const auto is_void{[&](const instantsend::InstantSendLockPtr& lock) {
-        looked_up = 0;
-        return isman.IsVoidAtEcdsaRetirement(*lock, have_coin);
-    }};
 
-    // The record decides: nothing says that a transaction with an ECDSA-only input is sound,
-    // and a lock the node has no record for is one of those as far as it can tell
-    const auto sound{lock_of(2)}, unsound{lock_of(2)}, unknown{lock_of(2)};
-    store(sound, true);
-    store(unsound, false);
-    isman.WriteNewISLock(::SerializeHash(*unknown), unknown, std::nullopt);
-    BOOST_CHECK(!is_void(sound));
-    BOOST_CHECK(is_void(unsound));
-    BOOST_CHECK(is_void(unknown));
-    // The record follows what is learned of the transaction later
-    isman.NoteRestsOnEcdsaAlone(sound->txid, true);
-    BOOST_CHECK(is_void(sound));
-    isman.NoteRestsOnEcdsaAlone(sound->txid, false);
-    BOOST_CHECK(!is_void(sound));
+    // What the chain shows by itself is the first of the two tests, and needs nothing stored
+    const auto on_other{cases.LockOf(2, {}, /*other_kind=*/true)}, on_pq{cases.LockOf(2)};
+    BOOST_CHECK(llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(*on_other, cases.ChainOutput()));
+    BOOST_CHECK(!llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(*on_pq, cases.ChainOutput()));
+    BOOST_CHECK(!llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(*cases.child_of_nothing, cases.ChainOutput()));
 
-    // An output that is not in the chain: the lock binds if the lock above it does
-    const auto child_of_sound{lock_of(2, {sound->txid})}, child_of_unsound{lock_of(2, {unsound->txid})};
-    const auto child_of_nothing{lock_of(2, {txid_of(++made)})};
-    not_in_chain.insert(child_of_nothing->inputs[0].hash);
-    const auto grandchild{lock_of(2, {child_of_sound->txid, child_of_unsound->txid})};
-    for (const auto& lock : {child_of_sound, child_of_unsound, child_of_nothing, grandchild}) store(lock, true);
-    BOOST_CHECK(!is_void(child_of_sound));
-    BOOST_CHECK(is_void(child_of_unsound));
-    BOOST_CHECK(is_void(child_of_nothing));
-    BOOST_CHECK(is_void(grandchild));
+    // The record is written with the lock, and follows what is learned of the transaction later
+    BOOST_CHECK(!cases.IsVoid(cases.sound));
+    isman.NoteRestsOnEcdsaAlone(cases.sound->txid, true);
+    BOOST_CHECK(cases.IsVoid(cases.sound));
+    isman.NoteRestsOnEcdsaAlone(cases.sound->txid, false);
+    BOOST_CHECK(!cases.IsVoid(cases.sound));
 
     // The largest transaction a block holds: its lock is not void for its size
-    const auto largest{lock_of(instantsend::InstantSendLock::MAX_INPUTS)};
-    store(largest, true);
-    BOOST_CHECK(!is_void(largest));
-    BOOST_CHECK_EQUAL(looked_up, instantsend::InstantSendLock::MAX_INPUTS);
+    BOOST_CHECK(!cases.IsVoid(cases.largest));
+    BOOST_CHECK_EQUAL(cases.looked_up, instantsend::InstantSendLock::MAX_INPUTS);
 
-    // The most a mempool holds under one transaction: DEFAULT_ANCESTOR_LIMIT transactions, itself
-    // included, that are DEFAULT_ANCESTOR_SIZE_LIMIT_KVB together, with the smallest inputs there are
-    constexpr size_t SMALLEST_INPUT{41};
-    constexpr size_t MOST_INPUTS{DEFAULT_ANCESTOR_SIZE_LIMIT_KVB * 1000 / SMALLEST_INPUT};
-    std::vector<instantsend::InstantSendLockPtr> package;
-    for (size_t i{0}; i < DEFAULT_ANCESTOR_LIMIT; ++i) {
-        package.push_back(lock_of(MOST_INPUTS / DEFAULT_ANCESTOR_LIMIT, package.empty() ? std::vector<uint256>{} : std::vector<uint256>{package.back()->txid}));
-        store(package.back(), true);
-    }
-    BOOST_CHECK(!is_void(package.back()));
-    // Nothing above the lowest of them holds once that one does not
-    isman.NoteRestsOnEcdsaAlone(package.front()->txid, true);
-    BOOST_CHECK(is_void(package.back()));
-    BOOST_CHECK(is_void(package[package.size() / 2]));
-    isman.NoteRestsOnEcdsaAlone(package.front()->txid, false);
-    BOOST_CHECK(!is_void(package.back()));
+    // Nothing above the lowest lock of a package holds once that one does not
+    isman.NoteRestsOnEcdsaAlone(cases.package.front()->txid, true);
+    BOOST_CHECK(cases.IsVoid(cases.package.back()));
+    BOOST_CHECK(cases.IsVoid(cases.package[cases.package.size() / 2]));
+    isman.NoteRestsOnEcdsaAlone(cases.package.front()->txid, false);
+    BOOST_CHECK(!cases.IsVoid(cases.package.back()));
 
     // Each lock is judged once, however many ways lead to it: thirty layers of two locks, each
     // spending an output of both locks of the layer below, are sixty questions and not two to
     // the power of thirty
-    std::vector<uint256> layer;
-    instantsend::InstantSendLockPtr top;
-    for (int depth{0}; depth < 30; ++depth) {
-        std::vector<uint256> next;
-        for (int i{0}; i < 2; ++i) {
-            top = lock_of(2, layer);
-            store(top, true);
-            next.push_back(top->txid);
-        }
-        layer = next;
-    }
-    BOOST_CHECK(!is_void(top));
-    BOOST_CHECK_LE(looked_up, size_t{30 * 2 * 2});
+    BOOST_CHECK(!cases.IsVoid(cases.top));
+    BOOST_CHECK_LE(cases.looked_up, size_t{30 * 2 * 2});
 
-    // Past what any mempool holds the answer is the safe one: a chain of more transactions
-    // than four times the ancestor limit, or more outputs than one lock can name
-    std::vector<instantsend::InstantSendLockPtr> chain;
-    for (size_t i{0}; i < 4 * DEFAULT_ANCESTOR_LIMIT + 1; ++i) {
-        chain.push_back(lock_of(1, chain.empty() ? std::vector<uint256>{} : std::vector<uint256>{chain.back()->txid}));
-        store(chain.back(), true);
+    // With ECDSA retired, what is void and in no mempool is not kept, with a record or without
+    const auto in_no_mempool{[](const uint256&) { return false; }};
+    BOOST_CHECK(isman.IsLocked(cases.child_of_unsound->txid) && isman.IsLocked(cases.unsound->txid) && isman.IsLocked(cases.sound->txid));
+    BOOST_CHECK_GT(isman.RemoveLocksVoidAtEcdsaRetirement(in_no_mempool, cases.ChainOutput()), 0U);
+    for (const auto& gone : {cases.unsound, cases.unknown, cases.other_sound, cases.child_of_unsound, cases.child_of_nothing, cases.grandchild}) {
+        BOOST_CHECK(!isman.IsLocked(gone->txid));
     }
-    BOOST_CHECK(!is_void(chain[4 * DEFAULT_ANCESTOR_LIMIT - 1]));
-    BOOST_CHECK(is_void(chain.back()));
-    const auto above_largest{lock_of(2, {largest->txid})};
-    store(above_largest, true);
-    BOOST_CHECK(is_void(above_largest));
+    for (const auto& kept : {cases.sound, cases.child_of_sound, cases.largest, cases.top}) {
+        BOOST_CHECK(isman.IsLocked(kept->txid));
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

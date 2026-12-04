@@ -113,9 +113,9 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
 }
 
 void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
-                                         std::optional<int> minedHeight)
+                                         std::optional<int> minedHeight, std::optional<bool> rests_on_ecdsa_alone)
 {
-    db.WriteNewInstantSendLock(hash, islock, minedHeight);
+    db.WriteNewInstantSendLock(hash, islock, minedHeight, /*holds_at_ecdsa_retirement=*/rests_on_ecdsa_alone && !*rests_on_ecdsa_alone);
 }
 
 void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
@@ -339,6 +339,15 @@ std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> CInstant
     return conflicts;
 }
 
+bool CInstantSendManager::IsSpentByUnlockedBlockTx(const COutPoint& outpoint, const uint256& txid) const
+{
+    LOCK(cs_nonLocked);
+    const auto it{nonLockedTxsByOutpoints.find(outpoint)};
+    if (it == nonLockedTxsByOutpoints.end() || it->second == txid) return false;
+    const auto jt{nonLockedTxs.find(it->second)};
+    return jt != nonLockedTxs.end() && jt->second.pindexMined != nullptr && jt->second.tx != nullptr;
+}
+
 bool CInstantSendManager::HasTxForLock(const uint256& islockHash) const
 {
     LOCK(cs_pendingLocks);
@@ -451,8 +460,19 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
     return nullptr;
 }
 
-bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock,
-                                                  const std::function<bool(const COutPoint&)>& have_coin) const
+CInstantSendManager::LockedOutput CInstantSendManager::KindOfLockedOutput(const CScript& script_pub_key)
+{
+    return script_pub_key.IsPayToMerkleRoot() ? LockedOutput::POST_QUANTUM : LockedOutput::OTHER;
+}
+
+bool CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output)
+{
+    return std::any_of(islock.inputs.begin(), islock.inputs.end(), [&](const COutPoint& outpoint) {
+        return chain_output(outpoint) == LockedOutput::OTHER;
+    });
+}
+
+bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output) const
 {
     // Each lock on the way down is judged once, and the question as a whole looks at a bounded
     // number of locks and of outputs. The bounds are beyond what a lock that binds can need:
@@ -468,16 +488,25 @@ bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSend
         if (judged.size() >= MAX_LOCKS) return true;
         // Void while it is being judged, so that a lock does not hold because of itself
         judged.emplace(lock.txid, true);
-        if (!db.HoldsAtEcdsaRetirement(::SerializeHash(lock))) return true;
         for (const COutPoint& outpoint : lock.inputs) {
             if (++outputs > MAX_OUTPUTS) return true;
-            if (have_coin(outpoint)) continue;
+            switch (chain_output(outpoint)) {
+            case LockedOutput::OTHER:
+                // What every node sees alike: no block can hold a spend of this output
+                return true;
+            case LockedOutput::POST_QUANTUM:
+                continue;
+            case LockedOutput::NOT_IN_CHAIN:
+                break;
+            }
             // An output of a transaction that is not in the chain: this one can be in a block
             // only if that one can. A lock is given to a transaction only if what it spends is
             // locked or in the chain, so the parent's lock is here, unless the parent is gone.
             const auto parent{db.GetInstantSendLockByTxid(outpoint.hash)};
             if (parent == nullptr || is_void(*parent)) return true;
         }
+        // What the chain cannot say: through which leaf the post-quantum outputs are spent
+        if (!db.HoldsAtEcdsaRetirement(::SerializeHash(lock))) return true;
         judged[lock.txid] = false;
         return false;
     }};
@@ -510,11 +539,18 @@ std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSend
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
 
-size_t CInstantSendManager::RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool)
+std::optional<bool> CInstantSendManager::NotedRestsOnEcdsaAlone(const uint256& txid) const
+{
+    LOCK(cs_nonLocked);
+    const auto it{nonLockedTxs.find(txid)};
+    return it != nonLockedTxs.end() ? it->second.rests_on_ecdsa_alone : std::nullopt;
+}
+
+size_t CInstantSendManager::RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output)
 {
     size_t removed{0};
-    for (const auto& islock : db.UnminedLocksNotHoldingAtEcdsaRetirement()) {
-        if (in_mempool(islock->txid)) continue;
+    for (const auto& islock : db.UnminedLocks()) {
+        if (in_mempool(islock->txid) || !IsVoidAtEcdsaRetirement(*islock, chain_output)) continue;
         // It may have gone with a lock that was removed before it in this loop
         const uint256 hash{db.GetInstantSendLockHashByTxid(islock->txid)};
         if (hash.IsNull()) continue;

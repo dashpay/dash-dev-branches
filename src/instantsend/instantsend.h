@@ -122,6 +122,8 @@ public:
         const uint256& islockHash, const instantsend::InstantSendLock& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks);
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /** Whether a transaction other than `txid`, in a block of the chain that has no ChainLock yet, spends the outpoint. */
+    bool IsSpentByUnlockedBlockTx(const COutPoint& outpoint, const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
 
     bool IsLocked(const uint256& txHash) const;
     bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
@@ -130,28 +132,48 @@ public:
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {}) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
         const CTransaction& tx, const DisregardLock& disregard = {}) const;
+    /** What the chain holds at an outpoint that a lock names, as it is before the block in question. */
+    enum class LockedOutput {
+        NOT_IN_CHAIN, //!< no unspent output: of a transaction that is in no block, or spent
+        POST_QUANTUM, //!< an unspent post-quantum output (OP_2 <32 bytes>)
+        OTHER,        //!< an unspent output of any other kind
+    };
+    using ChainOutput = std::function<LockedOutput(const COutPoint&)>;
+    static LockedOutput KindOfLockedOutput(const CScript& script_pub_key);
     /**
-     * Whether this lock binds nothing on a chain on which ECDSA is retired. It binds there
-     * only if this node recorded that no input of its transaction rests on ECDSA alone (see
-     * NoteRestsOnEcdsaAlone), and if every output it spends that is not in the chain
-     * (have_coin) is of a transaction whose lock this node has and which binds in the same way.
+     * Whether this lock binds nothing on a chain on which ECDSA is retired. Two tests, the
+     * first of which every node makes alike:
      *
-     * The answer errs to one side only. A lock of a transaction that the retirement makes
+     * 1. The chain. A lock that names an output in the chain that is not a post-quantum
+     *    output is void: with ECDSA retired no block can hold a spend of one. Nothing a node
+     *    has stored, and nothing it saw or missed, plays a part in this.
+     * 2. The record. Of a post-quantum output the chain holds the root of its script tree
+     *    and not which leaf a spend goes through, and one of its leaves may ask for an ECDSA
+     *    signature alone. So a lock whose outputs in the chain are all post-quantum binds only
+     *    if this node recorded, from the scripts of the transaction, that no input rests on
+     *    ECDSA alone (see WriteNewISLock and NoteRestsOnEcdsaAlone).
+     *
+     * And an output that is not in the chain has to be of a transaction whose lock this node
+     * has and which binds in the same way.
+     *
+     * The second test errs to one side only. A lock of a transaction that the retirement makes
      * invalid is void on every node that holds it, whatever that node saw and when: nothing
      * records that such a transaction is sound. So no node refuses, for such a lock, a block
      * that a node without the lock accepts. A lock of a transaction that stays valid is void
-     * on a node that never had the transaction in its mempool; that node then decides as one
-     * that does not have the lock. The caller asks only where ECDSA is retired for the block in
-     * question, and only for a lock on an output that exists.
+     * on a node that could not read the transaction when it stored the lock; that node then
+     * decides as one that does not have the lock. The caller asks only where ECDSA is retired
+     * for the block in question.
      */
-    bool IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock,
-                                 const std::function<bool(const COutPoint&)>& have_coin) const;
+    bool IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output) const;
+    /** The first of the two tests alone: what the chain shows without anything this node stored. */
+    static bool ChainShowsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output);
     /**
      * With ECDSA retired: removes every lock that binds nothing by the above and whose
-     * transaction is neither in a block of the chain nor in the mempool. Such a lock is of a
-     * transaction that no block can hold any more, or of one this node cannot vouch for.
+     * transaction is neither in a block of the chain nor in the mempool, with a record or
+     * without. Such a lock is of a transaction that no block can hold any more, or of one
+     * this node cannot vouch for: what is reported as a lock is one that binds.
      */
-    size_t RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool)
+    size_t RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
     /**
      * What the mempool recorded of this transaction: whether an input rests on ECDSA alone.
@@ -160,6 +182,8 @@ public:
      */
     void NoteRestsOnEcdsaAlone(const uint256& txid, std::optional<bool> rests_on_ecdsa_alone)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
+    /** What was noted of a transaction that has no lock yet, if anything: the mempool's fact outlives the mempool for it. */
+    std::optional<bool> NotedRestsOnEcdsaAlone(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
@@ -173,7 +197,13 @@ public:
 
     void RemoveBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
     void WriteBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
-    void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, std::optional<int> minedHeight);
+    /**
+     * Stores a lock. rests_on_ecdsa_alone is what the scripts of its transaction showed, if
+     * they were run: the record of IsVoidAtEcdsaRetirement is written with the lock, in one
+     * write, so that no lock is ever stored without the record it is due.
+     */
+    void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, std::optional<int> minedHeight,
+                        std::optional<bool> rests_on_ecdsa_alone = std::nullopt);
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 

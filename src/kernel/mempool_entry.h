@@ -60,6 +60,7 @@ struct PQFacts {
     bool spends_pq{false};           //!< an input spends a post-quantum output
     bool creates_pq{false};          //!< an output is a post-quantum output
     bool rests_on_ecdsa_alone{false}; //!< an input is authorised by ECDSA signatures and nothing else
+    bool spends_other_than_pq{false}; //!< an input spends an output that is not a post-quantum output
 };
 
 /** \class CTxMemPoolEntry

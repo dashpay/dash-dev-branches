@@ -263,6 +263,16 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
+ * What the mempool records of a transaction it accepts, for one that is not in the mempool:
+ * whether an input rests on ECDSA signatures alone, found by running the scripts against the
+ * outputs the transaction spends, by the rules of the next block but for the retirement of
+ * ECDSA. Nothing if a script does not verify. For a transaction that a block of this node
+ * holds, whose lock arrives afterwards (CInstantSendManager::IsVoidAtEcdsaRetirement).
+ */
+std::optional<bool> RestsOnEcdsaAlone(const Chainstate& active_chainstate, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+    EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+
+/**
 * Validate (and maybe submit) a package to the mempool. See doc/policy/packages.md for full details
 * on package validation rules.
 * @param[in]    test_accept     When true, run validation checks but don't submit to mempool.
