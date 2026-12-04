@@ -711,6 +711,16 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(node, there["hex"], 9)), 0)
         found_out(wallet, copy, address, coins, lambda peer: peer.send_and_ping(msg_tx(tx_from_hex(there["hex"]))))
 
+        # Three coins that both have: the wallet looks at two of the three spends, and the
+        # first tells
+        wallet, copy, address, coins, far = pair("three", 1)
+        node.sendrawtransaction(self.spend(wallet, coins[0]))
+        there = copy.signrawtransactionwithwallet(copy.createrawtransaction(coins, {self.dest: Decimal("5.98")}))
+        assert there["complete"], there
+        looked_at_two = node.debug_log_path.read_text().count(LOOKED_AT % (2, 2))
+        found_out(wallet, copy, address, coins, lambda peer: peer.send_and_ping(msg_tx(tx_from_hex(there["hex"]))))
+        assert_equal(node.debug_log_path.read_text().count(LOOKED_AT % (2, 2)) - looked_at_two, 1)
+
         # A coin whose transaction this node has not seen yet: there is nothing to check the
         # signature against. The node has refused the payment for the wallet's own, which is in
         # its mempool, and does not take it a second time while its tip stays: the wallet
