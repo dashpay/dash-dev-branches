@@ -764,6 +764,8 @@ public:
      * is connected or disconnected.
      */
     void ReviveLostToEcdsaRetirement() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether the last block the wallet was told of is the node's tip: during a reorganisation the wallet hears of the blocks one by one, after the node has made it. */
+    bool HasHeardOfNodeTip() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** What a block that is connected or disconnected means for the wallet's payments that rest on ECDSA: taken up if the retirement is undone, put aside if it is there again. */
     void FollowEcdsaRetirement() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */

@@ -1812,8 +1812,16 @@ BOOST_AUTO_TEST_CASE(a_key_of_a_version_without_the_scan_rule_waits_for_a_scan)
     BOOST_CHECK(!Spend(w.man, had, 2).IsStateful());
     // It is on record now, as for a key that was made at the block the wallet is at
     BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, index)->scan_to, 100);
+    BOOST_CHECK(w.StoredState(PQAddressType::SHRINCS, index)->made_at_unknown);
     BOOST_CHECK_EQUAL(*w.man.ScanFromHeight(), 0);
+    // The scan goes through the blocks in which this wallet was paid at the address, which it
+    // made long ago: such a payment does not say that another wallet made the address first
+    w.man.NotePaymentInBlock(GetScriptForDestination(had), 50);
+    w.man.NotePaymentInBlock(GetScriptForDestination(had), 100, [](const uint256&) { return true; });
+    BOOST_REQUIRE(w.man.IsStatefulAllowed());
+    BOOST_CHECK(!w.man.GetStatefulEnded());
     w.man.NoteScanned(w.man.KeysWaitingForScan(), 0, 100);
+    BOOST_CHECK(!w.StoredState(PQAddressType::SHRINCS, index)->made_at_unknown);
     BOOST_CHECK(!w.Info(had).waits_for_scan);
     const Spend with_state{w.man, had, 3};
     BOOST_CHECK(with_state.IsStateful());

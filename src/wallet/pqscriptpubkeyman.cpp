@@ -534,6 +534,7 @@ bool PQScriptPubKeyMan::CommitLoad()
             if (!std::exchange(state.before_scan_rule, false) || state.next >= SHRINCS_CAPACITY || state.scan_to >= 0) continue;
             state.scan_to = position ? std::max(position->first, 0) : 0;
             state.scan_to_hash = position ? position->second : uint256{};
+            state.made_at_unknown = true;
             recorded &= batch.WritePQState(static_cast<uint8_t>(id.first), id.second, state);
         }
     }
@@ -1518,6 +1519,7 @@ void PQScriptPubKeyMan::NoteScanned(const std::set<KeyId>& keys, int start_heigh
         PQKeyState updated{it->second};
         updated.scan_to = -1;
         updated.scan_to_hash.SetNull();
+        updated.made_at_unknown = false;
         if (!batch.WritePQState(static_cast<uint8_t>(id.first), id.second, updated)) continue;
         it->second = updated;
         ++covered;
@@ -1533,6 +1535,10 @@ void PQScriptPubKeyMan::NotePaymentInBlock(const CScript& script, int height, co
     if (it == m_scripts.end()) return;
     const auto state_it = m_states.find(it->second);
     if (state_it == m_states.end() || state_it->second.scan_to < 0 || height > state_it->second.scan_to) return;
+    // Of a key that a version without the rule made, the block it was made at is not known:
+    // an old payment at its address may be one this wallet asked for. Another signer's use
+    // of such a key shows in a signature that the scan passes, as for any key.
+    if (state_it->second.made_at_unknown) return;
     // A block of another branch at such a height was connected after the key was made (a
     // reorganisation at the wallet's tip): whoever it pays was given the address by this wallet
     if (is_at_or_below && !state_it->second.scan_to_hash.IsNull() && !is_at_or_below(state_it->second.scan_to_hash)) return;

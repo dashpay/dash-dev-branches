@@ -86,14 +86,18 @@ struct PQKeyState {
     //! address shows that another wallet made it first only in that block or below it: a
     //! block of another branch was connected when this wallet had the script.
     uint256 scan_to_hash{};
-    //! Not stored: the record was written by a version without the rule, which did not say
-    //! when the key was made (CommitLoad has such a key wait for a scan).
+    //! When the key was made is not known: a version without the rule made it, and the key
+    //! waits for a scan up to the block at which this version first loaded it. A payment at
+    //! its address in a block before that says nothing: it may be one this wallet asked for.
+    bool made_at_unknown{false};
+    //! Not stored: the record was written by a version without the rule (CommitLoad has
+    //! such a key wait for a scan).
     bool before_scan_rule{false};
 
     template <typename Stream>
     void Serialize(Stream& s) const
     {
-        s << next << reused << scan_to << scan_to_hash;
+        s << next << reused << scan_to << scan_to_hash << made_at_unknown;
     }
 
     template <typename Stream>
@@ -102,9 +106,11 @@ struct PQKeyState {
         s >> next >> reused;
         scan_to = -1;
         scan_to_hash.SetNull();
+        made_at_unknown = false;
         before_scan_rule = s.empty();
         if (!s.empty()) s >> scan_to;
         if (!s.empty()) s >> scan_to_hash;
+        if (!s.empty()) s >> made_at_unknown;
     }
 };
 

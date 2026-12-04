@@ -1580,8 +1580,10 @@ void CWallet::ReviveLostToEcdsaRetirement()
         if (m_pq_chain_state.ecdsa_retired) {
             // Taken up on a chain without the retirement, in no mempool and no block since,
             // and ECDSA is retired again: it is put aside again for the reason on record,
-            // whatever the node would refuse it for first (a lock time it has not reached)
-            if (taken_up) AbandonLostToEcdsaRetirement(txid);
+            // whatever the node would refuse it for first (a lock time it has not reached).
+            // Not before the wallet has heard of every block up to the node's tip: the
+            // payment may be in one of them.
+            if (taken_up && HasHeardOfNodeTip()) AbandonLostToEcdsaRetirement(txid);
             continue;
         }
         if (put_aside) {
@@ -1623,12 +1625,16 @@ void CWallet::FollowEcdsaRetirement()
     // it, and a payment that a block of the chain that was left had taken counts as in a
     // block until the wallet has heard that the block is gone. So the node is asked at every
     // block until the wallet is where the node is.
-    bool at_the_tip{false};
+    if (HasHeardOfNodeTip()) m_pq_asks_about_unconfirmed = false;
+}
+
+bool CWallet::HasHeardOfNodeTip() const
+{
+    AssertLockHeld(cs_wallet);
+    bool in_the_chain{false};
     int height{-1};
-    if (chain().findBlock(GetLastBlockHash(), FoundBlock().inActiveChain(at_the_tip).height(height)) && at_the_tip &&
-        height >= chain().pqState().height) {
-        m_pq_asks_about_unconfirmed = false;
-    }
+    return chain().findBlock(GetLastBlockHash(), FoundBlock().inActiveChain(in_the_chain).height(height)) && in_the_chain &&
+           height >= chain().pqState().height;
 }
 
 bool CWallet::SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const
