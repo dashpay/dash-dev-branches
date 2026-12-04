@@ -24,11 +24,16 @@ import sys
 
 from test_framework.messages import (
     CBlock,
+    CInv,
     COutPoint,
     from_hex,
+    hash256,
+    msg_inv,
     ser_compact_size,
+    ser_string,
     ser_uint256,
     tx_from_hex,
+    uint256_from_str,
 )
 from test_framework.p2p import P2PInterface
 from test_framework.test_framework import DashTestFramework
@@ -38,7 +43,22 @@ SIG_BLS12_381 = 96
 SIG_BLS24_509 = 64
 PUBKEY_BLS24_509 = 256
 LLMQ_TEST = 100
+LLMQ_TEST_INSTANTSEND = 104
 LLMQ_TEST_BLS24 = 110
+MSG_GOVERNANCE_OBJECT = 17
+MSG_QUORUM_FINAL_COMMITMENT = 21
+
+# A deployment that miners signal for, which no network of this implementation has: regtest alone can be
+# started with one (-bls24signalled), to run this test in the three states that come before "active".
+# Start time, timeout, least activation height, window, thresholds.
+SIGNALLED = {
+    # Its start time is not reached
+    "defined": "4070908800:999999999999:0:24:19:14:5:0",
+    # Signalled in every block, and a threshold above the window: never locked in
+    "started": "0:999999999999:0:24:25:25:5:0",
+    # Locked in by the blocks of this test, and active no earlier than a height it does not reach
+    "locked_in": "0:999999999999:100000:24:19:14:5:0",
+}
 
 EXPECTED = json.loads(r"""
 {
@@ -103,6 +123,17 @@ EXPECTED = json.loads(r"""
    "parse_exception": false,
    "unknown_command": true
   },
+  "govobj_trigger_sig64": {
+   "asked": true,
+   "connected": true,
+   "misbehaving": [
+    [
+     0,
+     20,
+     ""
+    ]
+   ]
+  },
   "govobjvote_64": {
    "accounted_as": null,
    "connected": false,
@@ -163,6 +194,17 @@ EXPECTED = json.loads(r"""
    ],
    "parse_exception": false,
    "unknown_command": false
+  },
+  "qfcommit_type_not_enabled": {
+   "asked": true,
+   "connected": false,
+   "misbehaving": [
+    [
+     0,
+     100,
+     ""
+    ]
+   ]
   },
   "qfcommit_v5_bls12": {
    "accounted_as": "qfcommit",
@@ -309,6 +351,21 @@ class msg_raw:
         return f"msg_raw({self.msgtype}, {len(self.payload)} bytes)"
 
 
+class AnnouncingPeer(P2PInterface):
+    """Announces one object and sends it when the node asks for it"""
+    def __init__(self, inv_hash, message):
+        super().__init__()
+        self.inv_hash = inv_hash
+        self.message = message
+        self.asked = False
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.inv_hash and not self.asked:
+                self.send_message(self.message)
+                self.asked = True
+
+
 class Bls24DormantTest(DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
@@ -316,12 +373,21 @@ class Bls24DormantTest(DashTestFramework):
                             help="Write what the node did to this file, as the JSON that EXPECTED holds, and compare nothing")
         parser.add_argument("--configured", dest="configured", default=False, action="store_true",
                             help="Run on a network that has configured the deployment and where it is not active")
+        parser.add_argument("--signalled", dest="signalled", default=None, choices=sorted(SIGNALLED),
+                            help="Run on a network whose miners signal for the deployment, in this state of it")
 
     def set_test_params(self):
         # No option of the bls24 deployment: the network has not configured it. With --configured
         # it has, for a height the test does not reach: the state every upgraded node of a network
-        # is in from the release that carries the deployment until the deployment is active.
-        self.set_dash_test_params(4, 3, [["-bls24activationheight=5000"]] * 4 if "--configured" in sys.argv else None)
+        # is in from the release that carries the deployment until the deployment is active. With
+        # --signalled it has configured it as a network does that lets miners signal for it.
+        args = None
+        if "--configured" in sys.argv:
+            args = ["-bls24activationheight=5000"]
+        for arg in sys.argv:
+            if arg.startswith("--signalled="):
+                args = ["-bls24signalled", "-vbparams=bls24:" + SIGNALLED[arg.split("=", 1)[1]]]
+        self.set_dash_test_params(4, 3, [args] * 4 if args else None)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -355,6 +421,30 @@ class Bls24DormantTest(DashTestFramework):
             "accounted_as": accounted,
             "unknown_command": f'Unknown command "{msgtype.decode()}"' in log,
             "parse_exception": bool(re.search(r"ProcessMessages\(" + re.escape(msgtype.decode()) + r", \d+ bytes\): Exception", log)),
+            "misbehaving": [[int(a), int(b), reason.strip()] for a, b, reason in scores],
+        }
+        node.disconnect_p2ps()
+        return result
+
+    def announced_probe(self, node, inv_type, inv_hash, msgtype, payload):
+        """What the node does with an object that a peer announces and sends when it is asked for it"""
+        offset = os.path.getsize(node.debug_log_path)
+        peer = node.add_p2p_connection(AnnouncingPeer(inv_hash, msg_raw(msgtype, payload)))
+        peer.send_message(msg_inv([CInv(inv_type, inv_hash)]))
+        try:
+            peer.wait_until(lambda: peer.asked, timeout=10)
+            # The object is on its way when the node is seen to have asked: two rounds, so that it has been dealt with
+            peer.sync_with_ping(timeout=10)
+            peer.sync_with_ping(timeout=10)
+        except Exception:
+            pass
+        self.bump_mocktime(1)
+        connected = peer.is_connected
+        log = self.log_since(node, offset)
+        scores = re.findall(r"Misbehaving: peer=\d+ \((\d+) -> (\d+)\)[^:\n]*:? ?([^\n]*)", log)
+        result = {
+            "asked": peer.asked,
+            "connected": connected,
             "misbehaving": [[int(a), int(b), reason.strip()] for a, b, reason in scores],
         }
         node.disconnect_p2ps()
@@ -418,6 +508,11 @@ class Bls24DormantTest(DashTestFramework):
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
         self.wait_for_sporks_same()
+        if self.options.signalled == "locked_in":
+            # Two windows of blocks that signal
+            self.generate(node, 48, sync_fun=self.sync_blocks)
+        if self.options.signalled:
+            assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["bip9"]["status"], self.options.signalled)
         quorum_hash = self.mine_quorum()
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
@@ -478,6 +573,29 @@ class Bls24DormantTest(DashTestFramework):
             "govobjvote_64": (b"govobjvote", outpoint + b"\x55" * 32 + struct.pack("<iiq", 1, 1, self.mocktime) + ser_compact_size(SIG_BLS24_509) + sig24),
         }
         observed["p2p"] = {name: self.p2p_probe(mn_node, msgtype, payload) for name, (msgtype, payload) in messages.items()}
+        # The commitment of the quorum that was mined, under the type that locked transactions before the rotating
+        # one, which is not enabled at the tip: announced, and sent when the node asks for it
+        mined = node.getblock(node.quorum("info", LLMQ_TEST, quorum_hash)["minedBlock"], 2)
+        [qc] = [tx["qcTx"]["commitment"] for tx in mined["tx"] if tx["type"] == 6 and tx["qcTx"]["commitment"]["llmqType"] == LLMQ_TEST and
+                tx["qcTx"]["commitment"]["quorumHash"] == quorum_hash]
+        not_enabled = (struct.pack("<HB", qc["version"], LLMQ_TEST_INSTANTSEND) + quorum_bytes +
+                       ser_compact_size(3) + bytes.fromhex(qc["signers"]) + ser_compact_size(3) + bytes.fromhex(qc["validMembers"]) +
+                       bytes.fromhex(qc["quorumPublicKey"]) + ser_uint256(int(qc["quorumVvecHash"], 16)) +
+                       bytes.fromhex(qc["quorumSig"]) + bytes.fromhex(qc["membersSig"]))
+        observed["p2p"]["qfcommit_type_not_enabled"] = self.announced_probe(
+            mn_node, MSG_QUORUM_FINAL_COMMITMENT, uint256_from_str(hash256(not_enabled)), b"qfcommit", not_enabled)
+        # A governance object (a trigger) that names the masternode and carries a signature of 64 bytes: announced,
+        # and sent when the node asks for it, as a node takes none that it has not asked for
+        collateral = COutPoint(int(mn.collateral_txid, 16), mn.collateral_vout).serialize()
+        data = json.dumps({"event_block_height": height + 20, "payment_addresses": node.getnewaddress(), "payment_amounts": "1",
+                           "proposal_hashes": "66" * 32, "type": 2}).encode()
+        object_time = self.mocktime
+        object_hash = uint256_from_str(hash256(ser_uint256(0) + struct.pack("<iq", 1, object_time) + ser_string(data.hex().encode()) +
+                                               collateral + b"\x00" + struct.pack("<I", 0xffffffff) + ser_string(sig24)))
+        observed["p2p"]["govobj_trigger_sig64"] = self.announced_probe(
+            mn_node, MSG_GOVERNANCE_OBJECT, object_hash, b"govobj",
+            ser_uint256(0) + struct.pack("<iq", 1, object_time) + ser_uint256(0) + ser_string(data) + struct.pack("<i", 2) + collateral +
+            ser_string(sig24))
 
         self.log.info("Transactions, in the mempool and in a block")
         revoke = tx_from_hex(node.protx("revoke", mn.proTxHash, mn.keyOperator, 1, fee_source, False))
@@ -519,10 +637,13 @@ class Bls24DormantTest(DashTestFramework):
                 out.write(json.dumps(observed, indent=1, sort_keys=True) + "\n")
             self.log.info(f"Written to {self.options.write_observed}")
             return
+        if self.options.signalled:
+            # Through all of the above the deployment was in the state asked for
+            assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["bip9"]["status"], self.options.signalled)
         differences = list(self.differences(observed, EXPECTED))
         for path, got, expected in differences:
             self.log.error(f"{path}: {got!r}, where the node without the curve has {expected!r}")
-        if self.options.configured:
+        if self.options.configured or self.options.signalled:
             assert_equal({path: got for path, got, _ in differences}, CONFIGURED_DIFFERENCES)
         else:
             assert_equal(differences, [])

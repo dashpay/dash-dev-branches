@@ -112,6 +112,8 @@ BASE_SCRIPTS = [
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass
     'feature_bls24_quorums.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_overlap.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_dkgerrors.py', # NOTE: needs dash_hash to pass
     'feature_bls24_roles.py', # NOTE: needs dash_hash to pass
     'feature_bls24_authority.py', # NOTE: needs dash_hash to pass
     'feature_bls24_dormant.py', # NOTE: needs dash_hash to pass

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""The faults a member of a DKG can simulate, on a quorum type of BLS24-509 whose commitments PoSe-penalise.
+
+One member of the next quorum misbehaves in each of the ways `quorum dkgsimerror` knows, as
+feature_llmq_dkgerrors.py has them for BLS12-381. The commitment that is mined leaves the member out where
+its fault is one that the others can hold against it, and the penalty of that commitment falls on it alone:
+no member that did what the protocol asks is penalised, in any of them.
+
+After the switch, when the quorum types of BLS12-381 run no DKG any more: until then a member that fails
+simulates the same fault in the DKG of each curve, the commitment of each penalises it, and two penalties of
+two thirds are a ban. That is what the two curves side by side cost a masternode that fails once, where the
+type on BLS24-509 has its penalty on before the switch.
+"""
+
+from test_framework.util import assert_equal, assert_greater_than, initialize_datadir
+
+from feature_bls24_quorums import (
+    ACTIVATION_HEIGHT,
+    Bls24QuorumsTest,
+    DKG_INTERVAL,
+    LLMQ_TEST_BLS24,
+    LLMQ_TEST_DIP0024_BLS24,
+    SWITCH_DELAY,
+    V24_HEIGHT,
+)
+
+# After the switch of this test's chain
+PENALTY_HEIGHT = 30 * DKG_INTERVAL
+
+
+class Bls24DkgErrorsTest(Bls24QuorumsTest):
+    def set_test_params(self):
+        args = [
+            f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
+            f"-bls24activationheight={ACTIVATION_HEIGHT}",
+            f"-bls24switchdelay={SWITCH_DELAY}",
+            "-llmqplatformbls24=none",
+            # The penalty of the type that locks the chain, named as a network names it for a shape it has measured
+            f"-bls24dkgpose=llmq_test_bls24:{PENALTY_HEIGHT}",
+        ]
+        self.set_dash_test_params(6, 5, [args] * 6)
+
+    def penalty(self, mn, block_hash):
+        return self.nodes[0].protx("info", mn.proTxHash, block_hash)["state"]["PoSePenalty"]
+
+    def members_of_next_dkg(self):
+        """The masternodes that will be the members of the next quorum of the type, known eight blocks below its base"""
+        node = self.nodes[0]
+        ahead = DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+        if ahead > 8:
+            self.bump_mocktime(1)
+            self.generate(node, ahead - 8, sync_fun=self.sync_blocks)
+        base = node.getblockcount() + DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+        predictions = self.get_upcoming_dkg_predictions(self.mninfo[1].get_node(self), LLMQ_TEST_BLS24)
+        members = [mn for mn in self.mninfo
+                   if any(dkg["quorumHeight"] == base and dkg["known"] and dkg["isMember"] for dkg in predictions[mn.proTxHash])]
+        assert_equal(len(members), 3)
+        return members
+
+    def faulty_dkg(self, errors, left_out, **expected):
+        """A DKG in which one member simulates these errors. Returns after the commitment is mined."""
+        node = self.nodes[0]
+        # A penalty falls by one with each block: the DKG starts with none left of the one before
+        while any(node.protx("info", mn.proTxHash)["state"]["PoSePenalty"] > 0 for mn in self.mninfo):
+            self.bump_mocktime(1)
+            self.generate(node, 10, sync_fun=self.sync_blocks)
+        members = self.members_of_next_dkg()
+        faulty, honest = members[0], members[1:]
+        self.log.info(f"{' and '.join(errors)}: the member is {'left out' if left_out else 'kept'}")
+        for error in errors:
+            faulty.get_node(self).quorum("dkgsimerror", error, 100)
+        quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24,
+                                       mninfos_valid=[mn for mn in self.mninfo if mn != faulty], **expected)
+        for error in errors:
+            faulty.get_node(self).quorum("dkgsimerror", error, 0)
+        quorum = node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)
+        valid = {m["proTxHash"]: m["valid"] for m in quorum["members"]}
+        assert_equal(set(valid), {mn.proTxHash for mn in members})
+        assert_equal(valid[faulty.proTxHash], not left_out)
+        mined = quorum["minedBlock"]
+        before = node.getblockheader(mined)["previousblockhash"]
+        for mn in honest:
+            assert valid[mn.proTxHash]
+            # The score falls by one with each block, and the block of the commitment adds nothing to it
+            assert_greater_than(self.penalty(mn, before) + 1, self.penalty(mn, mined))
+            assert_equal(node.protx("info", mn.proTxHash, mined)["state"]["PoSeBanHeight"], -1)
+        if left_out:
+            assert_greater_than(self.penalty(faulty, mined), self.penalty(faulty, before))
+            self.penalising_heights.append(node.getblock(mined)["height"])
+        else:
+            assert_greater_than(self.penalty(faulty, before) + 1, self.penalty(faulty, mined))
+        # No masternode that was no member is touched either
+        for mn in self.mninfo:
+            if mn not in members:
+                assert_greater_than(self.penalty(mn, before) + 1, self.penalty(mn, mined))
+
+    def run_test(self):
+        node = self.nodes[0]
+        node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
+        self.wait_for_sporks_same()
+        self.test_before_activation()
+        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.test_key_registration()
+        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], PENALTY_HEIGHT)
+        # To the switch: two quorums of the type that locks the chain and a cycle of the rotating type
+        self.test_dkg_on_bls24()
+        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        assert info["bls24_switch"]["ready"]
+        switch_height = info["bls24_switch"]["next_decision_height"] + DKG_INTERVAL
+        assert_greater_than(PENALTY_HEIGHT, switch_height)
+        while node.getblockcount() < PENALTY_HEIGHT:
+            self.bump_mocktime(1)
+            self.generate(node, min(10, PENALTY_HEIGHT - node.getblockcount()), sync_fun=self.sync_blocks)
+        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["signing_height"], switch_height)
+
+        self.penalising_heights = []
+        self.log.info("A quorum that every member takes part in: nobody is left out and nobody is penalised")
+        self.faulty_dkg([], left_out=False)
+        self.faulty_dkg(["contribution-omit"], left_out=True, expected_contributions=2)
+        self.faulty_dkg(["contribution-lie"], left_out=False, expected_contributions=3, expected_complaints=2, expected_justifications=1)
+        self.faulty_dkg(["contribution-lie", "contribution-invalid"], left_out=False, expected_contributions=3, expected_complaints=2,
+                        expected_justifications=1)
+        self.faulty_dkg(["contribution-lie", "justify-omit"], left_out=True, expected_contributions=3, expected_complaints=2)
+        self.faulty_dkg(["contribution-lie", "justify-lie"], left_out=True, expected_contributions=3, expected_complaints=2,
+                        expected_justifications=1)
+        self.faulty_dkg(["complain-lie"], left_out=False, expected_contributions=3, expected_complaints=1, expected_justifications=2)
+        self.faulty_dkg(["commit-omit"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,
+                        expected_commitments=2)
+        self.faulty_dkg(["commit-lie"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,
+                        expected_commitments=2)
+        for mn in self.mninfo:
+            assert_equal(node.protx("info", mn.proTxHash)["state"]["PoSeBanHeight"], -1)
+
+        self.log.info("A node that was started with another height for the penalty: it shows it, has other scores, and leaves the chain at the first ban")
+        # The height is a parameter of the chain, as the quorum types are: nothing in the protocol carries it. A
+        # node that has another one computes other PoSe scores from the first commitment that penalises, which no
+        # block shows; the masternode list that blocks commit to differs once a score bans, and there the node
+        # refuses the chain.
+        first = min(self.penalising_heights)
+        faulty = None
+        for _ in range(12):
+            members = self.members_of_next_dkg()
+            faulty = faulty or members[0]
+            omits = faulty in members
+            if omits:
+                faulty.get_node(self).quorum("dkgsimerror", "contribution-omit", 100)
+            self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24, expected_contributions=2 if omits else 3,
+                             mninfos_valid=[mn for mn in self.mninfo if mn != faulty])
+            faulty.get_node(self).quorum("dkgsimerror", "contribution-omit", 0)
+            ban_height = node.protx("info", faulty.proTxHash)["state"]["PoSeBanHeight"]
+            if ban_height != -1:
+                break
+        assert_greater_than(ban_height, first)
+        index = len(self.nodes)
+        datadir = initialize_datadir(self.options.tmpdir, index, self.chain, self.disable_autoconnect)
+        self.append_dip3_config(datadir)
+        self.add_dynamically_node([arg for arg in self.extra_args[0] if not arg.startswith("-bls24dkgpose=")] +
+                                  ["-bls24dkgpose=llmq_test_bls24:-1"])
+        self.start_node(index)
+        other = self.nodes[index]
+        assert_equal(other.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], -1)
+        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], PENALTY_HEIGHT)
+        with other.assert_debug_log(["bad-cbtx-mnmerkleroot"], timeout=240):
+            self.connect_nodes(index, 0)
+            self.wait_until(lambda: other.getblockcount() == ban_height - 1, timeout=240)
+        assert_equal(other.getblockcount(), ban_height - 1)
+        assert any(tip["status"] == "invalid" for tip in other.getchaintips())
+        # It took the block of the first penalty and every one up to the ban, with another score for the member
+        penalising = node.getblockhash(first)
+        assert_equal(other.getblockhash(first), penalising)
+        assert_greater_than(sum(node.protx("info", mn.proTxHash, penalising)["state"]["PoSePenalty"] for mn in self.mninfo), 0)
+        assert_equal(sum(other.protx("info", mn.proTxHash, penalising)["state"]["PoSePenalty"] for mn in self.mninfo), 0)
+        self.disconnect_nodes(index, 0)
+
+
+if __name__ == '__main__':
+    Bls24DkgErrorsTest().main()
