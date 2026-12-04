@@ -724,7 +724,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
                                                       [&](const COutPoint& outpoint) { return ChainOutputAtTip(outpoint); }, is_tip);
         // A lock that waits for its transaction has no answer to that question, and gets no
         // more than these blocks to wait for one
-        m_is_manager.RemoveLocksThatWaitedSince(pindex->nHeight - MAX_BLOCKS_A_LOCK_WAITS_AT_ECDSA_RETIREMENT);
+        m_is_manager.RemoveLocksThatWaitedSince(pindex->nHeight - MAX_BLOCKS_A_LOCK_WAITS_AT_ECDSA_RETIREMENT, pindex->nHeight);
     }
 }
 

@@ -135,11 +135,13 @@ void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsen
     pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock, /*verified=*/false, tip_height});
 }
 
-size_t CInstantSendManager::RemoveLocksThatWaitedSince(int height)
+size_t CInstantSendManager::RemoveLocksThatWaitedSince(int height, int tip_height)
 {
     LOCK(cs_pendingLocks);
     size_t removed{0};
     for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
+        // (GetTipHeight() says 0 while it has no tip)
+        if (it->second.parked_height <= 0) it->second.parked_height = tip_height;
         if (it->second.parked_height > height) {
             ++it;
             continue;

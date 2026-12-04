@@ -237,9 +237,10 @@ public:
      * It acts on nothing while it waits. One that is for a transaction no block can hold
      * would wait for good, in a queue that takes no new lock when it is full. So such a lock
      * waits for a bounded number of blocks: this drops the ones that began to wait at height
-     * or before, and they count as known (AlreadyHave) until ForgetLocksThatWaitedOut().
+     * or before, and they count as known (AlreadyHave) until ForgetLocksThatWaitedOut(). A
+     * lock that came when the height of the tip was not known begins to wait at tip_height.
      */
-    size_t RemoveLocksThatWaitedSince(int height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    size_t RemoveLocksThatWaitedSince(int height, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     /** On a chain where ECDSA is not retired, a lock that was dropped for waiting may bind: it is looked at when it comes again. */
     void ForgetLocksThatWaitedOut() EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 

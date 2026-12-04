@@ -942,9 +942,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // as he sent it. From then on what conflicts gives way only when the transaction has
     // passed every check, its scripts included, and is added (Finalize), and never for one
     // that is then refused or was only being tried.
-    ws.m_lock_waits = m_isman && m_isman->IsWaitingForTx(hash) && pqsig::IsEcdsaRetiredAtTip();
-    if (ws.m_lock_waits) {
-        // (Finalize)
+    if (pqsig::IsEcdsaRetiredAtTip() && m_isman && m_isman->IsWaitingForTx(hash)) {
+        ws.m_lock_waits = true;
     } else if (m_isman && m_isman->IsWaitingForTx(hash)) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
