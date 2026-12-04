@@ -9,6 +9,7 @@
 #include <bls/bls.h>
 #include <consensus/amount.h>
 #include <evo/dmn_types.h>
+#include <pqmn/keys.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <uint256.h>
@@ -95,6 +96,13 @@ struct ExistingProviderCollateral {
 
 using ProviderCollateral = std::variant<FundProviderCollateral, ExistingProviderCollateral>;
 
+//! A registration that takes over the collateral of a masternode: the masternode and its
+//! lattice owner key, which signs for the move
+struct ProviderPqMove {
+    uint256 pro_tx_hash;
+    pqmn::CSecretKey owner_key;
+};
+
 struct ProviderRegistrationRequest {
     MnType type{MnType::Regular};
     ProviderCollateral collateral;
@@ -110,6 +118,12 @@ struct ProviderRegistrationRequest {
     std::optional<CTxDestination> fee_source;
     bool use_legacy_bls_scheme{false};
     bool submit{true};
+    //! Lattice keys to register the masternode with, each with its proof of possession for
+    //! this registration
+    std::vector<pqmn::CKeyEntry> pq_keys;
+    //! Set to spend the collateral of an existing masternode into this registration's own
+    //! collateral output
+    std::optional<ProviderPqMove> pq_move;
 };
 
 struct ProviderUpdateServiceRequest {
@@ -121,6 +135,8 @@ struct ProviderUpdateServiceRequest {
     std::optional<CTxDestination> operator_payout;
     std::optional<CTxDestination> fee_source;
     bool submit{true};
+    //! The operator's lattice key, for a masternode that has one
+    std::optional<pqmn::CSecretKey> pq_operator_key;
 };
 
 struct ProviderUpdateRegistrarRequest {
@@ -133,12 +149,36 @@ struct ProviderUpdateRegistrarRequest {
     std::optional<CTxDestination> fee_source;
     bool use_legacy_bls_scheme{false};
     bool submit{true};
+    //! The owner's lattice key, for a masternode that has one
+    std::optional<pqmn::CSecretKey> pq_owner_key;
 };
 
 struct ProviderRevokeRequest {
     uint256 pro_tx_hash;
     CBLSSecretKey operator_key;
     uint16_t reason{0};
+    std::optional<CTxDestination> fee_source;
+    bool submit{true};
+    //! The operator's lattice key, for a masternode that has one
+    std::optional<pqmn::CSecretKey> pq_operator_key;
+};
+
+//! A ProUpPqTx: lattice keys for a masternode and the lock of its collateral
+struct ProviderPqUpdateRequest {
+    uint256 pro_tx_hash;
+    //! Keys to set, each with its proof of possession for this masternode
+    std::vector<pqmn::CKeyEntry> keys;
+    //! Commit this destination for the collateral
+    std::optional<CTxDestination> lock_destination;
+    //! Remove the commitment
+    bool clear_lock{false};
+    //! The masternode's lattice owner key. Without it, and without an operator key, the wallet
+    //! signs with the ECDSA owner key, which can give the masternode its first lattice owner key.
+    std::optional<pqmn::CSecretKey> owner_key;
+    //! The operator's BLS key: the operator registers or replaces its own lattice key
+    std::optional<CBLSSecretKey> operator_bls_key;
+    //! The operator's current lattice key, for a masternode that has one
+    std::optional<pqmn::CSecretKey> operator_pq_key;
     std::optional<CTxDestination> fee_source;
     bool submit{true};
 };
