@@ -21,10 +21,8 @@
 
 #include <deque>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
-#include <tuple>
 
 class BlockValidationState;
 class CBlock;
@@ -115,26 +113,6 @@ private:
     mutable Mutex minableCommitmentsCs;
     std::map<std::pair<Consensus::LLMQType, uint256>, uint256> minableCommitmentsByQuorum GUARDED_BY(minableCommitmentsCs);
     std::map<uint256, CFinalCommitment> minableCommitments GUARDED_BY(minableCommitmentsCs);
-    //! The hashes of the commitments of quorum types on BLS24-509 that failed their verification: not asked for
-    //! again. One is added per verification that failed, which is two per quorum for peers that proved no
-    //! masternode key: far below this, at which the set is emptied
-    static constexpr size_t MAX_BLS24_REFUSED_COMMITMENTS{1024};
-    Uint256HashSet m_bls24_refused_commitments GUARDED_BY(minableCommitmentsCs);
-    //! How many such commitments of each quorum came from the peers that connected to this node and proved
-    //! no key of a valid masternode (a null hash), and from each valid masternode. A verification that fails
-    //! costs 0.6 to 5.4 G instructions, and the commitment that makes it fail costs its sender a signature:
-    //! only this many are verified for such a source, of a quorum. After that its commitment is taken from
-    //! another masternode, from a peer that this node connected to, or from a block.
-    //!
-    //! A quorum is one DKG: its hash is the block the DKG started at, and whether a commitment of it is valid is
-    //! a matter of that block and of the chain below it. So what was refused stays refused, and what was counted
-    //! stays counted, when blocks above it are disconnected.
-    static constexpr int MAX_BLS24_REFUSED_FROM_OUTSIDERS{2};
-    static constexpr int MAX_BLS24_REFUSED_FROM_MASTERNODE{1};
-    //! The quorums counted are those whose commitment is awaited, a few dozen, for the sources that sent a
-    //! refused one: far below this
-    static constexpr size_t MAX_BLS24_REFUSED_QUORUMS{1024};
-    std::map<std::tuple<Consensus::LLMQType, uint256, uint256>, int> m_bls24_refused_from GUARDED_BY(minableCommitmentsCs);
 
     // Cache the block in which a commitment was mined. Membership in a
     // particular chain is checked on every call so reorgs need no cache flush.
@@ -224,8 +202,6 @@ public:
     //! it returns hash of commitment if it should be relay, otherwise nullopt
     std::optional<CInv> AddMineableCommitment(const CFinalCommitment& fqc) EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     bool HasMineableCommitment(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
-    //! Whether a commitment with this hash was verified and refused (quorum types on BLS24-509 only)
-    bool HasRefusedCommitment(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     bool GetMineableCommitmentByHash(const uint256& commitmentHash, CFinalCommitment& ret) const
         EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     std::optional<std::vector<CFinalCommitment>> GetMineableCommitments(const Consensus::LLMQParams& llmqParams,

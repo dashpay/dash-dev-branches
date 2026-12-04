@@ -919,36 +919,39 @@ class Bls24QuorumsTest(DashTestFramework):
             peer.sync_with_ping()
         node.disconnect_p2ps()
 
-        self.log.info("What a peer that proved no masternode key can have verified of one quorum is two commitments, from however many connections")
-        # The two above were the two. The same bytes are not asked for again
-        peer = node.add_p2p_connection(CommitmentPeer())
-        with node.assert_debug_log([], unexpected_msgs=["is not valid", "invalid aggregated members signature", "invalid quorum signature"]):
-            replayed = peer.announce(own_key, wait=False)
-            peer.sync_with_ping()
-            self.bump_mocktime(1)
-            peer.sync_with_ping()
-            assert replayed in peer.commitments
-        # A commitment that differs in a byte costs its sender a signature and is new to the node:
-        # asked for, and neither decoded past its header nor verified, without a score for a peer
-        # that may relay a valid one
+        self.log.info("Every commitment that fails its verification ends the connection it came on, as one of BLS12-381 does: nothing is counted, and nothing is remembered")
+        # The verification is two signatures whatever the number of signers. A commitment that differs in a byte
+        # costs its sender a signature and a connection
         for secret in (0x5678, 0x9abc, 0xdef0):
-            with node.assert_debug_log(["not verified for a peer without MNAUTH"],
-                                       unexpected_msgs=["is not valid", "invalid aggregated members signature", "invalid quorum signature", "Misbehaving"]):
+            peer = node.add_p2p_connection(CommitmentPeer())
+            with node.assert_debug_log(["invalid aggregated members signature", "is not valid"]):
                 peer.announce(commitment(LLMQ_TEST_BLS24, secret, secret))
-                peer.sync_with_ping()
-        assert peer.is_connected
+                peer.wait_for_disconnect()
         # One that was not asked for is refused by its hash, before anything of it is read
+        peer = node.add_p2p_connection(CommitmentPeer())
         with node.assert_debug_log(["unrequested commitment", "Misbehaving"], unexpected_msgs=["is not valid"]):
             peer.send_and_ping(msg_generic(b"qfcommit", commitment(LLMQ_TEST_BLS24, 0x1111, 0x1111)))
         node.disconnect_p2ps()
-        # That count is of the peers that connected to the node. What a peer that the node connected to sends of
-        # the quorum is verified: by that path a node without a masternode among its peers still gets the
-        # commitment, whoever connected to it first
+        # A peer that the node connected to is as any other
         chosen = node.add_outbound_p2p_connection(CommitmentPeer(), p2p_idx=0, connection_type="outbound-full-relay")
-        with node.assert_debug_log(["invalid aggregated members signature", "is not valid"],
-                                   unexpected_msgs=["not verified for a peer without MNAUTH"]):
+        with node.assert_debug_log(["invalid aggregated members signature", "is not valid"]):
             chosen.announce(commitment(LLMQ_TEST_BLS24, 0x2222, 0x2222))
             chosen.wait_for_disconnect()
+        node.disconnect_p2ps()
+        # A peer that was added by hand is not punished for a score. It is disconnected all the same: it would
+        # have every commitment it sends verified otherwise, for as long as the quorum is not mined
+        manual = CommitmentPeer()
+        manual.p2p_connected_to_node = False
+        manual.peer_accept_connection(connect_cb=lambda address, port: node.addnode(f"{address}:{port}", "onetry"), connect_id=11,
+                                      net=node.chain, timeout_factor=node.timeout_factor, supports_v2_p2p=False, reconnect=False)()
+        manual.wait_for_connect()
+        node.p2ps.append(manual)
+        manual.wait_for_verack()
+        manual.sync_with_ping()
+        assert_equal([p["connection_type"] for p in node.getpeerinfo() if p["subver"] == manual.strSubVer], ["manual"])
+        with node.assert_debug_log(["invalid aggregated members signature", "is not valid"]):
+            manual.announce(commitment(LLMQ_TEST_BLS24, 0x3333, 0x3333))
+            manual.wait_for_disconnect()
         node.disconnect_p2ps()
         # The masternodes form the quorum, and its commitment is mined as ever
         self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
@@ -1027,12 +1030,11 @@ class Bls24QuorumsTest(DashTestFramework):
         return quorum_hash
 
     def test_commitment_reaches_a_miner_without_masternode_peers(self):
-        """What a peer without a key can have verified of a quorum is counted, and the count is of the peers that
-        came to the node. A miner whose own peers are no masternodes takes the quorum's commitment from the peer it
-        connected to, whatever was sent to it before, and mines it."""
+        """A miner whose own peers are no masternodes takes the quorum's commitment from the peer it has, whatever
+        peers that connected to it sent before, and mines it."""
         node = self.nodes[0]
         reference = self.reference()
-        self.log.info("A miner whose only peer is no masternode, and a peer that spends what is verified of a quorum for those that connect to it")
+        self.log.info("A miner whose only peer is no masternode, and peers that send it commitments of the quorum that fail")
         index = len(self.nodes)
         datadir = initialize_datadir(self.options.tmpdir, index, self.chain, self.disable_autoconnect)
         self.append_dip3_config(datadir)
@@ -1062,23 +1064,18 @@ class Bls24QuorumsTest(DashTestFramework):
             qc.quorumSig = qc.membersSig = reference.encode(reference.sign(secret, signed), SIG_SIZE_BLS24_509)
             return qc.serialize()
 
-        # Two commitments that are refused, from two connections: the third is not verified
-        for secret in (0x5151, 0x5252):
+        # Commitments that are refused, from three connections: each is verified, and ends its connection
+        for secret in (0x5151, 0x5252, 0x5353):
             peer = miner.add_p2p_connection(CommitmentPeer())
             with miner.assert_debug_log(["invalid aggregated members signature"]):
                 peer.announce(refused_commitment(secret))
                 peer.wait_for_disconnect()
-        peer = miner.add_p2p_connection(CommitmentPeer())
-        with miner.assert_debug_log(["not verified for a peer without MNAUTH"], unexpected_msgs=["is not valid"]):
-            peer.announce(refused_commitment(0x5353))
-            peer.sync_with_ping()
         miner.disconnect_p2ps()
         force_finish_mnsync(miner)
 
         # The masternodes run the DKG, and the controller has the commitment from them. The miner takes it from
         # the controller
-        with miner.assert_debug_log([f"received commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24}"],
-                                    unexpected_msgs=[f"commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24} not verified"], timeout=60):
+        with miner.assert_debug_log([f"received commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24}"], timeout=60):
             self.dkg_until_commitment()
             self.bump_mocktime(1)
         # and mines it: the quorum forms with the miner's blocks alone

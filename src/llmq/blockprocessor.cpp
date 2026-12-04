@@ -89,28 +89,17 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
         return {};
     }
 
-    // A commitment of a quorum type on BLS24-509 costs 36 M instructions to decode and, with its
-    // signers' keys summed, 0.6 to 5.4 G to verify, against 1.5 M and 72 to 295 M on BLS12-381.
-    // So for such a type nothing is decoded or verified before every check that needs neither has
-    // passed, which a peer that proved no masternode key cannot get around.
+    // A commitment of a quorum type on BLS24-509 costs 36 M instructions to decode, against 1.5 M on BLS12-381,
+    // and a peer is not scored for one that is merely of no use (an unknown block, a quorum that is mined or too
+    // old). So for such a type nothing is decoded before every check that needs no key has passed. What follows
+    // is what follows on BLS12-381: the two signatures are verified, at a cost that hardly grows with the number
+    // of signers (utils::VerifyMembersSig), and a commitment that fails ends the connection it came on
+    // (PeerManagerImpl::MaybeDiscourageAndDisconnect).
     // Only where the deployment is active: until then such a message is dealt with as without the curve.
     const bool bls24_message{
         bls24::Enabled() && vRecv.size() > 2 &&
         Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2]))) &&
         GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
-    // What is verified of a quorum is counted by where it comes from. A valid masternode has one refused
-    // commitment of a quorum, on whatever connection it comes back; a masternode that is banned is no such
-    // peer, as its key costs nothing to keep. The peers that connected to this node and proved no such key have
-    // two of a quorum between them. A peer that this node chose to connect to has what a connection has on
-    // develop, one: it is the path by which a node without a masternode among its peers still gets the
-    // commitment, and nobody takes that path away by connecting first, as that would take the node's own
-    // outbound connections.
-    uint256 masternode;
-    if (bls24_message && !peer.GetVerifiedProRegTxHash().IsNull() &&
-        m_dmnman.GetListAtChainTip().GetValidMN(peer.GetVerifiedProRegTxHash()) != nullptr) {
-        masternode = peer.GetVerifiedProRegTxHash();
-    }
-    const bool outsider{masternode.IsNull() && peer.IsInboundConn()};
     const auto unrequested = [&] {
         LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- unrequested commitment from peer=%d\n", __func__,
                  peer.GetId());
@@ -176,8 +165,8 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
             if (!DeploymentActiveAfter(pQuorumBaseBlockIndex, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_V19)) {
                 return true;
             }
-            // No block takes a commitment of a type that is not enabled, so none is worth its verification: that of a
-            // type on BLS24-509 costs a sum over every member's key. Without a score, as for a quorum that is too old
+            // No block takes a commitment of a type that is not enabled, so none is worth its verification. Without
+            // a score, as for a quorum that is too old.
             // Where the deployment is active: until then every type is dealt with as without the curve.
             if (m_chainman.GetConsensus().HasBls24Quorums() &&
                 GetBls24State(m_chainman, active_chainstate.m_chain.Tip()).enabled &&
@@ -231,25 +220,6 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
             // Read in full below, which fails the same way
         }
         if (read_before_keys && checked_without_keys(before_keys, /*shallow=*/true)) return ret;
-        const auto spent = [&]() {
-            LOCK(minableCommitmentsCs);
-            const auto it{
-                m_bls24_refused_from.find(std::make_tuple(before_keys.llmqType, before_keys.quorumHash, masternode))};
-            return it != m_bls24_refused_from.end() &&
-                   it->second >=
-                       (masternode.IsNull() ? MAX_BLS24_REFUSED_FROM_OUTSIDERS : MAX_BLS24_REFUSED_FROM_MASTERNODE);
-        };
-        if (read_before_keys && (outsider || !masternode.IsNull()) && spent()) {
-            // This source has spent what is verified for it of this quorum. Without a score: the peer may relay
-            // a valid one. That one is not known for it: the request that was answered was this peer's, and the
-            // commitment is asked for from the next peer that announces it.
-            LogPrint(BCLog::LLMQ,
-                     "CQuorumBlockProcessor::%s -- commitment for quorum %s:%d not verified for a peer %s, "
-                     "peer=%d\n",
-                     __func__, before_keys.quorumHash.ToString(), std23::to_underlying(before_keys.llmqType),
-                     masternode.IsNull() ? "without MNAUTH" : "whose masternode sent one that was refused", peer.GetId());
-            return ret;
-        }
     }
 
     vRecv >> qc;
@@ -272,18 +242,6 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
         LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment for quorum %s:%d is not valid quorumIndex[%d] nversion[%d], peer=%d\n",
                  __func__, qc.quorumHash.ToString(),
                  std23::to_underlying(qc.llmqType), qc.quorumIndex, qc.nVersion, peer.GetId());
-        if (bls24_message) {
-            LOCK(minableCommitmentsCs);
-            // The same bytes are not asked for again, and what is verified of this quorum for the source is
-            // counted
-            if (m_bls24_refused_commitments.size() >= MAX_BLS24_REFUSED_COMMITMENTS)
-                m_bls24_refused_commitments.clear();
-            m_bls24_refused_commitments.insert(raw_hash);
-            if (outsider || !masternode.IsNull()) {
-                if (m_bls24_refused_from.size() >= MAX_BLS24_REFUSED_QUORUMS) m_bls24_refused_from.clear();
-                ++m_bls24_refused_from[std::make_tuple(qc.llmqType, qc.quorumHash, masternode)];
-            }
-        }
         ret.m_error = MisbehavingError{100};
         return ret;
     }
@@ -1376,12 +1334,6 @@ std::optional<std::vector<const CBlockIndex*>> TraverseScanSequences(bool indexe
         }
     }
     return ret;
-}
-
-bool CQuorumBlockProcessor::HasRefusedCommitment(const uint256& hash) const
-{
-    LOCK(minableCommitmentsCs);
-    return m_bls24_refused_commitments.count(hash) != 0;
 }
 
 bool CQuorumBlockProcessor::HasMineableCommitment(const uint256& hash) const

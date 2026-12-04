@@ -9,6 +9,7 @@
 #include <banman.h>
 #include <blockencodings.h>
 #include <blockfilter.h>
+#include <bls24/enabled.h>
 #include <chainparams.h>
 #include <common/args.h>
 #include <consensus/amount.h>
@@ -2530,8 +2531,7 @@ bool PeerManagerImpl::AlreadyHave(const CInv& inv)
         return false;
 
     case MSG_QUORUM_FINAL_COMMITMENT:
-        return m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(inv.hash) ||
-               m_chainman.ActiveEvo().quorum_block_processor->HasRefusedCommitment(inv.hash);
+        return m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(inv.hash);
     case MSG_QUORUM_RECOVERED_SIG:
     // TODO: move it to NetSigning
         return m_llmq_ctx.sigman->AlreadyHave(inv);
@@ -6029,6 +6029,16 @@ bool PeerManagerImpl::MaybeDiscourageAndDisconnect(CNode& pnode, Peer& peer)
     }
 
     if (pnode.IsManualConn()) {
+        if (bls24::Enabled()) {
+            // On a network with BLS24-509 what a peer can have verified is bounded, in every message of the curve
+            // that is verified before it is known to be of use (a commitment, a recovered signature, a Platform
+            // ban, a CoinJoin queue or transaction), by this: a verification that fails ends the connection. A
+            // peer that was added by hand is disconnected for that, and not discouraged: whoever added it may
+            // add it again.
+            LogPrint(BCLog::NET, "Warning: disconnecting but not discouraging manually connected peer %d!\n", peer.m_id);
+            pnode.fDisconnect = true;
+            return true;
+        }
         // We never disconnect or discourage manual peers for bad behavior
         LogPrintf("Warning: not punishing manually connected peer %d!\n", peer.m_id);
         return false;
