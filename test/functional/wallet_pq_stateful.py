@@ -746,7 +746,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
 
     def stateless_until_peers_have_shown_the_tip(self, node, other):
         self.log.info("After a start a wallet signs stateless until three peers of the node's own choosing have shown the block at its tip")
-        waiting = "fewer than three peers that it chose itself"
+        waiting = "shown the block at its tip or a later one"
         wallet = self.stateful_wallet(node, "started")
         address = wallet.pqgetnewaddress()
         coins = self.fund(address, 3)
@@ -804,6 +804,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         second = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=2)
         second.send_and_ping(at_tip)
         stateless(waiting)
+        stateless("fewer than three peers that it chose itself, in different parts of the network")
         # Three of them
         third = node.add_outbound_p2p_connection(P2PInterface(), p2p_idx=3)
         third.send_and_ping(at_tip)
