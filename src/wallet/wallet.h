@@ -554,6 +554,9 @@ private:
     size_t m_pq_spend_watch_scripts GUARDED_BY(cs_wallet){0};
     //! The wallet's transactions are loaded: what it tells the node from here on is all of them
     bool m_pq_spend_watch_ready GUARDED_BY(cs_wallet){false};
+    //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
+    //! of them: all of them once the wallet is loaded.
+    std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
     //! The seed this wallet generated in this session, if it did
@@ -752,8 +755,19 @@ public:
      * of yet, among them those of `added`. Nothing for any other wallet.
      */
     void SyncPQSpendWatch(const CWalletTx* added = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA is retired, and what spends from it. */
+    /**
+     * Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA
+     * is retired, and what spends from it. Why it was put aside is recorded with it.
+     */
     void AbandonLostToEcdsaRetirement(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether the transaction is abandoned, and was for the retirement of ECDSA. */
+    bool IsAbandonedForEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * On a chain where ECDSA is not retired, what AbandonLostToEcdsaRetirement put aside is a
+     * payment again: a reorganisation has undone the retirement. It is taken up again and
+     * sent to the node. If the chain retires ECDSA anew, it is put aside anew.
+     */
+    void ReviveLostToEcdsaRetirement() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */
     bool SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsTxChainLocked(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

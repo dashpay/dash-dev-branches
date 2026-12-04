@@ -236,6 +236,10 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(node.getpqinfo()["ecdsa_retired"], False)
         last_legacy = self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), legacy_address)
         last_legacy_txid = legacy_node.sendrawtransaction(last_legacy)
+        # and a payment of that kind to the wallet of another node
+        owed_address = third.getnewaddress()
+        owed_amount = Decimal(5) - Decimal("0.001")
+        owed_txid = legacy_node.sendrawtransaction(self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), owed_address))
         pq_spend_txid = node.sendrawtransaction(self.spend(node, *utxos["shrincs"].pop(), Decimal(5), addresses["slhdsa"]))
         hybrid_spend_txid = node.sendrawtransaction(self.spend(node, *utxos["hybrid"].pop(), Decimal(5), addresses["slhdsa"]))
         self.sync_mempools(self.net())
@@ -248,6 +252,12 @@ class PQRetirementTest(BitcoinTestFramework):
             assert pq_spend_txid in mempool
             assert hybrid_spend_txid in mempool
         assert_equal(node.getdeploymentinfo()["pq_retirement"]["ecdsa_retired"], True)
+
+        def owed_put_aside():
+            """Whether the wallet of who paid and the wallet of who is paid have put the payment aside."""
+            return [wallet.gettransaction(owed_txid)["details"][0]["abandoned"] for wallet in (legacy_node, third)]
+        self.wait_until(lambda: owed_put_aside() == [True, True])
+        assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
 
         self.log.info("ECDSA-only spends are refused by the mempool and in blocks")
         assert_equal(node.testmempoolaccept([last_legacy])[0]["reject-reason"], RETIRED)
@@ -296,6 +306,52 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(node.getpqinfo()["ecdsa_retired"], True)
         assert last_legacy_txid not in node.getrawmempool()
         self.connect_nodes(0, 1)
+
+        self.log.info("What wallets put aside for the retirement is a payment again when a reorganisation undoes the retirement")
+        assert_equal(owed_put_aside(), [True, True])
+
+        def owed_in_every_mempool():
+            # Who paid and who is paid send it to their own nodes; the third node has it from a peer
+            self.bump_mocktime(1)
+            return all(owed_txid in n.getrawmempool() for n in self.net())
+        for n in self.net():
+            n.invalidateblock(boundary)
+            assert_equal(n.getpqinfo()["ecdsa_retired"], False)
+        # Both wallets take it up and send it to their nodes
+        self.wait_until(owed_in_every_mempool)
+        self.wait_until(lambda: owed_put_aside() == [False, False])
+        assert_equal(third.getreceivedbyaddress(owed_address, 0), owed_amount)
+        assert_equal(third.getreceivedbyaddress(owed_address, 1), 0)
+        # When the chain retires ECDSA anew, it is put aside anew
+        for n in self.net():
+            n.reconsiderblock(boundary)
+        self.sync_blocks(self.net())
+        assert_equal(node.getbestblockhash(), tip)
+        self.wait_until(lambda: owed_put_aside() == [True, True])
+        assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
+        assert all(owed_txid not in n.getrawmempool() for n in self.net())
+        # On a chain without the proof it is a payment like any other, and a block takes it
+        proof_block = node.getblockhash(tripwire_height)
+        for n in self.net():
+            n.invalidateblock(proof_block)
+            assert "tripwire_height" not in n.getpqinfo()
+        self.wait_until(owed_in_every_mempool)
+        self.generateblock(node, node.getnewaddress(), [owed_txid], sync_fun=lambda: self.sync_blocks(self.net()))
+        assert "tripwire_height" not in node.getpqinfo()
+        self.wait_until(lambda: [wallet.gettransaction(owed_txid)["confirmations"] for wallet in (legacy_node, third)] == [1, 1])
+        assert_equal(owed_put_aside(), [False, False])
+        assert_equal(third.getreceivedbyaddress(owed_address, 1), owed_amount)
+        # The chain with the proof has more work, and has the retirement
+        for n in self.net():
+            n.reconsiderblock(proof_block)
+        self.sync_blocks(self.net())
+        assert_equal(node.getbestblockhash(), tip)
+        self.wait_until(lambda: all(n.getrawmempool() == [] for n in self.net()))
+        for n in self.net():
+            n.syncwithvalidationinterfacequeue()
+        assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
+        assert_equal(third.gettransaction(owed_txid)["confirmations"], 0)
+        self.assert_same_state(self.net())
 
         self.log.info("Nodes that restart, reindex or sync from nothing agree")
         self.restart_node(0, self.pq_args)

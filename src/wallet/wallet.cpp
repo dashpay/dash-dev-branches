@@ -106,6 +106,11 @@ struct KeyOriginInfo;
 using interfaces::FoundBlock;
 
 namespace wallet {
+
+//! Under this name a transaction's record says why the wallet abandoned it, if not for the user
+static const std::string ABANDONED_FOR{"abandoned_for"};
+static const std::string ABANDONED_FOR_ECDSA_RETIREMENT{"ecdsa-retirement"};
+
 static isminetype InputIsMine(const CWallet& wallet, const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
@@ -1500,14 +1505,54 @@ bool CWallet::AbandonTransaction(const uint256& hashTx)
 void CWallet::AbandonLostToEcdsaRetirement(const uint256& txid)
 {
     AssertLockHeld(cs_wallet);
-    RecursiveUpdateTxState(txid, [](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+    RecursiveUpdateTxState(txid, [this](CWalletTx& wtx) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
         if (wtx.isConfirmed() || wtx.InMempool() || wtx.isBlockConflicted() || wtx.isAbandoned()) return TxUpdate::UNCHANGED;
         // An InstantSend lock it had binds nothing from here on: no node holds an input for a
         // transaction that no block can hold. What it spent is the wallet's again.
         wtx.fIsInstantSendLocked = false;
         wtx.m_state = TxStateInactive{/*abandoned=*/true};
+        wtx.mapValue[ABANDONED_FOR] = ABANDONED_FOR_ECDSA_RETIREMENT;
+        m_abandoned_for_ecdsa_retirement.insert(wtx.GetHash());
         return TxUpdate::NOTIFY_CHANGED;
     });
+}
+
+bool CWallet::IsAbandonedForEcdsaRetirement(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    if (!wtx.isAbandoned()) return false;
+    const auto it{wtx.mapValue.find(ABANDONED_FOR)};
+    return it != wtx.mapValue.end() && it->second == ABANDONED_FOR_ECDSA_RETIREMENT;
+}
+
+void CWallet::ReviveLostToEcdsaRetirement()
+{
+    AssertLockHeld(cs_wallet);
+    if (m_abandoned_for_ecdsa_retirement.empty() || m_pq_chain_state.ecdsa_retired) return;
+    WalletBatch batch(GetDatabase());
+    unsigned int revived{0};
+    for (const uint256& txid : std::exchange(m_abandoned_for_ecdsa_retirement, {})) {
+        const auto it{mapWallet.find(txid)};
+        if (it == mapWallet.end()) continue;
+        CWalletTx& wtx{it->second};
+        // One that is in the mempool or in a block again, or that the user abandoned since,
+        // keeps its state and only loses the note of why it was put aside
+        const bool abandoned_for_it{IsAbandonedForEcdsaRetirement(wtx)};
+        if (wtx.mapValue.erase(ABANDONED_FOR) == 0) continue;
+        if (abandoned_for_it) {
+            wtx.m_state = TxStateInactive{/*abandoned=*/false};
+            ++revived;
+        }
+        wtx.MarkDirty();
+        batch.WriteTx(wtx);
+        MarkInputsDirty(wtx.tx);
+        NotifyTransactionChanged(wtx.GetHash(), CT_UPDATED);
+    }
+    if (revived == 0) return;
+    fAnonymizableTallyCached = false;
+    fAnonymizableTallyCachedNonDenom = false;
+    WalletLogPrintf("ECDSA is not retired on this chain any more: %u transactions that were put aside for the retirement are sent again\n", revived);
+    ResubmitWalletTransactions(/*relay=*/true, /*force=*/true);
 }
 
 bool CWallet::SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const
@@ -1813,6 +1858,7 @@ void CWallet::blockDisconnected(const interfaces::BlockInfo& block)
     assert(block.data);
     LOCK(cs_wallet);
     RefreshPQChainState();
+    ReviveLostToEcdsaRetirement();
 
     // At block disconnection, this will change an abandoned transaction to
     // be unconfirmed, whether or not the transaction is added back to the mempool.
@@ -4116,6 +4162,17 @@ const CAddressBookData* CWallet::FindAddressBookEntry(const CTxDestination& dest
 
 void CWallet::postInitProcess()
 {
+    {
+        // What a session before this one put aside for the retirement of ECDSA, on a chain
+        // that has none now
+        LOCK(cs_wallet);
+        for (const auto& [txid, wtx] : mapWallet) {
+            if (wtx.mapValue.count(ABANDONED_FOR) > 0) m_abandoned_for_ecdsa_retirement.insert(txid);
+        }
+        RefreshPQChainState();
+        ReviveLostToEcdsaRetirement();
+    }
+
     // Add wallet transactions that aren't already in a block to mempool
     // Do this here as mempool requires genesis block to be loaded
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
@@ -4884,7 +4941,9 @@ void CWallet::SyncPQSpendWatch(const CWalletTx* added)
 bool CWallet::IsLostToEcdsaRetirement(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
-    return m_pq_chain_state.ecdsa_retired && MayBeLostToEcdsaRetirement(wtx);
+    // What was put aside for the retirement stays lost until it is taken up again
+    // (ReviveLostToEcdsaRetirement), also on a chain that a reorganisation left without one
+    return IsAbandonedForEcdsaRetirement(wtx) || (m_pq_chain_state.ecdsa_retired && MayBeLostToEcdsaRetirement(wtx));
 }
 
 bool CWallet::MayBeLostToEcdsaRetirement(const CWalletTx& wtx) const

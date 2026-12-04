@@ -448,6 +448,7 @@ static std::vector<RPCResult> TransactionDescriptionString()
            {RPCResult::Type::STR, "DS", /*optional=*/true, "Set to \"1\" if the transaction is a CoinJoin send."},
            {RPCResult::Type::STR, "comment", /*optional=*/true, "If a comment is associated with the transaction."},
            {RPCResult::Type::STR, "to", /*optional=*/true, "If a comment to is associated with the transaction."},
+           {RPCResult::Type::STR, "abandoned_for", /*optional=*/true, "Why the wallet put the transaction aside by itself: \"ecdsa-retirement\" if no block can hold it since ECDSA was retired. Such a transaction is sent again if a reorganisation undoes the retirement."},
            {RPCResult::Type::ARR, "parent_descs", /*optional=*/true, "Only if 'category' is 'received'. List of parent descriptors for the output script of this coin.", {
                {RPCResult::Type::STR, "desc", "The descriptor string."},
            }}};
