@@ -793,6 +793,13 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, g_msgproc_mutex);
     [[nodiscard]] MessageProcessingResult ProcessPlatformBanMessage(NodeId node, std::string_view msg_type, DataStream& vRecv)
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, g_msgproc_mutex);
+    /** Whether a Platform ban's quorum is one of the keepOldConnections newest at the tip or at its requested height;
+     *  std::nullopt when the local quorum state cannot tell */
+    std::optional<bool> IsPlatformBanQuorumRecent(Consensus::LLMQType llmq_type, const uint256& quorum_hash,
+                                                  int requested_height) const;
+    /** Platform bans refused because their quorum was not recent: the refusal does not depend on the signature, so a
+     *  replay is dropped before it is verified again */
+    CRollingBloomFilter m_refused_platform_bans GUARDED_BY(g_msgproc_mutex){1000, 0.000'001};
 
     /** Various helpers for headers processing, invoked by ProcessHeadersMessage() */
     /** Deal with state tracking and headers sync for peers that send the
@@ -3883,6 +3890,22 @@ void PeerManagerImpl::PostProcessMessage(MessageProcessingResult&& result, NodeI
     }
 }
 
+std::optional<bool> PeerManagerImpl::IsPlatformBanQuorumRecent(Consensus::LLMQType llmq_type,
+                                                               const uint256& quorum_hash, int requested_height) const
+{
+    const auto& qman = *m_chainman.ActiveEvo().qman;
+    if (llmq::IsQuorumActive(llmq_type, qman, quorum_hash)) return true;
+    const CBlockIndex* requested = WITH_LOCK(::cs_main, return m_chainman.ActiveChain()[requested_height]);
+    const auto llmq_params = m_chainparams.GetLLMQ(llmq_type);
+    if (requested == nullptr || !llmq_params) return false;
+    try {
+        const auto quorums = qman.ScanQuorums(llmq_type, requested, llmq_params->keepOldConnections);
+        return std::ranges::any_of(quorums, [&quorum_hash](const auto& q) { return q->qc->quorumHash == quorum_hash; });
+    } catch (const evo::LocalStateError&) {
+        return std::nullopt;
+    }
+}
+
 MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, std::string_view msg_type, DataStream& vRecv)
 {
     if (msg_type != NetMsgType::PLATFORMBAN) return {};
@@ -3903,7 +3926,7 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
     // first hop is always unsolicited by design. See p2p_platform_ban.py.
     MessageProcessingResult ret{};
     ret.m_to_erase = CInv{MSG_PLATFORM_BAN, hash};
-    if (m_mn_metaman.AlreadyHavePlatformBan(hash)) {
+    if (m_mn_metaman.AlreadyHavePlatformBan(hash) || m_refused_platform_bans.contains(hash)) {
         return ret;
     }
 
@@ -3944,7 +3967,6 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
         ret.m_error = MisbehavingError{100};
         return ret;
     }
-
     const std::string PLATFORM_BAN_REQUESTID_PREFIX = "PlatformPoSeBan";
     const auto data = std::make_pair(ban_msg.m_protx_hash, ban_msg.m_requested_height);
     const uint256 request_id = ::SerializeHash(std::make_pair(PLATFORM_BAN_REQUESTID_PREFIX, data));
@@ -3955,6 +3977,15 @@ MessageProcessingResult PeerManagerImpl::ProcessPlatformBanMessage(NodeId node, 
     if (!ban_msg.m_signature.VerifyInsecure(quorum->qc->quorumPublicKey, signHash.Get())) {
         LogPrintf("PLATFORMBAN -- hash: %s protx_hash: %s request_id: %s msg_hash: %s sig validation failed\n", hash.ToString(), ban_msg.m_protx_hash.ToString(), request_id.ToString(), msg_hash.ToString());
         ret.m_error = MisbehavingError{100};
+        return ret;
+    }
+
+    if (const auto recent = IsPlatformBanQuorumRecent(llmq_type, quorum->qc->quorumHash, ban_msg.m_requested_height);
+        !recent.value_or(false)) {
+        // Not scored: peers that predate this check accept and relay such bans.
+        LogPrint(BCLog::NET, "PLATFORMBAN -- hash: %s protx_hash: %s quorum_hash: %s is not recent\n", hash.ToString(),
+                 ban_msg.m_protx_hash.ToString(), ban_msg.m_quorum_hash.ToString());
+        if (recent.has_value()) m_refused_platform_bans.insert(hash);
         return ret;
     }
 
