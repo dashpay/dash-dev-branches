@@ -4,6 +4,7 @@
 
 #include <bls/bls.h>
 #include <bls/bls_ies.h>
+#include <bls24/bls24.h>
 #include <chain.h>
 #include <chainlock/chainlock.h>
 #include <chainparams.h>
@@ -427,6 +428,47 @@ BOOST_AUTO_TEST_CASE(final_commitment_versions)
     BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, false, true), 5);
     BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, true, true), 6);
     BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, false, false), 5);
+}
+
+BOOST_AUTO_TEST_CASE(members_signature_of_a_commitment)
+{
+    // The signers of a commitment sign its hash with their operator keys, and the commitment carries one signature
+    // for them all. On BLS12-381 it is the aggregate with factors. On BLS24-509 it is the sum, verified against
+    // the sum of the keys: every such key was registered with a proof of possession.
+    constexpr size_t N{5};
+    const uint256 hash{InsecureRand256()};
+    for (const BLSScheme scheme : {BLSScheme::Basic, BLSScheme::Bls24}) {
+        std::vector<CBLSPublicKey> pks;
+        std::vector<CBLSSignature> sigs;
+        for (size_t i{0}; i < N; i++) {
+            const CBLSSecretKey sk{NewKey(BLSCurveOf(scheme))};
+            pks.push_back(sk.GetPublicKey());
+            sigs.push_back(sk.Sign(hash));
+        }
+        const CBLSSignature members_sig{llmq::utils::AggregateMembersSig(sigs, pks, hash, scheme)};
+        BOOST_REQUIRE(members_sig.IsValid());
+        BOOST_CHECK(llmq::utils::VerifyMembersSig(members_sig, pks, hash, scheme));
+        BOOST_CHECK((llmq::utils::BlsCheck{members_sig, pks, hash, "members", scheme})());
+        // Not of fewer signers, of another hash, or of one signer more than signed
+        BOOST_CHECK(!llmq::utils::VerifyMembersSig(members_sig, Span{pks}.first(N - 1), hash, scheme));
+        BOOST_CHECK(!llmq::utils::VerifyMembersSig(members_sig, pks, InsecureRand256(), scheme));
+        BOOST_CHECK(!llmq::utils::VerifyMembersSig(llmq::utils::AggregateMembersSig(Span{sigs}.first(N - 1),
+                                                                                    Span{pks}.first(N - 1), hash, scheme),
+                                                   pks, hash, scheme));
+        // Each curve has its rule and refuses what the other's rule makes
+        const CBLSSignature sum{CBLSSignature::AggregateInsecure(sigs)};
+        if (scheme == BLSScheme::Bls24) {
+            BOOST_CHECK(members_sig == sum);
+            BOOST_CHECK(!CBLSSignature::AggregateSecure(sigs, pks, hash).IsValid());
+            BOOST_CHECK(!members_sig.VerifySecureAggregated(pks, hash));
+            BOOST_CHECK(!llmq::utils::VerifyMembersSig(members_sig, pks, hash, BLSScheme::Basic));
+        } else {
+            BOOST_CHECK(members_sig == CBLSSignature::AggregateSecure(sigs, pks, hash));
+            BOOST_CHECK(!llmq::utils::VerifyMembersSig(sum, pks, hash, scheme));
+            BOOST_CHECK(!(llmq::utils::BlsCheck{sum, pks, hash, "sum", scheme})());
+            BOOST_CHECK(!llmq::utils::VerifyMembersSig(members_sig, pks, hash, BLSScheme::Bls24));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_CASE(recovered_signatures_and_signature_shares)
@@ -1074,6 +1116,37 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
     state = TxValidationState{};
     BOOST_CHECK(!bad.IsTriviallyValid(state, true));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
+    // A key that is chosen to cancel another masternode's in a sum of keys: a key of one's own less that key.
+    // Nobody has its secret, and the proof that the secret of one's own key makes is none for it. Were such a
+    // key registered, the signature of its holder alone would be "the signature of both" under the sum of the
+    // two keys, which is what the members' signature of a commitment is verified against.
+    {
+        const CBLSSecretKey own{NewKey()}, other{NewKey()};
+        bls24::G2 rogue_point, own_point;
+        BOOST_REQUIRE(rogue_point.Decode(other.GetPublicKey().ToByteVector(BLSScheme::Bls24)));
+        BOOST_REQUIRE(own_point.Decode(own.GetPublicKey().ToByteVector(BLSScheme::Bls24)));
+        bls24::Scalar minus_one{bls24::GroupOrder()};
+        --minus_one.back();
+        rogue_point.Mul(minus_one.data());
+        rogue_point.Add(own_point);
+        std::vector<uint8_t> rogue_bytes(bls24::G2_SIZE);
+        rogue_point.Encode(rogue_bytes.data());
+        CBLSPublicKey rogue;
+        rogue.SetBytes(rogue_bytes, BLSScheme::Bls24);
+        BOOST_REQUIRE(rogue.IsValid());
+        const uint256 hash{InsecureRand256()};
+        std::vector<CBLSPublicKey> both{other.GetPublicKey(), rogue};
+        BOOST_CHECK(own.Sign(hash).VerifyAggregatedOfPossessedKeys(both, hash));
+        bad = ptx;
+        bad.pubKeyOperatorBls24 = rogue;
+        for (const CBLSSecretKey& prover : {own, other, key}) {
+            bad.possession = prover.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash));
+            state = TxValidationState{};
+            BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+            BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
+        }
+        bad = ptx;
+    }
     // The proof this key made for another masternode, for another chain, and for nothing in particular
     for (const auto& context : {CProUpBls24Tx::PossessionContext(InsecureRand256()),
                                 [&] {
@@ -1094,9 +1167,18 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
     const uint256 genesis{Params().GenesisBlock().GetHash()};
     BOOST_CHECK(std::equal(genesis.begin(), genesis.end(), context.begin() + 32));
     BOOST_CHECK(bad.IsTriviallyValid(state, /*check_sigs=*/false));
-    bad.possession = key.Sign(::SerializeHash(key.GetPublicKey()));
-    state = TxValidationState{};
-    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+    // A signature of the key is no proof: of the hash of the key, or of the very bytes that the proof signs,
+    // hashed as a message is. A proof is mapped to the curve under a tag of its own.
+    for (const uint256& signed_hash : {::SerializeHash(key.GetPublicKey()), [&] {
+                                           std::vector<uint8_t> message{key.GetPublicKey().ToByteVector(BLSScheme::Bls24)};
+                                           message.insert(message.end(), context.begin(), context.end());
+                                           return Hash(message);
+                                       }()}) {
+        bad.possession = key.Sign(signed_hash);
+        state = TxValidationState{};
+        BOOST_CHECK(!bad.IsTriviallyValid(state, true));
+        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
+    }
 
     // No key, and a key of the other curve
     bad = ptx;

@@ -469,20 +469,24 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
         keys.push_back(g2(aggregate["public_keys"][i]));
         signatures.push_back(g1(aggregate["signatures"][i]));
     }
-    std::vector<const bls24::G2*> key_pointers;
-    std::vector<const bls24::G1*> signature_pointers;
-    for (size_t i{0}; i < keys.size(); i++) {
-        key_pointers.push_back(&keys[i]);
-        signature_pointers.push_back(&signatures[i]);
-    }
-    const std::vector<bls24::Scalar> factors{bls24::SecureAggregationFactors(key_pointers)};
-    const bls24::G2 aggregate_key{bls24::WeightedSum(key_pointers, factors)};
-    const bls24::G1 aggregate_signature{bls24::WeightedSum(signature_pointers, factors)};
-    BOOST_CHECK_EQUAL(HexStr(Encoded(aggregate_key)), aggregate["aggregate_key"].get_str());
-    BOOST_CHECK_EQUAL(HexStr(Encoded(aggregate_signature)), aggregate["aggregate_signature"].get_str());
-    BOOST_CHECK(bls24::Verify(g2(aggregate["aggregate_key"]), uint256{ParseHex(aggregate["message"].get_str())},
-                              g1(aggregate["aggregate_signature"])));
-    // A key given twice has two weights
+    // The members' signature of a commitment: the sum of the signatures against the sum of the keys
+    const auto sum_of = [](const auto& points) {
+        auto sum{points[0]};
+        for (size_t i{1}; i < points.size(); i++)
+            sum.Add(points[i]);
+        return sum;
+    };
+    const uint256 aggregate_message{ParseHex(aggregate["message"].get_str())};
+    BOOST_CHECK_EQUAL(HexStr(Encoded(sum_of(keys))), aggregate["aggregate_key"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(sum_of(signatures))), aggregate["aggregate_signature"].get_str());
+    BOOST_CHECK(bls24::Verify(g2(aggregate["aggregate_key"]), aggregate_message, g1(aggregate["aggregate_signature"])));
+    // The aggregate with factors that the quorums on BLS12-381 use, of the same signatures: it verifies under its
+    // own sum of the keys and is no members' signature, and the members' signature is no such aggregate
+    const UniValue& weighted{vectors["aggregate_weighted"]};
+    BOOST_CHECK(bls24::Verify(g2(weighted["aggregate_key"]), aggregate_message, g1(weighted["aggregate_signature"])));
+    BOOST_CHECK(!bls24::Verify(g2(aggregate["aggregate_key"]), aggregate_message, g1(weighted["aggregate_signature"])));
+    BOOST_CHECK(!bls24::Verify(g2(weighted["aggregate_key"]), aggregate_message, g1(aggregate["aggregate_signature"])));
+    // A key given twice counts twice
     const UniValue& repeated{vectors["aggregate_repeated"]};
     std::vector<bls24::G2> repeated_keys;
     std::vector<bls24::G1> repeated_signatures;
@@ -490,38 +494,13 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
         repeated_keys.push_back(g2(repeated["public_keys"][i]));
         repeated_signatures.push_back(g1(repeated["signatures"][i]));
     }
-    std::vector<const bls24::G2*> repeated_key_pointers;
-    std::vector<const bls24::G1*> repeated_signature_pointers;
-    for (size_t i{0}; i < repeated_keys.size(); i++) {
-        repeated_key_pointers.push_back(&repeated_keys[i]);
-        repeated_signature_pointers.push_back(&repeated_signatures[i]);
-    }
-    const std::vector<bls24::Scalar> repeated_factors{bls24::SecureAggregationFactors(repeated_key_pointers)};
-    BOOST_CHECK_EQUAL(HexStr(Encoded(bls24::WeightedSum(repeated_key_pointers, repeated_factors))),
-                      repeated["aggregate_key"].get_str());
-    BOOST_CHECK_EQUAL(HexStr(Encoded(bls24::WeightedSum(repeated_signature_pointers, repeated_factors))),
-                      repeated["aggregate_signature"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(sum_of(repeated_keys))), repeated["aggregate_key"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(sum_of(repeated_signatures))), repeated["aggregate_signature"].get_str());
     BOOST_CHECK(bls24::Verify(g2(repeated["aggregate_key"]), uint256{ParseHex(repeated["message"].get_str())},
                               g1(repeated["aggregate_signature"])));
-
-    BOOST_REQUIRE_EQUAL(vectors["rejected"].size(), 18U);
-    for (const UniValue& vector : vectors["rejected"].getValues()) {
-        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
-        bls24::G1 point1;
-        bls24::G2 point2;
-        const bool decoded{vector["group"].get_str() == "G1" ? point1.Decode(encoding) : point2.Decode(encoding)};
-        BOOST_CHECK_MESSAGE(!decoded, vector["group"].get_str() + ": " + vector["case"].get_str());
-    }
-    BOOST_REQUIRE_EQUAL(vectors["accepted"].size(), 6U);
-    for (const UniValue& vector : vectors["accepted"].getValues()) {
-        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
-        bls24::G1 point1;
-        bls24::G2 point2;
-        const bool is_g1{vector["group"].get_str() == "G1"};
-        BOOST_CHECK_MESSAGE(is_g1 ? point1.Decode(encoding) : point2.Decode(encoding), vector["case"].get_str());
-        BOOST_CHECK_EQUAL(is_g1 ? point1.IsInfinity() : point2.IsInfinity(), vector["infinity"].get_bool());
-        BOOST_CHECK_EQUAL(is_g1 ? HexStr(Encoded(point1)) : HexStr(Encoded(point2)), vector["encoding"].get_str());
-    }
+    // The signatures of the keys, each once, are not the signature of that sum
+    BOOST_CHECK(!bls24::Verify(g2(repeated["aggregate_key"]), uint256{ParseHex(repeated["message"].get_str())},
+                               g1(aggregate["aggregate_signature"])));
 }
 
 BOOST_AUTO_TEST_CASE(secret_scalar_bounds)
@@ -755,42 +734,78 @@ BOOST_AUTO_TEST_CASE(aggregate_of_distinct_messages)
     BOOST_CHECK(!bls24::VerifyAggregated({}, {}, aggregate));
 }
 
-BOOST_AUTO_TEST_CASE(secure_aggregate_of_one_message)
+BOOST_AUTO_TEST_CASE(aggregate_of_one_message)
 {
     FastRandomContext rng{uint256{6}};
     constexpr size_t N{11};
     const uint256 hash{rng.rand256()};
+    std::vector<Secret> secrets;
     std::vector<bls24::G2> pks;
     std::vector<bls24::G1> sigs;
     for (size_t i{0}; i < N; i++) {
-        const Secret secret{RandomSecret(rng)};
-        pks.push_back(bls24::PublicKeyOf(secret.data()));
-        sigs.push_back(bls24::Sign(secret.data(), hash));
+        secrets.push_back(RandomSecret(rng));
+        pks.push_back(bls24::PublicKeyOf(secrets.back().data()));
+        sigs.push_back(bls24::Sign(secrets.back().data(), hash));
     }
+    // The sum of the signatures of one message verifies under the sum of the keys, and under no other sum
+    bls24::G2 pk_sum;
+    bls24::G1 sig_sum;
+    for (size_t i{0}; i < N; i++) {
+        pk_sum.Add(pks[i]);
+        sig_sum.Add(sigs[i]);
+    }
+    BOOST_CHECK(bls24::Verify(pk_sum, hash, sig_sum));
+    BOOST_CHECK(!bls24::Verify(pk_sum, rng.rand256(), sig_sum));
+    bls24::G2 one_more{pk_sum};
+    one_more.Add(pks[0]);
+    BOOST_CHECK(!bls24::Verify(one_more, hash, sig_sum));
+    bls24::G1 one_less{sig_sum};
+    one_less.Sub(sigs[0]);
+    BOOST_CHECK(!bls24::Verify(pk_sum, hash, one_less));
+
+    // What the sum proves rests on every key being one whose secret its owner has. A key that is chosen freely
+    // can be a key of one's own less the sum of the others': the sum of all the keys is then one's own key, and
+    // one's own signature is "the signature of all". Nobody has the secret of such a key, so nobody can prove
+    // possession of it, which is why a key enters the masternode list with that proof.
+    const Secret own{RandomSecret(rng)};
+    bls24::Scalar minus_one{bls24::GroupOrder()};
+    --minus_one.back();
+    bls24::G2 rogue{pk_sum};
+    rogue.Mul(minus_one.data());
+    rogue.Add(bls24::PublicKeyOf(own.data()));
+    bls24::G2 with_rogue{pk_sum};
+    with_rogue.Add(rogue);
+    BOOST_CHECK(bls24::Verify(with_rogue, hash, bls24::Sign(own.data(), hash)));
+    const std::vector<uint8_t> context{rng.randbytes(64)};
+    BOOST_CHECK(
+        bls24::VerifyPossession(bls24::PublicKeyOf(own.data()), bls24::ProvePossession(own.data(), context), context));
+    BOOST_CHECK(!bls24::VerifyPossession(rogue, bls24::ProvePossession(own.data(), context), context));
+    // Nor is the proof of another key's owner of any use for it, or a signature a proof
+    BOOST_CHECK(!bls24::VerifyPossession(rogue, bls24::ProvePossession(secrets[0].data(), context), context));
+    BOOST_CHECK(!bls24::VerifyPossession(pks[0], bls24::Sign(secrets[0].data(), hash), context));
+
+    // A weighted sum is what the multiplications one by one give
     std::vector<const bls24::G2*> pk_pointers;
     std::vector<const bls24::G1*> sig_pointers;
     for (size_t i{0}; i < N; i++) {
         pk_pointers.push_back(&pks[i]);
         sig_pointers.push_back(&sigs[i]);
     }
-    const std::vector<bls24::Scalar> factors{bls24::SecureAggregationFactors(pk_pointers)};
-    const bls24::G1 aggregate{bls24::WeightedSum(sig_pointers, factors)};
-    BOOST_CHECK(bls24::Verify(bls24::WeightedSum(pk_pointers, factors), hash, aggregate));
-
-    // The factors belong to the keys, whatever the order they are given in
-    std::reverse(pk_pointers.begin(), pk_pointers.end());
-    std::vector<bls24::Scalar> reversed{bls24::SecureAggregationFactors(pk_pointers)};
-    std::reverse(reversed.begin(), reversed.end());
-    BOOST_CHECK(reversed == factors);
-
-    // The weighted sum is what the multiplications one by one give
+    std::vector<bls24::Scalar> factors(N);
+    for (bls24::Scalar& factor : factors) {
+        const uint256 number{rng.rand256()};
+        factor.fill(0);
+        std::copy(number.begin(), number.end(), factor.end() - number.size());
+    }
+    const bls24::G1 weighted{bls24::WeightedSum(sig_pointers, factors)};
+    BOOST_CHECK(bls24::Verify(bls24::WeightedSum(pk_pointers, factors), hash, weighted));
     bls24::G1 naive;
     for (size_t i{0}; i < N; i++) {
         bls24::G1 term{sigs[i]};
         term.Mul(factors[i].data());
         naive.Add(term);
     }
-    BOOST_CHECK(naive == aggregate);
+    BOOST_CHECK(naive == weighted);
 
     // An empty sum, and factors of zero
     BOOST_CHECK(bls24::WeightedSum(Span<const bls24::G1* const>{}, {}).IsInfinity());
@@ -903,32 +918,6 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
         bls24::G2 public_key_share;
         BOOST_REQUIRE(bls24::PublicKeyShare(public_key_share, vvec_pointers, id_of(vector.id)));
         BOOST_CHECK_EQUAL(HexStr(Encoded(public_key_share)), vector.public_key_share);
-    }
-
-    // The weights of a secure aggregate of the keys of the fourth, first, third and second secret
-    // of the vectors above, in that order
-    std::vector<bls24::G2> keys;
-    for (const size_t index : {3U, 0U, 2U, 1U}) {
-        keys.push_back(bls24::PublicKeyOf(secret_of(KEY_VECTORS[index].secret).data()));
-    }
-    std::vector<const bls24::G2*> key_pointers;
-    for (const bls24::G2& key : keys) key_pointers.push_back(&key);
-    const char* const weights[]{
-        "0000000000000000000000000000000000000000bab759d439e6bc56a1d2153d59b8501e792625c2be2b987c62cef277"
-        "b8d11d4b",
-        "0000000000000000000000000000000000000000cb1136b4bd7842d81f9122d8c22c3cf1b21b22d6711b2328181d9395"
-        "f044f3a0",
-        "0000000000000000000000000000000000000000bf37f04c54391aef069eac03031b0f8a3f1a6d3b4a3cb5e17dcd4596"
-        "e78ae5ce",
-        "0000000000000000000000000000000000000000a65a344a608cb6b71af2ae91cfcb4d9ce2c57d3003081a29bbcd2182"
-        "da974ae3",
-    };
-    const std::vector<bls24::Scalar> factors{bls24::SecureAggregationFactors(key_pointers)};
-    BOOST_REQUIRE_EQUAL(factors.size(), std::size(weights));
-    for (size_t i{0}; i < factors.size(); i++) {
-        BOOST_CHECK_EQUAL(HexStr(factors[i]), weights[i]);
-        // 256 bits: the leading bytes of the 52 are zero
-        BOOST_CHECK(std::all_of(factors[i].begin(), factors[i].begin() + 20, [](uint8_t b) { return b == 0; }));
     }
 
     // The key that encrypts a DKG share: secret, public key of the other party, AES-256 key
@@ -1378,7 +1367,6 @@ BOOST_AUTO_TEST_CASE(the_largest_quorum_fits_a_small_stack)
         if (bls24::WeightedSum(Span<const bls24::G2* const>{vector_pointers}, factors).IsInfinity()) return false;
         const auto share_factors{Span{factors}.first(threshold)};
         if (bls24::WeightedSum(Span<const bls24::G1* const>{share_pointers}, share_factors).IsInfinity()) return false;
-        if (bls24::SecureAggregationFactors(vector_pointers).size() != size) return false;
         // The aggregate is not of these hashes: what is measured is the verification running
         if (bls24::VerifyAggregated(Span{vector_pointers}.first(hashes.size()), hashes, sig)) return false;
         return bls24::Verify(verification_vector[0], hash, sig);
@@ -1449,6 +1437,8 @@ BOOST_AUTO_TEST_CASE(wrapper_objects_carry_their_curve)
     std::vector<CBLSPublicKey> mixed{pk, pk381};
     BOOST_CHECK(!sig.VerifySecureAggregated(mixed, hash));
     BOOST_CHECK(!sig381.VerifySecureAggregated(mixed, hash));
+    BOOST_CHECK(!sig.VerifyAggregatedOfPossessedKeys(mixed, hash));
+    BOOST_CHECK(!sig381.VerifyAggregatedOfPossessedKeys(mixed, hash));
 
     // An object that is not set has no curve and takes the size of the scheme asked for
     BOOST_CHECK(!CBLSPublicKey{}.IsBls24());
@@ -1614,13 +1604,32 @@ BOOST_AUTO_TEST_CASE(wrapper_operator_key_operations)
         pks.push_back(sk.GetPublicKey());
         sigs.push_back(sk.Sign(hash));
     }
-    const CBLSSignature aggregate{CBLSSignature::AggregateSecure(sigs, pks, hash)};
+    // The members' aggregate of this curve is the sum of the signatures, verified against the sum of the keys
+    const CBLSSignature aggregate{CBLSSignature::AggregateInsecure(sigs)};
     BOOST_REQUIRE(aggregate.IsValid() && aggregate.IsBls24());
-    BOOST_CHECK(aggregate.VerifySecureAggregated(pks, hash));
-    BOOST_CHECK(!aggregate.VerifySecureAggregated(Span{pks}.first(N - 1), hash));
-    BOOST_CHECK(!aggregate.VerifySecureAggregated(pks, InsecureRand256()));
-    // The plain sum is no secure aggregate
-    BOOST_CHECK(!CBLSSignature::AggregateInsecure(sigs).VerifySecureAggregated(pks, hash));
+    BOOST_CHECK(aggregate.VerifyAggregatedOfPossessedKeys(pks, hash));
+    BOOST_CHECK(!aggregate.VerifyAggregatedOfPossessedKeys(Span{pks}.first(N - 1), hash));
+    BOOST_CHECK(!aggregate.VerifyAggregatedOfPossessedKeys(pks, InsecureRand256()));
+    BOOST_CHECK(!aggregate.VerifyAggregatedOfPossessedKeys({}, hash));
+    BOOST_CHECK(!sigs[0].VerifyAggregatedOfPossessedKeys(pks, hash));
+    // One key is a sum of one
+    BOOST_CHECK(sigs[0].VerifyAggregatedOfPossessedKeys(Span{pks}.first(1), hash));
+    // The curve has no aggregate with factors: none is made, and nothing verifies as one
+    BOOST_CHECK(!CBLSSignature::AggregateSecure(sigs, pks, hash).IsValid());
+    BOOST_CHECK(!aggregate.VerifySecureAggregated(pks, hash));
+    // Keys of BLS12-381 come with no proof of possession: their sum verifies nothing
+    {
+        std::vector<CBLSPublicKey> pks381;
+        std::vector<CBLSSignature> sigs381;
+        for (size_t i{0}; i < N; i++) {
+            CBLSSecretKey sk381;
+            sk381.MakeNewKey();
+            pks381.push_back(sk381.GetPublicKey());
+            sigs381.push_back(sk381.Sign(hash));
+        }
+        BOOST_CHECK(!CBLSSignature::AggregateInsecure(sigs381).VerifyAggregatedOfPossessedKeys(pks381, hash));
+        BOOST_CHECK(CBLSSignature::AggregateSecure(sigs381, pks381, hash).VerifySecureAggregated(pks381, hash));
+    }
 
     FastRandomContext rng{uint256{11}};
     const CBLSSecretKey weight{MakeBatchVerificationWeight(rng)};

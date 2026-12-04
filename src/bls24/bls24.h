@@ -141,10 +141,6 @@ void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b);
 //! The value at zero of the polynomial of lowest degree through the shares at their ids
 [[nodiscard]] bool Recover(G1& out, Span<const G1* const> shares, Span<const uint256> ids);
 
-//! The factors of Dash's aggregate of signatures of one message, one per public key in the order
-//! given: they depend on the set of keys, so that no signer can choose a key that cancels others.
-[[nodiscard]] std::vector<Scalar> SecureAggregationFactors(Span<const G2* const> pks);
-
 //! The number of an id as a factor
 [[nodiscard]] Scalar ScalarFromId(const uint256& id);
 

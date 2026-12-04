@@ -764,6 +764,19 @@ uint256 GetWorkBlockModifier(const Consensus::LLMQParams& llmq_params, const CBl
     return ModifierFromBlock(llmq_params, block, work_index);
 }
 
+CBLSSignature AggregateMembersSig(Span<CBLSSignature> sigs, Span<CBLSPublicKey> pks, const uint256& commitment_hash,
+                                  BLSScheme scheme)
+{
+    if (scheme == BLSScheme::Bls24) return CBLSSignature::AggregateInsecure(sigs);
+    return CBLSSignature::AggregateSecure(sigs, pks, commitment_hash);
+}
+
+bool VerifyMembersSig(const CBLSSignature& sig, Span<CBLSPublicKey> pks, const uint256& commitment_hash, BLSScheme scheme)
+{
+    if (scheme == BLSScheme::Bls24) return sig.VerifyAggregatedOfPossessedKeys(pks, commitment_hash);
+    return sig.VerifySecureAggregated(pks, commitment_hash, scheme);
+}
+
 BlsCheck::BlsCheck() = default;
 
 BlsCheck::BlsCheck(CBLSSignature sig, std::vector<CBLSPublicKey> pubkeys, uint256 msg_hash, std::string id_string,
@@ -781,7 +794,7 @@ BlsCheck::~BlsCheck() = default;
 bool BlsCheck::operator()()
 {
     if (m_pubkeys.size() > 1) {
-        if (!m_sig.VerifySecureAggregated(m_pubkeys, m_msg_hash, m_scheme)) {
+        if (!VerifyMembersSig(m_sig, m_pubkeys, m_msg_hash, m_scheme)) {
             LogPrint(BCLog::LLMQ, "%s\n", m_id_string);
             return false;
         }

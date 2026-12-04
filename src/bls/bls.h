@@ -555,6 +555,8 @@ public:
 
     void AggregateInsecure(const CBLSSignature& o);
     static CBLSSignature AggregateInsecure(Span<CBLSSignature> sigs);
+    //! Of BLS12-381 alone: BLS24-509 has no aggregate with factors, and this returns no signature for it
+    //! (VerifyAggregatedOfPossessedKeys)
     static CBLSSignature AggregateSecure(Span<CBLSSignature> sigs, Span<CBLSPublicKey> pks, const uint256& hash);
 
     void SubInsecure(const CBLSSignature& o);
@@ -565,6 +567,12 @@ public:
 
     [[nodiscard]] bool VerifySecureAggregated(Span<CBLSPublicKey> pks, const uint256& hash,
                                               BLSScheme scheme = BLSScheme::Basic) const;
+    //! Whether this is the sum of the signatures of one message under each of these keys of BLS24-509, which
+    //! AggregateInsecure() makes: one check against the sum of the keys, whatever their number. It proves that
+    //! every key signed only where each key is known to be possessed by whoever registered it, which a proof of
+    //! possession says (CProUpBls24Tx): a key that can be chosen freely can be the negation of the others' sum.
+    //! A key given twice counts twice. False for keys or a signature of BLS12-381, whose keys come with no proof.
+    [[nodiscard]] bool VerifyAggregatedOfPossessedKeys(Span<CBLSPublicKey> pks, const uint256& hash) const;
 
     bool Recover(Span<CBLSSignature> sigs, Span<CBLSId> ids);
 

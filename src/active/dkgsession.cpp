@@ -821,7 +821,7 @@ std::vector<CFinalCommitment> ActiveDKGSession::FinalizeCommitments()
         }
 
         cxxtimer::Timer t1(true);
-        fqc.membersSig = CBLSSignature::AggregateSecure(aggSigs, aggPks, commitmentHash);
+        fqc.membersSig = utils::AggregateMembersSig(aggSigs, aggPks, commitmentHash, Scheme());
         t1.stop();
 
         cxxtimer::Timer t2(true);

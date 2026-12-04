@@ -164,9 +164,17 @@ static void Transcript()
         std::cout << "recover " << recover_ok << " " << Encoded<bls24::G1, bls24::G1_SIZE>(recovered) << " "
                   << bls24::Verify(vvec[0], hash, recovered) << "\n";
 
-        // The weights of an aggregate, and sums by the short path and by the bucket method
-        const auto factors = bls24::SecureAggregationFactors(vvec_pointers);
-        for (const auto& f : factors) std::cout << "weight " << ToHex(f) << "\n";
+        // The plain sum that a members' aggregate is, and weighted sums by the short path and by the bucket method
+        bls24::G2 plain;
+        for (const auto& point : vvec) plain.Add(point);
+        std::cout << "sum " << Encoded<bls24::G2, bls24::G2_SIZE>(plain) << "\n";
+        std::vector<bls24::Scalar> factors;
+        for (uint32_t k = 0; k < vvec.size(); k++) {
+            // Of 256 bits
+            bls24::Scalar factor{};
+            Fill(factor.data() + 20, 32, round * 17 + k, 9);
+            factors.push_back(factor);
+        }
         std::cout << "sum5 " << Encoded<bls24::G2, bls24::G2_SIZE>(bls24::WeightedSum(Span<const bls24::G2* const>{vvec_pointers}, factors)) << "\n";
         std::vector<bls24::G2> many;
         std::vector<bls24::Scalar> many_factors;
@@ -275,13 +283,18 @@ int main(int argc, char** argv)
         CHECK(recovered == bls24::Sign(coefficients[0].data(), hash));
     }
     {
-        std::vector<bls24::G2> keys;
-        for (int index : {3, 0, 2, 1}) keys.push_back(bls24::PublicKeyOf(Hex(KEY_VECTORS[index].secret).data()));
-        std::vector<const bls24::G2*> pointers;
-        for (const auto& k : keys) pointers.push_back(&k);
-        const auto factors = bls24::SecureAggregationFactors(pointers);
-        CHECK(factors.size() == 4);
-        for (size_t i = 0; i < factors.size() && i < 4; i++) CHECK(ToHex(factors[i]) == WEIGHT_VECTORS[i]);
+        // The members' aggregate: the sum of the signatures of one message under the sum of the keys
+        const uint256 hash{Hex(AGGREGATE_VECTOR.hash)};
+        bls24::G2 keys;
+        bls24::G1 sigs;
+        for (const auto& v : KEY_VECTORS) {
+            const auto secret = Hex(v.secret);
+            keys.Add(bls24::PublicKeyOf(secret.data()));
+            sigs.Add(bls24::Sign(secret.data(), hash));
+        }
+        CHECK(Encoded<bls24::G2, bls24::G2_SIZE>(keys) == AGGREGATE_VECTOR.pk);
+        CHECK(Encoded<bls24::G1, bls24::G1_SIZE>(sigs) == AGGREGATE_VECTOR.sig);
+        CHECK(bls24::Verify(keys, hash, sigs));
     }
     for (const auto& v : POSSESSION_VECTORS) {
         const auto secret = Hex(v.secret);

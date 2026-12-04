@@ -124,6 +124,23 @@ uint256 GetQuorumModifierForWorkBlock(const Consensus::LLMQParams& llmq_params, 
  *  gives from its coinbase ChainLock. */
 uint256 GetWorkBlockModifier(const Consensus::LLMQParams& llmq_params, const CBlock& block, const CBlockIndex& work_index);
 
+/** The members' signature of a final commitment: one signature of the commitment's hash for all its signers.
+ *
+ *  Of a quorum on BLS12-381 it is the aggregate with factors (CBLSSignature::AggregateSecure): an operator key
+ *  of that curve is registered without a proof that its owner has the secret, and the factors keep a key that
+ *  was chosen to cancel others from doing so.
+ *
+ *  Of a quorum on BLS24-509 it is the sum of the signers' signatures, verified against the sum of their
+ *  operator keys with one check whatever their number (CBLSSignature::VerifyAggregatedOfPossessedKeys). That
+ *  is sound because every operator key of the curve entered the masternode list with a proof of possession
+ *  that names the masternode and the chain (CProUpBls24Tx, the only transaction that sets one). */
+[[nodiscard]] CBLSSignature AggregateMembersSig(Span<CBLSSignature> sigs, Span<CBLSPublicKey> pks,
+                                                const uint256& commitment_hash, BLSScheme scheme);
+[[nodiscard]] bool VerifyMembersSig(const CBLSSignature& sig, Span<CBLSPublicKey> pks, const uint256& commitment_hash,
+                                    BLSScheme scheme);
+
+//! A signature of a final commitment for the queue of checks: the quorum's under one key, or the members' under
+//! the keys of its signers (VerifyMembersSig)
 struct BlsCheck {
     CBLSSignature m_sig;
     std::vector<CBLSPublicKey> m_pubkeys;

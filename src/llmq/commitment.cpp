@@ -76,7 +76,7 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
         vChecks.emplace_back(quorumSig, public_keys, commitmentHash, qsig_id_string, scheme);
         queue_control->Add(std::move(vChecks));
     } else {
-        // One verification, before the sum over the keys of every signer that the members' signature needs
+        // The quorum's signature, then the members'
         if (!quorumSig.VerifyInsecure(quorumPublicKey, commitmentHash, scheme)) {
             LogPrint(BCLog::LLMQ, "%s\n", qsig_id_string);
             return false;
@@ -103,7 +103,7 @@ bool CFinalCommitment::VerifySignatureAsync(const llmq::UtilParameters& util_par
             vChecks.emplace_back(membersSig, memberPubKeys, commitmentHash, members_id_string, scheme);
             queue_control->Add(std::move(vChecks));
         } else {
-            if (!membersSig.VerifySecureAggregated(memberPubKeys, commitmentHash, scheme)) {
+            if (!utils::VerifyMembersSig(membersSig, memberPubKeys, commitmentHash, scheme)) {
                 LogPrint(BCLog::LLMQ, "%s\n", members_id_string);
                 return false;
             }

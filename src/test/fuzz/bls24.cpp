@@ -432,7 +432,9 @@ FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
     std::vector<uint256> hashes{hash};
     if (sig.IsValid() && pk.IsValid()) {
         assert(valid == sig.VerifyInsecureAggregated(pks, hashes));
-        (void)sig.VerifySecureAggregated(pks, hash);
+        // A sum of one key is that key, and the curve has no aggregate with factors
+        assert(valid == sig.VerifyAggregatedOfPossessedKeys(pks, hash));
+        assert(!sig.VerifySecureAggregated(pks, hash));
         (void)sig.VerifyPossession(pk, hash);
     }
 

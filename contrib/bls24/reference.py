@@ -14,13 +14,15 @@ every constant from the curve seed and reproduces
   - public keys (the generator of G2 times the secret key),
   - the 64-byte and 256-byte encodings,
   - what Dash Core derives around them: the number a member id is, a secret share and its
-    public key, the weights of a secure aggregate, the key that encrypts a DKG share and the
-    proof of possession of an operator key for a masternode on a chain.
+    public key, the members' aggregate of a commitment, the key that encrypts a DKG share and
+    the proof of possession of an operator key for a masternode on a chain.
 
   - decoding, with every encoding a decoder has to reject,
   - verification, by its own pairing: the ate pairing computed in F_p[w]/(w^24 - 2*w^12 + 2)
     with the final exponentiation as one power, a few seconds a verification,
-  - the recovery of a signature from signature shares and a secure aggregate.
+  - the recovery of a signature from signature shares, the members' aggregate, and the
+    aggregate with factors of the quorums on BLS12-381, which this curve does not have: a
+    vector that must be refused.
 
 Run it to print the vectors that src/test/bls24_tests.cpp checks.
 
@@ -323,7 +325,9 @@ def secret_share(coefficients, member_id):
 
 
 def aggregation_weights(public_keys):
-    """The weight of each key in a secure aggregate, in the order the keys are given: the keys
+    """Not a rule of this curve: the factors of the aggregate that the quorums on BLS12-381 use,
+    here only to make the aggregate that a verifier of this curve must refuse (aggregate_secure).
+    The weight of each key, in the order the keys are given: the keys
     are sorted by their encodings, c is the SHA-256 of the sorted encodings one after the other,
     and the key at position i of the sorted order has the weight SHA-256(i as 4 bytes big-endian
     then c), a number of 256 bits that is not reduced."""
@@ -506,9 +510,20 @@ def recover(shares):
     return result
 
 
+def aggregate_members(public_keys, signatures):
+    """The members' aggregate of a commitment: the sum of the keys and the sum of their signatures
+    of one message. The second verifies under the first. That says that every key signed only
+    where every key was registered with a proof of possession; a key given twice counts twice."""
+    key = signature = None
+    for public, sig in zip(public_keys, signatures):
+        key = E2.add(key, public)
+        signature = E1.add(signature, sig)
+    return key, signature
+
+
 def aggregate_secure(public_keys, signatures):
-    """The aggregate key and the aggregate signature of signatures of one message, each key and
-    its signature times the key's weight"""
+    """Not a rule of this curve (aggregation_weights). The aggregate key and the aggregate
+    signature of signatures of one message, each key and its signature times the key's weight"""
     weights = aggregation_weights(public_keys)
     key = signature = None
     for weight, public, sig in zip(weights, public_keys, signatures):
@@ -554,10 +569,13 @@ def main():
         print(share.to_bytes(52, "big").hex())
         print(encode(public_key(share), 256).hex())
     print()
-    print("# secure aggregation: the public keys of the secrets above in the order 4th, 1st, 3rd, 2nd; their weights (52 bytes each)")
-    keys = [public_key(secrets[i]) for i in (3, 0, 2, 1)]
-    for weight in aggregation_weights(keys):
-        print(weight.to_bytes(52, "big").hex())
+    print("# members' aggregate: a message hash, the sum of the public keys of the secrets above, the sum of their signatures of it")
+    aggregate_hash = hashlib.sha256(b"dash bls24 test message aggregate").digest()
+    aggregate_key, aggregate_signature = aggregate_members([public_key(secret) for secret in secrets],
+                                                           [sign(secret, aggregate_hash) for secret in secrets])
+    print(aggregate_hash.hex())
+    print(encode(aggregate_key, 256).hex())
+    print(encode(aggregate_signature, 64).hex())
     print()
     print("# share encryption: secret, public key of the other party, AES-256 key")
     for mine, theirs in ((secrets[1], secrets[3]), (secrets[3], secrets[2])):
@@ -676,9 +694,13 @@ def markdown():
         lines += [f"id               = {member_id.hex()}", f"secret share     = {secret_hex(share)}",
                   f"public key share = {g2(public_key(share))}"]
     out += block(*lines)
-    out += ["", "**Secure aggregation**: the four public keys above given in the order fourth, first, third, second;",
-            "their weights in that order (52 bytes each).", ""]
-    out += block(*[secret_hex(weight) for weight in aggregation_weights([public_key(TEST_SECRETS[i]) for i in (3, 0, 2, 1)])])
+    aggregate_hash = hashlib.sha256(b"dash bls24 test message aggregate").digest()
+    aggregate_key, aggregate_signature = aggregate_members([public_key(secret) for secret in TEST_SECRETS],
+                                                           [sign(secret, aggregate_hash) for secret in TEST_SECRETS])
+    out += ["", "**Members' aggregate**: the four secrets above sign `SHA-256(\"dash bls24 test message aggregate\")`; the sum of",
+            "their public keys and the sum of their signatures.", ""]
+    out += block(f"message       = {aggregate_hash.hex()}", f"sum of keys   = {g2(aggregate_key)}",
+                 f"sum of sigs   = {g1(aggregate_signature)}")
     out += ["", "**Share encryption key**: one party's secret, the other party's public key, the AES-256 key.", ""]
     lines = []
     for mine, theirs in ((TEST_SECRETS[1], TEST_SECRETS[3]), (TEST_SECRETS[3], TEST_SECRETS[2])):
@@ -697,7 +719,7 @@ def markdown():
 
 
 def further_vectors():
-    """Verification, recovery, a secure aggregate and the encodings to reject, as a structure
+    """Verification, recovery, the members' aggregate and the encodings to reject, as a structure
     that the DIP's section is written from and that src/test/data/bls24_vectors.json is"""
     def g1(point):
         return encode(point, 64).hex()
@@ -756,16 +778,24 @@ def further_vectors():
     aggregate_message = hashlib.sha256(b"dash bls24 test message aggregate").digest()
     keys = [public_key(TEST_SECRETS[i]) for i in order]
     signatures = [sign(TEST_SECRETS[i], aggregate_message) for i in order]
-    aggregate_key, aggregate_signature = aggregate_secure(keys, signatures)
+    aggregate_key, aggregate_signature = aggregate_members(keys, signatures)
     assert verify(aggregate_key, aggregate_message, aggregate_signature)
     assert not verify(aggregate_key, message, aggregate_signature)
     out["aggregate"] = {"message": aggregate_message.hex(), "public_keys": [g2(key) for key in keys],
                         "signatures": [g1(sig) for sig in signatures], "aggregate_key": g2(aggregate_key),
                         "aggregate_signature": g1(aggregate_signature)}
-    # A key that is given twice has two places in the sorted order and a weight for each
+    # The aggregate with factors of the same signatures: an aggregate under its own sum of the keys, which is
+    # not the members' sum, and neither verifies as the other
+    weighted_key, weighted_signature = aggregate_secure(keys, signatures)
+    assert verify(weighted_key, aggregate_message, weighted_signature)
+    assert not verify(aggregate_key, aggregate_message, weighted_signature)
+    assert not verify(weighted_key, aggregate_message, aggregate_signature)
+    out["aggregate_weighted"] = {"aggregate_key": g2(weighted_key), "aggregate_signature": g1(weighted_signature)}
+    # A key that is given twice counts twice, and so does its signature
     repeated_keys, repeated_signatures = [keys[0], keys[1], keys[0]], [signatures[0], signatures[1], signatures[0]]
-    repeated_key, repeated_signature = aggregate_secure(repeated_keys, repeated_signatures)
+    repeated_key, repeated_signature = aggregate_members(repeated_keys, repeated_signatures)
     assert verify(repeated_key, aggregate_message, repeated_signature)
+    assert not verify(repeated_key, aggregate_message, aggregate_members(keys[:2], signatures[:2])[1])
     out["aggregate_repeated"] = {"message": aggregate_message.hex(), "public_keys": [g2(key) for key in repeated_keys],
                                  "signatures": [g1(sig) for sig in repeated_signatures], "aggregate_key": g2(repeated_key),
                                  "aggregate_signature": g1(repeated_signature)}
@@ -855,17 +885,25 @@ def further_markdown(vectors):
             lines += [f"id {index}    = {member_id}", f"share {index} = {share}"]
         out += ["", *block(*lines)]
     aggregate = vectors["aggregate"]
-    out += ["", "**Secure aggregate** of the four keys in the order of the weights above (fourth, first, third, second), each",
-            "signing `SHA-256(\"dash bls24 test message aggregate\")`: the signatures in that order, the aggregate key and the",
-            "aggregate signature, which verifies under the aggregate key.", ""]
+    out += ["", "**Members' aggregate** of the four keys in the order fourth, first, third, second, each signing",
+            "`SHA-256(\"dash bls24 test message aggregate\")`: the signatures in that order, the sum of the keys and the sum of",
+            "the signatures, which verifies under the sum of the keys.", ""]
     lines = [f"message = {aggregate['message']}"]
     lines += [f"signature {index} = {sig}" for index, sig in enumerate(aggregate["signatures"])]
     lines += [f"aggregate key = {aggregate['aggregate_key']}", f"aggregate signature = {aggregate['aggregate_signature']}"]
     out += block(*lines)
+    weighted = vectors["aggregate_weighted"]
+    out += ["", "**Refused: the aggregate with factors.** The same four signatures aggregated as the quorums on BLS12-381",
+            "aggregate theirs, each key and its signature times a factor derived from all the keys. It verifies under its own",
+            "sum of the keys. It does not verify under the sum of the keys above, and the members' aggregate above does not",
+            "verify under its key: a verifier of this curve refuses it as a members' signature.", ""]
+    out += block(f"aggregate key with factors = {weighted['aggregate_key']}",
+                 f"aggregate signature with factors = {weighted['aggregate_signature']}")
     repeated = vectors["aggregate_repeated"]
     out += ["", "**A key given twice.** The first, the second and the first again of the keys of that aggregate, with their",
-            "signatures: each occurrence has its place in the sorted order and its weight, and the aggregate signature",
-            "verifies under the aggregate key. Nothing in this document builds such an aggregate, and nothing refuses one.", ""]
+            "signatures: the key and its signature count twice, and the sum of the signatures verifies under the sum of the",
+            "keys. Nothing in this document builds such an aggregate: the signers of a commitment are distinct members, and",
+            "no two masternodes have one operator key.", ""]
     lines = [f"message = {repeated['message']}"]
     lines += [f"public key {index} = {key}" for index, key in enumerate(repeated["public_keys"])]
     lines += [f"signature {index} = {sig}" for index, sig in enumerate(repeated["signatures"])]

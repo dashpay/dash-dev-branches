@@ -667,34 +667,6 @@ bool Recover(G1& out, Span<const G1* const> shares, Span<const uint256> ids)
     return Ok();
 }
 
-std::vector<Scalar> SecureAggregationFactors(Span<const G2* const> pks)
-{
-    using Encoded = std::array<uint8_t, G2_SIZE>;
-    std::vector<std::pair<Encoded, size_t>> sorted;
-    sorted.reserve(pks.size());
-    for (size_t i{0}; i < pks.size(); i++) {
-        sorted.emplace_back(Encoded{}, i);
-        pks[i]->Encode(sorted.back().first.data());
-    }
-    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    CSHA256 hasher;
-    for (const auto& [bytes, _] : sorted) {
-        hasher.Write(bytes.data(), bytes.size());
-    }
-    std::array<uint8_t, 4 + CSHA256::OUTPUT_SIZE> preimage;
-    hasher.Finalize(preimage.data() + 4);
-
-    std::vector<Scalar> factors(pks.size());
-    for (size_t i{0}; i < sorted.size(); i++) {
-        WriteBE32(preimage.data(), i);
-        Scalar& factor{factors[sorted[i].second]};
-        factor.fill(0);
-        CSHA256().Write(preimage.data(), preimage.size()).Finalize(factor.data() + SCALAR_SIZE - CSHA256::OUTPUT_SIZE);
-    }
-    return factors;
-}
-
 Scalar ScalarFromId(const uint256& id)
 {
     Scalar scalar{};

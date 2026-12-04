@@ -6,6 +6,7 @@
 
 #include <bls/bls.h>
 #include <bls/bls_worker.h>
+#include <llmq/utils.h>
 #include <random.h>
 #include <streams.h>
 
@@ -270,8 +271,53 @@ void KeyExchange(benchmark::Bench& bench, BLSCurve curve)
     });
 }
 
+//! The signatures of a final commitment that a block carries, with every member a signer: the quorum's, then the
+//! members' (llmq::utils::VerifyMembersSig). What ConnectBlock pays for a commitment, less reading it.
+void CommitmentInBlock(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t /*threshold*/)
+{
+    const uint256 hash{GetRandHash()};
+    const BLSScheme scheme{BLSSchemeOf(curve)};
+    std::vector<CBLSPublicKey> members;
+    std::vector<CBLSSignature> sigs;
+    for (size_t i{0}; i < size; i++) {
+        CBLSSecretKey member;
+        member.MakeNewKey(curve);
+        members.push_back(member.GetPublicKey());
+        sigs.push_back(member.Sign(hash));
+    }
+    CBLSSecretKey quorum;
+    quorum.MakeNewKey(curve);
+    const CBLSPublicKey quorum_key{quorum.GetPublicKey()};
+    const CBLSSignature quorum_sig{quorum.Sign(hash)};
+    const CBLSSignature members_sig{llmq::utils::AggregateMembersSig(sigs, members, hash, scheme)};
+    bench.minEpochIterations(1).run([&] {
+        const bool quorum_ok{quorum_sig.VerifyInsecure(quorum_key, hash, scheme)};
+        assert(quorum_ok);
+        const bool members_ok{llmq::utils::VerifyMembersSig(members_sig, members, hash, scheme)};
+        assert(members_ok);
+    });
+}
+
+//! The members' signature as the member that finalises a DKG makes it, of the signatures of every member
+void DkgAggregateMembersSig(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t /*threshold*/)
+{
+    const uint256 hash{GetRandHash()};
+    std::vector<CBLSPublicKey> members;
+    std::vector<CBLSSignature> sigs;
+    for (size_t i{0}; i < size; i++) {
+        CBLSSecretKey member;
+        member.MakeNewKey(curve);
+        members.push_back(member.GetPublicKey());
+        sigs.push_back(member.Sign(hash));
+    }
+    bench.minEpochIterations(1).run([&] {
+        const CBLSSignature members_sig{llmq::utils::AggregateMembersSig(sigs, members, hash, BLSSchemeOf(curve))};
+        assert(members_sig.IsValid());
+    });
+}
+
 //! The signatures of a final commitment from a peer, one that names every member as a signer: the quorum's own, which
-//! the sender can make for a key of its own, then the members', for which the keys of all signers are summed
+//! the sender can make for a key of its own, then the members', which is not theirs
 void CommitmentSignatures(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t /*threshold*/)
 {
     std::vector<CBLSPublicKey> members;
@@ -289,7 +335,7 @@ void CommitmentSignatures(benchmark::Bench& bench, BLSCurve curve, size_t size, 
     bench.minEpochIterations(1).run([&] {
         const bool quorum_ok{sig.VerifyInsecure(quorum_key, hash, scheme)};
         assert(quorum_ok);
-        const bool members_ok{sig.VerifySecureAggregated(members, hash, scheme)};
+        const bool members_ok{llmq::utils::VerifyMembersSig(sig, members, hash, scheme)};
         assert(!members_ok);
     });
 }
@@ -336,5 +382,7 @@ BLS_QUORUM_SHAPES(DkgAggregateVerificationVectors, DkgAggregateVerificationVecto
 BLS_QUORUM_SHAPES(DkgDecodeContribution, DkgDecodeContribution)
 BLS_QUORUM_SHAPES(DkgAuthenticateContribution, DkgAuthenticateContribution)
 BLS_QUORUM_SHAPES(CommitmentSignatures, CommitmentSignatures)
+BLS_QUORUM_SHAPES(CommitmentInBlock, CommitmentInBlock)
+BLS_QUORUM_SHAPES(DkgAggregateMembersSig, DkgAggregateMembersSig)
 BLS_QUORUM_SHAPES(DkgCheckCommitmentsSerial, DkgCheckCommitmentsSerial)
 BLS_QUORUM_SHAPES(DkgCheckCommitmentsOnPool, DkgCheckCommitmentsOnPool)

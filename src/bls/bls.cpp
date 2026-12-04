@@ -722,19 +722,7 @@ CBLSSignature CBLSSignature::AggregateSecure(Span<CBLSSignature> sigs,
         return {};
     }
     const auto sigs_bls24{CommonCurve(sigs)}, pks_bls24{CommonCurve(pks)};
-    if (!sigs_bls24 || !pks_bls24 || *sigs_bls24 != *pks_bls24) return {};
-    if (*sigs_bls24) {
-        std::vector<const bls24::G2*> keys;
-        std::vector<const bls24::G1*> points;
-        for (size_t i = 0; i < sigs.size(); i++) {
-            keys.push_back(pks[i].bls24.get());
-            points.push_back(sigs[i].bls24.get());
-        }
-        CBLSSignature ret;
-        ret.bls24 = std::make_shared<const bls24::G1>(bls24::WeightedSum(points, bls24::SecureAggregationFactors(keys)));
-        ret.fValid = true;
-        return ret;
-    }
+    if (!sigs_bls24 || !pks_bls24 || *sigs_bls24 || *pks_bls24) return {};
 
     std::vector<PublicKeyBytes> pk_bytes;
     pk_bytes.reserve(pks.size());
@@ -839,19 +827,24 @@ bool CBLSSignature::VerifyInsecureAggregated(Span<CBLSPublicKey> pubKeys, Span<u
     return check.Verify();
 }
 
-bool CBLSSignature::VerifySecureAggregated(Span<CBLSPublicKey> pks, const uint256& hash, const BLSScheme scheme) const
+bool CBLSSignature::VerifyAggregatedOfPossessedKeys(Span<CBLSPublicKey> pks, const uint256& hash) const
 {
-    if (pks.empty() || !IsValid()) {
+    if (pks.empty() || !IsValid() || !IsBls24()) {
         return false;
     }
-    if (IsBls24()) {
-        std::vector<const bls24::G2*> keys;
-        keys.reserve(pks.size());
-        for (const CBLSPublicKey& pk : pks) {
-            if (!pk.IsValid() || !pk.IsBls24()) return false;
-            keys.push_back(pk.bls24.get());
-        }
-        return bls24::Verify(bls24::WeightedSum(keys, bls24::SecureAggregationFactors(keys)), hash, *bls24);
+    bls24::G2 sum;
+    for (const CBLSPublicKey& pk : pks) {
+        if (!pk.IsValid() || !pk.IsBls24()) return false;
+        sum.Add(*pk.bls24);
+    }
+    // False for a sum at infinity
+    return bls24::Verify(sum, hash, *bls24);
+}
+
+bool CBLSSignature::VerifySecureAggregated(Span<CBLSPublicKey> pks, const uint256& hash, const BLSScheme scheme) const
+{
+    if (pks.empty() || !IsValid() || IsBls24()) {
+        return false;
     }
     if (!IsKeyOrSignature(impl)) {
         return false;
