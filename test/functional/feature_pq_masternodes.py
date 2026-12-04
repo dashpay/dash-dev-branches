@@ -185,6 +185,33 @@ class PQMasternodesTest(DashTestFramework):
         node.protx("update_registrar", mover.proTxHash, "", "", pq_payout, fee_source)
         self.mine()
         assert_equal(node.protx("info", mover.proTxHash)["state"]["pqPayoutAddress"], pq_payout)
+
+        self.log.info("What prints a payee as an address keeps that field to the addresses it always held, and has another for this one")
+        listed = node.masternodelist("json")
+        (outpoint,) = [key for key, entry in listed.items() if entry["proTxHash"] == mover.proTxHash]
+        assert "payee" not in listed[outpoint]
+        assert_equal(listed[outpoint]["pqPayee"], pq_payout)
+        for key, entry in listed.items():
+            if key != outpoint:
+                assert "pqPayee" not in entry and not entry["payee"].startswith(pq_payout[:3]), entry
+        for mode in ("evo", "recent"):
+            for key, entry in node.masternodelist(mode).items():
+                assert_equal(("payee" in entry, entry.get("pqPayee")), (False, pq_payout) if key == outpoint else (True, None))
+        assert_equal(node.masternodelist("pqpayee"), {outpoint: pq_payout})
+        assert_equal(node.masternodelist("payee")[outpoint], "UNKNOWN")
+        for mode in ("full", "info"):
+            line = node.masternodelist(mode)[outpoint]
+            assert "UNKNOWN" in line and pq_payout not in line, line
+        # It can be searched for
+        assert_equal(list(node.masternodelist("json", pq_payout)), [outpoint])
+        assert_equal(list(node.masternodelist("pqpayee", pq_payout)), [outpoint])
+        # In the list of who is paid next, where the masternode is among the next ones
+        winners = node.masternode("winners", len(self.mninfo) + 2)
+        assert not any(pq_payout in line for line in winners.values()), winners
+        # (its line has what is left: the address of its operator's share)
+        assert not any(payee.startswith(pq_payout[:2]) for line in winners.values() for payee in line.split(", ")), winners
+        payments = [payee for block in node.masternode("payments", node.getbestblockhash(), -50) for m in block["masternodes"] for payee in m["payees"]]
+        assert all(("address" in payee) != ("pqAddress" in payee) for payee in payments)
         for n in self.nodes:
             assert_equal(n.getpqinfo(), node.getpqinfo() | {"lockdown_signal": n.getpqinfo()["lockdown_signal"]})
 

@@ -231,28 +231,31 @@ static std::string GetRequiredPaymentsString(governance::SuperblockManager& supe
 {
     std::string strPayments = "Unknown";
     if (payee) {
+        // The strings of this RPC are read as key-hash or script-hash addresses by software that
+        // knows no other kind, so only those are printed here. A payee at a post-quantum
+        // address is in "masternode payments" (pqAddress).
         strPayments.clear();
-        for (const auto& script : payee->pdmnState->GetOwnerRewardScripts()) {
+        const auto add_legacy{[&](const CScript& script) {
             CTxDestination dest;
             if (!ExtractDestination(script, dest)) {
                 NONFATAL_UNREACHABLE();
             }
+            if (!IsLegacyAddressDestination(dest)) return;
             if (!strPayments.empty()) strPayments += ", ";
             strPayments += EncodeDestination(dest);
-        }
+        }};
+        for (const auto& script : payee->pdmnState->GetOwnerRewardScripts()) add_legacy(script);
         if (payee->nOperatorReward != 0 && payee->pdmnState->scriptOperatorPayout != CScript()) {
-            CTxDestination dest;
-            if (!ExtractDestination(payee->pdmnState->scriptOperatorPayout, dest)) {
-                NONFATAL_UNREACHABLE();
-            }
-            strPayments += ", " + EncodeDestination(dest);
+            add_legacy(payee->pdmnState->scriptOperatorPayout);
         }
+        if (strPayments.empty()) strPayments = "Unknown";
     }
     if (const SuperblockStatus superblock{superblocks.GetStatus(tip_mn_list, nBlockHeight)}; superblock.state == SuperblockStatus::State::Triggered) {
         std::string strSBPayees = "Unknown";
         for (const auto& txout : superblock.payments) {
             CTxDestination dest;
             ExtractDestination(txout.scriptPubKey, dest);
+            if (std::holds_alternative<PQMerkleRoot>(dest)) continue;
             if (strSBPayees != "Unknown") {
                 strSBPayees += ", " + EncodeDestination(dest);
             } else {
@@ -264,7 +267,12 @@ static std::string GetRequiredPaymentsString(governance::SuperblockManager& supe
     return strPayments;
 }
 
-static std::string GetOwnerPayoutsString(const CDeterministicMNState& state)
+/**
+ * The addresses that the owner's reward is paid to, of one kind: key-hash and script-hash
+ * addresses, which is what "payee" has always held and what other software reads it as, or
+ * post-quantum addresses, which get a field of their own (as in "protx info").
+ */
+static std::string GetOwnerPayoutsString(const CDeterministicMNState& state, bool post_quantum)
 {
     std::string str_payees;
     for (const auto& script : state.GetOwnerRewardScripts()) {
@@ -272,10 +280,11 @@ static std::string GetOwnerPayoutsString(const CDeterministicMNState& state)
         if (!ExtractDestination(script, dest)) {
             NONFATAL_UNREACHABLE();
         }
+        if (IsLegacyAddressDestination(dest) == post_quantum) continue;
         if (!str_payees.empty()) str_payees += ", ";
         str_payees += EncodeDestination(dest);
     }
-    return str_payees.empty() ? "UNKNOWN" : str_payees;
+    return str_payees;
 }
 
 static RPCHelpMan masternode_winners()
@@ -289,7 +298,7 @@ static RPCHelpMan masternode_winners()
         RPCResult{
             RPCResult::Type::OBJ_DYN, "", "Keys are block heights (as strings); values describe the payees for that height",
             {
-                {RPCResult::Type::STR, "payee", "Payee for the height"}
+                {RPCResult::Type::STR, "payee", "Payee for the height: key-hash and script-hash addresses only. \"Unknown\" if there is none: a payee at a post-quantum address is in \"masternode payments\""}
             }
         },
         RPCExamples{""},
@@ -581,7 +590,10 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
         "  lastpaidtime   - Print the last time a node was paid on the network\n"
         "  owneraddress   - Print the masternode owner Dash address (comma-separated share owners for shared masternodes)\n"
         "  payee          - Print the masternode payout Dash address (can be additionally filtered,\n"
-        "                   partial match)\n"
+        "                   partial match). Key-hash and script-hash addresses only: \"UNKNOWN\" for a\n"
+        "                   masternode that is paid at a post-quantum address, here and in full and info\n"
+        "  pqpayee        - Print the post-quantum payout address of the masternodes that have one\n"
+        "                   (can be additionally filtered, partial match)\n"
         "  pubKeyOperator - Print the masternode operator public key\n"
         "  status         - Print masternode status: ENABLED / POSE_BANNED\n"
         "                   (can be additionally filtered, partial match)\n"
@@ -602,7 +614,8 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                     GetRpcResult("proTxHash"),
                     GetRpcResult("service", /*optional=*/true, /*override_name=*/"address"),
                     GetRpcResult("addresses"),
-                    GetRpcResult("payoutAddress", /*optional=*/false, /*override_name=*/"payee"),
+                    GetRpcResult("payoutAddress", /*optional=*/true, /*override_name=*/"payee"),
+                    GetRpcResult("pqPayoutAddress", /*optional=*/true, /*override_name=*/"pqPayee"),
                     {RPCResult::Type::STR, "status", "Masternode status (human-readable string)"},
                     GetRpcResult("type_str", /*optional=*/false, /*override_name=*/"type"),
                     GetRpcResult("platformNodeID", /*optional=*/true),
@@ -623,6 +636,8 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 {{RPCResult::Type::NUM, "<outpoint>", "Timestamp of block the masternode was last paid"}}},
             RPCResult{"for mode = payee", RPCResult::Type::OBJ_DYN, "", "json object with masternode outpoint as keys",
                 {{RPCResult::Type::STR, "<outpoint>", "Dash address used for masternode reward payments"}}},
+            RPCResult{"for mode = pqpayee", RPCResult::Type::OBJ_DYN, "", "json object with masternode outpoint as keys, for the masternodes paid at a post-quantum address",
+                {{RPCResult::Type::STR, "<outpoint>", "Post-quantum Dash address used for masternode reward payments"}}},
             RPCResult{"for mode = owneraddress", RPCResult::Type::OBJ_DYN, "", "json object with masternode outpoint as keys",
                 {{RPCResult::Type::STR, "<outpoint>", "Owner Dash address, or comma-separated share owner addresses for shared masternodes"}}},
             RPCResult{"for mode = pubkeyoperator", RPCResult::Type::OBJ_DYN, "", "json object with masternode outpoint as keys",
@@ -647,7 +662,7 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 strMode != "addr" && strMode != "full" && strMode != "info" && strMode != "json" &&
                 strMode != "owneraddress" && strMode != "votingaddress" &&
                 strMode != "lastpaidtime" && strMode != "lastpaidblock" &&
-                strMode != "payee" && strMode != "pubkeyoperator" &&
+                strMode != "payee" && strMode != "pqpayee" && strMode != "pubkeyoperator" &&
                 strMode != "status" && strMode != "recent" && strMode != "evo")
     {
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("strMode %s not found", strMode));
@@ -698,7 +713,13 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
             }
         }
 
-        const std::string payeeStr = GetOwnerPayoutsString(*dmn.pdmnState);
+        // "payee" holds key-hash and script-hash addresses, as it always has. Post-quantum
+        // payees are in "pqPayee" of the modes that give an object, and in the mode "pqpayee".
+        // The modes that give one string for a masternode say "UNKNOWN" where it has no payee
+        // of the old kinds, as they do for a masternode without a payee.
+        const std::string legacy_payees{GetOwnerPayoutsString(*dmn.pdmnState, /*post_quantum=*/false)};
+        const std::string pq_payees{GetOwnerPayoutsString(*dmn.pdmnState, /*post_quantum=*/true)};
+        const std::string payeeStr{legacy_payees.empty() ? "UNKNOWN" : legacy_payees};
         const std::string ownerStr = GetOwnerAddressesString(*dmn.pdmnState);
 
         std::string strAddress{};
@@ -738,8 +759,8 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 return;
             obj.pushKV(strOutpoint, strInfo);
         } else if (strMode == "json" || strMode == "recent" || strMode == "evo") {
-            std::string strInfo = strprintf("%s %s %s %s %d %d %d %s %s %s %s", dmn.proTxHash.ToString(), strAddress,
-                                            payeeStr, dmnToStatus(dmn), dmn.pdmnState->nPoSePenalty,
+            std::string strInfo = strprintf("%s %s %s %s %s %d %d %d %s %s %s %s", dmn.proTxHash.ToString(), strAddress,
+                                            payeeStr, pq_payees, dmnToStatus(dmn), dmn.pdmnState->nPoSePenalty,
                                             dmnToLastPaidTime(dmn), dmn.pdmnState->nLastPaidHeight, ownerStr,
                                             EncodeDestination(PKHash(dmn.pdmnState->keyIDVoting)), collateralAddressStr,
                                             dmn.pdmnState->OperatorKey().ToString());
@@ -752,7 +773,8 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 objMN.pushKV("address", dmn.pdmnState->netInfo->GetPrimary().ToStringAddrPort());
             }
             objMN.pushKV("addresses", GetNetInfoWithLegacyFields(*dmn.pdmnState, dmn.nType));
-            objMN.pushKV("payee", payeeStr);
+            if (!legacy_payees.empty() || pq_payees.empty()) objMN.pushKV("payee", payeeStr);
+            if (!pq_payees.empty()) objMN.pushKV("pqPayee", pq_payees);
             objMN.pushKV("status", dmnToStatus(dmn));
             objMN.pushKV("type", std::string(GetMnType(dmn.nType).description));
             if (dmn.nType == MnType::Evo) {
@@ -782,6 +804,12 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 strOutpoint.find(strFilter) == std::string::npos)
                 return;
             obj.pushKV(strOutpoint, payeeStr);
+        } else if (strMode == "pqpayee") {
+            if (pq_payees.empty()) return;
+            if (!strFilter.empty() && pq_payees.find(strFilter) == std::string::npos &&
+                strOutpoint.find(strFilter) == std::string::npos)
+                return;
+            obj.pushKV(strOutpoint, pq_payees);
         } else if (strMode == "owneraddress") {
             if (!strFilter.empty() && strOutpoint.find(strFilter) == std::string::npos) return;
             obj.pushKV(strOutpoint, ownerStr);
