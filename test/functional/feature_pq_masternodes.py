@@ -17,6 +17,8 @@ the block that locks the retirement in, whatever height was set for it.
 feature_pq_lockdown.py covers the provider transactions.
 """
 
+import time
+
 from test_framework.governance import have_trigger_for_height, prepare_object
 from test_framework.masternodes import check_punished
 from test_framework.messages import CAssetUnlockTx, CBlock, CMnEhf, COIN, CTransaction, CTxOut, from_hex, uint256_to_string
@@ -48,9 +50,21 @@ class PQMasternodesTest(DashTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
+    def triggers_agree(self, height):
+        have = [have_trigger_for_height([n], height) for n in self.nodes]
+        return all(have) or not any(have)
+
     def mine(self, count=1):
         for _ in range(count):
             self.bump_mocktime(1)
+            height = self.nodes[0].getblockcount() + 1
+            if height % SB_CYCLE == 0:
+                # What a block at this height has to pay is decided by the trigger each node has.
+                # Triggers and votes travel between nodes while blocks are made: every node has the
+                # trigger before the block is made, or none has and none is on its way.
+                self.wait_until(lambda: self.triggers_agree(height), timeout=30)
+                time.sleep(1)
+                self.wait_until(lambda: self.triggers_agree(height), timeout=30)
             self.generate(self.nodes[0], 1, sync_fun=self.sync_blocks)
             # Masternodes make and vote on triggers when they are told of a new tip
             for node in self.nodes:
@@ -107,6 +121,14 @@ class PQMasternodesTest(DashTestFramework):
         assert_equal(info["active"], True)
         assert_equal(info["ecdsa_retired"], False)
 
+        # Before there is a proposal to pay: a DKG is mined several blocks at a time, across
+        # superblock heights, with no pause for a trigger to reach every node
+        self.log.info("Before the retirement a masternode that misbehaves in a DKG is punished")
+        early_cloners = self.mninfo[:2]
+        self.clone_contributions(early_cloners)
+        for mn in early_cloners:
+            assert check_punished(node, mn)
+
         self.log.info("A proposal names a post-quantum address")
         payee = node.pqgetnewaddress()
         payee_script = bytes.fromhex(node.getaddressinfo(payee)["scriptPubKey"])
@@ -117,12 +139,6 @@ class PQMasternodesTest(DashTestFramework):
         proposal = node.gobject("submit", "0", 1, proposal_time, prepared["hex"], prepared["collateralHash"])
         node.gobject("vote-many", proposal, "funding", "yes")
         self.wait_until(lambda: all(n.gobject("list").get(proposal, {}).get("YesCount") == self.mn_count for n in self.nodes))
-
-        self.log.info("Before the retirement a masternode that misbehaves in a DKG is punished")
-        early_cloners = self.mninfo[:2]
-        self.clone_contributions(early_cloners)
-        for mn in early_cloners:
-            assert check_punished(node, mn)
 
         self.log.info("The superblock pays the post-quantum address")
         superblock = self.mine_to_before_superblock()
