@@ -12,6 +12,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 class BlockValidationState;
 class CBlock;
@@ -166,11 +168,14 @@ protected:
      * Notifies listeners of a transaction that is shaped like a spend of a post-quantum output
      * and that the mempool refused, for whatever reason: another spend of one of its inputs is
      * known, in the mempool, by an InstantSend lock or in the chain, or it breaks a rule.
-     * Nothing in the transaction can be taken as validated.
+     * Nothing in the transaction can be taken as validated. spent has, for each input, the
+     * output it spends if the mempool or the chain had it when the transaction was refused,
+     * and is empty for a transaction with more inputs than one of standard size has when each
+     * carries a signature.
      *
      * Called on a background thread.
      */
-    virtual void PQSpendRefused(const CTransactionRef& tx) {}
+    virtual void PQSpendRefused(const CTransactionRef& tx, const std::shared_ptr<const std::vector<std::optional<CTxOut>>>& spent) {}
     /**
      * Notifies listeners of a block being connected.
      * Provides a vector of transactions evicted from the mempool as a result.
@@ -252,7 +257,7 @@ public:
     void SynchronousUpdatedBlockTip(const CBlockIndex *, const CBlockIndex *, bool fInitialDownload);
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence);
     void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t mempool_sequence);
-    void PQSpendRefused(const CTransactionRef&);
+    void PQSpendRefused(const CTransactionRef&, const std::shared_ptr<const std::vector<std::optional<CTxOut>>>& spent);
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &, const CBlockIndex* pindex);
     void NotifyTransactionLock(const CTransactionRef &tx, const std::shared_ptr<const instantsend::InstantSendLock>& islock);

@@ -636,6 +636,26 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         # found its own two
         node.syncwithvalidationinterfacequeue()
         assert_equal(node.debug_log_path.read_text().count("] refused transaction ") - looked_at, 6)
+
+        # The node looks up what a refused transaction spends for its wallets, whatever they
+        # hold, up to as many inputs as a transaction of standard size has when each carries
+        # a signature. One input more, and no wallet is given anything to look at.
+        def crowded(inputs):
+            nobodys = [{"txid": "%064x" % (0xfeed0000 + k), "vout": 0} for k in range(inputs - 1)]
+            tx = tx_from_hex(node.createrawtransaction([in_block] + nobodys, {self.dest: Decimal("1.5")}))
+            tx.vin[0].scriptSig = copied
+            tx.rehash()
+            return tx
+        cannot_be_checked = "which neither the wallet nor the node knows"
+        peer = node.add_p2p_connection(P2PInterface())
+        for inputs, looked in ((675, 1), (676, 0)):
+            before = node.debug_log_path.read_text().count(cannot_be_checked)
+            peer.send_and_ping(msg_tx(crowded(inputs)))
+            node.syncwithvalidationinterfacequeue()
+            assert_equal(node.debug_log_path.read_text().count(cannot_be_checked) - before, looked)
+        assert peer.is_connected
+        node.disconnect_p2ps()
+
         info = wallet.pqgetwalletinfo()
         assert_equal((info["stateful_allowed"], self.reused(wallet)), (True, []))
         wallet.unloadwallet()

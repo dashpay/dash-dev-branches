@@ -1851,6 +1851,38 @@ std::optional<bool> RestsOnEcdsaAlone(const Chainstate& active_chainstate, const
     return any_rests_on_ecdsa_alone;
 }
 
+/**
+ * The outputs that a refused transaction spends, as far as the mempool or the chain has them,
+ * for the wallets that are told of it (CValidationInterface::PQSpendRefused): the message of a
+ * post-quantum signature commits to all of them. They are looked up for every such
+ * transaction, whatever a wallet holds, and here, so that whoever sends such transactions
+ * waits for it as for any other work a transaction makes. Nothing is kept in the cache of the
+ * chain state for it. Nothing for a transaction with more inputs than a transaction of
+ * standard size has when each carries a signature; an input that spends a post-quantum
+ * output is several times larger than that.
+ */
+static std::shared_ptr<const std::vector<std::optional<CTxOut>>> SpentOutputsOfRefused(Chainstate& active_chainstate, const CTxMemPool& pool, const CTransaction& tx)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    static constexpr size_t MAX_INPUTS{MAX_STANDARD_TX_SIZE / 148};
+    auto outputs{std::make_shared<std::vector<std::optional<CTxOut>>>()};
+    if (tx.vin.size() > MAX_INPUTS) return outputs;
+    outputs->reserve(tx.vin.size());
+    CCoinsViewCache& coins{active_chainstate.CoinsTip()};
+    for (const CTxIn& txin : tx.vin) {
+        std::optional<CTxOut> txout;
+        if (const CTransactionRef parent{pool.get(txin.prevout.hash)}) {
+            if (txin.prevout.n < parent->vout.size()) txout = parent->vout[txin.prevout.n];
+        } else {
+            const bool was_cached{coins.HaveCoinInCache(txin.prevout)};
+            if (const Coin& coin{coins.AccessCoin(txin.prevout)}; !coin.IsSpent()) txout = coin.out;
+            if (!was_cached) coins.Uncache(txin.prevout);
+        }
+        outputs->push_back(std::move(txout));
+    }
+    return outputs;
+}
+
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
@@ -1879,13 +1911,13 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
             // The transaction of a second signer with a wallet's keys loses against the
             // wallet's own and is in no mempool and no block the wallet is ever shown. So
             // wallets that listen are handed what is refused, also when it was only being
-            // tried, and look at it themselves, later and on another thread. Whether one of
-            // them holds an output the transaction names plays no part here: a peer must not
-            // be able to tell.
+            // tried, with the outputs it spends, and look at it themselves, later and on
+            // another thread. Whether one of them holds an output the transaction names plays
+            // no part here: a peer must not be able to tell.
             if (active_chainstate.m_chainman.m_pq_refused_spend_listeners > 0 && pqsig::AreOutputsActiveAtTip() &&
                 !tx->IsCoinBase() && tx->GetTotalSize() <= MAX_STANDARD_TX_SIZE &&
                 std::any_of(tx->vin.begin(), tx->vin.end(), pqsig::HasPQSpendShape)) {
-                GetMainSignals().PQSpendRefused(tx);
+                GetMainSignals().PQSpendRefused(tx, SpentOutputsOfRefused(active_chainstate, pool, *tx));
             }
         }
 

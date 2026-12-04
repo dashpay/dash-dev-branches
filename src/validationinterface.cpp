@@ -229,9 +229,9 @@ void CMainSignals::TransactionRemovedFromMempool(const CTransactionRef& tx, MemP
                           RemovalReasonToString(reason));
 }
 
-void CMainSignals::PQSpendRefused(const CTransactionRef& tx) {
-    auto event = [tx, this] {
-        m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQSpendRefused(tx); });
+void CMainSignals::PQSpendRefused(const CTransactionRef& tx, const std::shared_ptr<const std::vector<std::optional<CTxOut>>>& spent) {
+    auto event = [tx, spent, this] {
+        m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQSpendRefused(tx, spent); });
     };
     ENQUEUE_AND_LOG_EVENT(event, "%s: txid=%s", __func__,
                           tx->GetHash().ToString());

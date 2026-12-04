@@ -257,9 +257,6 @@ public:
     //! refuses (Notifications::pqSpendRefused) from this call with true to one with false.
     //! The node is not told what the wallet holds.
     virtual void pqListenForRefusedSpends(bool listen) = 0;
-    //! An output of a transaction in the mempool, or an unspent one in the chain, looked up
-    //! under the node's lock for this one output and not kept in the cache of the chain state.
-    virtual std::optional<CTxOut> pqFindOutput(const COutPoint& outpoint) = 0;
 
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;
@@ -368,8 +365,12 @@ public:
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
         //! The mempool refused a transaction shaped like a spend of a post-quantum output,
         //! for whatever reason. Nothing in it can be taken as validated. Only for a wallet
-        //! that listens (pqListenForRefusedSpends).
-        virtual void pqSpendRefused(const CTransactionRef& tx) {}
+        //! that listens (pqListenForRefusedSpends). node_outputs has, for each input, the
+        //! output it spends if that is an output of a transaction in the mempool or an
+        //! unspent one in the chain: the node looks all of them up when it refuses such a
+        //! transaction, whatever a wallet holds. It is empty for a transaction with more
+        //! inputs than a payment can have.
+        virtual void pqSpendRefused(const CTransactionRef& tx, const std::vector<std::optional<CTxOut>>& node_outputs) {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}
         virtual void updatedBlockTip() {}

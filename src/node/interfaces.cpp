@@ -1377,9 +1377,9 @@ public:
     {
         m_notifications->transactionRemovedFromMempool(tx, reason);
     }
-    void PQSpendRefused(const CTransactionRef& tx) override
+    void PQSpendRefused(const CTransactionRef& tx, const std::shared_ptr<const std::vector<std::optional<CTxOut>>>& spent) override
     {
-        m_notifications->pqSpendRefused(tx);
+        m_notifications->pqSpendRefused(tx, *spent);
     }
     void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* index) override
     {
@@ -1652,22 +1652,6 @@ public:
                result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
     }
     void pqListenForRefusedSpends(bool listen) override { chainman().m_pq_refused_spend_listeners += listen ? 1 : -1; }
-    std::optional<CTxOut> pqFindOutput(const COutPoint& outpoint) override
-    {
-        LOCK(::cs_main);
-        if (m_node.mempool) {
-            if (const CTransactionRef parent{m_node.mempool->get(outpoint.hash)}) {
-                if (outpoint.n < parent->vout.size()) return parent->vout[outpoint.n];
-                return std::nullopt;
-            }
-        }
-        CCoinsViewCache& coins{chainman().ActiveChainstate().CoinsTip()};
-        const bool was_cached{coins.HaveCoinInCache(outpoint)};
-        std::optional<CTxOut> txout;
-        if (const Coin& coin{coins.AccessCoin(outpoint)}; !coin.IsSpent()) txout = coin.out;
-        if (!was_cached) coins.Uncache(outpoint);
-        return txout;
-    }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;

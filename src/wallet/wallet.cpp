@@ -1707,7 +1707,7 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcce
     }
 }
 
-void CWallet::pqSpendRefused(const CTransactionRef& tx)
+void CWallet::pqSpendRefused(const CTransactionRef& tx, const std::vector<std::optional<CTxOut>>& node_outputs)
 {
     // The transaction of a second signer with this wallet's keys looks like this when ours
     // came first: it spends an output of ours, was refused, perhaps before anything in it was
@@ -1716,8 +1716,17 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx)
     // but a signature that the wallet verifies itself. This runs on the thread that brings the
     // wallet its notifications, in their order: what the node knew of the wallet's outputs
     // when it refused the transaction, the wallet knows by now.
+    //
+    // The message a post-quantum signature signs commits to every output the transaction
+    // spends. A second signer also spends what this wallet never saw, a coin at an address
+    // beyond the ones it has made, and the node knows such an output from its mempool or the
+    // chain: it has looked them all up, as it does for every such transaction whatever a
+    // wallet holds, so that no peer can tell from what a node does which node has the wallet
+    // of an address. What the node says is not trusted and need not be: a signature that
+    // verifies under the wallet's key over any set of outputs was made by a holder of that key.
+    if (node_outputs.size() != tx->vin.size()) return;
     std::vector<unsigned int> ours;
-    std::vector<std::optional<CTxOut>> spent(tx->vin.size());
+    std::vector<std::optional<CTxOut>> spent{node_outputs};
     {
         LOCK(cs_wallet);
         if (!m_pq_listens_for_refused || !m_pq_spk_man || mapWallet.count(tx->GetHash())) return;
@@ -1736,15 +1745,7 @@ void CWallet::pqSpendRefused(const CTransactionRef& tx)
         }
     }
     if (ours.empty()) return;
-    // The message a post-quantum signature signs commits to every output the transaction
-    // spends. A second signer also spends what this wallet never saw, a coin at an address
-    // beyond the ones it has made, and the node knows such an output from its mempool or the
-    // chain. What the node says is not trusted and need not be: a signature that verifies
-    // under the wallet's key over any set of outputs was made by a holder of that key. The
-    // node's lock is taken for one output at a time, so that no peer can tell from what it
-    // waits for which node has such a wallet.
     for (unsigned int i = 0; i < tx->vin.size(); ++i) {
-        if (!spent[i]) spent[i] = chain().pqFindOutput(tx->vin[i].prevout);
         // An output nobody knows: its transaction has not arrived, or it is spent in the
         // chain and was never this wallet's. There is nothing to check a signature against,
         // and nothing is remembered of the transaction: it is looked at again when it comes
