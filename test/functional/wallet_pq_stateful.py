@@ -373,16 +373,18 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(count([refused_spend(legacy)]), 0)
         # Of an output that is not there, as one that this wallet's own payment spent is not
         assert_equal(count([refused_spend(spent)]), 1)
-        assert_equal(count([refused_spend(prevout) for prevout in gone[1:]]), 9)
+        flood = [refused_spend(prevout) for prevout in gone[1:]]
+        assert_equal(count(flood), 9)
         assert_equal(count([refused_spend(gone[0])]), 0)
-        # Another peer has an allowance of its own, and a minute later so has the first
+        # Another peer has an allowance of its own. What the first one brought when it had used
+        # its own up was not remembered as refused: the node takes it from the second, and
+        # shows it. A peer cannot have a transaction ignored by bringing it first.
         second = node.add_p2p_connection(P2PInterface())
         before = node.debug_log_path.read_text().count(shown)
-        another = refused_spend(gone[0])
-        another.nLockTime = 2
-        second.send_and_ping(msg_tx(another))
+        second.send_and_ping(msg_tx(flood[-1]))
+        second.send_and_ping(msg_tx(flood[-2]))
         node.syncwithvalidationinterfacequeue()
-        assert_equal(node.debug_log_path.read_text().count(shown) - before, 1)
+        assert_equal(node.debug_log_path.read_text().count(shown) - before, 2)
         if self.mocktime:
             self.bump_mocktime(61)
         else:

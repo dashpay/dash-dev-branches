@@ -1509,6 +1509,28 @@ void CWallet::AbandonLostToEcdsaRetirement(const uint256& txid)
     });
 }
 
+bool CWallet::SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const
+{
+    AssertLockHeld(cs_wallet);
+    // What it spends is missing. If that is an unconfirmed transaction of this wallet which the
+    // node refuses because ECDSA is retired, or one that spends from such a one in turn, this
+    // one can never be in a block either. A parent with an InstantSend lock is not sent to the
+    // node again and stays in the wallet as it is, so what spends from it is asked for here.
+    std::set<uint256> seen;
+    std::vector<const CWalletTx*> todo{&wtx};
+    while (!todo.empty()) {
+        const CWalletTx* const current{todo.back()};
+        todo.pop_back();
+        for (const CTxIn& txin : current->tx->vin) {
+            const CWalletTx* const parent{GetWalletTx(txin.prevout.hash)};
+            if (parent == nullptr || parent->isConfirmed() || parent->InMempool() || !seen.insert(parent->GetHash()).second) continue;
+            if (chain().refusedForEcdsaRetirement(parent->tx)) return true;
+            todo.push_back(parent);
+        }
+    }
+    return false;
+}
+
 bool CWallet::ResendTransaction(const uint256& hashTx)
 {
     LOCK(cs_wallet);
@@ -2523,10 +2545,11 @@ void CWallet::ResubmitWalletTransactions(bool relay, bool force)
             const auto result{SubmitTxMemoryPoolAndRelay(*wtx, unused_err_string, relay)};
             if (result == TransactionError::OK) {
                 ++submitted_tx_count;
-            } else if (result == TransactionError::MEMPOOL_REJECTED && m_pq_chain_state.ecdsa_retired && chain().refusedForEcdsaRetirement(wtx->tx)) {
+            } else if (m_pq_chain_state.ecdsa_retired && ((result == TransactionError::MEMPOOL_REJECTED && chain().refusedForEcdsaRetirement(wtx->tx)) ||
+                                                          (result == TransactionError::MISSING_INPUTS && SpendsFromLostToEcdsaRetirement(*wtx)))) {
                 // A wallet that was loaded when ECDSA was retired saw this transaction leave the
                 // mempool for it. One that was not finds out here, and frees what it spends.
-                WalletLogPrintf("Transaction %s rests on ECDSA alone, which is retired: abandoning it\n", wtx->GetHash().ToString());
+                WalletLogPrintf("Transaction %s rests on ECDSA alone, which is retired, or spends from one that does: abandoning it\n", wtx->GetHash().ToString());
                 AbandonLostToEcdsaRetirement(wtx->GetHash());
             }
         }

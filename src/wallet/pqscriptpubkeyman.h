@@ -115,13 +115,24 @@ struct PQStatefulEnded {
     //! holds the permission signed, and the permit kept the two from taking the same state.
     bool superseded{false};
 
-    SERIALIZE_METHODS(PQStatefulEnded, obj)
+    template <typename Stream>
+    void Serialize(Stream& s) const
     {
-        uint8_t flags{0};
-        SER_WRITE(obj, flags = (obj.another_signer ? 1 : 0) | (obj.superseded ? 2 : 0));
-        READWRITE(obj.reason, flags);
-        SER_READ(obj, obj.another_signer = (flags & 1) != 0);
-        SER_READ(obj, obj.superseded = (flags & 2) != 0);
+        s << reason << another_signer << superseded;
+    }
+
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        s >> reason >> another_signer;
+        // A record of a version that did not tell the two apart ends here. Such a version
+        // recorded another signer only in a file that held the permit, and did nothing more
+        // about a state it had not used: without that on record the file goes on as it did.
+        if (s.empty()) {
+            superseded = !another_signer;
+        } else {
+            s >> superseded;
+        }
     }
 };
 

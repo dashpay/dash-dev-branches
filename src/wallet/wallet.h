@@ -734,6 +734,8 @@ public:
     bool MayBeLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Put aside, as an abandoned one is, a transaction that no block can hold now that ECDSA is retired, and what spends from it. */
     void AbandonLostToEcdsaRetirement(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */
+    bool SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsTxChainLocked(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     /**

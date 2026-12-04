@@ -90,6 +90,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
 
 private:
+    /** Whether a retirement of ECDSA is foreseen and takes this mempool transaction with it. Such a one gets no lock. */
+    [[nodiscard]] bool IsLostToEcdsaRetirement(const CTransaction& tx) const;
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;

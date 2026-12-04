@@ -1646,7 +1646,8 @@ public:
     {
         if (!m_node.mempool) return false;
         LOCK(::cs_main);
-        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true)};
+        // Without the fee limits, which come before the scripts
+        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true)};
         return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
                result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
     }

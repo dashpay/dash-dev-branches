@@ -120,10 +120,12 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         bounty_txid = node.sendrawtransaction(funded)
         bounty_vout = next(o["n"] for o in node.decoderawtransaction(funded)["vout"] if o["scriptPubKey"]["hex"] == tripwire_script.hex())
         legacy_address = node.getnewaddress()
+        # The coin for the asset lock is set aside before the payments below pick their inputs
+        lock_coin = node.listunspent(query_options={"minimumAmount": 20})[0]
+        node.lockunspent(False, [{"txid": lock_coin["txid"], "vout": lock_coin["vout"]}])
         pq_txids = [node.sendtoaddress(pq_address, 3) for _ in range(6)]
         legacy_txids = [node.sendtoaddress(legacy_address, 3) for _ in range(5)]
-        away_txids = [node.sendtoaddress(away_legacy, 1), node.sendtoaddress(away_pq, 2)]
-        lock_coin = node.listunspent(query_options={"minimumAmount": 20})[0]
+        away_txids = [node.sendtoaddress(away_legacy, 1) for _ in range(2)] + [node.sendtoaddress(away_pq, 2) for _ in range(3)]
         self.send_tx(self.create_assetlock(lock_coin, 15 * COIN, withdrawal_pubkey))
         owner_fees = node.getnewaddress()
         node.sendtoaddress(owner_fees, 1)
@@ -135,8 +137,8 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         pq_coins = coins_of(node, pq_txids, pq_address)
         legacy_coins = coins_of(node, legacy_txids, legacy_address)
         assert_equal((len(pq_coins), len(legacy_coins)), (6, 5))
-        away_coins = coins_of(away, away_txids, away_legacy) + coins_of(away, away_txids, away_pq)
-        assert_equal(len(away_coins), 2)
+        away_legacy_coins, away_pq_coins = coins_of(away, away_txids, away_legacy), coins_of(away, away_txids, away_pq)
+        assert_equal((len(away_legacy_coins), len(away_pq_coins)), (2, 3))
         pool = self.credit_pool()
         assert pool >= 15
 
@@ -167,9 +169,13 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         withdrawal = self.create_assetunlock(501, COIN, withdrawal_pubkey)
         withdrawal_txid = self.send_tx(withdrawal)
         assert_equal(node.getassetunlockstatuses(["501"])[0]["status"], "mempooled")
+        # The second wallet makes one too
+        away_locked = self.pay([away_legacy_coins.pop(), away_pq_coins.pop()], receiver_address, 2, wallet=away)
+        self.sync_mempools()
+        self.wait_for_instantlock(away_locked)
         locked_before = (early, mixed, early_child)
         raw = {txid: node.gettransaction(txid)["hex"] for txid in locked_before}
-        self.keep_out_of_blocks(early, mixed, early_child, withdrawal_txid)
+        self.keep_out_of_blocks(early, mixed, early_child, withdrawal_txid, away_locked)
 
         self.log.info("The tripwire is spent: the retirement has its height, and no block has taken those payments")
         claim = CTransaction()
@@ -224,12 +230,17 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             child = self.pay([self.change_of(node, late, receiver_address)], receiver_address, 1)
             later_pq = self.pay([pq_coins.pop()], receiver_address, 1)
             self.wait_for_instantlock(later_pq)
-        # A wallet that is not there when the retirement comes
-        away_tx = self.pay(away_coins, receiver_address, 2, wallet=away)
+        # A wallet that is not there when the retirement comes: a payment of that kind, and one
+        # that spends the change of its locked payment together with another coin
+        away_tx = self.pay([away_legacy_coins.pop(), away_pq_coins.pop()], receiver_address, 2, wallet=away)
+        away_change = self.change_of(away, away_locked, receiver_address)
+        signed = away.signrawtransactionwithwallet(away.createrawtransaction([away_change, away_pq_coins.pop()], {receiver_address: Decimal("2.95")}))
+        assert signed["complete"]
+        away_child = away.sendrawtransaction(signed["hex"])
         self.sync_mempools()
         self.bump_mocktime(30)
         time.sleep(3)
-        not_locked = (late, late_mixed, child, away_tx)
+        not_locked = (late, late_mixed, child, away_tx, away_child)
         for n in self.nodes:
             for txid in not_locked:
                 assert_equal(n.getrawtransaction(txid, True)["instantlock"], False)
@@ -249,15 +260,15 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         with signer.assert_debug_log(expected_msgs=[LOCK_STAYS]):
             self.mine_empty(retirement - 1 - node.getblockcount())
             assert_equal(node.getpqinfo()["ecdsa_retired"], True)
-            gone = locked_before + not_locked + (withdrawal_txid,)
+            gone = locked_before + not_locked + (withdrawal_txid, away_locked)
             for n in self.nodes:
                 self.wait_until(lambda: not any(txid in n.getrawmempool() for txid in gone))
                 assert late_pq in n.getrawmempool() and later_pq in n.getrawmempool()
             for n in self.nodes:
                 n.syncwithvalidationinterfacequeue()
         for n in holders:
-            assert_equal([self.has_lock(n, txid) for txid in locked_before], [True] * 3)
-            assert_equal([self.has_lock(n, txid) for txid in not_locked], [False] * 4)
+            assert_equal([self.has_lock(n, txid) for txid in locked_before + (away_locked,)], [True] * 4)
+            assert_equal([self.has_lock(n, txid) for txid in not_locked], [False] * 5)
         for txid in (late, late_mixed):
             assert_equal(node.testmempoolaccept([node.gettransaction(txid)["hex"]])[0]["reject-reason"], RETIRED)
 
@@ -307,13 +318,18 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         self.sync_mempools()
         self.wait_for_instantlock(again)
 
-        self.log.info("A wallet that was not there finds out when it is loaded, and has its post-quantum coin back")
+        self.log.info("A wallet that was not there finds out when it is loaded, and has the post-quantum coins of what had no lock back")
         self.nodes[1].loadwallet("away")
         away = self.nodes[1].get_wallet_rpc("away")
         self.wait_until(lambda: away.gettransaction(away_tx)["details"][0]["abandoned"])
+        # What spends from its locked payment is refused for what it spends, which is not there
+        assert_equal(self.nodes[1].testmempoolaccept([away.gettransaction(away_child)["hex"]])[0]["reject-reason"], "missing-inputs")
+        self.wait_until(lambda: away.gettransaction(away_child)["details"][0]["abandoned"])
+        assert_equal(away.gettransaction(away_locked)["details"][0]["abandoned"], False)
+        assert_equal(self.view(away, away_locked), {"confirmations": 0, "instantlock": True, "trusted": False})
         back = [{"txid": u["txid"], "vout": u["vout"]} for u in away.listunspent(1, 9999999, [away_pq])]
-        assert_equal(len(back), 1)
-        returned = self.pay(back, receiver_address, 1, wallet=away)
+        assert_equal(len(back), 2)
+        returned = self.pay(back, receiver_address, 3, wallet=away)
         self.sync_mempools()
         self.wait_for_instantlock(returned)
         self.nodes[1].unloadwallet("away")

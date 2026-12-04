@@ -259,6 +259,12 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
         BOOST_CHECK(params->IsValidMNActivation(20, /*timePast=*/1700000000));
         BOOST_CHECK_GE(params->GetConsensus().nPQRetirementGrace, 1);
     }
+    // A devnet opens them with a retirement unless it is told not to
+    CChainParams::DevNetOptions devnet;
+    devnet.name = "pq";
+    BOOST_CHECK(CChainParams::DevNet(devnet)->GetConsensus().fPQMasternodePayoutsWithRetirement);
+    devnet.pq.masternode_payouts_with_retirement = false;
+    BOOST_CHECK(!CChainParams::DevNet(devnet)->GetConsensus().fPQMasternodePayoutsWithRetirement);
 }
 
 BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
@@ -360,10 +366,21 @@ BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain10
     for (const auto& [hash, index] : chainman.m_blockman.m_block_index) {
         BOOST_CHECK_EQUAL(index.nStatus & (BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED), 0U);
     }
+    const std::string key{"pqtripwiremarkparams"};
     uint256 stored;
-    BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(std::string{"pqtripwiremarkparams"}, stored));
+    BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(key, stored));
     BOOST_REQUIRE(chainman.DisconnectPQUntrackedBlocks(error));
     BOOST_CHECK_EQUAL(chainman.ActiveChain().Height(), 100);
+
+    // What an earlier build of this code left there is taken out: its bits and its record
+    CBlockIndex* const marked{chainman.ActiveChain()[50]};
+    marked->nStatus |= BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED;
+    BOOST_REQUIRE(chainman.m_blockman.m_block_tree_db->Write(key, uint256::ONE));
+    BOOST_REQUIRE(chainman.DropStalePQTripwireMarks(error));
+    BOOST_CHECK_EQUAL(marked->nStatus & (BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED), 0U);
+    BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(key, stored));
+    BOOST_REQUIRE(chainman.DropStalePQTripwireMarks(error));
+    BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(key, stored));
 }
 
 BOOST_AUTO_TEST_CASE(dip_test_vectors)

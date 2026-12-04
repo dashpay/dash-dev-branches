@@ -1736,9 +1736,6 @@ bool IsRefusedPQSpendToShow(Chainstate& active_chainstate, const CTransaction& t
     // its connection.
     const TxValidationResult result{state.GetResult()};
     if (result == TxValidationResult::TX_CONSENSUS || !pqsig::AreOutputsActiveAtTip()) return false;
-    // What wallets are shown waits in the queue that block connection waits for
-    static constexpr size_t MAX_CALLBACKS_PENDING{100};
-    if (GetMainSignals().CallbacksPending() > MAX_CALLBACKS_PENDING) return false;
 
     // An input counts if it is shaped like a spend of a post-quantum output and spends one.
     // Of an output that is not there, only a wallet knows what it was: such an input counts

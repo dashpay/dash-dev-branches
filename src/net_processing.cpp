@@ -756,9 +756,12 @@ private:
     /**
      * Show wallets a transaction of this peer that the mempool refused, if it may be the spend
      * of a second signer with one of their keys. A peer pays nothing for a refused transaction,
-     * and each one that is shown is work for every wallet, so a peer is allowed a few a minute.
+     * and each one that is shown is work for every wallet and waits in the queue that block
+     * connection waits for, so a peer is allowed a few a minute and none while the queue is
+     * long. Returns false if the transaction is one to show and was held back for that: it must
+     * then not be remembered as refused, so that another peer can bring it.
      */
-    void MaybeShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& state)
+    [[nodiscard]] bool MaybeShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& state)
         EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
     /**
      * Potentially ban a node based on the contents of a TxValidationState object
@@ -2103,21 +2106,24 @@ bool PeerManagerImpl::MaybePunishNodeForBlock(NodeId nodeid, const BlockValidati
     return false;
 }
 
-void PeerManagerImpl::MaybeShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& state)
+bool PeerManagerImpl::MaybeShowRefusedPQSpend(NodeId nodeid, const CTransactionRef& tx, const TxValidationState& state)
 {
     static constexpr unsigned int MAX_REFUSED_PQ_SPENDS_SHOWN{10};
+    static constexpr size_t MAX_CALLBACKS_PENDING{100};
+    if (!IsRefusedPQSpendToShow(m_chainman.ActiveChainstate(), *tx, state)) return true;
+    if (GetMainSignals().CallbacksPending() > MAX_CALLBACKS_PENDING) return false;
     const PeerRef peer{GetPeerRef(nodeid)};
-    if (peer == nullptr) return;
+    if (peer == nullptr) return false;
     const auto now{GetTime<std::chrono::seconds>()};
     LOCK(peer->m_pq_refused_mutex);
     if (now < peer->m_pq_refused_since || now - peer->m_pq_refused_since >= 1min) {
         peer->m_pq_refused_since = now;
         peer->m_pq_refused_shown = 0;
     }
-    if (peer->m_pq_refused_shown >= MAX_REFUSED_PQ_SPENDS_SHOWN) return;
-    if (!IsRefusedPQSpendToShow(m_chainman.ActiveChainstate(), *tx, state)) return;
+    if (peer->m_pq_refused_shown >= MAX_REFUSED_PQ_SPENDS_SHOWN) return false;
     ++peer->m_pq_refused_shown;
     GetMainSignals().PQSpendRefused(tx);
+    return true;
 }
 
 bool PeerManagerImpl::MaybePunishNodeForTx(NodeId nodeid, const TxValidationState& state)
@@ -3470,7 +3476,6 @@ bool PeerManagerImpl::ProcessOrphanTx(NodeId node_id)
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx, /*test_accept=*/false, /*bypass_limits=*/false,
                                                                          /*show_refused_pq_spend=*/false);
         const TxValidationState& state = result.m_state;
-        if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) MaybeShowRefusedPQSpend(node_id, porphanTx, state);
         const Txid& orphanHash = porphanTx->GetHash();
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
@@ -3500,7 +3505,9 @@ bool PeerManagerImpl::ProcessOrphanTx(NodeId node_id)
             // Has inputs but not accepted to mempool
             // Probably non-standard or insufficient fee
             LogPrint(BCLog::TXPACKAGES, "   removed orphan tx %s\n", orphanHash.ToString());
-            if (!state.IsError()) m_recent_rejects.insert(orphanHash.ToUint256());
+            // One that wallets should have been shown and were not is not remembered as refused
+            const bool shown{MaybeShowRefusedPQSpend(node_id, porphanTx, state)};
+            if (!state.IsError() && shown) m_recent_rejects.insert(orphanHash.ToUint256());
             m_orphanage.EraseTx(orphanHash);
             ForgetTx(orphanHash);
             return true;
@@ -5050,7 +5057,12 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx, /*test_accept=*/false, /*bypass_limits=*/false,
                                                                          /*show_refused_pq_spend=*/false);
         const TxValidationState& state = result.m_state;
-        if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) MaybeShowRefusedPQSpend(pfrom.GetId(), ptx, state);
+        // A refused transaction that wallets should have been shown, and were not because this
+        // peer has had its share or the queue is long, is neither kept as an orphan nor
+        // remembered as refused: the next peer that offers it is asked for it. Otherwise a
+        // peer could bring the transaction of a second signer first, to have it ignored.
+        const bool pq_spend_held_back{result.m_result_type != MempoolAcceptResult::ResultType::VALID &&
+                                      !MaybeShowRefusedPQSpend(pfrom.GetId(), ptx, state)};
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
             // Process custom txes, this changes AlreadyHave to "true"
@@ -5070,6 +5082,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                      pfrom.GetId(),
                      tx.GetHash().ToString(),
                      m_mempool.size(), m_mempool.DynamicMemoryUsage() / 1000);
+        }
+        else if (pq_spend_held_back)
+        {
+            ForgetTx(tx);
         }
         else if (state.GetResult() == TxValidationResult::TX_MISSING_INPUTS)
         {

@@ -270,8 +270,7 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
  * because it may carry a signature that a second signer made with one of their keys. That is
  * so if an input that is shaped like a spend of a post-quantum output spends such an output,
  * or one that is not there if the transaction was refused for that. Not for a transaction that
- * breaks a consensus rule, and not while many notifications wait to be delivered: block
- * connection waits for the same queue.
+ * breaks a consensus rule.
  */
 bool IsRefusedPQSpendToShow(Chainstate& active_chainstate, const CTransaction& tx, const TxValidationState& state)
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);

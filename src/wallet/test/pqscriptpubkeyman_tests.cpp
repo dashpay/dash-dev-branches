@@ -1038,6 +1038,33 @@ BOOST_AUTO_TEST_CASE(what_each_sign_of_a_second_signer_does)
               {.ended = true, .another_signer = true, .evidence_key_reused = false, .signed_keys_reused = true});
     }
     {
+        // A record of why stateful signing ended that an earlier version wrote has no word on
+        // whether the file held the permit. Without another signer on record it is read as a
+        // file that did not, which does what that version did: nothing more.
+        for (const bool another_signer : {false, true}) {
+            DataStream old_record;
+            old_record << std::string{"as an earlier version wrote it"} << another_signer;
+            PQStatefulEnded read;
+            old_record >> read;
+            BOOST_CHECK_EQUAL(read.another_signer, another_signer);
+            BOOST_CHECK_EQUAL(read.superseded, !another_signer);
+        }
+        for (const bool superseded : {false, true}) {
+            DataStream record;
+            record << PQStatefulEnded{"as this version writes it", /*another_signer=*/false, superseded};
+            PQStatefulEnded read;
+            record >> read;
+            BOOST_CHECK_EQUAL(read.superseded, superseded);
+            // An earlier version reads what it knows and leaves the rest
+            DataStream again;
+            again << PQStatefulEnded{"as this version writes it", /*another_signer=*/true, superseded};
+            std::string reason;
+            bool another_signer{false};
+            again >> reason >> another_signer;
+            BOOST_CHECK(another_signer);
+        }
+    }
+    {
         // A wallet that was restored from the seed signs stateless. That shows nothing.
         Pair pair{make(/*twin_before_signing=*/false)};
         TestWallet restored{m_node.chain.get(), pair.holder->seed_byte, false};
