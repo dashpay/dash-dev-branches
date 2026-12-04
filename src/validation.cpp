@@ -7414,12 +7414,7 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
-        // From their own height. Where the chain says so, also from the moment a retirement is
-        // foreseen, whatever that height is: the grace period is when owners move their payouts
-        // to scripts that will not be frozen. A chain whose Dash Platform cannot parse such a
-        // payout does not say so, and its payouts are frozen by a retirement that comes first.
-        .pq_mn_payouts = pq_state.pq_active && (pindexPrev->nHeight + 1 >= chainman.GetConsensus().PQMasternodePayoutHeight ||
-                                                (chainman.GetConsensus().fPQMasternodePayoutsWithRetirement && pq_state.retirement_foreseen)),
+        .pq_mn_payouts = pqsig::MasternodePayoutsAllowed(pq_state, pindexPrev->nHeight + 1, chainman.GetConsensus()),
         .ecdsa_retired = pq_state.ecdsa_retired,
     };
 }

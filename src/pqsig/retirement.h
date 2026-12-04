@@ -75,11 +75,21 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
                                    VersionBitsCache& versionbitscache, const std::set<const CBlockIndex*>& tripwire_blocks);
 
 /**
+ * Whether, in the block at `height` that `state` applies to, a masternode may be paid at a
+ * post-quantum output and hold its collateral in one. From the height set for that. Where the
+ * chain says so, also from the moment a retirement is foreseen, whatever that height is: the
+ * grace period is when owners move their payouts to scripts that will not be frozen. A chain
+ * whose Dash Platform cannot parse such a payout does not say so, and its payouts are frozen by
+ * a retirement that comes first.
+ */
+bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Consensus::Params& params);
+
+/**
  * The revision of the post-quantum rules a block is connected under. It goes up with every
  * change to what these rules accept in a block, so that a node connects again the blocks that
  * a version with other rules connected.
  */
-inline constexpr int32_t PQ_RULES_REVISION{2};
+inline constexpr int32_t PQ_RULES_REVISION{2}; // a change here needs a new row in the table of pq_script_tests.cpp
 
 /**
  * Identifies everything besides the chain that the post-quantum rules read when a block is

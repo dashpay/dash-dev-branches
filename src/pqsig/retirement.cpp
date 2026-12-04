@@ -99,6 +99,12 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
     return state;
 }
 
+bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Consensus::Params& params)
+{
+    return state.pq_active && (height >= params.PQMasternodePayoutHeight ||
+                               (params.fPQMasternodePayoutsWithRetirement && state.retirement_foreseen));
+}
+
 uint256 TripwireMarkParamsHash(const Consensus::Params& params)
 {
     HashWriter hasher{};

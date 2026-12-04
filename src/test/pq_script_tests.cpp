@@ -5,6 +5,7 @@
 #include <addresstype.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <hash.h>
 #include <key.h>
 #include <key_io.h>
 #include <policy/policy.h>
@@ -23,12 +24,16 @@
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 #include <validation.h>
+#include <versionbits.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace {
@@ -1112,74 +1117,88 @@ BOOST_AUTO_TEST_CASE(validation_budget)
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SLHDSA, int64_t{pqsig::SLHDSA_SIG_SIZE});
 }
 
+/** Spends of every kind of output that the retirement of ECDSA tells apart, each valid before it. */
+struct SpendsOfEveryKind {
+    const CKey ecdsa_key = MakeEcdsaKey(3);
+    const CPubKey pubkey{ecdsa_key.GetPubKey()};
+    std::optional<SpendContext> spends;
+    //! What rests on ECDSA alone: every legacy signature check, and a leaf that only checks ECDSA.
+    //! A check against a key of an unknown type counts as a post-quantum one: if it did not, a
+    //! fork that defines the type would make a spend valid that is invalid now.
+    const std::vector<bool> ecdsa_only{true, true, true, true, true, false, true, false, false, false, false, false, true, false, false};
+
+    SpendsOfEveryKind()
+    {
+        const ShrincsKey shrincs_key = MakeShrincsKey(1);
+        const SlhDsaKey slh_key = MakeSlhDsaKey(2);
+        const CKey ecdsa_key2 = MakeEcdsaKey(4);
+        const pqsig::TypedPubKey ecdsa{pqsig::TypedEcdsaPubKey(pubkey)};
+
+        const pqsig::ScriptTree ecdsa_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa}));
+        const pqsig::ScriptTree hybrid_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa, shrincs_key.typed}));
+        const pqsig::ScriptTree shrincs_tree = SingleLeaf(pqsig::AllOfLeafScript({shrincs_key.typed}));
+        const pqsig::ScriptTree slh_tree = SingleLeaf(pqsig::AllOfLeafScript({slh_key.typed}));
+        const pqsig::ScriptTree hashlock_tree = SingleLeaf(CScript{} << OP_SHA256 << OP_SIZE << 32 << OP_EQUALVERIFY << OP_DROP << OP_TRUE);
+        const pqsig::ScriptTree reserved_tree = SingleLeaf(CScript{} << valtype(20, 0x55) << OP_CHECKSIG);
+        // An ECDSA key and a key of a type that a later fork may define
+        const pqsig::ScriptTree upgrade_tree = SingleLeaf(CScript{} << ecdsa << OP_CHECKSIGVERIFY << valtype(20, 0x55) << OP_CHECKSIG);
+        // Either an ECDSA signature or a SHRINCS one
+        const pqsig::ScriptTree either_tree = SingleLeaf(CScript{} << OP_IF << ecdsa << OP_ELSE << shrincs_key.typed << OP_ENDIF << OP_CHECKSIG);
+
+        const CScript p2pkh{GetScriptForDestination(PKHash(pubkey))};
+        const CScript p2pk{GetScriptForRawPubKey(pubkey)};
+        const CScript multisig{GetScriptForMultisig(1, {pubkey, ecdsa_key2.GetPubKey()})};
+        const CScript p2sh{GetScriptForDestination(ScriptHash(multisig))};
+        const CScript datasig{CScript{} << ToByteVector(pubkey) << OP_CHECKDATASIG};
+        const CScript anyone{CScript{} << OP_TRUE};
+
+        spends.emplace(std::vector<CTxOut>{CTxOut{COIN, p2pkh}, CTxOut{COIN, p2pk}, CTxOut{COIN, multisig}, CTxOut{COIN, p2sh}, CTxOut{COIN, datasig}, CTxOut{COIN, anyone},
+                          PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree), PQOutput(slh_tree), PQOutput(hashlock_tree),
+                          PQOutput(reserved_tree), PQOutput(either_tree), PQOutput(either_tree), PQOutput(upgrade_tree)});
+        SpendContext& ctx{*spends};
+        const auto legacy_sig = [&](size_t in, const CScript& script_code) {
+            valtype sig;
+            BOOST_REQUIRE(ecdsa_key.Sign(SignatureHash(script_code, ctx.tx, in, SIGHASH_ALL, COIN, SigVersion::BASE), sig));
+            return WithHashType(sig);
+        };
+        ctx.tx.vin[0].scriptSig = CScript{} << legacy_sig(0, p2pkh) << ToByteVector(pubkey);
+        ctx.tx.vin[1].scriptSig = CScript{} << legacy_sig(1, p2pk);
+        ctx.tx.vin[2].scriptSig = CScript{} << OP_0 << legacy_sig(2, multisig);
+        ctx.tx.vin[3].scriptSig = CScript{} << OP_0 << legacy_sig(3, multisig) << valtype{multisig.begin(), multisig.end()};
+        {
+            const valtype message{1, 2, 3};
+            uint256 digest;
+            CSHA256().Write(message.data(), message.size()).Finalize(digest.begin());
+            valtype sig;
+            BOOST_REQUIRE(ecdsa_key.Sign(digest, sig));
+            // OP_CHECKDATASIG takes a signature with a trailing byte, as OP_CHECKSIG does.
+            ctx.tx.vin[4].scriptSig = CScript{} << WithHashType(sig) << message;
+        }
+        ctx.tx.vin[6].scriptSig = SpendScriptSig({EcdsaSig(ctx, 6, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
+        const auto& hl{hybrid_tree.leaves[0]};
+        ctx.tx.vin[7].scriptSig = SpendScriptSig({ShrincsSig(ctx, 7, LeafHash(hl), shrincs_key, 0), EcdsaSig(ctx, 7, LeafHash(hl), ecdsa_key)}, hl);
+        ctx.tx.vin[8].scriptSig = SpendScriptSig({ShrincsSig(ctx, 8, LeafHash(shrincs_tree.leaves[0]), shrincs_key, 1)}, shrincs_tree.leaves[0]);
+        ctx.tx.vin[9].scriptSig = SpendScriptSig({SlhDsaSig(ctx, 9, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
+        ctx.tx.vin[10].scriptSig = SpendScriptSig({valtype(700, 1)}, hashlock_tree.leaves[0]);
+        ctx.tx.vin[11].scriptSig = SpendScriptSig({valtype{1}}, reserved_tree.leaves[0]);
+        const auto& el{either_tree.leaves[0]};
+        ctx.tx.vin[12].scriptSig = SpendScriptSig({EcdsaSig(ctx, 12, LeafHash(el), ecdsa_key), valtype{1}}, el);
+        ctx.tx.vin[13].scriptSig = SpendScriptSig({ShrincsSig(ctx, 13, LeafHash(el), shrincs_key, 2), valtype{}}, el);
+        const auto& ul{upgrade_tree.leaves[0]};
+        ctx.tx.vin[14].scriptSig = SpendScriptSig({valtype{1}, EcdsaSig(ctx, 14, LeafHash(ul), ecdsa_key)}, ul);
+        BOOST_REQUIRE_EQUAL(ecdsa_only.size(), ctx.tx.vin.size());
+    }
+};
+
 BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
 {
-    const ShrincsKey shrincs_key = MakeShrincsKey(1);
-    const SlhDsaKey slh_key = MakeSlhDsaKey(2);
-    const CKey ecdsa_key = MakeEcdsaKey(3);
-    const CKey ecdsa_key2 = MakeEcdsaKey(4);
-    const CPubKey pubkey{ecdsa_key.GetPubKey()};
-    const pqsig::TypedPubKey ecdsa{pqsig::TypedEcdsaPubKey(pubkey)};
-
-    const pqsig::ScriptTree ecdsa_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa}));
-    const pqsig::ScriptTree hybrid_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa, shrincs_key.typed}));
-    const pqsig::ScriptTree shrincs_tree = SingleLeaf(pqsig::AllOfLeafScript({shrincs_key.typed}));
-    const pqsig::ScriptTree slh_tree = SingleLeaf(pqsig::AllOfLeafScript({slh_key.typed}));
-    const pqsig::ScriptTree hashlock_tree = SingleLeaf(CScript{} << OP_SHA256 << OP_SIZE << 32 << OP_EQUALVERIFY << OP_DROP << OP_TRUE);
-    const pqsig::ScriptTree reserved_tree = SingleLeaf(CScript{} << valtype(20, 0x55) << OP_CHECKSIG);
-    // An ECDSA key and a key of a type that a later fork may define
-    const pqsig::ScriptTree upgrade_tree = SingleLeaf(CScript{} << ecdsa << OP_CHECKSIGVERIFY << valtype(20, 0x55) << OP_CHECKSIG);
-    // Either an ECDSA signature or a SHRINCS one
-    const pqsig::ScriptTree either_tree = SingleLeaf(CScript{} << OP_IF << ecdsa << OP_ELSE << shrincs_key.typed << OP_ENDIF << OP_CHECKSIG);
-
-    const CScript p2pkh{GetScriptForDestination(PKHash(pubkey))};
-    const CScript p2pk{GetScriptForRawPubKey(pubkey)};
-    const CScript multisig{GetScriptForMultisig(1, {pubkey, ecdsa_key2.GetPubKey()})};
-    const CScript p2sh{GetScriptForDestination(ScriptHash(multisig))};
-    const CScript datasig{CScript{} << ToByteVector(pubkey) << OP_CHECKDATASIG};
-    const CScript anyone{CScript{} << OP_TRUE};
-
-    SpendContext ctx{{CTxOut{COIN, p2pkh}, CTxOut{COIN, p2pk}, CTxOut{COIN, multisig}, CTxOut{COIN, p2sh}, CTxOut{COIN, datasig}, CTxOut{COIN, anyone},
-                      PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree), PQOutput(slh_tree), PQOutput(hashlock_tree),
-                      PQOutput(reserved_tree), PQOutput(either_tree), PQOutput(either_tree), PQOutput(upgrade_tree)}};
-    const auto legacy_sig = [&](size_t in, const CScript& script_code) {
-        valtype sig;
-        BOOST_REQUIRE(ecdsa_key.Sign(SignatureHash(script_code, ctx.tx, in, SIGHASH_ALL, COIN, SigVersion::BASE), sig));
-        return WithHashType(sig);
-    };
-    ctx.tx.vin[0].scriptSig = CScript{} << legacy_sig(0, p2pkh) << ToByteVector(pubkey);
-    ctx.tx.vin[1].scriptSig = CScript{} << legacy_sig(1, p2pk);
-    ctx.tx.vin[2].scriptSig = CScript{} << OP_0 << legacy_sig(2, multisig);
-    ctx.tx.vin[3].scriptSig = CScript{} << OP_0 << legacy_sig(3, multisig) << valtype{multisig.begin(), multisig.end()};
-    {
-        const valtype message{1, 2, 3};
-        uint256 digest;
-        CSHA256().Write(message.data(), message.size()).Finalize(digest.begin());
-        valtype sig;
-        BOOST_REQUIRE(ecdsa_key.Sign(digest, sig));
-        // OP_CHECKDATASIG takes a signature with a trailing byte, as OP_CHECKSIG does.
-        ctx.tx.vin[4].scriptSig = CScript{} << WithHashType(sig) << message;
-    }
-    ctx.tx.vin[6].scriptSig = SpendScriptSig({EcdsaSig(ctx, 6, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
-    const auto& hl{hybrid_tree.leaves[0]};
-    ctx.tx.vin[7].scriptSig = SpendScriptSig({ShrincsSig(ctx, 7, LeafHash(hl), shrincs_key, 0), EcdsaSig(ctx, 7, LeafHash(hl), ecdsa_key)}, hl);
-    ctx.tx.vin[8].scriptSig = SpendScriptSig({ShrincsSig(ctx, 8, LeafHash(shrincs_tree.leaves[0]), shrincs_key, 1)}, shrincs_tree.leaves[0]);
-    ctx.tx.vin[9].scriptSig = SpendScriptSig({SlhDsaSig(ctx, 9, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
-    ctx.tx.vin[10].scriptSig = SpendScriptSig({valtype(700, 1)}, hashlock_tree.leaves[0]);
-    ctx.tx.vin[11].scriptSig = SpendScriptSig({valtype{1}}, reserved_tree.leaves[0]);
-    const auto& el{either_tree.leaves[0]};
-    ctx.tx.vin[12].scriptSig = SpendScriptSig({EcdsaSig(ctx, 12, LeafHash(el), ecdsa_key), valtype{1}}, el);
-    ctx.tx.vin[13].scriptSig = SpendScriptSig({ShrincsSig(ctx, 13, LeafHash(el), shrincs_key, 2), valtype{}}, el);
-    const auto& ul{upgrade_tree.leaves[0]};
-    ctx.tx.vin[14].scriptSig = SpendScriptSig({valtype{1}, EcdsaSig(ctx, 14, LeafHash(ul), ecdsa_key)}, ul);
+    const SpendsOfEveryKind kinds;
+    const SpendContext& ctx{*kinds.spends};
+    const std::vector<bool>& ecdsa_only{kinds.ecdsa_only};
+    const CPubKey& pubkey{kinds.pubkey};
 
     const unsigned int before{(PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ)};
     const unsigned int after{before | SCRIPT_VERIFY_ECDSA_RETIRED};
-    // What rests on ECDSA alone: every legacy signature check, and a leaf that only checks ECDSA.
-    // A check against a key of an unknown type counts as a post-quantum one: if it did not, a
-    // fork that defines the type would make a spend valid that is invalid now.
-    const std::vector<bool> ecdsa_only{true, true, true, true, true, false, true, false, false, false, false, false, true, false, false};
-    BOOST_REQUIRE_EQUAL(ecdsa_only.size(), ctx.tx.vin.size());
     for (size_t in = 0; in < ctx.tx.vin.size(); ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in, before) == SCRIPT_ERR_OK, "input " << in << " before: " << ScriptErrorString(ctx.Verify(in, before)));
         const ScriptError err{ctx.Verify(in, after)};
@@ -1191,6 +1210,123 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
     SpendContext not_ctx{{CTxOut{COIN, CScript{} << ToByteVector(pubkey) << OP_CHECKSIG << OP_NOT}}};
     not_ctx.tx.vin[0].scriptSig = CScript{} << OP_0;
     BOOST_CHECK(not_ctx.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_ECDSA_RETIRED) == SCRIPT_ERR_OK);
+}
+
+// What the post-quantum rules decide on a fixed set of cases, as one value for each revision of
+// the rules (pqsig::PQ_RULES_REVISION). A change to what the rules accept changes the value, and
+// the test below fails until the revision is raised and a row is added for it: with another
+// revision every node connects again the blocks that a version with the other rules connected.
+// A row that is there is never changed (test/lint/lint-pq-rules-revision.py).
+// BEGIN PQ_RULES_DIGESTS
+const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
+    {2, "c9057bb03e7be65b373a23e0aa65f4af65e7563894b2d3a7032ba9d0db77fd47"},
+};
+// END PQ_RULES_DIGESTS
+
+BOOST_AUTO_TEST_CASE(the_revision_of_the_rules_follows_the_rules)
+{
+    HashWriter verdicts{};
+    const auto note_state{[&](const pqsig::RetirementState& state) {
+        verdicts << state.pq_active << state.tripwire_height.value_or(-1) << state.lockdown_height.value_or(-1)
+                 << state.retirement_height.value_or(-1) << state.ecdsa_retired << state.retirement_foreseen;
+    }};
+
+    // The state of each block of a chain: with nothing scheduled, with post-quantum outputs
+    // active, with a proof of the tripwire in one block and in two, with one in a block of
+    // another branch, and with the lockdown active
+    const Consensus::Params regtest{CreateChainParams(*m_node.args, ChainType::REGTEST)->GetConsensus()};
+    Consensus::Params active{regtest};
+    active.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+    active.nPQRetirementGrace = 4;
+    Consensus::Params locked_down{active};
+    locked_down.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+
+    std::vector<CBlockIndex> chain(14);
+    for (size_t i = 0; i < chain.size(); ++i) {
+        chain[i].nHeight = static_cast<int>(i);
+        chain[i].pprev = i > 0 ? &chain[i - 1] : nullptr;
+    }
+    CBlockIndex other_branch;
+    other_branch.nHeight = 5;
+    other_branch.pprev = &chain[4];
+
+    std::vector<pqsig::RetirementState> states;
+    const auto walk{[&](const Consensus::Params& params, const std::set<const CBlockIndex*>& marked) {
+        VersionBitsCache cache;
+        for (const CBlockIndex& prev : chain) {
+            const pqsig::RetirementState state{pqsig::GetRetirementState(&prev, params, cache, marked)};
+            note_state(state);
+            verdicts << pqsig::ScriptFlagsFor(state);
+            // Payouts of masternodes at post-quantum outputs: from a height of their own, and
+            // with a retirement in sight where the chain says so
+            for (const int payout_height : {8, std::numeric_limits<int>::max()}) {
+                for (const bool with_retirement : {false, true}) {
+                    Consensus::Params payouts{params};
+                    payouts.PQMasternodePayoutHeight = payout_height;
+                    payouts.fPQMasternodePayoutsWithRetirement = with_retirement;
+                    verdicts << pqsig::MasternodePayoutsAllowed(state, prev.nHeight + 1, payouts);
+                }
+            }
+            states.push_back(state);
+        }
+    }};
+    walk(regtest, {});
+    walk(regtest, {&chain[6]});
+    walk(active, {});
+    walk(active, {&chain[6]});
+    walk(active, {&chain[9], &chain[6]});
+    walk(active, {&other_branch});
+    walk(locked_down, {});
+    walk(locked_down, {&chain[1]});
+    // Among them: nothing active, active with no retirement in sight, a grace period, and ECDSA retired
+    const auto have{[&](bool pq_active, bool foreseen, bool retired) {
+        return std::any_of(states.begin(), states.end(), [&](const pqsig::RetirementState& state) {
+            return state.pq_active == pq_active && state.retirement_foreseen == foreseen && state.ecdsa_retired == retired;
+        });
+    }};
+    BOOST_REQUIRE(have(false, false, false) && have(true, false, false) && have(true, true, false) && have(true, true, true));
+
+    // What leaves the mempool, and can be in no block, by what was recorded of a transaction
+    for (const auto& [version, type] : std::vector<std::pair<uint16_t, uint16_t>>{
+             {2, TRANSACTION_NORMAL}, {3, TRANSACTION_NORMAL}, {3, TRANSACTION_PROVIDER_REGISTER}, {3, TRANSACTION_PROVIDER_UPDATE_REGISTRAR},
+             {3, TRANSACTION_ASSET_LOCK}, {3, TRANSACTION_ASSET_UNLOCK}, {3, TRANSACTION_MNHF_SIGNAL}}) {
+        CMutableTransaction mtx;
+        mtx.nVersion = version;
+        mtx.nType = type;
+        const CTransaction tx{mtx};
+        for (int facts = 0; facts < 8; ++facts) {
+            const PQFacts recorded{.spends_pq = (facts & 1) != 0, .creates_pq = (facts & 2) != 0, .rests_on_ecdsa_alone = (facts & 4) != 0};
+            for (const pqsig::RetirementState& state : states) {
+                verdicts << PQRulesRefuse(tx, recorded, state);
+            }
+        }
+    }
+
+    // Spends of every kind, and each post-quantum output spent with nothing at all, under the
+    // script rules of a block before the activation, after it, and with ECDSA retired
+    constexpr unsigned int BLOCK_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG | SCRIPT_VERIFY_CHECKLOCKTIMEVERIFY |
+                                       SCRIPT_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_NULLDUMMY};
+    const SpendsOfEveryKind kinds;
+    SpendContext with_nothing{*kinds.spends};
+    for (CTxIn& in : with_nothing.tx.vin) in.scriptSig = CScript{};
+    for (const auto& [pq_active, retired] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+        pqsig::RetirementState state;
+        state.pq_active = pq_active;
+        state.ecdsa_retired = retired;
+        const unsigned int flags{BLOCK_FLAGS | pqsig::ScriptFlagsFor(state)};
+        for (size_t in = 0; in < kinds.spends->tx.vin.size(); ++in) {
+            const ScriptError err{kinds.spends->Verify(in, flags)};
+            verdicts << (err == SCRIPT_ERR_OK) << (err == SCRIPT_ERR_ECDSA_RETIRED) << (with_nothing.Verify(in, flags) == SCRIPT_ERR_OK);
+        }
+    }
+
+    const std::string digest{HexStr(verdicts.GetSHA256())};
+    BOOST_REQUIRE(!PQ_RULES_DIGESTS.empty());
+    BOOST_CHECK_MESSAGE(PQ_RULES_DIGESTS.back().first == pqsig::PQ_RULES_REVISION,
+                        "the last row of PQ_RULES_DIGESTS is for revision " << PQ_RULES_DIGESTS.back().first << ", the rules are at " << pqsig::PQ_RULES_REVISION);
+    BOOST_CHECK_MESSAGE(digest == PQ_RULES_DIGESTS.back().second,
+                        "what the rules decide on the cases of this test is " << digest << ", not what the last row of PQ_RULES_DIGESTS has: "
+                        "raise pqsig::PQ_RULES_REVISION and add a row for the new revision with this value");
 }
 
 BOOST_AUTO_TEST_CASE(mempool_follows_recorded_facts)
