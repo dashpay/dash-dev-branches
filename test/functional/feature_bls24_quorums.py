@@ -927,6 +927,11 @@ class Bls24QuorumsTest(DashTestFramework):
             with node.assert_debug_log(["invalid aggregated members signature", "is not valid"]):
                 peer.announce(commitment(LLMQ_TEST_BLS24, secret, secret))
                 peer.wait_for_disconnect()
+        # One that ends inside its signatures is refused by its length, before a key or a signature is read
+        peer = node.add_p2p_connection(CommitmentPeer())
+        with node.assert_debug_log(["bytes after its members", "malformed quorum commitment"], unexpected_msgs=["is not valid"]):
+            peer.announce(commitment(LLMQ_TEST_BLS24, 0x4444, 0x4444)[:-1])
+            peer.wait_for_disconnect()
         # One that was not asked for is refused by its hash, before anything of it is read
         peer = node.add_p2p_connection(CommitmentPeer())
         with node.assert_debug_log(["unrequested commitment", "Misbehaving"], unexpected_msgs=["is not valid"]):

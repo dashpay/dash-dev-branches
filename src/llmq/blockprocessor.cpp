@@ -210,16 +210,29 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
         if (!consume_request(CInv{MSG_QUORUM_FINAL_COMMITMENT, raw_hash})) return unrequested();
         CFinalCommitment before_keys;
         bool read_before_keys{false};
+        size_t keys_size{0};
         try {
             SpanReader reader{MakeUCharSpan(vRecv)};
             reader >> before_keys.nVersion >> before_keys.llmqType >> before_keys.quorumHash;
             if (before_keys.IsIndexed()) reader >> before_keys.quorumIndex;
             reader >> DYNBITSET(before_keys.signers) >> DYNBITSET(before_keys.validMembers);
+            keys_size = reader.size();
             read_before_keys = true;
         } catch (const std::ios_base::failure&) {
             // Read in full below, which fails the same way
         }
         if (read_before_keys && checked_without_keys(before_keys, /*shallow=*/true)) return ret;
+        // What is left is the quorum's key, the hash of its verification vector and the two signatures, to the
+        // byte. A message that ends inside them would be decoded up to there and end in an exception that scores
+        // nothing, as often as a peer sends one.
+        if (const BLSScheme scheme{before_keys.GetBLSScheme()};
+            read_before_keys &&
+            keys_size != CBLSPublicKey::SizeFor(scheme) + uint256::size() + 2 * CBLSSignature::SizeFor(scheme)) {
+            LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment of %d bytes after its members, peer=%d\n",
+                     __func__, keys_size, peer.GetId());
+            ret.m_error = MisbehavingError{100, "malformed quorum commitment"};
+            return ret;
+        }
     }
 
     vRecv >> qc;
