@@ -1690,7 +1690,7 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status, once the chain has decided it: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
     {RPCResult::Type::OBJ_DYN, "dkg_pose", /*optional=*/true, "only for \"bls24\" on a network with quorum types on BLS24-509: the chain parameter this node was started with for each of them, which every node of the network must share",
     {
-        {RPCResult::Type::NUM, "name", "the height from which a mined commitment of the quorum type PoSe-penalises the members it leaves out, or -1 for never"},
+        {RPCResult::Type::NUM, "name", "the height from which a mined commitment of the quorum type PoSe-penalises the members it leaves out, or -1 for never; no such commitment penalises below \"signing_height\""},
     }},
     {RPCResult::Type::OBJ, "bls24_switch", /*optional=*/true, "only for \"bls24\" with \"active\" status: what the switch to the quorums on BLS24-509 waits for",
     {

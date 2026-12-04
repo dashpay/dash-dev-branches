@@ -9,10 +9,11 @@ feature_llmq_dkgerrors.py has them for BLS12-381. The commitment that is mined l
 its fault is one that the others can hold against it, and the penalty of that commitment falls on it alone:
 no member that did what the protocol asks is penalised, in any of them.
 
-After the switch, when the quorum types of BLS12-381 run no DKG any more: until then a member that fails
-simulates the same fault in the DKG of each curve, the commitment of each penalises it, and two penalties of
-two thirds are a ban. That is what the two curves side by side cost a masternode that fails once, where the
-type on BLS24-509 has its penalty on before the switch.
+One curve penalises at a time. Until the switch the DKGs of both curves run side by side, a member that fails
+simulates the same fault in each, and the commitment of each leaves it out: the one on BLS12-381 penalises it,
+as on a network without the other curve, and the one on BLS24-509 does not, whatever height the network names
+for its type. From the switch the quorum types of BLS12-381 run no DKG, and the commitments on BLS24-509
+penalise.
 """
 
 from test_framework.util import assert_equal, assert_greater_than, initialize_datadir
@@ -21,14 +22,17 @@ from feature_bls24_quorums import (
     ACTIVATION_HEIGHT,
     Bls24QuorumsTest,
     DKG_INTERVAL,
+    LLMQ_TEST,
     LLMQ_TEST_BLS24,
     LLMQ_TEST_DIP0024_BLS24,
+    LLMQ_TEST_PLATFORM_BLS24,
     SWITCH_DELAY,
     V24_HEIGHT,
 )
 
-# After the switch of this test's chain
-PENALTY_HEIGHT = 30 * DKG_INTERVAL
+BLS24_TYPES = {LLMQ_TEST_BLS24, LLMQ_TEST_DIP0024_BLS24, LLMQ_TEST_PLATFORM_BLS24}
+# What a commitment adds to the score of a member it leaves out: two thirds of the score that bans
+PENALTY = 66
 
 
 class Bls24DkgErrorsTest(Bls24QuorumsTest):
@@ -38,13 +42,72 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
             f"-bls24activationheight={ACTIVATION_HEIGHT}",
             f"-bls24switchdelay={SWITCH_DELAY}",
             "-llmqplatformbls24=none",
-            # The penalty of the type that locks the chain, named as a network names it for a shape it has measured
-            f"-bls24dkgpose=llmq_test_bls24:{PENALTY_HEIGHT}",
         ]
         self.set_dash_test_params(6, 5, [args] * 6)
 
     def penalty(self, mn, block_hash):
         return self.nodes[0].protx("info", mn.proTxHash, block_hash)["state"]["PoSePenalty"]
+
+    def left_out_by(self, mn, height):
+        """How many commitments mined in the block at this height leave the masternode out: on BLS12-381, on BLS24-509"""
+        node = self.nodes[0]
+        counts = [0, 0]
+        for tx in node.getblock(node.getblockhash(height), 2)["tx"]:
+            if tx["type"] != 6 or tx["qcTx"]["commitment"]["validMembersCount"] == 0:
+                continue
+            qc = tx["qcTx"]["commitment"]
+            valid = {m["proTxHash"]: m["valid"] for m in node.quorum("info", qc["llmqType"], qc["quorumHash"])["members"]}
+            if valid.get(mn.proTxHash) is False:
+                counts[qc["llmqType"] in BLS24_TYPES] += 1
+        return counts
+
+    def test_fault_before_switch(self):
+        """A member that fails one round of the DKGs of both curves is penalised by the commitments of one"""
+        node = self.nodes[0]
+        predictor = self.mninfo[1].get_node(self)
+
+        def decided():
+            return node.getdeploymentinfo()["deployments"]["bls24"].get("signing_height")
+        # A member of the next quorum on BLS24-509 that is in none of the type on BLS12-381 whose DKG runs beside
+        # it, and in as few of the others as can be: two commitments of that curve ban by themselves, as on develop
+        for _ in range(5):
+            members = self.members_of_next_dkg()
+            base = node.getblockcount() + DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+            upcoming = {mn.proTxHash: [dkg for dkg in predictor.quorum("dkginfo", mn.proTxHash)["upcoming_dkgs"]
+                                       if dkg["llmqType"] not in BLS24_TYPES and dkg["quorumHeight"] in (base, base + 1)
+                                       and dkg.get("isMember", True)]
+                        for mn in members}
+            in_bls12 = {mn.proTxHash: len(upcoming[mn.proTxHash]) for mn in members}
+            beside = [mn for mn in members if not any(dkg["llmqType"] == LLMQ_TEST for dkg in upcoming[mn.proTxHash])]
+            if beside:
+                faulty = min(beside, key=lambda mn: in_bls12[mn.proTxHash])
+                break
+            self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        else:
+            raise AssertionError("no round in which a member of the quorum on BLS24-509 is in none on BLS12-381 beside it")
+        assert decided() is None or base + DKG_INTERVAL <= decided()
+        self.log.info(f"Before the switch: a member of {in_bls12[faulty.proTxHash]} quorum(s) on BLS12-381 of the round omits its contribution in every DKG")
+        assert_equal(self.penalty(faulty, node.getbestblockhash()), 0)
+        faulty.get_node(self).quorum("dkgsimerror", "contribution-omit", 100)
+        quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24, expected_contributions=2,
+                                       mninfos_valid=[mn for mn in self.mninfo if mn != faulty])
+        faulty.get_node(self).quorum("dkgsimerror", "contribution-omit", 0)
+        # Every block of the round is below the switch
+        assert decided() is None or node.getblockcount() < decided()
+        score, by_bls12, by_bls24 = 0, 0, 0
+        for height in range(base, node.getblockcount() + 1):
+            on_bls12, on_bls24 = self.left_out_by(faulty, height)
+            # The score falls by one with each block; only the commitments on BLS12-381 add to it
+            score = max(0, score - 1) + PENALTY * on_bls12
+            assert_equal(self.penalty(faulty, node.getblockhash(height)), score)
+            by_bls12 += on_bls12
+            by_bls24 += on_bls24
+        self.log.info(f"Left out by {by_bls12} commitment(s) on BLS12-381 and {by_bls24} on BLS24-509: score {score}")
+        valid = {m["proTxHash"]: m["valid"] for m in node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["members"]}
+        assert_equal(valid[faulty.proTxHash], False)
+        assert_greater_than(by_bls24, 0)
+        assert_greater_than(2, by_bls12)
+        assert_equal(node.protx("info", faulty.proTxHash)["state"]["PoSeBanHeight"], -1)
 
     def members_of_next_dkg(self):
         """The masternodes that will be the members of the next quorum of the type, known eight blocks below its base"""
@@ -106,19 +169,18 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         self.test_before_activation()
         self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
         self.test_key_registration()
-        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], PENALTY_HEIGHT)
-        # To the switch: two quorums of the type that locks the chain and a cycle of the rotating type
+        # The default of the regtest types: on from the first block, which is from the switch
+        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], 0)
         self.test_dkg_on_bls24()
-        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        self.test_fault_before_switch()
+        # To the switch: a cycle of the rotating type beside the quorums of the type that locks the chain
         self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
-        info = node.getdeploymentinfo()["deployments"]["bls24"]
-        assert info["bls24_switch"]["ready"]
-        switch_height = info["bls24_switch"]["next_decision_height"] + DKG_INTERVAL
-        assert_greater_than(PENALTY_HEIGHT, switch_height)
-        while node.getblockcount() < PENALTY_HEIGHT:
+
+        def switch_height():
+            return node.getdeploymentinfo()["deployments"]["bls24"].get("signing_height")
+        while switch_height() is None or node.getblockcount() < switch_height():
             self.bump_mocktime(1)
-            self.generate(node, min(10, PENALTY_HEIGHT - node.getblockcount()), sync_fun=self.sync_blocks)
-        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["signing_height"], switch_height)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
 
         self.penalising_heights = []
         self.log.info("A quorum that every member takes part in: nobody is left out and nobody is penalised")
@@ -161,12 +223,11 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         index = len(self.nodes)
         datadir = initialize_datadir(self.options.tmpdir, index, self.chain, self.disable_autoconnect)
         self.append_dip3_config(datadir)
-        self.add_dynamically_node([arg for arg in self.extra_args[0] if not arg.startswith("-bls24dkgpose=")] +
-                                  ["-bls24dkgpose=llmq_test_bls24:-1"])
+        self.add_dynamically_node(self.extra_args[0] + ["-bls24dkgpose=llmq_test_bls24:-1"])
         self.start_node(index)
         other = self.nodes[index]
         assert_equal(other.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], -1)
-        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], PENALTY_HEIGHT)
+        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], 0)
         with other.assert_debug_log(["bad-cbtx-mnmerkleroot"], timeout=240):
             self.connect_nodes(index, 0)
             self.wait_until(lambda: other.getblockcount() == ban_height - 1, timeout=240)

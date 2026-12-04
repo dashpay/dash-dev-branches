@@ -229,7 +229,8 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
     for (const auto& llmq : consensus.llmqs) {
         if (!llmq.bls24) continue;
         const int height{consensus.Bls24DkgPoSeHeight(llmq)};
-        LogPrintf("DKG penalty of %s: %s\n", llmq.name, height < 0 ? "never" : strprintf("from height %d", height));
+        LogPrintf("DKG penalty of %s: %s\n", llmq.name,
+                  height < 0 ? "never" : strprintf("from height %d, and not below the switch to BLS24-509", height));
     }
 }
 

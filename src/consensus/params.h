@@ -255,7 +255,8 @@ struct Params {
     //! The heights from which a mined commitment of a quorum type on BLS24-509 penalises the members it
     //! leaves out, for the types where that is not the default of the type (LLMQParams::dkgPoSePenalty). A
     //! negative height turns the penalty off for the type. A release that has measured a shape names its type
-    //! and a height here, and nothing else about the type changes.
+    //! and a height here, and nothing else about the type changes. Whatever is named here, no such commitment
+    //! penalises below the switch that its block's chain decided (llmq::CommitmentPenalisesMembers).
     std::map<LLMQType, int> bls24DkgPoSeHeights;
     [[nodiscard]] bool Bls24CommitmentPenalises(const LLMQParams& params, int height) const
     {
@@ -264,9 +265,10 @@ struct Params {
         }
         return params.dkgPoSePenalty;
     }
-    //! The height from which that is so, as this node was started: -1 for never. Nodes of one network must agree
-    //! on it, as on any chain parameter, and nothing in the protocol tells them when they do not: it is logged at
-    //! the start and shown by getdeploymentinfo, for an operator or a harness to compare.
+    //! The height from which that is so, as this node was started, or the switch if that comes later: -1 for
+    //! never. Nodes of one network must agree on it, as on any chain parameter, and nothing in the protocol tells
+    //! them when they do not: it is logged at the start and shown by getdeploymentinfo, for an operator or a
+    //! harness to compare.
     [[nodiscard]] int Bls24DkgPoSeHeight(const LLMQParams& params) const
     {
         if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
