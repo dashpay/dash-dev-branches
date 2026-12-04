@@ -314,8 +314,11 @@ def id_scalar(member_id):
 
 
 def secret_share(coefficients, member_id):
-    """The polynomial with these coefficients, lowest first, at the id, modulo the group order"""
+    """The polynomial with these coefficients, lowest first, at the id, modulo the group order.
+    The id zero has no share: the polynomial at zero is the secret itself."""
     x = id_scalar(member_id)
+    if x == 0:
+        raise ValueError("the id zero has no share")
     return sum(c * pow(x, k, R) for k, c in enumerate(coefficients)) % R
 
 
@@ -488,6 +491,10 @@ def recover(shares):
     """The signature of the polynomial's constant coefficient from signature shares, given as
     (member id, share): the Lagrange interpolation at zero over the ids as numbers"""
     xs = [id_scalar(member_id) for member_id, _ in shares]
+    if 0 in xs:
+        raise ValueError("a share at the id zero")
+    if len(set(xs)) != len(xs):
+        raise ValueError("two shares at one id")
     result = None
     for i, (_, share) in enumerate(shares):
         numerator = denominator = 1
@@ -708,10 +715,12 @@ def further_vectors():
         ("the same under the public key of the secret 2", public_key(TEST_SECRETS[1]), message, signature),
         ("the signature with the other y", public, message, negated),
         ("the signature of the secret 2 over the message", public, message, sign(TEST_SECRETS[1], message)),
+        ("the point at infinity as the public key", None, message, signature),
+        ("the point at infinity as the signature", public, message, None),
     ]
     out = {"verification": [{"case": case, "public_key": g2(pk), "message": msg.hex(), "signature": g1(sig),
                              "valid": verify(pk, msg, sig)} for case, pk, msg, sig in verification]}
-    assert [v["valid"] for v in out["verification"]] == [True, False, False, False, False]
+    assert [v["valid"] for v in out["verification"]] == [True, False, False, False, False, False, False]
 
     coefficients = TEST_SECRETS[1:]
     ids = [bytes(range(32)), bytes([0xff] * 32), hashlib.sha256(b"dash bls24 test id").digest(),
@@ -726,6 +735,22 @@ def further_vectors():
                        "signature_shares": [g1(share) for share in shares], "members": [[0, 1, 2], [2, 3, 4], [4, 0, 3]],
                        "public_key": g2(public_key(coefficients[0])), "recovered": g1(recovered),
                        "too_few": {"members": [0, 1], "result": g1(recover([(ids[i], shares[i]) for i in (0, 1)]))}}
+    # What is no recovery: a share at the id zero, where the polynomial is the secret itself, and two shares at one id
+    refused = [("a share at the id zero", [bytes(32), ids[0], ids[1]], [shares[2], shares[0], shares[1]]),
+               ("two shares at one id", [ids[0], ids[1], ids[0]], [shares[0], shares[1], shares[0]])]
+    out["recovery"]["refused"] = []
+    for case, refused_ids, refused_shares in refused:
+        try:
+            recover(list(zip(refused_ids, refused_shares)))
+            raise AssertionError(case)
+        except ValueError as reason:
+            out["recovery"]["refused"].append({"case": case, "reason": str(reason), "ids": [member_id.hex() for member_id in refused_ids],
+                                               "signature_shares": [g1(share) for share in refused_shares]})
+    try:
+        secret_share(coefficients, bytes(32))
+        raise AssertionError("the id zero has a share")
+    except ValueError:
+        pass
 
     order = (3, 0, 2, 1)
     aggregate_message = hashlib.sha256(b"dash bls24 test message aggregate").digest()
@@ -737,6 +762,13 @@ def further_vectors():
     out["aggregate"] = {"message": aggregate_message.hex(), "public_keys": [g2(key) for key in keys],
                         "signatures": [g1(sig) for sig in signatures], "aggregate_key": g2(aggregate_key),
                         "aggregate_signature": g1(aggregate_signature)}
+    # A key that is given twice has two places in the sorted order and a weight for each
+    repeated_keys, repeated_signatures = [keys[0], keys[1], keys[0]], [signatures[0], signatures[1], signatures[0]]
+    repeated_key, repeated_signature = aggregate_secure(repeated_keys, repeated_signatures)
+    assert verify(repeated_key, aggregate_message, repeated_signature)
+    out["aggregate_repeated"] = {"message": aggregate_message.hex(), "public_keys": [g2(key) for key in repeated_keys],
+                                 "signatures": [g1(sig) for sig in repeated_signatures], "aggregate_key": g2(repeated_key),
+                                 "aggregate_signature": g1(repeated_signature)}
 
     def flagged(encoding, clear=0, set_=0):
         return bytes([(encoding[0] & ~clear) | set_]) + encoding[1:]
@@ -815,6 +847,13 @@ def further_markdown(vectors):
     lines += [f"public key = {recovery['public_key']}",
               f"from {', '.join(map(str, recovery['too_few']['members']))} alone = {recovery['too_few']['result']}"]
     out += block(*lines)
+    out += ["", "**What is no recovery.** A share at the id zero, where the polynomial is the secret itself, and two shares at",
+            "one id: an implementation refuses both and returns no signature."]
+    for case in recovery["refused"]:
+        lines = [f"case = {case['case']}", f"refused: {case['reason']}"]
+        for index, (member_id, share) in enumerate(zip(case["ids"], case["signature_shares"])):
+            lines += [f"id {index}    = {member_id}", f"share {index} = {share}"]
+        out += ["", *block(*lines)]
     aggregate = vectors["aggregate"]
     out += ["", "**Secure aggregate** of the four keys in the order of the weights above (fourth, first, third, second), each",
             "signing `SHA-256(\"dash bls24 test message aggregate\")`: the signatures in that order, the aggregate key and the",
@@ -822,6 +861,15 @@ def further_markdown(vectors):
     lines = [f"message = {aggregate['message']}"]
     lines += [f"signature {index} = {sig}" for index, sig in enumerate(aggregate["signatures"])]
     lines += [f"aggregate key = {aggregate['aggregate_key']}", f"aggregate signature = {aggregate['aggregate_signature']}"]
+    out += block(*lines)
+    repeated = vectors["aggregate_repeated"]
+    out += ["", "**A key given twice.** The first, the second and the first again of the keys of that aggregate, with their",
+            "signatures: each occurrence has its place in the sorted order and its weight, and the aggregate signature",
+            "verifies under the aggregate key. Nothing in this document builds such an aggregate, and nothing refuses one.", ""]
+    lines = [f"message = {repeated['message']}"]
+    lines += [f"public key {index} = {key}" for index, key in enumerate(repeated["public_keys"])]
+    lines += [f"signature {index} = {sig}" for index, sig in enumerate(repeated["signatures"])]
+    lines += [f"aggregate key = {repeated['aggregate_key']}", f"aggregate signature = {repeated['aggregate_signature']}"]
     out += block(*lines)
     out += ["", "**Encodings a decoder rejects**, each with the reason, for G1 (64 bytes) and for G2 (256 bytes):"]
     for case in vectors["rejected"]:

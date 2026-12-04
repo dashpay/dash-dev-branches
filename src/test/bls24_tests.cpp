@@ -410,7 +410,7 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
         return point;
     };
 
-    BOOST_REQUIRE_EQUAL(vectors["verification"].size(), 5U);
+    BOOST_REQUIRE_EQUAL(vectors["verification"].size(), 7U);
     for (const UniValue& vector : vectors["verification"].getValues()) {
         BOOST_CHECK_MESSAGE(bls24::Verify(g2(vector["public_key"]), uint256{ParseHex(vector["message"].get_str())},
                                           g1(vector["signature"])) == vector["valid"].get_bool(),
@@ -445,6 +445,22 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
     const bls24::G1 too_few{recover(recovery["too_few"]["members"])};
     BOOST_CHECK_EQUAL(HexStr(Encoded(too_few)), recovery["too_few"]["result"].get_str());
     BOOST_CHECK(!bls24::Verify(g2(recovery["public_key"]), message, too_few));
+    // A share at the id zero, two shares at one id: no recovery
+    BOOST_REQUIRE_EQUAL(recovery["refused"].size(), 2U);
+    for (const UniValue& refused : recovery["refused"].getValues()) {
+        std::vector<bls24::G1> refused_shares;
+        std::vector<uint256> refused_ids;
+        for (size_t i{0}; i < refused["ids"].size(); i++) {
+            refused_ids.emplace_back(ParseHex(refused["ids"][i].get_str()));
+            refused_shares.push_back(g1(refused["signature_shares"][i]));
+        }
+        std::vector<const bls24::G1*> refused_pointers;
+        for (const bls24::G1& share : refused_shares) {
+            refused_pointers.push_back(&share);
+        }
+        bls24::G1 recovered;
+        BOOST_CHECK_MESSAGE(!bls24::Recover(recovered, refused_pointers, refused_ids), refused["case"].get_str());
+    }
 
     const UniValue& aggregate{vectors["aggregate"]};
     std::vector<bls24::G2> keys;
@@ -466,6 +482,27 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
     BOOST_CHECK_EQUAL(HexStr(Encoded(aggregate_signature)), aggregate["aggregate_signature"].get_str());
     BOOST_CHECK(bls24::Verify(g2(aggregate["aggregate_key"]), uint256{ParseHex(aggregate["message"].get_str())},
                               g1(aggregate["aggregate_signature"])));
+    // A key given twice has two weights
+    const UniValue& repeated{vectors["aggregate_repeated"]};
+    std::vector<bls24::G2> repeated_keys;
+    std::vector<bls24::G1> repeated_signatures;
+    for (size_t i{0}; i < repeated["public_keys"].size(); i++) {
+        repeated_keys.push_back(g2(repeated["public_keys"][i]));
+        repeated_signatures.push_back(g1(repeated["signatures"][i]));
+    }
+    std::vector<const bls24::G2*> repeated_key_pointers;
+    std::vector<const bls24::G1*> repeated_signature_pointers;
+    for (size_t i{0}; i < repeated_keys.size(); i++) {
+        repeated_key_pointers.push_back(&repeated_keys[i]);
+        repeated_signature_pointers.push_back(&repeated_signatures[i]);
+    }
+    const std::vector<bls24::Scalar> repeated_factors{bls24::SecureAggregationFactors(repeated_key_pointers)};
+    BOOST_CHECK_EQUAL(HexStr(Encoded(bls24::WeightedSum(repeated_key_pointers, repeated_factors))),
+                      repeated["aggregate_key"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(bls24::WeightedSum(repeated_signature_pointers, repeated_factors))),
+                      repeated["aggregate_signature"].get_str());
+    BOOST_CHECK(bls24::Verify(g2(repeated["aggregate_key"]), uint256{ParseHex(repeated["message"].get_str())},
+                              g1(repeated["aggregate_signature"])));
 
     BOOST_REQUIRE_EQUAL(vectors["rejected"].size(), 18U);
     for (const UniValue& vector : vectors["rejected"].getValues()) {
