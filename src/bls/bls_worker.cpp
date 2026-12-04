@@ -686,9 +686,13 @@ CBLSPublicKey CBLSWorker::BuildPubKeyShare(const BLSVerificationVectorPtr& vvec,
     return pkShare;
 }
 
-std::future<CBLSPublicKey> CBLSWorker::AsyncBuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id)
+std::future<CBLSPublicKey> CBLSWorker::AsyncBuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id,
+                                                             std::shared_ptr<const std::atomic<bool>> abandoned)
 {
-    return workerPool.push([vvec, id](int) { return BuildPubKeyShare(vvec, id); });
+    return workerPool.push([vvec, id, abandoned = std::move(abandoned)](int) {
+        if (abandoned != nullptr && abandoned->load()) return CBLSPublicKey{};
+        return BuildPubKeyShare(vvec, id);
+    });
 }
 
 void CBLSWorker::AsyncVerifyContributionShares(const CBLSId& forId, Span<BLSVerificationVectorPtr> vvecs, Span<CBLSSecretKey> skShares,

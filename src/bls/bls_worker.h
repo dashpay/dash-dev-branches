@@ -9,7 +9,9 @@
 
 #include <ctpl_stl.h>
 
+#include <atomic>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <utility>
@@ -102,7 +104,10 @@ public:
     // Calculate public key share from public key vector and id. Not parallelized
     static CBLSPublicKey BuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id);
     // The same on the worker pool
-    std::future<CBLSPublicKey> AsyncBuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id);
+    //! `abandoned`: set once nobody will ask for the share any more. A job that has not started by then does
+    //! nothing: the pool is one queue, and what waits behind it waits for every job before it.
+    std::future<CBLSPublicKey> AsyncBuildPubKeyShare(const BLSVerificationVectorPtr& vvec, const CBLSId& id,
+                                                     std::shared_ptr<const std::atomic<bool>> abandoned = nullptr);
 
     // Number of contributions aggregated into one batch by AsyncVerifyContributionShares
     static constexpr size_t CONTRIBUTION_VERIFY_BATCH_SIZE{8};
@@ -149,6 +154,7 @@ class CBLSWorkerCache
 {
 private:
     CBLSWorker& worker;
+    const std::shared_ptr<std::atomic<bool>> m_abandoned{std::make_shared<std::atomic<bool>>(false)};
 
     std::mutex cacheCs;
     std::map<uint256, std::shared_future<BLSVerificationVectorPtr> > vvecCache;
@@ -184,8 +190,11 @@ public:
     {
         std::lock_guard lock{cacheCs};
         if (publicKeyShareCache.count(cacheKey) != 0) return;
-        publicKeyShareCache.emplace(cacheKey, worker.AsyncBuildPubKeyShare(vvec, id).share());
+        publicKeyShareCache.emplace(cacheKey, worker.AsyncBuildPubKeyShare(vvec, id, m_abandoned).share());
     }
+    //! The shares that were started and have not begun are of no use to anyone once the cache is gone: a DKG
+    //! session that ended or was replaced leaves none of its work in the queue of the next
+    ~CBLSWorkerCache() { m_abandoned->store(true); }
 
 private:
     template <typename T, typename Builder>
