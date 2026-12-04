@@ -5950,8 +5950,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 return WITH_LOCK(::cs_main, return PeerConsumeGetDataResponse(pfrom.GetId(), inv)) !=
                        GetDataResponse::UNREQUESTED;
             })};
-        if (bls24_commitment && pfrom.IsManualConn() && commitment_result.m_error &&
-            commitment_result.m_error->score >= DISCOURAGEMENT_THRESHOLD) {
+        if (bls24_commitment && pfrom.IsManualConn() && !pfrom.HasPermission(NetPermissionFlags::NoBan) &&
+            commitment_result.m_error && commitment_result.m_error->score >= DISCOURAGEMENT_THRESHOLD) {
             // A peer that was added by hand is not punished for a score (MaybeDiscourageAndDisconnect), so it had a
             // commitment verified with every message for as long as the quorum was not mined. It is disconnected
             // for a commitment on BLS24-509 that ends any other connection, and not discouraged: whoever added it
