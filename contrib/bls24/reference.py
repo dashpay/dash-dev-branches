@@ -602,10 +602,16 @@ def markdown():
         return encode(point, 256).hex()
 
     out = [
-        "Produced by `contrib/bls24/reference.py --update`, which shares no code with RELIC, and checked by",
-        "`src/test/bls24_tests.cpp` (`reference_vectors`, `derived_values_reference_vectors`) and, on hosts of",
-        "32 bits and on a big-endian one, by `contrib/bls24/kat`. Every input is given in full. Numbers are",
-        "big-endian; a value of more than 64 bytes is broken over lines of 64 bytes.",
+        "**Every value in this section is produced by `contrib/bls24/reference.py --update`**, a program in plain",
+        "integers that shares no code with RELIC or with `src/bls24`, and `reference.py --check` fails if one of them",
+        "is not what the script computes. The implementation (RELIC and `src/bls24`) produced none of them and is",
+        "checked against all of them: `src/test/bls24_tests.cpp` compares the encodings, the message mapping, keys,",
+        "signatures, proofs, shares and weights (`reference_vectors`, `derived_values_reference_vectors`) and accepts,",
+        "rejects, recovers and aggregates as the script does",
+        "(`reference_vectors_of_verification_recovery_aggregation_and_rejection`, from `src/test/data/bls24_vectors.json`,",
+        "which is `reference.py --json`); `contrib/bls24/kat` runs the first group on hosts of 32 bits and on a",
+        "big-endian one. Every input is given in full. Numbers are big-endian; a value of more than 64 bytes is broken",
+        "over lines of 64 bytes.",
         "",
         "**Fields.** `F_p2 = F_p[u]/(u^2 + 1)` and `F_p4 = F_p2[v]/(v^2 - (1 + u))`. An element of F_p4 is",
         "`(c0 + c1*u) + (c2 + c3*u)*v` with `c0, c1, c2, c3` in F_p, and is written `(c0, c1, c2, c3)`.",
