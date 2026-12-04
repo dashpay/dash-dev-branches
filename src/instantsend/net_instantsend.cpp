@@ -127,6 +127,13 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
         CBLSSignature sig = islock->sig.Get();
         if (!sig.IsValid()) {
             data->batchVerifier.badSources.emplace(nodeId);
+            if (llmq_params.bls24 && !ban && nodeId != -1) {
+                // No quorum made a signature that is no point of the curve, and no honest peer relays one: it is
+                // scored as a lock that is malformed in any other way. Here, where the lock's turn has come, and not
+                // where it was received: decoding a point of this curve is not work for the thread that serves
+                // peers. It says nothing about the peer's other locks, which wait their turn.
+                m_peer_manager->PeerMisbehaving(nodeId, INVALID_ISLOCK_MISBEHAVIOR_SCORE);
+            }
             continue;
         }
 
@@ -363,13 +370,6 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     if (!ValidateIncomingISLock(*islock, from)) {
         return;
     }
-    if (bls24_lock && !m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash}) && !islock->sig.Get().IsValid()) {
-        // No quorum made a signature that is no point of the curve, and no honest peer relays one: it is scored
-        // as a lock that is malformed in any other way, here, before the lock is queued or held
-        m_peer_manager->PeerMisbehaving(from, INVALID_ISLOCK_MISBEHAVIOR_SCORE);
-        return;
-    }
-
     auto cycle_height = ResolveCycleHeight(islock->cycleHash);
     if (!cycle_height) {
         // Maybe we don't have the block yet or maybe some peer spams invalid values for cycleHash

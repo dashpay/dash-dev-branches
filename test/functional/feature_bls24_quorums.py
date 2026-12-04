@@ -464,7 +464,10 @@ class Bls24QuorumsTest(DashTestFramework):
                 message = msg_isdlock()
                 message.deserialize(BytesIO(bytes.fromhex(lock["hex"])))
                 peer.send_message(message)
-            peer.sync_with_ping()
+            # A node answers a ping after a hundred of the messages that it takes before others, of which a lock
+            # is one: it has taken them all when it has answered this many
+            for _ in range(len(locks) // 100 + 1):
+                peer.sync_with_ping()
             self.bump_mocktime(1)
         apart.disconnect_p2ps()
 
@@ -1239,9 +1242,12 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(node.getislocks([txid]), ["None"])
         assert not node.getrawtransaction(txid, True)["instantlock"]
         # Version 2 with bytes that are no point of the curve where the signature stands: no quorum made it and no
-        # honest peer relays it. Refused as a malformed lock is, before it is queued, and the connection ends
+        # honest peer relays it. Scored as a malformed lock is when its turn comes, and the connection ends
         garbage = msg_isdlock(2, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
-        with node.assert_debug_log(["Misbehaving: peer="], unexpected_msgs=["ISDLOCK txid="]):
+        # From another peer: of the one whose lock was just refused nothing is looked at for a minute
+        node.disconnect_p2ps()
+        peer = node.add_p2p_connection(P2PInterface())
+        with node.assert_debug_log(["Misbehaving: peer="], timeout=30):
             peer.send_message(garbage)
             peer.wait_for_disconnect()
         assert_equal(node.getislocks([txid]), ["None"])

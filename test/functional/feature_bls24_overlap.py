@@ -410,6 +410,30 @@ class Bls24OverlapTest(Bls24QuorumsTest):
 
     def test_relayed_locks(self, victim, group, later, lock2, worthless):
         self.log.info("A peer without a masternode key relays genuine locks of BLS24-509 and then worthless ones: the genuine ones are taken")
+        def has(txids):
+            def has_them():
+                # The node asks a peer for the locks it has not got every two seconds
+                self.bump_mocktime(5)
+                return all(self.has_lock(victim, lock2[txid]) for txid in txids)
+            return has_them
+
+        if self.runs("score"):
+            # With a signature that is no point of the curve: scored as a malformed lock is when its turn comes, and
+            # the connection ends. It is no verdict on the peer's other locks: the genuine one beside it is taken
+            cycle_hash = int(lock2[group[0]]["cycleHash"], 16)
+            undecodable = msg_isdlock(2, [COutPoint(0xdead00, 0)], 0xbeef00, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
+            peer = victim.add_p2p_connection(LockPeer())
+            force_finish_mnsync(victim)
+            victim.setinstantsendworkeractive(False)
+            peer.send_message(lock_message(lock2[group[0]]))
+            peer.send_message(undecodable)
+            peer.sync_with_ping()
+            with victim.assert_debug_log(["Misbehaving: peer="], timeout=30):
+                victim.setinstantsendworkeractive(True)
+                peer.wait_for_disconnect()
+            self.wait_until(has(group[:1]), timeout=60)
+            victim.disconnect_p2ps()
+
         attacker = victim.add_p2p_connection(LockPeer())
         honest = victim.add_p2p_connection(LockPeer())
         for txid in group:
@@ -425,24 +449,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         attacker.sync_with_ping()
         honest.send_message(msg_inv([CInv(MSG_ISDLOCK, lock_hash(lock2[txid])) for txid in group]))
         honest.sync_with_ping()
-        # With a signature that is no point of the curve: refused as a malformed lock is, and the connection ends
-        cycle_hash = int(lock2[group[0]]["cycleHash"], 16)
-        undecodable = msg_isdlock(2, [COutPoint(0xdead00, 0)], 0xbeef00, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
-        if self.runs("score"):
-            with victim.assert_debug_log(["Misbehaving: peer="]):
-                attacker.send_message(undecodable)
-                attacker.wait_for_disconnect()
-        else:
-            attacker.send_message(undecodable)
-            attacker.sync_with_ping()
         victim.setinstantsendworkeractive(True)
-
-        def has(txids):
-            def has_them():
-                # The node asks a peer for the locks it has not got every ten seconds
-                self.bump_mocktime(5)
-                return all(self.has_lock(victim, lock2[txid]) for txid in txids)
-            return has_them
         # The genuine ones that were dropped with the worthless ones are asked for again, by their transactions,
         # of a peer that has them
         self.wait_until(has(group), timeout=60)
@@ -617,7 +624,7 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         force_finish_mnsync(n)
 
         def asked():
-            # The node lists what it has no lock for at each block and once a minute, and asks every ten seconds
+            # The node lists what it has no lock for at each block and once a minute, and asks every two seconds
             self.bump_mocktime(5)
             return int(txid, 16) in peer.asked
         self.wait_until(asked, timeout=60)
