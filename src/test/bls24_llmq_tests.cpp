@@ -139,7 +139,8 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 999), !params.bls24);
         consensus.bls24DkgPoSeHeights[params.type] = -1;
         BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000000), false);
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000000), !params.bls24);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000000),
+                          !params.bls24);
         if (!params.bls24) continue;
         count++;
         // Each has the shape of the type whose name it extends

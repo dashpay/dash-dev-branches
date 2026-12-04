@@ -188,9 +188,8 @@ bool CAssetUnlockPayload::VerifySig(const llmq::CQuorumManager& qman, const CCha
 
 template <typename VerifySig>
 static bool CheckAssetUnlockTxImpl(const BlockManager& blockman, VerifySig&& verify_sig, const CTransaction& tx,
-                                   gsl::not_null<const CBlockIndex*> pindexPrev,
-                                   const std::optional<CRangesSet>& indexes, bool is_v24_active,
-                                   TxValidationState& state, bool bls24_active)
+                                   gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes,
+                                   bool is_v24_active, TxValidationState& state, bool bls24_active)
 {
     // Some checks depends from blockchain status also, such as `known indexes` and `withdrawal limits`
     // They are omitted here and done by CCreditPool
@@ -215,9 +214,10 @@ static bool CheckAssetUnlockTxImpl(const BlockManager& blockman, VerifySig&& ver
         // Until the deployment is active a payload of this version is refused for the reason it
         // is refused for without the curve, where it is read as the payload of the versions
         // before: it does not parse unless it has their size, and then its version is not known
-        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, tx.vExtraPayload.size() == CAssetUnlockPayload::BLS12_381_PAYLOAD_SIZE
-                                                                     ? "bad-assetunlocktx-version"
-                                                                     : "bad-assetunlocktx-payload");
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL,
+                             tx.vExtraPayload.size() == CAssetUnlockPayload::BLS12_381_PAYLOAD_SIZE
+                                 ? "bad-assetunlocktx-version"
+                                 : "bad-assetunlocktx-payload");
     }
     const auto opt_assetUnlockTx = GetTxPayload<CAssetUnlockPayload>(tx);
     if (!opt_assetUnlockTx) {
@@ -254,12 +254,16 @@ static bool CheckAssetUnlockTxImpl(const BlockManager& blockman, VerifySig&& ver
 
 bool CheckAssetUnlockTx(const BlockManager& blockman, const llmq::CQuorumManager& qman, const CTransaction& tx,
                         gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes,
-                        bool is_v24_active, TxValidationState& state, bool check_sigs, bool bls24_signing, bool bls24_active)
+                        bool is_v24_active, TxValidationState& state, bool check_sigs, bool bls24_signing,
+                        bool bls24_active)
 {
-    return CheckAssetUnlockTxImpl(blockman, [&](const CAssetUnlockPayload& payload, const uint256& msg_hash,
-                                                const CBlockIndex* pindex, TxValidationState& tx_state) {
-        return payload.VerifySig(qman, msg_hash, pindex, tx_state, check_sigs, bls24_signing);
-    }, tx, pindexPrev, indexes, is_v24_active, state, bls24_active);
+    return CheckAssetUnlockTxImpl(
+        blockman,
+        [&](const CAssetUnlockPayload& payload, const uint256& msg_hash, const CBlockIndex* pindex,
+            TxValidationState& tx_state) {
+            return payload.VerifySig(qman, msg_hash, pindex, tx_state, check_sigs, bls24_signing);
+        },
+        tx, pindexPrev, indexes, is_v24_active, state, bls24_active);
 }
 
 bool CheckAssetUnlockTx(const BlockManager& blockman, const llmq::CQuorumManager& qman, const CChain& chain,
@@ -268,10 +272,13 @@ bool CheckAssetUnlockTx(const BlockManager& blockman, const llmq::CQuorumManager
                         bool check_sigs, bool bls24_signing, bool bls24_active)
 {
     AssertLockHeld(::cs_main);
-    return CheckAssetUnlockTxImpl(blockman, [&](const CAssetUnlockPayload& payload, const uint256& msg_hash,
-                                                const CBlockIndex* pindex, TxValidationState& tx_state) NO_THREAD_SAFETY_ANALYSIS {
-        return payload.VerifySig(qman, chain, msg_hash, pindex, tx_state, check_sigs, bls24_signing);
-    }, tx, pindexPrev, indexes, is_v24_active, state, bls24_active);
+    return CheckAssetUnlockTxImpl(
+        blockman,
+        [&](const CAssetUnlockPayload& payload, const uint256& msg_hash, const CBlockIndex* pindex,
+            TxValidationState& tx_state) NO_THREAD_SAFETY_ANALYSIS {
+            return payload.VerifySig(qman, chain, msg_hash, pindex, tx_state, check_sigs, bls24_signing);
+        },
+        tx, pindexPrev, indexes, is_v24_active, state, bls24_active);
 }
 
 bool GetAssetUnlockFee(const CTransaction& tx, CAmount& txfee, TxValidationState& state)

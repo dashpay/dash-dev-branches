@@ -4,11 +4,11 @@
 
 #include <llmq/signing.h>
 
-#include <llmq/utils.h>
 #include <llmq/commitment.h>
 #include <llmq/params.h>
 #include <llmq/quorumsman.h>
 #include <llmq/signhash.h>
+#include <llmq/utils.h>
 
 #include <chainparams.h>
 #include <common/system.h>

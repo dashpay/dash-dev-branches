@@ -68,8 +68,8 @@ Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* p
 //! block at this height. A type on BLS24-509 says so itself, or the network does from a height
 //! (Consensus::Params::Bls24CommitmentPenalises). A commitment of BLS12-381 penalises no one once the quorums on
 //! BLS24-509 sign: who can forge that curve can make a commitment name any member as failed.
-[[nodiscard]] inline bool CommitmentPenalisesMembers(const Consensus::Params& consensus, const Consensus::LLMQParams& params,
-                                                     bool bls24_signing, int height)
+[[nodiscard]] inline bool CommitmentPenalisesMembers(const Consensus::Params& consensus,
+                                                     const Consensus::LLMQParams& params, bool bls24_signing, int height)
 {
     return params.bls24 ? consensus.Bls24CommitmentPenalises(params, height) : !bls24_signing;
 }

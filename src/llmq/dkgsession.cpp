@@ -58,7 +58,8 @@ bool CDKGSession::ShouldSimulateError(DKGError::type type) const
     // member omit its commitments in every DKG.
     const bool allowed{type == DKGError::type::COMMIT_OMIT_ALL_TYPES
                            ? m_chainman.GetParams().IsMockableChain()
-                           : params.type == Consensus::LLMQType::LLMQ_TEST || params.type == Consensus::LLMQType::LLMQ_TEST_BLS24};
+                           : params.type == Consensus::LLMQType::LLMQ_TEST ||
+                                 params.type == Consensus::LLMQType::LLMQ_TEST_BLS24};
     if (!allowed) {
         return false;
     }

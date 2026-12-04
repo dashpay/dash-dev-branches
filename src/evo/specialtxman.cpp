@@ -411,8 +411,8 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
         case TRANSACTION_ASSET_UNLOCK:
             return chain ? CheckAssetUnlockTx(m_blockman, m_qman, *chain, tx, pindexPrev, indexes, rules.v24, state,
                                               check_sigs, rules.bls24_signing, rules.bls24)
-                         : CheckAssetUnlockTx(m_blockman, m_qman, tx, pindexPrev, indexes, rules.v24, state,
-                                              check_sigs, rules.bls24_signing, rules.bls24);
+                         : CheckAssetUnlockTx(m_blockman, m_qman, tx, pindexPrev, indexes, rules.v24, state, check_sigs,
+                                              rules.bls24_signing, rules.bls24);
         }
     } catch (const std::exception& e) {
         LogPrintf("%s -- failed: %s\n", __func__, e.what());
@@ -906,7 +906,8 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
                                                                   {m_dmnman, m_qsnapman, m_chainman,
                                                                    pQuorumBaseBlockIndex});
             if (llmq::CommitmentPenalisesMembers(m_consensus_params, *llmq_params_opt,
-                                                 llmq::GetBls24State(m_chainman, pindexPrev).signing, pindexPrev->nHeight + 1)) {
+                                                 llmq::GetBls24State(m_chainman, pindexPrev).signing,
+                                                 pindexPrev->nHeight + 1)) {
                 HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
             }
         }

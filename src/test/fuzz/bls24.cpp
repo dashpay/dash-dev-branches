@@ -231,7 +231,8 @@ ScalarBytes ConsumeScalarBytes(FuzzedDataProvider& provider)
  *  input, against big numbers: the sum, the product, the reduction of any 52 bytes and the value of a
  *  polynomial at a point. Returns what it computed, for the other width to be compared with. */
 template <typename Word>
-std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficients, Span<const uint8_t> x, const BigNumber& order)
+std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficients, Span<const uint8_t> x,
+                                      const BigNumber& order)
 {
     using Field = bls24::fr::Field<Word>;
     const ScalarBytes& a{coefficients.front()};
@@ -241,7 +242,8 @@ std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficien
     Field::AddBytes(out[0].data(), a.data(), b.data());
     assert(out[0] == BytesOf((NumberOf(a) + NumberOf(b)) % order));
 
-    Field::Store(out[1].data(), Field::MontgomeryMul(Field::ToMontgomery(Field::Load(a.data(), a.size())), Field::Load(b.data(), b.size())));
+    Field::Store(out[1].data(), Field::MontgomeryMul(Field::ToMontgomery(Field::Load(a.data(), a.size())),
+                                                     Field::Load(b.data(), b.size())));
     assert(out[1] == BytesOf(NumberOf(a) * NumberOf(b) % order));
 
     Field::Store(out[2].data(), Field::Load(a.data(), a.size()));
@@ -270,7 +272,8 @@ FUZZ_TARGET(bls24_scalar_fields, .init = initialize_bls24)
     for (ScalarBytes& coefficient : coefficients) {
         coefficient = ConsumeScalarBytes(provider);
     }
-    const std::vector<uint8_t> x{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, bls24::SCALAR_SIZE))};
+    const std::vector<uint8_t> x{
+        provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, bls24::SCALAR_SIZE))};
     static const BigNumber order{NumberOf(bls24::GroupOrder())};
 
     const auto narrow{CheckField<uint32_t>(coefficients, x, order)};
@@ -337,7 +340,8 @@ FUZZ_TARGET(bls24_recover, .init = initialize_bls24)
         bool subset_distinct{true};
         for (size_t i{0}; i < count; i++) {
             const size_t member{(first + i) % members};
-            subset_distinct = subset_distinct && std::find(share_ids.begin(), share_ids.end(), ids[member]) == share_ids.end();
+            subset_distinct = subset_distinct &&
+                              std::find(share_ids.begin(), share_ids.end(), ids[member]) == share_ids.end();
             share_pointers.push_back(&shares[member]);
             share_ids.push_back(ids[member]);
         }
@@ -409,7 +413,8 @@ FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
     hashes = {good_hash};
     assert(signature.VerifyInsecureAggregated(pks, hashes));
 
-    const size_t bit{provider.ConsumeIntegralInRange<size_t>(0, 8 * (good_pk.size() + good_sig.size() + good_hash.size()) - 1)};
+    const size_t bit{
+        provider.ConsumeIntegralInRange<size_t>(0, 8 * (good_pk.size() + good_sig.size() + good_hash.size()) - 1)};
     const auto flip = [](uint8_t* bytes, size_t at) { bytes[at / 8] ^= uint8_t{1} << (at % 8); };
     if (bit < 8 * good_pk.size()) {
         flip(good_pk.data(), bit);

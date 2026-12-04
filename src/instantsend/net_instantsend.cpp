@@ -317,7 +317,8 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && tip != nullptr &&
                           llmq::GetBls24State(m_chainman, tip).enabled};
     if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock) {
-        if (bls24::Enabled() && islock->GetBLSScheme() == BLSScheme::Bls24 && vRecv.size() < BLS_CURVE_SIG_SIZE - BLS24_SIG_SIZE) {
+        if (bls24::Enabled() && islock->GetBLSScheme() == BLSScheme::Bls24 &&
+            vRecv.size() < BLS_CURVE_SIG_SIZE - BLS24_SIG_SIZE) {
             // Read with the signature of BLS24-509 where a node without the curve reads one of
             // BLS12-381 and finds the message too short: it ends here as it ends there
             throw std::ios_base::failure("DataStream::read(): end of data");
@@ -362,7 +363,8 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         // a block behind them. What a lock binds is a rule of block heights, never of the tip at
         // which it arrived, so the lock is not dropped: it is kept and judged again when the tip
         // changes. A lock of BLS12-381 is taken at any tip, for the blocks it binds.
-        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash}) && m_is_manager.HoldLock(from, hash, std::move(islock), limited)) {
+        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash}) &&
+            m_is_manager.HoldLock(from, hash, std::move(islock), limited)) {
             WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
         }
         return;
@@ -806,7 +808,8 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
     // Only the blocks that the lock binds: a rule of each block's height, as in ConnectBlock
     std::erase_if(conflicts, [&](const auto& conflict) {
         const CBlockIndex* pindex{conflict.first};
-        return !instantsend::InstantSendLock::Binds(islock.nVersion, llmq::GetInstantSendSwitchHeight(m_chainman, pindex->pprev),
+        return !instantsend::InstantSendLock::Binds(islock.nVersion,
+                                                    llmq::GetInstantSendSwitchHeight(m_chainman, pindex->pprev),
                                                     pindex->nHeight);
     });
 

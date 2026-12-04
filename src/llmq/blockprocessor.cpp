@@ -13,12 +13,12 @@
 #include <util/helpers.h>
 #include <util/std23.h>
 
+#include <bls24/enabled.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <checkqueue.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
-#include <bls24/enabled.h>
 #include <deploymentstatus.h>
 #include <hash.h>
 #include <net.h>
@@ -94,14 +94,16 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
     // So for such a type nothing is decoded or verified before every check that needs neither has
     // passed, which a peer that proved no masternode key cannot get around.
     // Only where the deployment is active: until then such a message is dealt with as without the curve.
-    const bool bls24_message{bls24::Enabled() && vRecv.size() > 2 &&
-                             Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2]))) &&
-                             GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
+    const bool bls24_message{
+        bls24::Enabled() && vRecv.size() > 2 &&
+        Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2]))) &&
+        GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
     const bool outsider{peer.GetVerifiedProRegTxHash().IsNull()};
     const auto unrequested = [&] {
         LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- unrequested commitment from peer=%d\n", __func__,
                  peer.GetId());
-        return MessageProcessingResult{MisbehavingError{UNREQUESTED_OBJECT_MISBEHAVIOR_SCORE, "unrequested quorum commitment"}};
+        return MessageProcessingResult{
+            MisbehavingError{UNREQUESTED_OBJECT_MISBEHAVIOR_SCORE, "unrequested quorum commitment"}};
     };
 
     // Note: no m_to_erase, the request is consumed by the solicitation check.
@@ -131,8 +133,8 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
             const auto& active_chainstate = m_chainman.ActiveChainstate();
             pQuorumBaseBlockIndex = active_chainstate.m_blockman.LookupBlockIndex(c.quorumHash);
             if (pQuorumBaseBlockIndex == nullptr) {
-                LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- unknown block %s in commitment, peer=%d\n", __func__,
-                         c.quorumHash.ToString(), peer.GetId());
+                LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- unknown block %s in commitment, peer=%d\n",
+                         __func__, c.quorumHash.ToString(), peer.GetId());
                 // can't really punish the node here, as we might simply be the one that is on the wrong chain or not
                 // fully synced
                 return true;
@@ -143,10 +145,12 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
                 // same, can't punish
                 return true;
             }
-            if (int quorumHeight = pQuorumBaseBlockIndex->nHeight - (pQuorumBaseBlockIndex->nHeight % llmq_params_opt->dkgInterval) + int{c.quorumIndex};
-                    quorumHeight != pQuorumBaseBlockIndex->nHeight) {
-                LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- block %s is not the first block in the DKG interval, peer=%d\n", __func__,
-                         c.quorumHash.ToString(), peer.GetId());
+            if (int quorumHeight = pQuorumBaseBlockIndex->nHeight -
+                                   (pQuorumBaseBlockIndex->nHeight % llmq_params_opt->dkgInterval) + int{c.quorumIndex};
+                quorumHeight != pQuorumBaseBlockIndex->nHeight) {
+                LogPrint(BCLog::LLMQ,
+                         "CQuorumBlockProcessor::%s -- block %s is not the first block in the DKG interval, peer=%d\n",
+                         __func__, c.quorumHash.ToString(), peer.GetId());
                 ret.m_error = MisbehavingError{100};
                 return true;
             }
@@ -169,7 +173,9 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
                 return true;
             }
             if (HasMinedCommitment(type, c.quorumHash)) {
-                LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment for quorum hash[%s], type[%d], quorumIndex[%d] is already mined, peer=%d\n",
+                LogPrint(BCLog::LLMQ,
+                         "CQuorumBlockProcessor::%s -- commitment for quorum hash[%s], type[%d], quorumIndex[%d] is "
+                         "already mined, peer=%d\n",
                          __func__, c.quorumHash.ToString(), std23::to_underlying(type), c.quorumIndex, peer.GetId());
                 // NOTE: do not punish here
                 return true;
@@ -213,14 +219,18 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
         if (read_before_keys && checked_without_keys(before_keys, /*shallow=*/true)) return ret;
         const auto spent_for_outsiders = [&]() {
             LOCK(minableCommitmentsCs);
-            const auto it{m_bls24_refused_from_outsiders.find(std::make_pair(before_keys.llmqType, before_keys.quorumHash))};
+            const auto it{
+                m_bls24_refused_from_outsiders.find(std::make_pair(before_keys.llmqType, before_keys.quorumHash))};
             return it != m_bls24_refused_from_outsiders.end() && it->second >= MAX_BLS24_REFUSED_FROM_OUTSIDERS;
         };
         if (read_before_keys && outsider && spent_for_outsiders()) {
             // Peers that proved no masternode key have spent what is verified for them of this
             // quorum. Without a score: the peer may relay a valid one, which a masternode gives too.
-            LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment for quorum %s:%d not verified for a peer without MNAUTH, peer=%d\n",
-                     __func__, before_keys.quorumHash.ToString(), std23::to_underlying(before_keys.llmqType), peer.GetId());
+            LogPrint(BCLog::LLMQ,
+                     "CQuorumBlockProcessor::%s -- commitment for quorum %s:%d not verified for a peer without MNAUTH, "
+                     "peer=%d\n",
+                     __func__, before_keys.quorumHash.ToString(), std23::to_underlying(before_keys.llmqType),
+                     peer.GetId());
             return ret;
         }
     }
@@ -251,7 +261,8 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
             // without MNAUTH is counted
             m_bls24_refused_commitments.insert(raw_hash);
             if (outsider) {
-                if (m_bls24_refused_from_outsiders.size() >= MAX_BLS24_REFUSED_QUORUMS) m_bls24_refused_from_outsiders.clear();
+                if (m_bls24_refused_from_outsiders.size() >= MAX_BLS24_REFUSED_QUORUMS)
+                    m_bls24_refused_from_outsiders.clear();
                 ++m_bls24_refused_from_outsiders[std::make_pair(qc.llmqType, qc.quorumHash)];
             }
         }

@@ -10,10 +10,10 @@
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <thread>
-#include <map>
 #include <vector>
 
 class ChainstateManager;

@@ -179,8 +179,9 @@ public:
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx) const;
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, int switch_height, int block_height) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(const CTransaction& tx) const;
-    std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
-        const CTransaction& tx, int switch_height, int block_height) const;
+    std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(const CTransaction& tx,
+                                                                                               int switch_height,
+                                                                                               int block_height) const;
     //! Whether a lock of this version binds the block after the tip
     bool BindsNextBlock(uint8_t version) const;
     //! Whether a lock of this version makes its transaction InstantSend-final (IsLocked)
@@ -201,16 +202,15 @@ public:
     [[nodiscard]] instantsend::PendingState FetchPendingLocks() EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     //! `limited`: see PendingISLockFromPeer
     void EnqueueInstantSendLock(NodeId from, const uint256& hash, std::shared_ptr<instantsend::InstantSendLock> islock,
-                                bool limited = false)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+                                bool limited = false) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void SetFetchPendingActive(bool active) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     [[nodiscard]] std::vector<CTransactionRef> PrepareTxToRetry()
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry);
 
     void RemoveBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
     void WriteBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
-    void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, std::optional<int> minedHeight)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
+                        std::optional<int> minedHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 

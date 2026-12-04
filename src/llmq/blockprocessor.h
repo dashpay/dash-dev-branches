@@ -5,9 +5,9 @@
 #ifndef BITCOIN_LLMQ_BLOCKPROCESSOR_H
 #define BITCOIN_LLMQ_BLOCKPROCESSOR_H
 
-#include <common/bloom.h>
 #include <bls/bls.h>
 #include <checkqueue.h>
+#include <common/bloom.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <llmq/cache.h>
 #include <llmq/params.h>

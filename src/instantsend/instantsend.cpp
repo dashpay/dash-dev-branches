@@ -57,7 +57,9 @@ void CInstantSendManager::EnqueueInstantSendLock(NodeId from, const uint256& has
                  __func__, pendingInstantSendLocks.size(), hash.ToString(), from);
         return;
     }
-    pendingInstantSendLocks.emplace(hash, instantsend::PendingISLockFromPeer{.node_id = from, .islock = std::move(islock), .limited = limited});
+    pendingInstantSendLocks.emplace(hash, instantsend::PendingISLockFromPeer{.node_id = from,
+                                                                             .islock = std::move(islock),
+                                                                             .limited = limited});
 }
 
 void CInstantSendManager::SetFetchPendingActive(bool active)
@@ -493,7 +495,8 @@ void CInstantSendManager::EraseHeldLock(Uint256HashMap<HeldLock>::iterator it)
     m_held_locks.erase(it);
 }
 
-void CInstantSendManager::UpdateView(const CBlockIndex* tip, int switch_height, bool bls12_locks_final, int64_t held_lock_lifetime)
+void CInstantSendManager::UpdateView(const CBlockIndex* tip, int switch_height, bool bls12_locks_final,
+                                     int64_t held_lock_lifetime)
 {
     m_view_tip_height = tip != nullptr ? tip->nHeight : -1;
     m_view_switch_height = switch_height;
@@ -543,7 +546,8 @@ bool CInstantSendManager::HoldLock(NodeId from, const uint256& hash, instantsend
     m_held_lock_inputs += inputs;
     m_held_lock_hashes.insert(hash);
     const uint256 txid{islock->txid};
-    m_held_locks.emplace(txid, HeldLock{{.node_id = from, .islock = std::move(islock), .limited = limited}, hash,
+    m_held_locks.emplace(txid, HeldLock{{.node_id = from, .islock = std::move(islock), .limited = limited},
+                                        hash,
                                         GetTime<std::chrono::seconds>().count()});
     return true;
 }
