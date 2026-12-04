@@ -1321,8 +1321,20 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     // What conflicts with a transaction that an InstantSend lock waits for gives way to it now
     // that it has passed every check
     if (ws.m_lock_waits) {
+        std::vector<uint256> spends_from;
+        spends_from.reserve(ws.m_ancestors.size());
+        for (const auto& ancestor : ws.m_ancestors) spends_from.push_back(ancestor->GetTx().GetHash());
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
+        // What gave way may be something this transaction spends from: a provider update, say,
+        // of the masternode whose collateral it spends. Its inputs went with that, and
+        // ws.m_ancestors points at entries that are gone.
+        if (std::any_of(spends_from.begin(), spends_from.end(), [&](const uint256& txid) { return !m_pool.exists(txid); })) {
+            ws.m_ancestors.clear();
+            // (and the view has them from when they were there: a package is looked at again)
+            for (const CTxIn& txin : tx.vin) m_view.Uncache(txin.prevout);
+            return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+        }
     }
     // PreChecks admits an asset unlock alongside another claimant of its withdrawal index only
     // when this one is fresher, or when a lock waits for this one; the held claimant and its
@@ -1369,11 +1381,20 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
         return !m_pool.exists(ws.m_ptx->GetHash()); }));
 
     bool all_submitted = true;
+    // A transaction that an InstantSend lock waits for is not added if what gave way to it took
+    // something it spends from (Finalize). What comes after it in the package may spend from
+    // it, and is not tried.
+    bool stopped{false};
     // ConsensusScriptChecks adds to the script cache and is therefore consensus-critical;
     // CheckInputsFromMempoolAndCache asserts that transactions only spend coins available from the
     // mempool or UTXO set. Submit each transaction to the mempool immediately after calling
     // ConsensusScriptChecks to make the outputs available for subsequent transactions.
     for (Workspace& ws : workspaces) {
+        if (stopped) {
+            ws.m_state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+            results.emplace(ws.m_ptx->GetHash(), MempoolAcceptResult::Failure(ws.m_state));
+            continue;
+        }
         if (!ConsensusScriptChecks(args, ws)) {
             results.emplace(ws.m_ptx->GetHash(), MempoolAcceptResult::Failure(ws.m_state));
             // Since PolicyScriptChecks() passed, this should never fail.
@@ -1406,11 +1427,16 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
         // submitting transactions individually and then trim at the very end.
         if (!Finalize(args, ws)) {
             results.emplace(ws.m_ptx->GetHash(), MempoolAcceptResult::Failure(ws.m_state));
-            // Since LimitMempoolSize() won't be called, this should never fail.
-            Assume(false);
             all_submitted = false;
-            package_state.Invalid(PackageValidationResult::PCKG_MEMPOOL_ERROR,
-                                  strprintf("BUG! Adding to mempool failed: %s", ws.m_ptx->GetHash().ToString()));
+            if (ws.m_lock_waits) {
+                stopped = true;
+                package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
+            } else {
+                // Since LimitMempoolSize() won't be called, this should never fail.
+                Assume(false);
+                package_state.Invalid(PackageValidationResult::PCKG_MEMPOOL_ERROR,
+                                      strprintf("BUG! Adding to mempool failed: %s", ws.m_ptx->GetHash().ToString()));
+            }
         }
     }
 

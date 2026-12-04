@@ -10,6 +10,7 @@ from io import BytesIO
 from test_framework.messages import (
     COutPoint,
     CRecoveredSig,
+    from_hex,
     hash256,
     msg_isdlock,
     msg_qsendrecsigs,
@@ -72,6 +73,7 @@ class InstantSendTest(DashTestFramework):
         self.test_genesis_cycle_islock_isolated()
         self.test_cached_recsig_islock_isolated()
         self.test_provider_tx_not_locked()
+        self.test_locked_tx_that_spends_from_what_gives_way_to_it()
 
     def test_block_doublespend(self):
         sender = self.nodes[self.sender_idx]
@@ -342,6 +344,65 @@ class InstantSendTest(DashTestFramework):
         self.wait_for_chainlocked_block_all_nodes(block_hash)
         self.wait_until(lambda: all(n.getrawtransaction(child_id, True)["instantlock_internal"] for n in self.nodes))
         assert_equal(node.getbestblockhash(), block_hash)
+
+    def test_locked_tx_that_spends_from_what_gives_way_to_it(self):
+        self.log.info("A lock waits for a tx; what gives way to that tx is something it spends from")
+        node = self.nodes[0]
+        mn = self.mninfo[0]
+        target_idx = next(i for i in range(1, self.num_nodes) if i != mn.nodeIdx)
+        target = self.nodes[target_idx]
+        others = [n for i, n in enumerate(self.nodes) if i != target_idx]
+        self.sync_all()
+
+        # The target has a provider update in its mempool that the other nodes have in a block
+        funds_addr = node.getnewaddress()
+        self.wait_for_instantlock(node.sendtoaddress(funds_addr, 1))
+        self.generate(node, 1)
+        update_hex = mn.update_service(node, submit=False, fundsAddr=funds_addr)
+        update_id = node.sendrawtransaction(update_hex)
+        self.bump_mocktime(30)
+        self.sync_mempools()
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.disconnect_nodes(target_idx, i)
+        self.bump_mocktime(10 * 60 + 1, nodes=others)
+        self.generate(node, 2, sync_fun=lambda: self.sync_blocks(others))
+        assert update_id in target.getrawmempool()
+
+        # A locked tx spends the masternode's collateral and the change of that update. Adding
+        # it removes pending updates of the masternode: on the target, one of its own parents.
+        info = node.protx("info", mn.proTxHash)
+        collateral = {"txid": info["collateralHash"], "vout": info["collateralIndex"]}
+        change = next(o for o in node.getrawtransaction(update_id, True)["vout"] if o["scriptPubKey"].get("address") == funds_addr)
+        value = node.gettxout(collateral["txid"], collateral["vout"])["value"] + change["value"] - Decimal("0.001")
+        spend_hex = node.signrawtransactionwithwallet(node.createrawtransaction([collateral, {"txid": update_id, "vout": change["n"]}], {node.getnewaddress(): value}))["hex"]
+        spend_id = node.sendrawtransaction(spend_hex)
+        self.wait_for_instantlock(spend_id, nodes=others)
+        lock = node.getislocks([spend_id])[0]["hex"]
+
+        peer = target.add_p2p_connection(P2PInterface())
+        with target.assert_debug_log([f"ProcessInstantSendLock -- txid={spend_id}"], timeout=30):
+            peer.send_and_ping(from_hex(msg_isdlock(), lock))
+        assert_raises_rpc_error(-25, "bad-txns-inputs-missingorspent", target.sendrawtransaction, spend_hex)
+        assert_equal(target.getrawmempool(), [])
+
+        # The same in a package, with a tx that spends from the locked one behind it
+        assert_equal(target.sendrawtransaction(update_hex), update_id)
+        spent = node.decoderawtransaction(spend_hex)["vout"][0]
+        child_raw = node.createrawtransaction([{"txid": spend_id, "vout": 0}], {node.getnewaddress(): spent["value"] - Decimal("0.001")})
+        child_hex = node.signrawtransactionwithwallet(child_raw, [{"txid": spend_id, "vout": 0, "scriptPubKey": spent["scriptPubKey"]["hex"], "amount": spent["value"]}])["hex"]
+        assert_raises_rpc_error(-26, f"{spend_id} failed: bad-txns-inputs-missingorspent", target.submitpackage, [spend_hex, child_hex])
+        assert_equal(target.getrawmempool(), [])
+        target.disconnect_p2ps()
+
+        # With the block that holds the update, the locked tx is taken
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.connect_nodes(target_idx, i)
+        self.sync_blocks()
+        target.sendrawtransaction(spend_hex)
+        self.wait_for_instantlock(spend_id)
+
 
 if __name__ == '__main__':
     InstantSendTest().main()
