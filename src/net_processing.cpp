@@ -5942,14 +5942,25 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             PostProcessMessage(m_cj_walletman->processMessage(pfrom, m_chainman.ActiveChainstate(), m_connman, m_mempool, msg_type, vRecv), pfrom.GetId());
         }
         PostProcessMessage(CMNAuth::ProcessMessage(pfrom, peer->m_their_services, m_connman, m_mn_metaman, m_nodeman, m_mn_sync, m_chainman.ActiveEvo().dmnman->GetListAtChainTip(), msg_type, vRecv), pfrom.GetId());
-        PostProcessMessage(m_chainman.ActiveEvo().quorum_block_processor->ProcessMessage(
-                               pfrom, msg_type, vRecv,
-                               [this, &pfrom](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(!::cs_main) {
-                                   return WITH_LOCK(::cs_main,
-                                                    return PeerConsumeGetDataResponse(pfrom.GetId(), inv)) !=
-                                          GetDataResponse::UNREQUESTED;
-                               }),
-                           pfrom.GetId());
+        const bool bls24_commitment{
+            msg_type == NetMsgType::QFCOMMITMENT && bls24::Enabled() && vRecv.size() > 2 &&
+            Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2])))};
+        auto commitment_result{m_chainman.ActiveEvo().quorum_block_processor->ProcessMessage(
+            pfrom, msg_type, vRecv, [this, &pfrom](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(!::cs_main) {
+                return WITH_LOCK(::cs_main, return PeerConsumeGetDataResponse(pfrom.GetId(), inv)) !=
+                       GetDataResponse::UNREQUESTED;
+            })};
+        if (bls24_commitment && pfrom.IsManualConn() && commitment_result.m_error &&
+            commitment_result.m_error->score >= DISCOURAGEMENT_THRESHOLD) {
+            // A peer that was added by hand is not punished for a score (MaybeDiscourageAndDisconnect), so it had a
+            // commitment verified with every message for as long as the quorum was not mined. It is disconnected
+            // for a commitment on BLS24-509 that ends any other connection, and not discouraged: whoever added it
+            // may add it again.
+            LogPrint(BCLog::NET, "disconnecting manually connected peer %d for a refused commitment on BLS24-509\n",
+                     pfrom.GetId());
+            pfrom.fDisconnect = true;
+        }
+        PostProcessMessage(std::move(commitment_result), pfrom.GetId());
         PostProcessMessage(ProcessPlatformBanMessage(pfrom.GetId(), msg_type, vRecv), pfrom.GetId());
 
         if (msg_type == NetMsgType::CLSIG || msg_type == NetMsgType::CLSIGBLS24) {
@@ -6029,16 +6040,6 @@ bool PeerManagerImpl::MaybeDiscourageAndDisconnect(CNode& pnode, Peer& peer)
     }
 
     if (pnode.IsManualConn()) {
-        if (bls24::Enabled()) {
-            // On a network with BLS24-509 what a peer can have verified is bounded, in every message of the curve
-            // that is verified before it is known to be of use (a commitment, a recovered signature, a Platform
-            // ban, a CoinJoin queue or transaction), by this: a verification that fails ends the connection. A
-            // peer that was added by hand is disconnected for that, and not discouraged: whoever added it may
-            // add it again.
-            LogPrint(BCLog::NET, "Warning: disconnecting but not discouraging manually connected peer %d!\n", peer.m_id);
-            pnode.fDisconnect = true;
-            return true;
-        }
         // We never disconnect or discourage manual peers for bad behavior
         LogPrintf("Warning: not punishing manually connected peer %d!\n", peer.m_id);
         return false;
