@@ -521,7 +521,7 @@ std::optional<CDKGJustification> ActiveDKGSession::SendJustification(const Uint2
 
         if (i != myIdx && ShouldSimulateError(DKGError::type::JUSTIFY_LIE)) {
             logger.Batch("lying for %s", m->dmn->proTxHash.ToString());
-            skContribution.MakeNewKey();
+            skContribution.MakeNewKey(Curve());
         }
 
         qj.contributions.emplace_back(CDKGJustification::Contribution{i, skContribution});
