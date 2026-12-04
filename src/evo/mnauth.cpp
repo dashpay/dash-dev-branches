@@ -67,6 +67,13 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         return {};
     }
 
+    // A connection has one MNAUTH. One that names a masternode whose key is on BLS24-509 has a signature that
+    // costs fifteen times one of BLS12-381 to verify, and a verification that fails scores a tenth of what ends
+    // the connection: after such a message, whatever came of it, the next one is not read.
+    if (peer.m_mnauth_named_bls24_key) {
+        return MisbehavingError{100, "duplicate mnauth"};
+    }
+
     CMNAuth mnauth;
     vRecv >> mnauth;
 
@@ -101,6 +108,7 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
     // The key the masternode is known by: its key on BLS24-509 if it has registered one, and
     // then no signature of its key of BLS12-381 says anything
     const bool bls24{dmn->pdmnState->HasBls24OperatorKey()};
+    if (bls24) peer.m_mnauth_named_bls24_key = true;
     if (bls24 && !mnauth.sigBls24.IsValid()) {
         return MisbehavingError{10, "mnauth without a signature of the registered key on BLS24-509"};
     }

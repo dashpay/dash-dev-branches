@@ -802,6 +802,8 @@ public:
      * after PROBE_WAIT_INTERVAL seconds since m_connected
      */
     std::atomic<bool> m_masternode_probe_connection{false};
+    //! An MNAUTH of this peer named a masternode whose key is on BLS24-509: the one such message of a connection
+    std::atomic<bool> m_mnauth_named_bls24_key{false};
     // If 'true', we identified it as an intra-quorum relay connection
     std::atomic<bool> m_masternode_iqr_connection{false};
     // Whether the peer asked for transaction relay in its VERSION message (fRelay)

@@ -21,6 +21,8 @@ signed by the quorum that used to hold the role. A forger of those curves could 
   - a masternode is known to its peers by its key on BLS24-509.
 """
 
+import os
+
 from feature_bls24_roles import (
     ACTIVATION_HEIGHT,
     Bls24RolesTest,
@@ -29,12 +31,23 @@ from feature_bls24_roles import (
     TESTDUMMY_NEVER,
     V24_HEIGHT,
 )
-from test_framework.messages import COIN, hash256, msg_platformban, ser_string, ser_uint256, tx_from_hex
+from test_framework.messages import (
+    COIN,
+    NODE_BLOOM,
+    NODE_NETWORK,
+    hash256,
+    msg_generic,
+    msg_platformban,
+    ser_string,
+    ser_uint256,
+    tx_from_hex,
+)
 from test_framework.p2p import P2PInterface
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
 SIG_SIZE_BLS12_381 = 96
 SIG_SIZE_BLS24_509 = 64
+PUBKEY_SIZE_BLS24_509 = 256
 
 
 class Bls24AuthorityTest(Bls24RolesTest):
@@ -154,8 +167,8 @@ class Bls24AuthorityTest(Bls24RolesTest):
 
         self.test_operator_keys_after_switch(node_wallet, node, evo_a, outsider, held, fees)
         self.test_owner_keys_after_switch(node_wallet, node, evo_a, outsider, fees)
-        self.test_platform_ban_after_switch(node, evo_a, evo_b, early_ban, new_platform_quorum)
-        self.test_mnauth(node, evo_b)
+        ban_sig = self.test_platform_ban_after_switch(node, evo_a, evo_b, early_ban, new_platform_quorum)
+        self.test_mnauth(node, evo_b, early_ban.sig, ban_sig)
         self.test_operator_steps_down(node_wallet, node, evo_a, fees)
 
     def test_one_masternode_per_key(self, node_wallet, node, evo_a, evo_b, outsider, fees):
@@ -163,6 +176,18 @@ class Bls24AuthorityTest(Bls24RolesTest):
         key = node_wallet.bls24("generate")
         for_a = node_wallet.protx("update_bls24_key", evo_a.proTxHash, key["secret"], evo_a.keyOperator, fees[5], False)
         for_b = node_wallet.protx("update_bls24_key", evo_b.proTxHash, key["secret"], evo_b.keyOperator, fees[18], False)
+        # A key enters the masternode list with a proof that its holder has the secret, made for the masternode
+        # and the chain: the members' signature of a commitment is sound for that reason alone. The proof that
+        # this key's holder made for one masternode registers the key for no other, in a mempool or in a block.
+        key_offset, proof_offset = 2 + 32 + 1, 2 + 32 + 1 + PUBKEY_SIZE_BLS24_509
+        payload_a, payload_b = tx_from_hex(for_a).vExtraPayload, tx_from_hex(for_b).vExtraPayload
+        assert_equal(payload_a[key_offset:proof_offset].hex(), key["public"])
+        assert_equal(payload_a[key_offset:proof_offset], payload_b[key_offset:proof_offset])
+        proof_a, proof_b = (payload[proof_offset:proof_offset + SIG_SIZE_BLS24_509] for payload in (payload_a, payload_b))
+        assert proof_a != proof_b
+        with_other_proof = tx_from_hex(for_a)
+        with_other_proof.vExtraPayload = payload_a[:proof_offset] + proof_b + payload_a[proof_offset + SIG_SIZE_BLS24_509:]
+        self.refused(node, with_other_proof, "bad-protx-bls24-possession")
         # A node that has heard of neither takes whichever comes first, and not the other
         apart = outsider.get_node(self)
         connected = [n for n in self.nodes if n is not apart]
@@ -368,11 +393,25 @@ class Bls24AuthorityTest(Bls24RolesTest):
             peer.send_and_ping(ban)
         assert receiver.protx("info", evo_b.proTxHash)["metaInfo"]["is_platform_banned"]
         receiver.disconnect_p2ps()
+        return ban.sig
 
-    def test_mnauth(self, node, evo_b):
+    def test_mnauth(self, node, evo_b, signature_bls12, signature_bls24):
         self.log.info("A masternode is known to its peers by its key on BLS24-509")
         controller = self.nodes[0]
         self.wait_until(lambda: any(peer.get("verified_proregtx_hash") == evo_b.proTxHash for peer in controller.getpeerinfo()))
+        # A peer that names the masternode and has a signature of the curve that is not the masternode's: one is
+        # verified on a connection, at fifteen times what one of BLS12-381 costs. The next is not read.
+        peer = controller.add_p2p_connection(P2PInterface(), services=NODE_NETWORK | NODE_BLOOM)
+        force_finish_mnsync(controller)
+        claim = msg_generic(b"mnauth", ser_uint256(int(evo_b.proTxHash, 16)) + signature_bls12 + signature_bls24)
+        log_before = os.path.getsize(controller.debug_log_path)
+        with controller.assert_debug_log(["duplicate mnauth"]):
+            for _ in range(3):
+                peer.send_and_ping(claim)
+        controller.disconnect_p2ps()
+        with open(controller.debug_log_path, encoding="utf8") as log:
+            log.seek(log_before)
+            assert_equal(log.read().count("mnauth signature verification failed"), 1)
         # Started without the secret of that key it has the key of BLS12-381 to show, which is
         # what a forger of that curve has: its peers take it for an ordinary node
         self.stop_node(evo_b.nodeIdx)
