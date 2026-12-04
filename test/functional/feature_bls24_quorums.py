@@ -54,6 +54,7 @@ DKG_INTERVAL = 24
 V24_HEIGHT = 300
 ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
 SWITCH_DELAY = 6 * DKG_INTERVAL
+DKG_PENALTY_HEIGHT = 40 * DKG_INTERVAL
 
 LLMQ_TEST = 100
 LLMQ_TEST_V17 = 102
@@ -128,6 +129,9 @@ class Bls24QuorumsTest(DashTestFramework):
             f"-bls24switchdelay={SWITCH_DELAY}",
             # No evo masternode here, so no Platform quorum on either curve
             "-llmqplatformbls24=none",
+            # The DKG penalty of the type that locks the chain is turned on by a height, as a
+            # network turns it on for a shape it has measured
+            f"-bls24dkgpose=llmq_test_bls24:{DKG_PENALTY_HEIGHT}",
         ]
         self.set_dash_test_params(6, 5, [args] * 6)
 
@@ -207,6 +211,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_masternode_list_diff()
         self.test_signers_offline()
         self.test_restart_and_fresh_sync()
+        self.test_dkg_penalty()
         self.test_reorg_across_activation()
 
     def test_before_activation(self):
@@ -1051,6 +1056,52 @@ class Bls24QuorumsTest(DashTestFramework):
         # The block that had too few signers is locked by its descendant
         assert node.getblock(below_threshold)["chainlock"]
         self.restart_masternodes_and_reconnect([members[0]])
+
+    def mine_quorum_without(self, left_out):
+        """A quorum of the type that locks the chain whose DKG one of its members sends no contribution to: the commitment leaves that member out"""
+        node = self.nodes[0]
+        while True:
+            # The members are known from the work block, eight blocks below the base of the quorum
+            ahead = DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+            if ahead > 8:
+                self.bump_mocktime(1)
+                self.generate(node, ahead - 8, sync_fun=self.sync_blocks)
+            base = node.getblockcount() + DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+            upcoming = self.get_upcoming_dkg_predictions(self.mninfo[1].get_node(self), LLMQ_TEST_BLS24)[left_out.proTxHash]
+            if any(dkg["quorumHeight"] == base and dkg["known"] and dkg["isMember"] for dkg in upcoming):
+                break
+            # Not a member of the next one: the one after
+            self.bump_mocktime(1)
+            self.generate(node, DKG_INTERVAL, sync_fun=self.sync_blocks)
+        left_out.get_node(self).quorum("dkgsimerror", "contribution-omit", 100)
+        quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24, expected_contributions=2,
+                                       mninfos_valid=[mn for mn in self.mninfo if mn != left_out])
+        left_out.get_node(self).quorum("dkgsimerror", "contribution-omit", 0)
+        members = {m["proTxHash"]: m["valid"] for m in node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["members"]}
+        assert_equal(members[left_out.proTxHash], False)
+        assert_equal(sum(members.values()), 2)
+        return node.getblock(node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["minedBlock"])["height"]
+
+    def test_dkg_penalty(self):
+        node = self.nodes[0]
+        left_out = self.mninfo[0]
+        penalty = lambda: node.protx("info", left_out.proTxHash)["state"]["PoSePenalty"]
+        self.log.info("A commitment on BLS24-509 penalises the member it leaves out from the height the network names for its type")
+        assert_greater_than(DKG_PENALTY_HEIGHT, node.getblockcount() + 3 * DKG_INTERVAL)
+        assert_equal(penalty(), 0)
+        mined_at = self.mine_quorum_without(left_out)
+        assert_greater_than(DKG_PENALTY_HEIGHT, mined_at)
+        assert_equal(penalty(), 0)
+        while node.getblockcount() < DKG_PENALTY_HEIGHT:
+            self.bump_mocktime(1)
+            self.generate(node, min(10, DKG_PENALTY_HEIGHT - node.getblockcount()), sync_fun=self.sync_blocks)
+        mined_at = self.mine_quorum_without(left_out)
+        assert_greater_than(mined_at, DKG_PENALTY_HEIGHT)
+        # Two thirds of what bans, less one for each block since
+        assert_greater_than(penalty(), 0)
+        for mn in self.mninfo[1:]:
+            assert_equal(node.protx("info", mn.proTxHash)["state"]["PoSePenalty"], 0)
+        assert_equal(node.protx("info", left_out.proTxHash)["state"]["PoSeBanHeight"], -1)
 
     def test_reorg_across_activation(self):
         node = self.nodes[0]
