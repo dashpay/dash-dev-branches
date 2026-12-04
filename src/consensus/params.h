@@ -13,6 +13,7 @@
 #include <chrono>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -252,6 +253,18 @@ struct Params {
     }
 
     //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
+    //! The heights from which a mined commitment of a quorum type on BLS24-509 penalises the members it
+    //! leaves out, for the types where that is not the default of the type (LLMQParams::dkgPoSePenalty). A
+    //! negative height turns the penalty off for the type. A release that has measured a shape names its type
+    //! and a height here, and nothing else about the type changes.
+    std::map<LLMQType, int> bls24DkgPoSeHeights;
+    [[nodiscard]] bool Bls24CommitmentPenalises(const LLMQParams& params, int height) const
+    {
+        if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
+            return it->second >= 0 && height >= it->second;
+        }
+        return params.dkgPoSePenalty;
+    }
     [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
     {
         return bls24_signing && llmqTypeChainLocksBls24 != LLMQType::LLMQ_NONE ? llmqTypeChainLocksBls24 : llmqTypeChainLocks;

@@ -64,12 +64,14 @@ struct Bls24State {
     bool signing{false};
 };
 Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
-//! Whether the members that a mined commitment of a type leaves out of its valid members are PoSe-penalised. A type on
-//! BLS24-509 says so itself (Consensus::LLMQParams::dkgPoSePenalty). A commitment of BLS12-381 penalises no one once
-//! the quorums on BLS24-509 sign: who can forge that curve can make a commitment name any member as failed.
-[[nodiscard]] constexpr bool CommitmentPenalisesMembers(const Consensus::LLMQParams& params, bool bls24_signing)
+//! Whether the members that a mined commitment of a type leaves out of its valid members are PoSe-penalised, in a
+//! block at this height. A type on BLS24-509 says so itself, or the network does from a height
+//! (Consensus::Params::Bls24CommitmentPenalises). A commitment of BLS12-381 penalises no one once the quorums on
+//! BLS24-509 sign: who can forge that curve can make a commitment name any member as failed.
+[[nodiscard]] inline bool CommitmentPenalisesMembers(const Consensus::Params& consensus, const Consensus::LLMQParams& params,
+                                                     bool bls24_signing, int height)
 {
-    return params.bls24 ? params.dkgPoSePenalty : !bls24_signing;
+    return params.bls24 ? consensus.Bls24CommitmentPenalises(params, height) : !bls24_signing;
 }
 //! The height from which the deployment is active, which it has to be for the block after pindexPrev
 int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);

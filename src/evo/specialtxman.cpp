@@ -905,7 +905,8 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             const auto members = llmq::utils::GetAllQuorumMembers(opt_qc->commitment.llmqType,
                                                                   {m_dmnman, m_qsnapman, m_chainman,
                                                                    pQuorumBaseBlockIndex});
-            if (llmq::CommitmentPenalisesMembers(*llmq_params_opt, llmq::GetBls24State(m_chainman, pindexPrev).signing)) {
+            if (llmq::CommitmentPenalisesMembers(m_consensus_params, *llmq_params_opt,
+                                                 llmq::GetBls24State(m_chainman, pindexPrev).signing, pindexPrev->nHeight + 1)) {
                 HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
             }
         }

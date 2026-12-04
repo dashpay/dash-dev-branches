@@ -211,6 +211,16 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
     resolve(opts.llmq_dip0024_instantsend, consensus.llmqTypeDIP0024InstantSendBls24, "-llmqinstantsenddip0024bls24");
     resolve(opts.llmq_platform, consensus.llmqTypePlatformBls24, "-llmqplatformbls24");
     resolve(opts.llmq_mnhf, consensus.llmqTypeMnhfBls24, "-llmqmnhfbls24");
+    for (const std::string& entry : opts.dkg_pose) {
+        const size_t colon{entry.rfind(':')};
+        int32_t height{0};
+        const auto it{std::ranges::find_if(consensus.llmqs, [&](const auto& llmq) { return llmq.name == entry.substr(0, colon); })};
+        if (colon == std::string::npos || !ParseInt32(entry.substr(colon + 1), &height) || it == consensus.llmqs.end() || !it->bls24) {
+            throw std::runtime_error("Invalid -bls24dkgpose: <name of a quorum on BLS24-509>:<height>, a negative height for never.");
+        }
+        consensus.bls24DkgPoSeHeights[it->type] = height;
+        LogPrintf("Setting the DKG penalty of %s to height %d\n", it->name, height);
+    }
 }
 
 std::optional<Consensus::LLMQParams> CChainParams::GetLLMQ(Consensus::LLMQType llmqType) const

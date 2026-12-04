@@ -122,14 +122,24 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK_EQUAL(params.bls24, value == 110 || (value >= 112 && value <= 119) || (value >= 140 && value <= 142));
         BOOST_CHECK_EQUAL(Consensus::IsBls24LLMQ(params.type), params.bls24);
         BOOST_CHECK(llmq::GetBLSScheme(params.type) == (params.bls24 ? BLSScheme::Bls24 : BLSScheme::Basic));
-        // A member left out of a commitment is penalised by a type on BLS12-381 until the quorums on BLS24-509 sign,
-        // and by no type on BLS24-509 in this build
-        BOOST_CHECK_EQUAL(params.dkgPoSePenalty, !params.bls24);
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(params, /*bls24_signing=*/false), !params.bls24);
-        BOOST_CHECK(!llmq::CommitmentPenalisesMembers(params, /*bls24_signing=*/true));
-        Consensus::LLMQParams penalising{params};
-        penalising.dkgPoSePenalty = true;
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(penalising, /*bls24_signing=*/true), params.bls24);
+        // A member left out of a commitment is penalised by a type on BLS12-381 until the quorums on BLS24-509 sign.
+        // A type on BLS24-509 penalises by its own default, whoever signs: the regtest and devnet shapes do, the
+        // shapes whose DKG has not been measured do not.
+        Consensus::Params consensus;
+        const bool measured{params.size <= 12};
+        BOOST_CHECK_EQUAL(params.dkgPoSePenalty, !params.bls24 || measured);
+        for (const bool bls24_signing : {false, true}) {
+            BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, bls24_signing, /*height=*/1000),
+                              params.bls24 ? measured : !bls24_signing);
+        }
+        // A network turns the penalty of a type on BLS24-509 on from a height, or off, and that of no other type
+        consensus.bls24DkgPoSeHeights[params.type] = 1000;
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 999), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000), params.bls24);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 999), !params.bls24);
+        consensus.bls24DkgPoSeHeights[params.type] = -1;
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000000), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000000), !params.bls24);
         if (!params.bls24) continue;
         count++;
         // Each has the shape of the type whose name it extends

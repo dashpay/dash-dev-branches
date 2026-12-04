@@ -148,9 +148,11 @@ struct LLMQParams {
     // Whether a member that a mined commitment leaves out of its valid members is PoSe-penalised. A DKG phase ends
     // after dkgPhaseBlocks blocks whatever the time they took, and a member that has not finished its work by then
     // is left out. For a type on BLS24-509 that work costs between 20 and several hundred times that of the
-    // BLS12-381 type it has the shape of, and no DKG at the full shape of the larger types has been measured on the
-    // hardware masternodes run on: until one has, an honest member that is only slow is not to lose its payments.
-    // Off for every type on BLS24-509.
+    // BLS12-381 type it has the shape of. The penalty is on for the shapes whose DKG has been run and found to fit
+    // its phases (the regtest and devnet types), and off for the others until one of their shape has been measured
+    // on the hardware masternodes run on: an honest member that is only slow is not to lose its payments. This is
+    // the default of the type. A network turns the penalty on for a type from a height, or off, in its consensus
+    // parameters (Consensus::Params::bls24DkgPoSeHeights), without another rule changing.
     bool dkgPoSePenalty{true};
 
 public:
@@ -566,7 +568,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .keepOldKeys = 4,
         .recoveryMembers = 3,
         .bls24 = true,
-        .dkgPoSePenalty = false,
+        .dkgPoSePenalty = true,
     },
 
     /**
@@ -592,7 +594,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .keepOldKeys = 4,
         .recoveryMembers = 3,
         .bls24 = true,
-        .dkgPoSePenalty = false,
+        .dkgPoSePenalty = true,
     },
 
     /**
@@ -618,7 +620,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
         .recoveryMembers = 3,
         .bls24 = true,
-        .dkgPoSePenalty = false,
+        .dkgPoSePenalty = true,
     },
 
     /**
@@ -644,7 +646,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .keepOldKeys = 8,
         .recoveryMembers = 6,
         .bls24 = true,
-        .dkgPoSePenalty = false,
+        .dkgPoSePenalty = true,
     },
 
     /**
@@ -670,7 +672,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .keepOldKeys = 4,
         .recoveryMembers = 4,
         .bls24 = true,
-        .dkgPoSePenalty = false,
+        .dkgPoSePenalty = true,
     },
 
     /**
@@ -696,7 +698,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
         .recoveryMembers = 6,
         .bls24 = true,
-        .dkgPoSePenalty = false,
+        .dkgPoSePenalty = true,
     },
 
     /**

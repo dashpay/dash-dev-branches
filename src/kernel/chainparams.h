@@ -218,6 +218,9 @@ public:
         std::optional<std::string> llmq_dip0024_instantsend{};
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
+        //! "<quorum name>:<height>" for each quorum type on BLS24-509 whose mined commitments penalise
+        //! the members they leave out from that height, or not at all if the height is negative
+        std::vector<std::string> dkg_pose{};
     };
 
     /**

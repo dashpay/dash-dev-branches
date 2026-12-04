@@ -229,6 +229,7 @@ static void ReadBls24Args(const ArgsManager& args, CChainParams::Bls24Options& o
     if (args.IsArgSet("-llmqmnhfbls24")) {
         options.llmq_mnhf = args.GetArg("-llmqmnhfbls24", "");
     }
+    options.dkg_pose = args.GetArgs("-bls24dkgpose");
 }
 
 void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
@@ -368,6 +369,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-bls24activationheight=<n>", "Activate the bls24 deployment, with which quorums on BLS24-509 start to form, at this height, without signalling. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-bls24switchdelay=<n>", "Least number of blocks between the activation of the bls24 deployment and the first block that may decide the switch of ChainLocks, InstantSend, EHF signals and asset unlocks to the quorums on BLS24-509. The switch is decided at the first multiple of 24 blocks from there at which enough masternodes hold a key on BLS24-509 and every role has its quorums, and takes place 24 blocks later. (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-bls24minkeypercent=<n>", "Share of the valid masternodes, in percent, that must have registered an operator key on BLS24-509 before a quorum on that curve forms and before the switch is decided (default: 80; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24dkgpose=<quorum name>:<height>", "The height from which a mined commitment of this quorum type on BLS24-509 PoSe-penalises the members it leaves out, or a negative height for never. May be given for several types. (default: from the start for the devnet and regtest types, never for the others; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqchainlocksbls24=<quorum name>", "The quorum on BLS24-509 that takes over ChainLocks, or \"none\" to keep them on BLS12-381. (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqinstantsenddip0024bls24=<quorum name>", "The quorum on BLS24-509 that takes over InstantSend, or \"none\". (default: llmq_devnet_dip0024_bls24 on devnet, llmq_test_dip0024_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqmnhfbls24=<quorum name>", "The quorum on BLS24-509 that takes over EHF signals, or \"none\". (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
