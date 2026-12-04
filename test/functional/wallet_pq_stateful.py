@@ -390,6 +390,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
 
     def nothing_a_peer_sends_keeps_a_second_signer_from_the_wallet(self, node, other):
         self.log.info("Whatever a peer sends, a refused spend of the wallet's own output that carries a valid signature reaches the wallet")
+
         def shaped(prevout):
             """What is shaped like the spend of a post-quantum output, with a signature of zeroes."""
             tx = tx_from_hex(node.createrawtransaction([prevout], {self.dest: Decimal("1")}))
