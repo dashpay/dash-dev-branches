@@ -143,6 +143,9 @@ class Bls24AuthorityTest(Bls24RolesTest):
         assert_equal(len(held["revoke_a"].vExtraPayload), 2 + 32 + 2 + 32 + SIG_SIZE_BLS12_381)
 
         self.log.info("The two evo masternodes register operator keys on BLS24-509")
+        # A registration gives a masternode none: its payload has no such field
+        for mn in (evo_a, evo_b, outsider):
+            assert "pubKeyOperatorBls24" not in self.state(node, mn)
         self.bls24_keys = {}
         self.test_one_masternode_per_key(node_wallet, node, evo_a, evo_b, outsider, fees)
         for mn in (evo_a, evo_b):
@@ -216,9 +219,11 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.isolate_node(outsider.nodeIdx)
         apart.invalidateblock(block)
         assert_equal(apart.getrawmempool(), [txid_a])
+        assert "pubKeyOperatorBls24" not in self.state(apart, evo_a)
         assert_raises_rpc_error(-26, "protx-dup", apart.sendrawtransaction, for_b)
         apart.reconsiderblock(block)
         assert_equal(apart.getbestblockhash(), block)
+        assert_equal(self.state(apart, evo_a)["pubKeyOperatorBls24"], key["public"])
         assert_equal(apart.getrawmempool(), [])
         self.reconnect_isolated_node(outsider.nodeIdx, 0)
 
