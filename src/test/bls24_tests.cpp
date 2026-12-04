@@ -502,6 +502,25 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
     // The signatures of the keys, each once, are not the signature of that sum
     BOOST_CHECK(!bls24::Verify(g2(repeated["aggregate_key"]), uint256{ParseHex(repeated["message"].get_str())},
                                g1(aggregate["aggregate_signature"])));
+
+    BOOST_REQUIRE_EQUAL(vectors["rejected"].size(), 18U);
+    for (const UniValue& vector : vectors["rejected"].getValues()) {
+        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
+        bls24::G1 point1;
+        bls24::G2 point2;
+        const bool decoded{vector["group"].get_str() == "G1" ? point1.Decode(encoding) : point2.Decode(encoding)};
+        BOOST_CHECK_MESSAGE(!decoded, vector["group"].get_str() + ": " + vector["case"].get_str());
+    }
+    BOOST_REQUIRE_EQUAL(vectors["accepted"].size(), 6U);
+    for (const UniValue& vector : vectors["accepted"].getValues()) {
+        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
+        bls24::G1 point1;
+        bls24::G2 point2;
+        const bool is_g1{vector["group"].get_str() == "G1"};
+        BOOST_CHECK_MESSAGE(is_g1 ? point1.Decode(encoding) : point2.Decode(encoding), vector["case"].get_str());
+        BOOST_CHECK_EQUAL(is_g1 ? point1.IsInfinity() : point2.IsInfinity(), vector["infinity"].get_bool());
+        BOOST_CHECK_EQUAL(is_g1 ? HexStr(Encoded(point1)) : HexStr(Encoded(point2)), vector["encoding"].get_str());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(secret_scalar_bounds)
