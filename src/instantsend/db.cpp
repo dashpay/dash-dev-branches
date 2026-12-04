@@ -101,7 +101,7 @@ std::vector<uint256> CInstantSendDb::RemoveLocksSupersededBy(const uint256& hash
         if (outpointCache.get(in, other) || db->Read(std::make_tuple(DB_HASH_BY_OUTPOINT, in), other)) consider(other);
     }
     CDBBatch batch(*db);
-    std::erase_if(superseded, [&](const uint256& other) {
+    std::erase_if(superseded, [&](const uint256& other) EXCLUSIVE_LOCKS_REQUIRED(cs_db) {
         const auto lock{GetInstantSendLockByHashInternal(other, /*use_cache=*/false)};
         if (lock == nullptr || lock->nVersion == InstantSendLock::BLS24_VERSION) return true;
         RemoveInstantSendLock(batch, other, *lock, /*keep_cache=*/false);
