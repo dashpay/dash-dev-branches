@@ -257,7 +257,10 @@ class PQRetiredLocksTest(DashTestFramework):
 
         self.log.info("A node starts again without its mempool: it has the locks of the other two and not the payments")
         rebuilt = self.nodes[REBUILT]
-        self.restart_node(REBUILT, extra_args=self.pq_args + ["-syncmempool=0", "-persistmempool=0"])
+        # (Its wallet, which the payments pay, is not to put them back: a wallet does that at a
+        # start for a payment it does not take for locked, and while the node's start is still
+        # importing blocks no payment counts as locked.)
+        self.restart_node(REBUILT, extra_args=self.pq_args + ["-syncmempool=0", "-persistmempool=0", "-walletbroadcast=0"])
         self.reconnect(REBUILT)
         force_finish_mnsync(rebuilt)
         assert_equal(rebuilt.getrawmempool(), [])
@@ -394,7 +397,7 @@ class PQRetiredLocksTest(DashTestFramework):
                 assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
         # Where it has the locks and not the payments it looks a little way, and a lock that it has
         # not found void by then stands
-        self.restart_node(REBUILT, extra_args=self.pq_args + ["-syncmempool=0", "-persistmempool=0"])
+        self.restart_node(REBUILT, extra_args=self.pq_args + ["-syncmempool=0", "-persistmempool=0", "-walletbroadcast=0"])
         rebuilt = self.nodes[REBUILT]
         assert_equal(rebuilt.getrawmempool(), [])
         assert self.has_lock(rebuilt, previous)

@@ -926,6 +926,11 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(info["stateful_allowed"], False)
         assert "another wallet" in info["stateful_ended"], info
         assert "stateful_scan_waiting" not in info
+        # It moves what is at the address it signed with a state for, to an address of its
+        # own. (That is in a block before the backup is restored: a wallet that sees a payment
+        # at an address it has ready takes every address up to that one as used.)
+        self.wait_until(lambda: wallet.listunspent(0, 9999999, [address]) == [])
+        self.generate(node, 1, sync_fun=self.sync_blocks)
 
         self.log.info("A backup that is restored reaches such an address too, and signs without a state everywhere")
         node.restorewallet("farkey_restored", saved)
