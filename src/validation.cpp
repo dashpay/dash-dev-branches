@@ -882,19 +882,40 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // With ECDSA retired, the lock of a transaction that can no longer be in a block binds nothing
+    // With ECDSA retired, the lock of a transaction that can no longer be in a block binds nothing.
+    // To find that out can take a look at every output that the transaction and the unconfirmed
+    // ones below it spend, and at the lock of each of those. A peer asks as often as it sends a
+    // transaction that conflicts with a lock, at no cost to it. So the mempool does not ask where
+    // it has the answer (the lock of a transaction in the mempool stands: that transaction can be
+    // in a block), and elsewhere looks, for one transaction, at a bounded number of outputs and of
+    // outputs that are in no block. A lock that is not found void within that stands: a mempool
+    // may refuse what a block may hold, and a block is judged in full (ConnectBlock).
+    static constexpr size_t MAX_OUTPUTS_FOR_VOID_LOCKS{100};
+    static constexpr size_t MAX_UNCONFIRMED_FOR_VOID_LOCKS{5};
+    size_t looked_up{0};
+    size_t unconfirmed{0};
     const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
-        if (!pqsig::IsEcdsaRetiredAtTip()) return false;
+        if (!pqsig::IsEcdsaRetiredAtTip() || m_pool.exists(islock.txid)) return false;
         CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
+        const auto past_limits{[&] { return looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS || unconfirmed > MAX_UNCONFIRMED_FOR_VOID_LOCKS; }};
         const auto have_coin{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            // Past the limits nothing is looked up, and the answer that comes of it is not used
+            if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return true;
             const bool was_cached{coins.HaveCoinInCache(which)};
             const bool have{coins.HaveCoin(which)};
             if (!was_cached) coins.Uncache(which);
+            if (!have) ++unconfirmed;
             return have;
         }};
         const CTransactionRef parent{m_pool.get(outpoint.hash)};
         if (!(parent ? outpoint.n < parent->vout.size() : have_coin(outpoint))) return false;
-        return m_isman->IsVoidAtEcdsaRetirement(islock, have_coin);
+        const bool is_void{m_isman->IsVoidAtEcdsaRetirement(islock, have_coin)};
+        if (past_limits()) {
+            LogPrint(BCLog::INSTANTSEND, "%s: the lock of %s was not found void within the limits of the mempool: it stands\n", __func__,
+                     islock.txid.ToString());
+            return false;
+        }
+        return is_void;
     }};
     if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();

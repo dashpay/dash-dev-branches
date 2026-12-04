@@ -46,6 +46,7 @@ PACKAGE = 25
 INPUTS_EACH = 81
 SMALL_VALUE = 20000
 REFUSED_FOR_A_LOCK = "conflict-tx-lock"
+NOT_JUDGED_IN_FULL = "was not found void within the limits of the mempool: it stands"
 
 
 class PQRetiredLocksTest(DashTestFramework):
@@ -321,7 +322,8 @@ class PQRetiredLocksTest(DashTestFramework):
         # once for each of them, that is twenty questions; asked once for each way down, three
         # to the power of nineteen.
         for n in self.nodes:
-            assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
+            with n.assert_debug_log([], unexpected_msgs=[NOT_JUDGED_IN_FULL]):
+                assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
 
         self.log.info("As many locked payments on top of each other as a mempool holds, with 2025 inputs between them: the lock of the last binds, in the mempool and in a block")
         small = [COutPoint(int(self.small_root, 16), n) for n in self.small_vouts]
@@ -351,13 +353,24 @@ class PQRetiredLocksTest(DashTestFramework):
         conflicting.vin = [CTxIn(own[0], ANYONE_SPEND)]
         conflicting.vout = [CTxOut(SMALL_VALUE // 2, ANYONE_SCRIPT)]
         conflicting.rehash()
+        # A peer can send such a transaction as often as it likes, so for its mempool a node does
+        # not go through 25 locks and 2025 outputs each time. Where it has the payments it asks
+        # nothing: what is in the mempool can be in a block.
         for n in self.nodes:
-            assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
-        self.log.info("A node that lost the lock mines a block with that spend: every node that has the lock refuses the block, and the next ChainLock ends it")
+            with n.assert_debug_log([], unexpected_msgs=[NOT_JUDGED_IN_FULL]):
+                assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
+        # Where it has the locks and not the payments it looks a little way, and a lock that it has
+        # not found void by then stands
+        self.restart_node(REBUILT, extra_args=self.pq_args + ["-syncmempool=0", "-persistmempool=0"])
+        rebuilt = self.nodes[REBUILT]
+        assert_equal(rebuilt.getrawmempool(), [])
+        assert self.has_lock(rebuilt, previous)
+        with rebuilt.assert_debug_log([NOT_JUDGED_IN_FULL]):
+            assert_equal(rebuilt.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
+        self.log.info("A node that lost the lock mines a block with that spend: every node that has the lock judges it in full and refuses the block, and the next ChainLock ends it")
         tip = node.getbestblockhash()
         self.stop_node(REBUILT)
         self.start_node(REBUILT, extra_args=self.pq_args + ["-reindex", "-persistmempool=0"])
-        rebuilt = self.nodes[REBUILT]
         self.wait_until(lambda: rebuilt.getbestblockhash() == tip, timeout=120)
         assert_equal(rebuilt.getrawmempool(), [])
         assert not self.has_lock(rebuilt, previous)
