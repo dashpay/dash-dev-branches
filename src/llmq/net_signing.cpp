@@ -59,6 +59,16 @@ void NetSigning::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataS
             BanNode(pfrom.GetId(), /*mark_shares_banned=*/false);
             return;
         }
+        if (Consensus::IsBls24LLMQ(recoveredSig->getLlmqType()) && !m_sig_manager.IsBls24Active()) {
+            // Until the deployment is active a quorum type of BLS24-509 is the unknown type it is
+            // without the curve, where its message is read with a signature of BLS12-381: too
+            // short a message ends there, any other names a type that does not exist
+            if (vRecv.size() < BLS_CURVE_SIG_SIZE - BLS24_SIG_SIZE) {
+                throw std::ios_base::failure("DataStream::read(): end of data");
+            }
+            BanNode(pfrom.GetId(), /*mark_shares_banned=*/false);
+            return;
+        }
 
         m_sig_manager.VerifyAndProcessRecoveredSig(pfrom.GetId(), std::move(recoveredSig));
     }

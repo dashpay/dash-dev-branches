@@ -206,6 +206,8 @@ public:
     CSigningManager() = delete;
     CSigningManager(const CSigningManager&) = delete;
     CSigningManager& operator=(const CSigningManager&) = delete;
+    //! Whether the bls24 deployment is active for the block after the tip
+    [[nodiscard]] bool IsBls24Active() const;
     explicit CSigningManager(const ChainstateManager& chainman, const util::DbWrapperParams& db_params,
                              int64_t max_recsigs_age);
     ~CSigningManager();

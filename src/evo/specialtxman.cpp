@@ -410,9 +410,9 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             return CheckAssetLockTx(tx, state, rules.v24);
         case TRANSACTION_ASSET_UNLOCK:
             return chain ? CheckAssetUnlockTx(m_blockman, m_qman, *chain, tx, pindexPrev, indexes, rules.v24, state,
-                                              check_sigs, rules.bls24_signing)
+                                              check_sigs, rules.bls24_signing, rules.bls24)
                          : CheckAssetUnlockTx(m_blockman, m_qman, tx, pindexPrev, indexes, rules.v24, state,
-                                              check_sigs, rules.bls24_signing);
+                                              check_sigs, rules.bls24_signing, rules.bls24);
         }
     } catch (const std::exception& e) {
         LogPrintf("%s -- failed: %s\n", __func__, e.what());

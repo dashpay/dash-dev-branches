@@ -307,6 +307,11 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && tip != nullptr &&
                           llmq::GetBls24State(m_chainman, tip).enabled};
     if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock) {
+        if (bls24::Enabled() && islock->GetBLSScheme() == BLSScheme::Bls24 && vRecv.size() < BLS_CURVE_SIG_SIZE - BLS24_SIG_SIZE) {
+            // Read with the signature of BLS24-509 where a node without the curve reads one of
+            // BLS12-381 and finds the message too short: it ends here as it ends there
+            throw std::ios_base::failure("DataStream::read(): end of data");
+        }
         return;
     }
     if (!bls24_lock && m_is_manager.Bls12LocksFinal()) {

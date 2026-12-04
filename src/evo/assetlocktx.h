@@ -197,6 +197,8 @@ public:
     }
 
     //! The curve of the quorum that signed, by the version of the payload
+    //! The size of the payload of the versions before SCHEME_VERSION, whose signature is one of BLS12-381
+    static constexpr size_t BLS12_381_PAYLOAD_SIZE{1 + 8 + 4 + 4 + 32 + 96};
     bool IsBls24() const { return nVersion >= SCHEME_VERSION; }
 
     // used by mempool to know when possible to drop a transaction as expired
@@ -210,11 +212,13 @@ public:
 bool CheckAssetLockTx(const CTransaction& tx, TxValidationState& state, bool is_v24_active);
 //! bls24_signing says whether the quorums on BLS24-509 sign in the block the withdrawal is checked
 //! for, which decides the Platform quorum type that must have signed it and the payload version.
-bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes, bool is_v24_active, TxValidationState& state, bool check_sigs = true, bool bls24_signing = false);
+//! bls24_active says whether the bls24 deployment is active for that block: until it is, a payload
+//! of the version that came with the curve is refused as a node without the curve refuses it.
+bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes, bool is_v24_active, TxValidationState& state, bool check_sigs = true, bool bls24_signing = false, bool bls24_active = true);
 bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CChain& chain,
                         const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                         const std::optional<CRangesSet>& indexes, bool is_v24_active, TxValidationState& state,
-                        bool check_sigs = true, bool bls24_signing = false)
+                        bool check_sigs = true, bool bls24_signing = false, bool bls24_active = true)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 bool GetAssetUnlockFee(const CTransaction& tx, CAmount& txfee, TxValidationState& state);
 

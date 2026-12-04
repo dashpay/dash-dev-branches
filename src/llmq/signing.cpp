@@ -4,6 +4,7 @@
 
 #include <llmq/signing.h>
 
+#include <llmq/utils.h>
 #include <llmq/commitment.h>
 #include <llmq/params.h>
 #include <llmq/quorumsman.h>
@@ -468,6 +469,11 @@ bool CSigningManager::GetRecoveredSigForGetData(const uint256& hash, CRecoveredS
         // Nor those of quorums a snapshot chainstate cannot scan for.
         return false;
     }
+}
+
+bool CSigningManager::IsBls24Active() const
+{
+    return GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled;
 }
 
 void CSigningManager::VerifyAndProcessRecoveredSig(NodeId from, std::shared_ptr<CRecoveredSig> recoveredSig)

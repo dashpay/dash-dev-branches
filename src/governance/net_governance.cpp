@@ -207,6 +207,19 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
             return;
         }
+        if (vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE) {
+            // A signature of this size is one of an operator key on BLS24-509. Until a masternode
+            // has such a key, which none has before the deployment is active, it is the malformed
+            // vote it is without the curve.
+            bool has_bls24_key{false};
+            m_gov_manager.GetMNManager().GetListAtChainTip().ForEachMN(/*onlyValid=*/false, [&](const auto& dmn) {
+                has_bls24_key = has_bls24_key || dmn.pdmnState->HasBls24OperatorKey();
+            });
+            if (!has_bls24_key) {
+                m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
+                return;
+            }
+        }
 
         uint256 nHash = vote.GetHash();
 

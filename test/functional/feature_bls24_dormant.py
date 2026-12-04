@@ -20,6 +20,7 @@ import json
 import os
 import re
 import struct
+import sys
 
 from test_framework.messages import (
     CBlock,
@@ -274,6 +275,27 @@ EXPECTED = json.loads(r"""
 """)
 
 
+# Where a node that has configured the deployment, and where it is not active, differs from EXPECTED.
+# It is this and nothing else: no verdict on a block, a transaction or a message, no reject reason,
+# no score and no dropped peer.
+CONFIGURED_DIFFERENCES = {
+    # The deployment is listed
+    "/rpc/deployments": sorted(EXPECTED["rpc"]["deployments"] + ["bls24"]),
+    # A masternode has the threads of the DKG sessions of the quorum types on BLS24-509, which run no DKG
+    "/masternode_llmq_threads": sorted(EXPECTED["masternode_llmq_threads"] + ["d-llmq-110-0", "d-llmq-112-0", "d-llmq-112-1", "d-llmq-113-0"]),
+    # The two messages of the curve are counted under their names in getpeerinfo. Both are unknown
+    # commands all the same.
+    "/p2p/clsigbls24/accounted_as": "clsigbls24",
+    "/p2p/qbsigs24/accounted_as": "qbsigs24",
+    # The txid of an asset unlock of version 3 leaves its proof out, as that of version 2 does
+    # from the release that carries v24. What reads a transaction's bytes has no chain to ask, so
+    # this cannot wait for the activation. The transaction is refused for the reason it is
+    # refused for without the curve.
+    "/mempool/assetunlock_v3/txid_is_hash_of_transaction": False,
+    "/mempool/assetunlock_v3_unsigned/txid_is_hash_of_transaction": False,
+}
+
+
 class msg_raw:
     """Any bytes under any message type"""
     def __init__(self, msgtype, payload):
@@ -292,10 +314,14 @@ class Bls24DormantTest(DashTestFramework):
         self.add_wallet_options(parser)
         parser.add_argument("--write-observed", dest="write_observed", default=None,
                             help="Write what the node did to this file, as the JSON that EXPECTED holds, and compare nothing")
+        parser.add_argument("--configured", dest="configured", default=False, action="store_true",
+                            help="Run on a network that has configured the deployment and where it is not active")
 
     def set_test_params(self):
-        # No option of the bls24 deployment: the network has not configured it
-        self.set_dash_test_params(4, 3)
+        # No option of the bls24 deployment: the network has not configured it. With --configured
+        # it has, for a height the test does not reach: the state every upgraded node of a network
+        # is in from the release that carries the deployment until the deployment is active.
+        self.set_dash_test_params(4, 3, [["-bls24activationheight=5000"]] * 4 if "--configured" in sys.argv else None)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -496,7 +522,10 @@ class Bls24DormantTest(DashTestFramework):
         differences = list(self.differences(observed, EXPECTED))
         for path, got, expected in differences:
             self.log.error(f"{path}: {got!r}, where the node without the curve has {expected!r}")
-        assert_equal(differences, [])
+        if self.options.configured:
+            assert_equal({path: got for path, got, _ in differences}, CONFIGURED_DIFFERENCES)
+        else:
+            assert_equal(differences, [])
 
     def differences(self, got, expected, path=""):
         if isinstance(got, dict) and isinstance(expected, dict):
