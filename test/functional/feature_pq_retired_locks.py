@@ -14,6 +14,11 @@ do. Its post-quantum input is spent again in a block that every node
 accepts and the masternodes ChainLock: with the masternodes as they were,
 with every masternode rebuilt and new quorums, and for a node that synced
 from the first block after it all.
+
+A lock of a payment that stays valid goes on binding after the retirement,
+whatever the payment's size: as many payments on top of each other as a
+mempool holds, with as many inputs as fit, and a block that spends an input
+of the last one otherwise is refused by every node that has the lock.
 """
 
 import shutil
@@ -35,6 +40,11 @@ GRACE = 12
 ANYONE_SCRIPT = bytes([0x52, 0x20]) + TaggedHash("DashPQ/leaf", bytes([0xd0, 1, 0x51]))
 ANYONE_SPEND = bytes(CScript([bytes([0x51]), bytes([0xd1])]))
 REBUILT = 1
+# The most transactions a mempool holds on top of each other, and inputs for each of them so that
+# together they are more than 2000
+PACKAGE = 25
+INPUTS_EACH = 81
+SMALL_VALUE = 20000
 REFUSED_FOR_A_LOCK = "conflict-tx-lock"
 
 
@@ -144,6 +154,13 @@ class PQRetiredLocksTest(DashTestFramework):
         anyone_hex = node.signrawtransactionwithwallet(node.fundrawtransaction(anyone.serialize().hex())["hex"])["hex"]
         self.anyone_root = node.sendrawtransaction(anyone_hex)
         self.anyone_vout = next(o["n"] for o in node.decoderawtransaction(anyone_hex)["vout"] if o["scriptPubKey"]["hex"] == ANYONE_SCRIPT.hex())
+        # And many small ones, for payments with as many inputs as a mempool holds on top of each other
+        small = CTransaction()
+        small.nVersion = 2
+        small.vout = [CTxOut(SMALL_VALUE, ANYONE_SCRIPT)] * (PACKAGE * INPUTS_EACH)
+        small_hex = node.signrawtransactionwithwallet(node.fundrawtransaction(small.serialize().hex())["hex"])["hex"]
+        self.small_root = node.sendrawtransaction(small_hex)
+        self.small_vouts = [o["n"] for o in node.decoderawtransaction(small_hex)["vout"] if o["scriptPubKey"]["hex"] == ANYONE_SCRIPT.hex()]
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, 1)
         self.mine_cycle_quorum()
@@ -305,6 +322,62 @@ class PQRetiredLocksTest(DashTestFramework):
         # to the power of nineteen.
         for n in self.nodes:
             assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
+
+        self.log.info("As many locked payments on top of each other as a mempool holds, with 2025 inputs between them: the lock of the last binds, in the mempool and in a block")
+        small = [COutPoint(int(self.small_root, 16), n) for n in self.small_vouts]
+        previous, value = None, 0
+        for _ in range(PACKAGE):
+            own = [small.pop() for _ in range(INPUTS_EACH - (1 if previous else 0))]
+            link = CTransaction()
+            link.nVersion = 2
+            link.vin = [CTxIn(outpoint, ANYONE_SPEND) for outpoint in ([COutPoint(int(previous, 16), 0)] if previous else []) + own]
+            value += SMALL_VALUE * (len(own) - 1)
+            link.vout = [CTxOut(value, ANYONE_SCRIPT)]
+            previous = node.sendrawtransaction(link.serialize().hex())
+            self.sync_mempools()
+
+            def locked():
+                self.bump_mocktime(1)
+                return all(n.getrawtransaction(previous, True)["instantlock"] for n in self.nodes)
+            self.wait_until(locked, timeout=300, sleep=0.5)
+        assert_equal(node.getmempoolentry(previous)["ancestorcount"], PACKAGE)
+        one_more = CTransaction()
+        one_more.nVersion = 2
+        one_more.vin = [CTxIn(COutPoint(int(previous, 16), 0), ANYONE_SPEND)]
+        one_more.vout = [CTxOut(value - SMALL_VALUE, ANYONE_SCRIPT)]
+        assert_equal(node.testmempoolaccept([one_more.serialize().hex()])[0]["reject-reason"], "too-long-mempool-chain")
+        conflicting = CTransaction()
+        conflicting.nVersion = 2
+        conflicting.vin = [CTxIn(own[0], ANYONE_SPEND)]
+        conflicting.vout = [CTxOut(SMALL_VALUE // 2, ANYONE_SCRIPT)]
+        conflicting.rehash()
+        for n in self.nodes:
+            assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
+        self.log.info("A node that lost the lock mines a block with that spend: every node that has the lock refuses the block, and the next ChainLock ends it")
+        tip = node.getbestblockhash()
+        self.stop_node(REBUILT)
+        self.start_node(REBUILT, extra_args=self.pq_args + ["-reindex", "-persistmempool=0"])
+        rebuilt = self.nodes[REBUILT]
+        self.wait_until(lambda: rebuilt.getbestblockhash() == tip, timeout=120)
+        assert_equal(rebuilt.getrawmempool(), [])
+        assert not self.has_lock(rebuilt, previous)
+        rebuilt.sendrawtransaction(conflicting.serialize().hex())
+        self.bump_mocktime(10 * 60 + 1)
+        refused = self.generate(rebuilt, 1, sync_fun=self.no_op)[0]
+        assert conflicting.hash in rebuilt.getblock(refused)["tx"]
+        self.reconnect(REBUILT)
+        holders = [n for n in self.nodes if n is not rebuilt]
+        for n in holders:
+            self.wait_until(lambda: {"invalid"} == {t["status"] for t in n.getchaintips() if t["hash"] == refused})
+            assert_equal(n.getbestblockhash(), tip)
+            assert REFUSED_FOR_A_LOCK in n.debug_log_path.read_text(encoding="utf-8")
+        self.mine(node)
+        settled = node.getbestblockhash()
+        assert previous in node.getblock(settled)["tx"]
+        self.wait_for_chainlocked_block_all_nodes(settled, timeout=60)
+        for n in self.nodes:
+            assert_equal(n.getbestblockhash(), settled)
+            assert_equal(n.getrawtransaction(previous, True)["confirmations"], 1)
 
     def a_reorganisation_across_the_retirement(self, coins):
         node, late = self.nodes[0], self.nodes[REBUILT]

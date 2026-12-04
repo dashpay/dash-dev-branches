@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 class CBlock;
@@ -92,8 +93,11 @@ public:
      * This method is called when an InstantSend Lock is processed and adds the lock to the database
      * @param hash The hash of the InstantSend Lock
      * @param islock The InstantSend Lock object itself
+     * @param mined_height The height of the block that holds its transaction, if one does. Written
+     *                     with the lock, so that nobody sees the lock of a mined transaction without it
      */
-    void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
+                                 std::optional<int> mined_height = std::nullopt) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Records for a lock that is stored that no input of its transaction rests on ECDSA alone,
      * which a node knows from its mempool and from nowhere else. A lock without the record
@@ -104,12 +108,6 @@ public:
     bool HoldsAtEcdsaRetirement(const uint256& islock_hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /** The locks without that record whose transaction is in no block: there is no record of a height for them. */
     std::vector<InstantSendLockPtr> UnminedLocksNotHoldingAtEcdsaRetirement() const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
-    /**
-     * This method updates a DB entry for an InstantSend Lock from being not included in a block to being included in a block
-     * @param hash The hash of the InstantSend Lock
-     * @param nHeight The height that the transaction was included at
-     */
-    void WriteInstantSendLockMined(const uint256& hash, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Archives and deletes all IS Locks which were mined into a block before nUntilHeight
      * @param nUntilHeight Removes all IS Locks confirmed up until nUntilHeight

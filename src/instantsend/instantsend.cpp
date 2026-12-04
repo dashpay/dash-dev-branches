@@ -7,6 +7,7 @@
 #include <chainparams.h>
 #include <consensus/validation.h>
 #include <node/blockstorage.h>
+#include <policy/policy.h>
 #include <spork.h>
 #include <stats/client.h>
 
@@ -114,10 +115,7 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
 void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
                                          std::optional<int> minedHeight)
 {
-    db.WriteNewInstantSendLock(hash, islock);
-    if (minedHeight.has_value()) {
-        db.WriteInstantSendLockMined(hash, *minedHeight);
-    }
+    db.WriteNewInstantSendLock(hash, islock, minedHeight);
 }
 
 void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
@@ -457,10 +455,12 @@ bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSend
                                                   const std::function<bool(const COutPoint&)>& have_coin) const
 {
     // Each lock on the way down is judged once, and the question as a whole looks at a bounded
-    // number of locks and of outputs. Whoever goes past that has built a chain of transactions
-    // that no mempool holds, and gets the safe answer: void.
-    static constexpr size_t MAX_LOCKS{100};
-    static constexpr size_t MAX_OUTPUTS{2000};
+    // number of locks and of outputs. The bounds are beyond what a lock that binds can need:
+    // one lock names at most InstantSendLock::MAX_INPUTS outputs, and a mempool holds a
+    // transaction with at most DEFAULT_ANCESTOR_LIMIT unconfirmed ancestors, itself included.
+    // Whoever goes past them has built what no mempool holds, and gets the safe answer: void.
+    static constexpr size_t MAX_LOCKS{4 * DEFAULT_ANCESTOR_LIMIT};
+    static constexpr size_t MAX_OUTPUTS{instantsend::InstantSendLock::MAX_INPUTS};
     Uint256HashMap<bool> judged;
     size_t outputs{0};
     const std::function<bool(const instantsend::InstantSendLock&)> is_void{[&](const instantsend::InstantSendLock& lock) {

@@ -13,8 +13,9 @@ chain before the outputs are scheduled on it:
     contrib/pqsig/scan_utxo_snapshot.py /path/to/utxo.dat
 
 or have it ask a running node for the snapshot, with the command that
-reaches the node (the node writes the file, so it has to be on this machine;
-the file is removed afterwards):
+reaches the node (the node writes the file into a directory that only the
+user of this script can use, so it has to run on this machine as that
+user; the file is removed afterwards):
 
     contrib/pqsig/scan_utxo_snapshot.py --dump dash-cli -testnet
 """
@@ -60,10 +61,7 @@ SPECIAL_SCRIPT_SIZES = (20, 20, 32, 32, 32, 32)
 
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--dump":
-        # In a directory of its own that the node can write to, as whatever user it runs: the node
-        # refuses a file that exists, and nobody but its owner replaces a file in such a directory
         with tempfile.TemporaryDirectory(prefix="pq-utxo-scan-") as directory:
-            os.chmod(directory, 0o1777)
             snapshot = os.path.join(directory, "utxo.dat")
             subprocess.run(sys.argv[2:] + ["dumptxoutset", snapshot], check=True, stdout=subprocess.DEVNULL)
             scan(snapshot)

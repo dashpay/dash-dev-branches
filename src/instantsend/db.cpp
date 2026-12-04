@@ -69,7 +69,8 @@ void CInstantSendDb::Upgrade(const util::DbWrapperParams& db_params)
     }
 }
 
-void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock)
+void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
+                                             std::optional<int> mined_height)
 {
     LOCK(cs_db);
     CDBBatch batch(*db);
@@ -78,6 +79,7 @@ void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantS
     for (const auto& in : islock->inputs) {
         batch.Write(std::make_tuple(DB_HASH_BY_OUTPOINT, in), hash);
     }
+    if (mined_height) WriteInstantSendLockMined(batch, hash, *mined_height);
     db->WriteBatch(batch);
 
     islockCache.insert(hash, islock);
@@ -158,14 +160,6 @@ void CInstantSendDb::EraseInstantSendLockCache(const uint256& hash, const Instan
     for (const auto& in : islock.inputs) {
         erase_owned(outpointCache, in);
     }
-}
-
-void CInstantSendDb::WriteInstantSendLockMined(const uint256& hash, int nHeight)
-{
-    LOCK(cs_db);
-    CDBBatch batch(*db);
-    WriteInstantSendLockMined(batch, hash, nHeight);
-    db->WriteBatch(batch);
 }
 
 void CInstantSendDb::WriteInstantSendLockMined(CDBBatch& batch, const uint256& hash, int nHeight)

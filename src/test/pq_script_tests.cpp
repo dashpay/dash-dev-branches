@@ -7,6 +7,8 @@
 #include <chainparams.h>
 #include <core_io.h>
 #include <hash.h>
+#include <instantsend/instantsend.h>
+#include <instantsend/lock.h>
 #include <key.h>
 #include <key_io.h>
 #include <policy/policy.h>
@@ -1478,6 +1480,122 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
     partial.erase(ctx4.tx.vin[4].prevout);
     BOOST_CHECK(!SignTransaction(ctx4.tx, &provider, partial, SIGHASH_ALL, errors));
     BOOST_CHECK(ctx4.tx.vin[0].scriptSig.empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
+{
+    // CInstantSendManager::IsVoidAtEcdsaRetirement. A lock binds only with the node's record
+    // that its transaction is sound, and only if every output it spends is in the chain or
+    // comes from a transaction whose lock binds. No lock is void for what it costs to judge,
+    // if it is one that masternodes sign: of a transaction of any size, on top of as many
+    // unconfirmed transactions as a mempool holds.
+    auto& isman{*Assert(m_node.isman)};
+    uint32_t made{0};
+    const auto txid_of{[](uint32_t n) { return (HashWriter{} << std::string{"a transaction"} << n).GetSHA256(); }};
+    std::set<uint256> not_in_chain;
+    size_t looked_up{0};
+    const auto have_coin{[&](const COutPoint& outpoint) {
+        ++looked_up;
+        return !not_in_chain.count(outpoint.hash);
+    }};
+    // A lock of a transaction that is in no block, with this many inputs: one output of each
+    // of the parents, the rest outputs of the chain
+    const auto lock_of{[&](size_t inputs, const std::vector<uint256>& parents = {}) {
+        auto lock{std::make_shared<instantsend::InstantSendLock>()};
+        lock->txid = txid_of(++made);
+        for (const uint256& parent : parents) lock->inputs.emplace_back(parent, 0);
+        const uint256 funding{txid_of(++made)};
+        while (lock->inputs.size() < inputs) lock->inputs.emplace_back(funding, static_cast<uint32_t>(lock->inputs.size()));
+        not_in_chain.insert(lock->txid);
+        return lock;
+    }};
+    const auto store{[&](const instantsend::InstantSendLockPtr& lock, bool sound) {
+        isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt);
+        isman.NoteRestsOnEcdsaAlone(lock->txid, !sound);
+    }};
+    const auto is_void{[&](const instantsend::InstantSendLockPtr& lock) {
+        looked_up = 0;
+        return isman.IsVoidAtEcdsaRetirement(*lock, have_coin);
+    }};
+
+    // The record decides: nothing says that a transaction with an ECDSA-only input is sound,
+    // and a lock the node has no record for is one of those as far as it can tell
+    const auto sound{lock_of(2)}, unsound{lock_of(2)}, unknown{lock_of(2)};
+    store(sound, true);
+    store(unsound, false);
+    isman.WriteNewISLock(::SerializeHash(*unknown), unknown, std::nullopt);
+    BOOST_CHECK(!is_void(sound));
+    BOOST_CHECK(is_void(unsound));
+    BOOST_CHECK(is_void(unknown));
+    // The record follows what is learned of the transaction later
+    isman.NoteRestsOnEcdsaAlone(sound->txid, true);
+    BOOST_CHECK(is_void(sound));
+    isman.NoteRestsOnEcdsaAlone(sound->txid, false);
+    BOOST_CHECK(!is_void(sound));
+
+    // An output that is not in the chain: the lock binds if the lock above it does
+    const auto child_of_sound{lock_of(2, {sound->txid})}, child_of_unsound{lock_of(2, {unsound->txid})};
+    const auto child_of_nothing{lock_of(2, {txid_of(++made)})};
+    not_in_chain.insert(child_of_nothing->inputs[0].hash);
+    const auto grandchild{lock_of(2, {child_of_sound->txid, child_of_unsound->txid})};
+    for (const auto& lock : {child_of_sound, child_of_unsound, child_of_nothing, grandchild}) store(lock, true);
+    BOOST_CHECK(!is_void(child_of_sound));
+    BOOST_CHECK(is_void(child_of_unsound));
+    BOOST_CHECK(is_void(child_of_nothing));
+    BOOST_CHECK(is_void(grandchild));
+
+    // The largest transaction a block holds: its lock is not void for its size
+    const auto largest{lock_of(instantsend::InstantSendLock::MAX_INPUTS)};
+    store(largest, true);
+    BOOST_CHECK(!is_void(largest));
+    BOOST_CHECK_EQUAL(looked_up, instantsend::InstantSendLock::MAX_INPUTS);
+
+    // The most a mempool holds under one transaction: DEFAULT_ANCESTOR_LIMIT transactions, itself
+    // included, that are DEFAULT_ANCESTOR_SIZE_LIMIT_KVB together, with the smallest inputs there are
+    constexpr size_t SMALLEST_INPUT{41};
+    constexpr size_t MOST_INPUTS{DEFAULT_ANCESTOR_SIZE_LIMIT_KVB * 1000 / SMALLEST_INPUT};
+    std::vector<instantsend::InstantSendLockPtr> package;
+    for (size_t i{0}; i < DEFAULT_ANCESTOR_LIMIT; ++i) {
+        package.push_back(lock_of(MOST_INPUTS / DEFAULT_ANCESTOR_LIMIT, package.empty() ? std::vector<uint256>{} : std::vector<uint256>{package.back()->txid}));
+        store(package.back(), true);
+    }
+    BOOST_CHECK(!is_void(package.back()));
+    // Nothing above the lowest of them holds once that one does not
+    isman.NoteRestsOnEcdsaAlone(package.front()->txid, true);
+    BOOST_CHECK(is_void(package.back()));
+    BOOST_CHECK(is_void(package[package.size() / 2]));
+    isman.NoteRestsOnEcdsaAlone(package.front()->txid, false);
+    BOOST_CHECK(!is_void(package.back()));
+
+    // Each lock is judged once, however many ways lead to it: thirty layers of two locks, each
+    // spending an output of both locks of the layer below, are sixty questions and not two to
+    // the power of thirty
+    std::vector<uint256> layer;
+    instantsend::InstantSendLockPtr top;
+    for (int depth{0}; depth < 30; ++depth) {
+        std::vector<uint256> next;
+        for (int i{0}; i < 2; ++i) {
+            top = lock_of(2, layer);
+            store(top, true);
+            next.push_back(top->txid);
+        }
+        layer = next;
+    }
+    BOOST_CHECK(!is_void(top));
+    BOOST_CHECK_LE(looked_up, size_t{30 * 2 * 2});
+
+    // Past what any mempool holds the answer is the safe one: a chain of more transactions
+    // than four times the ancestor limit, or more outputs than one lock can name
+    std::vector<instantsend::InstantSendLockPtr> chain;
+    for (size_t i{0}; i < 4 * DEFAULT_ANCESTOR_LIMIT + 1; ++i) {
+        chain.push_back(lock_of(1, chain.empty() ? std::vector<uint256>{} : std::vector<uint256>{chain.back()->txid}));
+        store(chain.back(), true);
+    }
+    BOOST_CHECK(!is_void(chain[4 * DEFAULT_ANCESTOR_LIMIT - 1]));
+    BOOST_CHECK(is_void(chain.back()));
+    const auto above_largest{lock_of(2, {largest->txid})};
+    store(above_largest, true);
+    BOOST_CHECK(is_void(above_largest));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
