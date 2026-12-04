@@ -4,6 +4,7 @@
 
 #include <bls/bls.h>
 #include <bls24/bls24.h>
+#include <bls24/fr.h>
 #include <chainlock/chainlock.h>
 #include <chainparams.h>
 #include <evo/assetlocktx.h>
@@ -23,6 +24,9 @@
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
 
+#include <boost/multiprecision/cpp_int.hpp>
+
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <vector>
@@ -191,6 +195,172 @@ FUZZ_TARGET(bls24_objects_deserialize, .init = initialize_bls24)
     if (direct.IsValid()) assert(lazy.Get() == direct);
 }
 
+namespace {
+using BigNumber = boost::multiprecision::cpp_int;
+using ScalarBytes = std::array<uint8_t, bls24::SCALAR_SIZE>;
+
+BigNumber NumberOf(Span<const uint8_t> bytes)
+{
+    BigNumber number{0};
+    for (const uint8_t byte : bytes) {
+        number = (number << 8) | byte;
+    }
+    return number;
+}
+
+ScalarBytes BytesOf(BigNumber number)
+{
+    ScalarBytes bytes;
+    for (size_t i{bytes.size()}; i > 0; i--) {
+        bytes[i - 1] = static_cast<uint8_t>(number & 0xff);
+        number >>= 8;
+    }
+    assert(number == 0);
+    return bytes;
+}
+
+ScalarBytes ConsumeScalarBytes(FuzzedDataProvider& provider)
+{
+    ScalarBytes bytes{};
+    const std::vector<uint8_t> consumed{provider.ConsumeBytes<uint8_t>(bytes.size())};
+    std::copy(consumed.begin(), consumed.end(), bytes.begin());
+    return bytes;
+}
+
+/** The arithmetic modulo the group order in words of one width, on numbers and a polynomial from the
+ *  input, against big numbers: the sum, the product, the reduction of any 52 bytes and the value of a
+ *  polynomial at a point. Returns what it computed, for the other width to be compared with. */
+template <typename Word>
+std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficients, Span<const uint8_t> x, const BigNumber& order)
+{
+    using Field = bls24::fr::Field<Word>;
+    const ScalarBytes& a{coefficients.front()};
+    const ScalarBytes& b{coefficients.back()};
+    std::array<ScalarBytes, 4> out;
+
+    Field::AddBytes(out[0].data(), a.data(), b.data());
+    assert(out[0] == BytesOf((NumberOf(a) + NumberOf(b)) % order));
+
+    Field::Store(out[1].data(), Field::MontgomeryMul(Field::ToMontgomery(Field::Load(a.data(), a.size())), Field::Load(b.data(), b.size())));
+    assert(out[1] == BytesOf(NumberOf(a) * NumberOf(b) % order));
+
+    Field::Store(out[2].data(), Field::Load(a.data(), a.size()));
+    assert(out[2] == BytesOf(NumberOf(a) % order));
+
+    std::vector<const uint8_t*> pointers;
+    BigNumber value{0};
+    for (const ScalarBytes& coefficient : coefficients) {
+        pointers.push_back(coefficient.data());
+    }
+    for (size_t i{coefficients.size()}; i > 0; i--) {
+        value = (value * NumberOf(x) + NumberOf(coefficients[i - 1])) % order;
+    }
+    Field::Evaluate(out[3].data(), pointers.data(), pointers.size(), x.data(), x.size());
+    assert(out[3] == BytesOf(value));
+    return out;
+}
+} // namespace
+
+FUZZ_TARGET(bls24_scalar_fields, .init = initialize_bls24)
+{
+    // The arithmetic that secret keys and their shares go through, which no peer reaches with
+    // bytes of its own: on any numbers, in words of 32 bits and of 64, against big numbers
+    FuzzedDataProvider provider{buffer.data(), buffer.size()};
+    std::vector<ScalarBytes> coefficients(provider.ConsumeIntegralInRange<size_t>(1, 8));
+    for (ScalarBytes& coefficient : coefficients) {
+        coefficient = ConsumeScalarBytes(provider);
+    }
+    const std::vector<uint8_t> x{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, bls24::SCALAR_SIZE))};
+    static const BigNumber order{NumberOf(bls24::GroupOrder())};
+
+    const auto narrow{CheckField<uint32_t>(coefficients, x, order)};
+#ifdef __SIZEOF_INT128__
+    assert(CheckField<uint64_t>(coefficients, x, order) == narrow);
+#endif
+    // And what the build computes with
+    ScalarBytes sum;
+    bls24::ScalarAdd(sum.data(), coefficients.front().data(), coefficients.back().data());
+    assert(sum == narrow[0]);
+}
+
+FUZZ_TARGET(bls24_recover, .init = initialize_bls24)
+{
+    // A polynomial, member ids and a message from the input: the shares of the members, their
+    // public key shares, and the signature recovered from a threshold of them and from one fewer
+    FuzzedDataProvider provider{buffer.data(), buffer.size()};
+    const size_t threshold{provider.ConsumeIntegralInRange<size_t>(1, 4)};
+    const size_t members{provider.ConsumeIntegralInRange<size_t>(threshold, threshold + 3)};
+    const ScalarBytes zero{};
+    std::vector<ScalarBytes> coefficients(threshold);
+    std::vector<const uint8_t*> coefficient_pointers;
+    for (ScalarBytes& coefficient : coefficients) {
+        const ScalarBytes any{ConsumeScalarBytes(provider)};
+        // Below the group order, and not zero: a secret key
+        bls24::ScalarAdd(coefficient.data(), any.data(), zero.data());
+        if (!bls24::IsSecretScalar(coefficient.data())) return;
+        coefficient_pointers.push_back(coefficient.data());
+    }
+    std::vector<uint256> ids;
+    for (size_t i{0}; i < members; i++) {
+        ids.push_back(ConsumeUInt256(provider));
+        if (ids.back().IsNull()) return;
+    }
+    const uint256 hash{ConsumeUInt256(provider)};
+
+    std::vector<bls24::G2> verification_vector;
+    std::vector<const bls24::G2*> verification_pointers;
+    for (const ScalarBytes& coefficient : coefficients) {
+        verification_vector.push_back(bls24::PublicKeyOf(coefficient.data()));
+    }
+    for (const bls24::G2& point : verification_vector) {
+        verification_pointers.push_back(&point);
+    }
+    std::vector<bls24::G1> shares;
+    for (const uint256& id : ids) {
+        ScalarBytes share;
+        const bool shared{bls24::SecretKeyShare(share.data(), coefficient_pointers, id)};
+        assert(shared);
+        bls24::G2 public_share;
+        const bool public_shared{bls24::PublicKeyShare(public_share, verification_pointers, id)};
+        assert(public_shared);
+        if (!bls24::IsSecretScalar(share.data())) return;
+        // The share of the keys is the key of the share
+        assert(public_share == bls24::PublicKeyOf(share.data()));
+        shares.push_back(bls24::Sign(share.data(), hash));
+        assert(bls24::Verify(public_share, hash, shares.back()));
+    }
+
+    const size_t first{provider.ConsumeIntegralInRange<size_t>(0, members - 1)};
+    const auto recover = [&](size_t count, bls24::G1& out) {
+        std::vector<const bls24::G1*> share_pointers;
+        std::vector<uint256> share_ids;
+        bool subset_distinct{true};
+        for (size_t i{0}; i < count; i++) {
+            const size_t member{(first + i) % members};
+            subset_distinct = subset_distinct && std::find(share_ids.begin(), share_ids.end(), ids[member]) == share_ids.end();
+            share_pointers.push_back(&shares[member]);
+            share_ids.push_back(ids[member]);
+        }
+        const bool recovered{bls24::Recover(out, share_pointers, share_ids)};
+        // Two shares of one id are no two shares
+        assert(recovered == (subset_distinct && count > 0));
+        return recovered;
+    };
+    const bls24::G1 expected{bls24::Sign(coefficients.front().data(), hash)};
+    bls24::G1 recovered;
+    if (recover(threshold, recovered)) {
+        assert(recovered == expected);
+        assert(bls24::Verify(verification_vector.front(), hash, recovered));
+    }
+    // One share fewer gives the value of another polynomial: the difference at zero is the highest
+    // coefficient times the ids, none of which is zero
+    bls24::G1 too_few;
+    if (threshold > 1 && recover(threshold - 1, too_few)) {
+        assert(!(too_few == expected));
+        assert(!bls24::Verify(verification_vector.front(), hash, too_few));
+    }
+}
+
 FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
 {
     // A public key, a signature and a message, all from the input: verification of whatever
@@ -213,5 +383,47 @@ FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
         assert(valid == sig.VerifyInsecureAggregated(pks, hashes));
         (void)sig.VerifySecureAggregated(pks, hash);
         (void)sig.VerifyPossession(pk, hash);
+    }
+
+    // Random bytes are no point of either group but once in 2^100 tries. A key and a signature
+    // that verify, then, and the same with one bit of the three changed: what decodes still is
+    // another point or another message, and does not verify
+    const ScalarBytes any{ConsumeScalarBytes(provider)};
+    const ScalarBytes zero{};
+    ScalarBytes secret;
+    bls24::ScalarAdd(secret.data(), any.data(), zero.data());
+    if (!bls24::IsSecretScalar(secret.data())) return;
+    std::vector<uint8_t> good_pk(bls24::G2_SIZE);
+    std::vector<uint8_t> good_sig(bls24::G1_SIZE);
+    bls24::PublicKeyOf(secret.data()).Encode(good_pk.data());
+    bls24::Sign(secret.data(), hash).Encode(good_sig.data());
+    uint256 good_hash{hash};
+
+    CBLSPublicKey signer;
+    CBLSSignature signature;
+    signer.SetBytes(good_pk, BLSScheme::Bls24);
+    signature.SetBytes(good_sig, BLSScheme::Bls24);
+    assert(signer.IsValid() && signature.IsValid());
+    assert(signature.VerifyInsecure(signer, good_hash));
+    pks = {signer};
+    hashes = {good_hash};
+    assert(signature.VerifyInsecureAggregated(pks, hashes));
+
+    const size_t bit{provider.ConsumeIntegralInRange<size_t>(0, 8 * (good_pk.size() + good_sig.size() + good_hash.size()) - 1)};
+    const auto flip = [](uint8_t* bytes, size_t at) { bytes[at / 8] ^= uint8_t{1} << (at % 8); };
+    if (bit < 8 * good_pk.size()) {
+        flip(good_pk.data(), bit);
+    } else if (bit < 8 * (good_pk.size() + good_sig.size())) {
+        flip(good_sig.data(), bit - 8 * good_pk.size());
+    } else {
+        flip(good_hash.begin(), bit - 8 * (good_pk.size() + good_sig.size()));
+    }
+    signer.SetBytes(good_pk, BLSScheme::Bls24);
+    signature.SetBytes(good_sig, BLSScheme::Bls24);
+    assert(!signature.VerifyInsecure(signer, good_hash));
+    if (signer.IsValid() && signature.IsValid()) {
+        pks = {signer};
+        hashes = {good_hash};
+        assert(!signature.VerifyInsecureAggregated(pks, hashes));
     }
 }
