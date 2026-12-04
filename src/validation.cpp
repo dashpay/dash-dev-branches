@@ -704,6 +704,9 @@ private:
         /** Txid. */
         const Txid& m_hash;
         TxValidationState m_state;
+        /** An InstantSend lock that this node holds waits for this transaction: what conflicts
+         * with it in the mempool gives way, once it has passed every check and is added. */
+        bool m_lock_waits{false};
         /** A temporary cache containing serialized transaction data for signature verification.
          * Reused across PolicyScriptChecks and ConsensusScriptChecks. */
         PrecomputedTransactionData m_precomputed_txdata;
@@ -926,21 +929,21 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
-    if (m_isman && m_isman->IsWaitingForTx(hash)) {
-        m_pool.removeConflicts(tx);
-        m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
-        m_pool.removeAssetUnlockConflicts(tx);
-    } else {
-        // Check for conflicts with in-memory transactions
-        for (const CTxIn &txin : tx.vin)
-        {
-            const CTransaction* ptxConflicting = m_pool.GetConflictTx(txin.prevout);
-            if (ptxConflicting)
-            {
-                // Transaction conflicts with mempool and RBF doesn't exist in Dash
-                return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
-            }
-        }
+    // An InstantSend lock that this node holds may wait for this transaction. What conflicts with
+    // such a transaction in the mempool gives way to it, but not here: only when the
+    // transaction has passed every check, its scripts included, and is added (Finalize). A
+    // lock is no reason to drop anything for a transaction that is then refused, or that was
+    // only being tried. (A lock is made for a valid transaction, so this was harmless until a
+    // retirement of ECDSA could make the transaction of an old lock invalid.)
+    ws.m_lock_waits = m_isman && m_isman->IsWaitingForTx(hash);
+    const auto conflicts_with_mempool{[&]() EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
+        return std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
+            return m_pool.GetConflictTx(txin.prevout) != nullptr;
+        });
+    }};
+    // Transaction conflicts with mempool and RBF doesn't exist in Dash
+    if (!ws.m_lock_waits && conflicts_with_mempool()) {
+        return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
     m_view.SetBackend(m_viewmempool);
 
@@ -976,11 +979,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         // Two claimants would otherwise inflate the pending withdrawal total and keep InstantSend
         // from locking either. Checked before the quorum signature so a stale instance costs no
         // signature verification.
-        for (const uint256& other_txid : m_pool.GetAssetUnlockTxidsByIndex(opt_unlock->getIndex())) {
-            const CTransactionRef other = m_pool.get(other_txid);
-            const auto other_payload = other ? GetTxPayload<CAssetUnlockPayload>(*other) : std::nullopt;
-            if (!Assume(other_payload) || opt_unlock->getRequestedHeight() <= other_payload->getRequestedHeight()) {
-                return state.Invalid(TxValidationResult::TX_CONFLICT, "assetunlock-stale-instance");
+        // (not for the instance that a lock waits for: the others give way to it)
+        if (!ws.m_lock_waits) {
+            for (const uint256& other_txid : m_pool.GetAssetUnlockTxidsByIndex(opt_unlock->getIndex())) {
+                const CTransactionRef other = m_pool.get(other_txid);
+                const auto other_payload = other ? GetTxPayload<CAssetUnlockPayload>(*other) : std::nullopt;
+                if (!Assume(other_payload) || opt_unlock->getRequestedHeight() <= other_payload->getRequestedHeight()) {
+                    return state.Invalid(TxValidationResult::TX_CONFLICT, "assetunlock-stale-instance");
+                }
             }
         }
     }
@@ -1005,6 +1011,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             // Otherwise assume this might be an orphan tx for which we just haven't seen parents yet
             return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
         }
+    }
+
+    // With ECDSA retired, a lock that names an output in the chain which is not a post-quantum
+    // output binds nothing, on any node (CInstantSendManager::IsVoidAtEcdsaRetirement, the test
+    // of the chain). A transaction that such a lock waits for is one that no lock waits for.
+    if (ws.m_lock_waits && pqsig::IsEcdsaRetiredAtTip() &&
+        std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+            return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
+        })) {
+        ws.m_lock_waits = false;
+        if (conflicts_with_mempool()) return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
 
     // This is const, but calls into the back end CoinsViews. The CCoinsViewDB at the bottom of the
@@ -1132,11 +1149,24 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
     if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
-    if (m_pool.existsProviderTxConflict(tx) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
+    // (a provider transaction that a lock waits for has what conflicts with it removed when it is added)
+    if ((!ws.m_lock_waits && m_pool.existsProviderTxConflict(tx)) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
         return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
     }
 
     ws.m_ancestors = *ancestors;
+
+    // What conflicts with a transaction that a lock waits for is removed when it is added, with
+    // everything that spends from it. If this transaction spends from it too, its inputs go
+    // with that: they are as good as missing.
+    if (ws.m_lock_waits && std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
+            const CTransaction* const conflict{m_pool.GetConflictTx(txin.prevout)};
+            if (conflict == nullptr) return false;
+            const auto conflict_it{m_pool.GetIter(conflict->GetHash())};
+            return conflict_it && ws.m_ancestors.count(*conflict_it) > 0;
+        })) {
+        return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+    }
 
 
     // The check above compares operator keys per BLS encoding, so it cannot see a second in-flight
@@ -1288,8 +1318,15 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     bool validForFeeEstimation = (ws.m_modified_fees != 0) &&
                                  !bypass_limits && !args.m_package_submission && IsCurrentForFeeEstimation(m_active_chainstate) && m_pool.HasNoInputsOf(tx);
 
+    // What conflicts with a transaction that an InstantSend lock waits for gives way to it now
+    // that it has passed every check
+    if (ws.m_lock_waits) {
+        m_pool.removeConflicts(tx);
+        m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
+    }
     // PreChecks admits an asset unlock alongside another claimant of its withdrawal index only
-    // when this one is fresher; the held claimant and its descendants give way now.
+    // when this one is fresher, or when a lock waits for this one; the held claimant and its
+    // descendants give way now.
     m_pool.removeAssetUnlockConflicts(tx);
 
     // Store transaction in memory
