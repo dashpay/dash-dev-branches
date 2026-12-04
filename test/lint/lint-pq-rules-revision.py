@@ -41,14 +41,21 @@ def main():
         print(f"{TABLE}: the last row of PQ_RULES_DIGESTS is for revision {current[-1][0]}, {REVISION} has {revision.group(1) if revision else 'none'}")
         return 1
 
-    # The rows before this change: at the start of the range of commits being checked, and in the last commit
+    # No step on the way here changed or removed a row that was there before it: not the commits
+    # being checked, each against the one before it, and not what is in the working tree
+    def rows_at(commit):
+        shown = subprocess.run(["git", "show", f"{commit}:{TABLE}"], capture_output=True, text=True, cwd=root)
+        return rows(shown.stdout) if shown.returncode == 0 else None
+
     commit_range = os.getenv("COMMIT_RANGE")
-    bases = ["HEAD"] + ([re.split(r"\.\.\.?", commit_range)[0]] if commit_range else [])
-    for base in bases:
-        shown = subprocess.run(["git", "show", f"{base}:{TABLE}"], capture_output=True, text=True, cwd=root)
-        before = rows(shown.stdout) if shown.returncode == 0 else None
-        if before and current[:len(before)] != before:
-            print(f"{TABLE}: a row of PQ_RULES_DIGESTS that {base} has was changed or removed. A change to the rules gets a new revision and a new row.")
+    commits = []
+    if commit_range:
+        commits = subprocess.check_output(["git", "rev-list", "--reverse", commit_range, "--", TABLE], text=True, cwd=root).split()
+    steps = [(f"{commit}~", rows_at(f"{commit}~"), commit, rows_at(commit)) for commit in commits]
+    steps.append(("HEAD", rows_at("HEAD"), "the working tree", current))
+    for name_before, before, name_after, after in steps:
+        if before and (after is None or after[:len(before)] != before):
+            print(f"{TABLE}: a row of PQ_RULES_DIGESTS that {name_before} has is changed or gone in {name_after}. A change to the rules gets a new revision and a new row.")
             return 1
     return 0
 
