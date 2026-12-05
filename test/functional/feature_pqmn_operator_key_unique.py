@@ -96,6 +96,9 @@ class PqmnOperatorKeyUniqueTest(NoClockJumpInFlight, DashTestFramework):
         for n in self.nodes:
             self.wait_until(lambda n=n: to_second not in n.getrawmempool())
             assert_equal((self.operator_key_of(first, n), self.operator_key_of(second, n)), (key2.key_id_hex, None))
+        # (a wallet sends a transaction of its own again once it is valid again, as this one is
+        # when the key is free: it is given up here, so that it does not come back below)
+        wallet.abandontransaction(to_second)
 
         self.log.info("A key is free when its masternode has given it up, and not before")
         assert_raises_rpc_error(None, "bad-protx-dup-key", second.pq_register_operator, key2.seed, "", fees[3])
@@ -115,6 +118,7 @@ class PqmnOperatorKeyUniqueTest(NoClockJumpInFlight, DashTestFramework):
         self.bump_mocktime(6)  # a block template is kept for five seconds
         assert_equal(node.submitblock(block_with(node, by_owner(first, key))), None)
         assert taking_freed_key not in node.getrawmempool()
+        wallet.abandontransaction(taking_freed_key)
         assert_equal((self.operator_key_of(first), self.operator_key_of(second)), (key.key_id_hex, None))
         self.mine()  # the other node follows the longer branch
         for mn in (first, second, third):
