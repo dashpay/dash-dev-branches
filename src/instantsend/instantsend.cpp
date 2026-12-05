@@ -236,8 +236,9 @@ size_t CInstantSendManager::ForgetWaitingLocksSpentUnder(const CBlockIndex* pind
     for (const uint256& hash : spent) {
         LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s, which was set aside: a block under a ChainLock spent what it names for another transaction: forgotten\n",
                  __func__, m_set_aside.at(hash).txid.ToString(), hash.ToString());
-        ForgetSetAside(hash);
+        ForgetSetAside(hash, /*order_is_tidied_later=*/true);
     }
+    if (!spent.empty()) std::erase_if(m_set_aside_order, [&](const uint256& hash) { return m_set_aside.count(hash) == 0; });
     for (const uint256& hash : decided_against) {
         if (!m_decided_against.insert(hash).second) continue;
         m_decided_against_order.push_back(hash);
@@ -249,7 +250,7 @@ size_t CInstantSendManager::ForgetWaitingLocksSpentUnder(const CBlockIndex* pind
     return decided_against.size();
 }
 
-void CInstantSendManager::ForgetSetAside(const uint256& hash)
+void CInstantSendManager::ForgetSetAside(const uint256& hash, bool order_is_tidied_later)
 {
     const auto it{m_set_aside.find(hash)};
     if (it == m_set_aside.end()) return;
@@ -261,8 +262,10 @@ void CInstantSendManager::ForgetSetAside(const uint256& hash)
         }
     }
     m_set_aside.erase(it);
-    if (const auto in_order{std::find(m_set_aside_order.begin(), m_set_aside_order.end(), hash)}; in_order != m_set_aside_order.end()) {
-        m_set_aside_order.erase(in_order);
+    if (!order_is_tidied_later) {
+        if (const auto in_order{std::find(m_set_aside_order.begin(), m_set_aside_order.end(), hash)}; in_order != m_set_aside_order.end()) {
+            m_set_aside_order.erase(in_order);
+        }
     }
 }
 
@@ -311,8 +314,10 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         return islock;
     }
     // One that waited longer than the queue lets a lock wait with ECDSA retired
-    if (const auto by_txid{m_set_aside_by_txid.find(tx->GetHash())}; by_txid != m_set_aside_by_txid.end()) {
-        const uint256 hash{by_txid->second};
+    std::vector<uint256> set_aside_for_it;
+    const auto [first, last]{m_set_aside_by_txid.equal_range(tx->GetHash())};
+    for (auto by_txid{first}; by_txid != last; ++by_txid) set_aside_for_it.push_back(by_txid->second);
+    for (const uint256& hash : set_aside_for_it) {
         const SetAside& kept{m_set_aside.at(hash)};
         // The lock as it came: it names what its transaction spends, in that order
         const auto islock{std::make_shared<instantsend::InstantSendLock>()};
@@ -325,7 +330,7 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s, which was set aside%s\n", __func__,
                  tx->GetHash().ToString(), hash.ToString(), as_it_came ? "" : ": it named other outputs than its transaction spends, and is for nothing");
         ForgetSetAside(hash);
-        if (!as_it_came) return nullptr;
+        if (!as_it_came) continue;
         pendingInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{/*node_id=*/-1, islock}).first->second.verified = true;
         return islock;
     }

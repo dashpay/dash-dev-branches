@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <crypto/common.h>
 #include <pqsig/ledger.h>
 #include <pqsig/pqsig.h>
 #include <pqsig/shrincs.h>
@@ -290,7 +291,9 @@ FUZZ_TARGET(pq_recently_spent_of_block)
         CTxUndo spent_by_tx;
         const size_t inputs{provider.ConsumeIntegralInRange<size_t>(1, 40)};
         for (size_t j = 0; j < inputs; ++j) {
-            tx.vin.emplace_back(COutPoint{uint256{static_cast<uint8_t>(block.vtx.size())}, static_cast<uint32_t>(j)});
+            uint256 of_transaction;
+            WriteLE32(of_transaction.begin(), static_cast<uint32_t>(block.vtx.size()));
+            tx.vin.emplace_back(COutPoint{of_transaction, static_cast<uint32_t>(j)});
             CScript script;
             switch (provider.ConsumeIntegralInRange<int>(0, 2)) {
             case 0:

@@ -611,17 +611,27 @@ bool NetInstantSend::SignedSinceRetirementWasSet(const instantsend::InstantSendL
 
 std::optional<CTxOut> NetInstantSend::OutputSpentInBlock(const CBlockIndex& index, const CTransaction& spender, const COutPoint& outpoint) const
 {
-    CBlock block;
-    CBlockUndo undo;
-    if (!m_chainman.m_blockman.ReadBlockFromDisk(block, index) || !m_chainman.m_blockman.UndoReadFromDisk(undo, index)) return std::nullopt;
-    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
-        if (block.vtx[i]->GetHash() != spender.GetHash()) continue;
-        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
-        if (coins.size() != block.vtx[i]->vin.size()) return std::nullopt;
-        for (size_t j = 0; j < coins.size(); ++j) {
-            if (block.vtx[i]->vin[j].prevout == outpoint) return coins[j].out;
+    // A lock can name many outputs that one transaction of a block spent, and is asked about
+    // each: the block and its undo data are read once for that transaction
+    LOCK(m_spent_in_block_mutex);
+    if (m_spent_in_block_index != &index || m_spent_in_block_spender != spender.GetHash()) {
+        m_spent_in_block_index = &index;
+        m_spent_in_block_spender = spender.GetHash();
+        m_spent_in_block.clear();
+        CBlock block;
+        CBlockUndo undo;
+        if (m_chainman.m_blockman.ReadBlockFromDisk(block, index) && m_chainman.m_blockman.UndoReadFromDisk(undo, index)) {
+            for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
+                if (block.vtx[i]->GetHash() != spender.GetHash()) continue;
+                const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
+                if (coins.size() != block.vtx[i]->vin.size()) break;
+                for (size_t j = 0; j < coins.size(); ++j) m_spent_in_block.emplace_back(block.vtx[i]->vin[j].prevout, coins[j].out);
+                break;
+            }
         }
-        return std::nullopt;
+    }
+    for (const auto& [spent, output] : m_spent_in_block) {
+        if (spent == outpoint) return output;
     }
     return std::nullopt;
 }

@@ -100,7 +100,8 @@ private:
     std::deque<uint256> m_set_aside_order GUARDED_BY(cs_pendingLocks);
     static constexpr size_t MAX_SET_ASIDE{4 * MAX_PENDING_INSTANTSEND_LOCKS};
     static constexpr size_t WAITING_INPUTS_LOOKED_AT{16};
-    void ForgetSetAside(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
+    //! order_is_tidied_later: the caller forgets many, and takes them out of m_set_aside_order in one pass
+    void ForgetSetAside(const uint256& hash, bool order_is_tidied_later = false) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
     // The locks that ForgetWaitingLocksSpentUnder forgot, the last MAX_SET_ASIDE of them: the
     // chain has decided against each, under a ChainLock. They count as known, so that one is
     // not taken again and kept waiting when a peer sends it again.

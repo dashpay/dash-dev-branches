@@ -817,6 +817,14 @@ BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside
         BOOST_CHECK(known(forged));
         BOOST_CHECK(isman.AttachISLockToTx(same_txid) == nullptr);
         BOOST_CHECK(!known(forged) && !isman.IsWaitingForTx(same_txid->GetHash()));
+        // Next to the lock that the transaction has, such a one does not stand in its way
+        const Waiting real{waits(3)};
+        islock = std::make_shared<instantsend::InstantSendLock>();
+        islock->txid = real.tx->GetHash();
+        islock->inputs = {COutPoint{uint256{4}, 1}};
+        isman.AddPendingISLock(::SerializeHash(*islock), islock, /*from=*/0);
+        BOOST_CHECK_EQUAL(set_aside(), 2U);
+        BOOST_CHECK(joined(real));
     }
 
     // A block of the chain spends, for another transaction, an output that a waiting lock
