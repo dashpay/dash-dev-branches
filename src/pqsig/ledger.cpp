@@ -104,19 +104,22 @@ void SignatureLedger::CommitChanges()
         const fs::path parent{m_path.parent_path()};
         bool committed;
         {
-            // Not under the lock: whoever asks the table of tags meanwhile does not wait for a disk
+            // Not under the lock: whoever asks the table of tags meanwhile does not wait for the commit
             REVERSE_LOCK(lock);
             committed = FileCommit(file);
             if (committed && directory) DirectoryCommit(parent);
         }
         if (committed) {
             m_committed_through = through;
-            // (not committed itself until the next commit, and not waited for by anyone)
+            // (not committed itself until the next commit, and not waited for by anyone. One
+            // that cannot be written whole leaves the file with an end that this ledger does
+            // not know, behind which nothing more is written)
             std::vector<uint8_t> mark;
             AppendCommitted(mark, through);
-            if (fwrite(mark.data(), 1, mark.size(), file) == mark.size() && fflush(file) == 0) m_file_end += mark.size();
+            committed = fwrite(mark.data(), 1, mark.size(), file) == mark.size() && fflush(file) == 0;
+            if (committed) m_file_end += mark.size();
             m_commit_done.notify_all();
-            continue;
+            if (committed) continue;
         }
         LogPrintf("ERROR: %s: cannot commit %s to the disk: what this node verifies of signatures under the keys of its wallets is not kept from here on\n", __func__, fs::PathToString(m_path));
         m_failed_to_keep = true;
@@ -360,12 +363,15 @@ std::optional<std::string> SignatureLedger::KeepIn(const fs::path& path, std::fu
     }
     if (whole < content.size()) {
         LogPrintf("%s: %s ends with %u bytes that are no whole record, as a write that was cut short leaves them: dropped\n", __func__, name, content.size() - whole);
-        if (!TruncateFile(file, whole) || !FileCommit(file)) {
+        if (!TruncateFile(file, whole)) {
             fclose(file);
             return strprintf("Cannot write %s", name);
         }
     }
-    if (fseek(file, 0, SEEK_END) != 0) {
+    // That a record was read back says nothing of the disk: a process that died between a
+    // write and its commit leaves records that the operating system alone has, and a wallet
+    // that names such a key again is told that the name is committed.
+    if (!FileCommit(file) || fseek(file, 0, SEEK_END) != 0) {
         fclose(file);
         return strprintf("Cannot write %s", name);
     }

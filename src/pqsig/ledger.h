@@ -48,8 +48,11 @@ namespace pqsig {
  * ledger's lock. Name() returns when its names are committed: a wallet waits for that.
  * Note() does not wait: it runs where a peer's message is handled, and waiting for a disk
  * there would be milliseconds that only the node of the key's wallet spends. For the same
- * reason nothing waits for a disk while it holds the lock, which Note() takes for every
- * signature on every node. After each commit the thread writes how far the file is
+ * reason nothing commits to a disk while it holds the lock, which Note() takes for every
+ * signature on every node. (A write to the file is made under the lock. On a file system
+ * that lets no write into a file while that file is committed, btrfs for one, a write that
+ * meets a commit waits for it there; only the node of a named key writes.) After each
+ * commit the thread writes how far the file is
  * committed; a node that starts drops what a write that was cut short left behind that
  * point, and refuses a file that is damaged before it. The only way to add a name is to load
  * a wallet on this node, and the only way to add to the record is a signature that verifies

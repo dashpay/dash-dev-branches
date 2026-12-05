@@ -894,9 +894,9 @@ BOOST_AUTO_TEST_CASE(what_a_node_recorded_is_there_after_the_node_has_stopped_or
         BOOST_CHECK(second.KeepIn(file).has_value());
         BOOST_CHECK(read_file() == content);
     }
-    // A name waits for the disk and holds nobody up meanwhile: signatures that another
-    // thread hands in while a wallet names a thousand keys are answered, and the keys are
-    // named when the node starts again
+    // A name waits for the disk while another thread hands signatures in: each is answered,
+    // and the keys are named when the node starts again. (That the others are not held up
+    // for the length of a commit is a matter of time, which this does not measure.)
     {
         const fs::path busy{m_args.GetDataDirBase() / "pq_signature_ledger_busy.dat"};
         std::vector<std::vector<uint8_t>> many;
@@ -914,9 +914,11 @@ BOOST_AUTO_TEST_CASE(what_a_node_recorded_is_there_after_the_node_has_stopped_or
             wallet.join();
             BOOST_CHECK_EQUAL(ledger.NamedKeys(), many.size());
         }
-        pqsig::SignatureLedger again{73, 74};
-        BOOST_CHECK(!again.KeepIn(busy));
-        BOOST_CHECK_EQUAL(again.NamedKeys(), many.size());
+        {
+            pqsig::SignatureLedger again{73, 74};
+            BOOST_CHECK(!again.KeepIn(busy));
+            BOOST_CHECK_EQUAL(again.NamedKeys(), many.size());
+        }
         fs::remove(busy);
     }
     // Neither on a file that is something else
