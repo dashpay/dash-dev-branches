@@ -403,6 +403,8 @@ private:
     std::map<NetInfoEntry, uint256> mapProTxAddresses;
     std::map<CKeyID, uint256> mapProTxPubKeyIDs;
     std::map<uint256, uint256> mapProTxBlsPubKeyHashes;
+    //! Identifier of an operator lattice key -> the waiting transaction that gives it to a masternode
+    std::map<uint256, uint256> mapProTxPqOperatorKeys;
     std::map<uint160, uint256> mapProTxPlatformNodeIDs;
     std::map<COutPoint, uint256> mapProTxCollaterals;
     std::map<uint256, int /* expiry height */> mapAssetUnlockExpiry; // tx hash -> height (version 1 only)
@@ -554,6 +556,11 @@ public:
     /** Remove what sets a withdrawal address for one of these masternodes: an InstantSend lock
      *  on a spend of their collateral was learnt, and the address would make that spend invalid. */
     void removeWithdrawalAddressSetters(const std::vector<uint256>& pro_tx_hashes) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Does a waiting transaction, other than `tx` and those in `leaving`, give the operator
+     *  lattice key that `tx` names to a masternode? One such key is one masternode's, so the
+     *  two could not be in one block. */
+    [[nodiscard]] bool HasPqOperatorKeyConflict(const CTransaction& tx, const std::vector<CTransactionRef>& leaving) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that

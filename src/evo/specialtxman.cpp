@@ -116,6 +116,22 @@ static bool AddNetInfoEntries(const std::shared_ptr<NetInfoInterface>& net_info,
 }
 
 static bool PqAuthMatchesState(const pqmn::CAuth& auth, pqmn::Role role, const uint256& key_id);
+
+/** Is this operator lattice key held by another record than `self`? One such key is one
+ *  masternode's, of any state (valid, banned, not selected): what counts one seat per key, and
+ *  a signer that keeps its state per key, must find one holder. Every rule that gives a
+ *  masternode an operator lattice key asks here, against the list of the previous block and
+ *  against the list the block has built so far.
+ *
+ *  Interface for the branch that also has the ChainLock certificates: a departed attester (a
+ *  record that left the list and keeps its seat) holds its seat key as a listed masternode
+ *  holds its operator key. That set is not in this branch. Its lookup is added in this
+ *  function and nowhere else. */
+static bool IsOperatorPqKeyHeld(const CDeterministicMNList& mn_list, const uint256& key_id, const uint256& self)
+{
+    const auto holder{mn_list.GetUniquePropertyMN(PqOperatorKeySlot{key_id})};
+    return holder != nullptr && holder->proTxHash != self;
+}
 static CDeterministicMNCPtr FindMovedMasternode(const CTransaction& tx, const CDeterministicMNList& mn_list, bool& ok);
 
 // Raising a masternode's state version out of the legacy BLS scheme re-encodes its operator key and
@@ -486,6 +502,13 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
                 // We do this additional check nevertheless to be 100% sure
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-collateral");
             }
+        }
+
+        // Before a move takes its masternode out of the list: the record a move ends keeps its
+        // operator lattice key, and the new one brings its own
+        if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(proTx.pqKeys, pqmn::Role::OPERATOR)};
+            pq_operator != nullptr && IsOperatorPqKeyHeld(newList, pq_operator->GetKeyId(), /*self=*/uint256())) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-key");
         }
 
         if (!proTx.pqMoveAuth.IsNull()) {
@@ -926,6 +949,11 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             }
             newState->pq.scriptLock.clear();
             break;
+        }
+
+        // (a transaction earlier in this block may have given the key to another masternode)
+        if (newState->pq.HasOperatorKey() && IsOperatorPqKeyHeld(newList, newState->pq.operatorKeyId, proTx.proTxHash)) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-key");
         }
 
         newList.UpdateMN(proTx.proTxHash, newState);
@@ -1837,6 +1865,13 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
         }
 
+        // One operator lattice key is one masternode's. Nothing is excluded here either: a move
+        // does not take the key of the masternode it ends.
+        if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(opt_ptx->pqKeys, pqmn::Role::OPERATOR)};
+            pq_operator != nullptr && IsOperatorPqKeyHeld(mnList, pq_operator->GetKeyId(), /*self=*/uint256())) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
+        }
+
         // The check above only sees the operator key under the encoding this payload happens to use,
         // so it misses a key an existing masternode holds under the other one. A ProRegTx never
         // proves ownership of the operator key, so that gap lets anyone claim a masternode's key.
@@ -2263,6 +2298,12 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
     if (!CheckInputsHash(tx, ptx, state)) {
         // pass the state returned by the function above
         return false;
+    }
+
+    // One operator lattice key is one masternode's; the masternode may be given the key it has
+    if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(ptx.keys, pqmn::Role::OPERATOR)};
+        pq_operator != nullptr && IsOperatorPqKeyHeld(mnList, pq_operator->GetKeyId(), ptx.proTxHash)) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
     }
 
     if (check_sigs) {

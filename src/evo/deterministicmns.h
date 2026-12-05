@@ -148,6 +148,14 @@ inline void SerReadWrite(Stream& s, immer::map<K, T, Hash, Equal>& obj, ActionUn
 //! encoding: the same key under legacy and under basic occupies two slots.
 using OperatorKeySlot = BLSEncoded<const CBLSLazyPublicKey>;
 
+//! The identifier of an operator lattice key (DEPLOYMENT_PQMN) as a unique property of the
+//! list: one such key is one masternode's. A type of its own, so that its slot is the hash of
+//! a tagged value and never the slot of another 32-byte property.
+struct PqOperatorKeySlot {
+    uint256 key_id;
+    friend bool operator==(const PqOperatorKeySlot&, const PqOperatorKeySlot&) = default;
+};
+
 class CDeterministicMNList
 {
 private:
@@ -614,6 +622,10 @@ private:
         // a HashWriter, matching SerializeHash of the key
         // serialized under that scheme.
         return slot.GetHash();
+    }
+    [[nodiscard]] static uint256 GetUniquePropertyHash(const PqOperatorKeySlot& slot)
+    {
+        return (HashWriter{} << std::string{"pqmn operator key"} << slot.key_id).GetHash();
     }
     template <typename T>
     [[nodiscard]] static bool IsNullUniqueProperty(const T& value)
