@@ -983,7 +983,15 @@ public:
     std::optional<int> PQStatefulScanStart() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** For a script of one of this wallet's post-quantum addresses that this version cannot sign for: why not. */
     std::optional<std::string> PQCannotSignReason(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** Runs that scan, to the tip. False if there is nothing to scan, another scan runs, or it did not complete. */
+    /**
+     * Looks for the scripts of those keys, and for no other script of the wallet, in the
+     * filters of the blocks from where the last such scan ended (for a key that none has
+     * looked for, from the block after the permission) to the block at which the last of
+     * them was made, and reads the blocks that match. Keys that a pruned block may pay are
+     * left as they are and not tried again while the wallet is loaded
+     * (PQScriptPubKeyMan::ScanLacksBlocks). False if no key waits, another scan runs, or
+     * the scan ended early: what it has looked through is kept.
+     */
     bool ScanForPQStatefulKeys();
     /**
      * Starts that scan in a thread of its own if keys wait for it, no scan runs, and the node

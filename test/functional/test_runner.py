@@ -125,6 +125,7 @@ BASE_SCRIPTS = [
     'feature_pq_downgrade.py --descriptors',
     'wallet_pq_stateful.py --descriptors',
     'wallet_pq_stateful.py --descriptors --unloaded',
+    'wallet_pq_stateful.py --descriptors --autoscan',
     'rpc_pq_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass

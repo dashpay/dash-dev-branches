@@ -114,6 +114,8 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.add_wallet_options(parser, legacy=False)
         parser.add_argument("--unloaded", action="store_true",
                             help="Another part of this test: what a node keeps of a second signer for a wallet that is not loaded, and for one that had not read it when the node was killed")
+        parser.add_argument("--autoscan", action="store_true",
+                            help="Another part of this test: the scan that a wallet runs by itself for the addresses it made after it was allowed to sign with a state")
 
     def set_test_params(self):
         self.num_nodes = 3
@@ -161,9 +163,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         """How many inputs of the transaction carry a post-quantum signature."""
         return sum(1 for vin in node.decoderawtransaction(tx_hex)["vin"] if len(vin["scriptSig"]["hex"]) > 1000)
 
-    def copy_to_other_datadir(self, name):
+    def copy_to_other_datadir(self, name, node=None, other=None):
         """What a copy of the whole data directory does: the wallet file and the permit outside it."""
-        node, other = self.nodes[:2]
+        node, other = node or self.nodes[0], other or self.nodes[1]
         shutil.copytree(self.wallet_dir(node, name), self.wallet_dir(other, name))
         (other.chain_path / "pqpermits").mkdir(exist_ok=True)
         for permit in (node.chain_path / "pqpermits").iterdir():
@@ -1052,7 +1054,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(other, self.spend(indexed, made_coins[0]))), None)
         indexed.unloadwallet()
         self.filters_synced(other)
-        with other.assert_debug_log(["fast variant using block filters", "they sign with a state now"]):
+        with other.assert_debug_log(["post-quantum addresses made after stateful signing was turned on", "they sign with a state now"], unexpected_msgs=["fast variant using block filters"]):
             other.loadwallet("indexed")
         info = indexed.pqgetwalletinfo()
         assert "stateful_scan_waiting" not in info
@@ -1343,6 +1345,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.dest = node.get_wallet_rpc(self.default_wallet_name).getnewaddress()
         if self.options.unloaded:
             self.a_wallet_that_was_not_there_is_told_of_a_second_signer(node, other)
+            return
+        if self.options.autoscan:
+            self.a_wallet_looks_through_the_chain_by_itself(node, other, pruned)
             return
 
         self.log.info("Only a wallet that has just made its seed can be told to sign statefully, and only with the promise")
@@ -1691,8 +1696,6 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             n.stderr.seek(0)
             n.stderr.truncate()
 
-        self.a_wallet_looks_through_the_chain_by_itself(node, other)
-
     def a_wallet_that_was_not_there_is_told_of_a_second_signer(self, node, other):
         """The node keeps the keys a wallet named, and what it verified under them, when the wallet is
         unloaded and when the node stops, and writes what it records to its disk before it answers
@@ -1765,31 +1768,158 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.start_node(0, PQ_ARGS)
         told_when_loaded("busy", address, coins[1])
 
-    def a_wallet_looks_through_the_chain_by_itself(self, node, other):
+    def own_scans(self, node, wallet_name):
+        """The scans a wallet ran for its late addresses, as the node's log has them: (first block, last block, addresses), and (first, last looked through, blocks read)."""
+        log = node.debug_log_path.read_text(encoding="utf-8")
+        begun = [tuple(map(int, m)) for m in re.findall(rf"\[{wallet_name}\] Looking through blocks (\d+) to (\d+) for (\d+) post-quantum addresses made after stateful signing was turned on", log)]
+        ended = [tuple(map(int, m)) for m in re.findall(rf"\[{wallet_name}\] Looked through blocks (\d+) to (\d+) for those addresses and read (\d+) of them", log)]
+        return begun, ended
+
+    def a_wallet_looks_through_the_chain_by_itself(self, node, other, pruned):
         self.log.info("With an index of block filters a wallet looks through the chain for its late addresses by itself, within a minute: no load and no call")
-        for name in other.listwallets():
-            other.unloadwallet(name)
         self.restart_node(1, extra_args=PQ_ARGS + ["-blockfilterindex=1"])
+        # (the third node prunes and has the index as well: nothing is pruned yet)
+        self.restart_node(2, extra_args=PQ_ARGS + ["-prune=1", "-fastprune", "-txindex=0", "-blockfilterindex=1"])
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
         ready = 5  # (-pqkeypool, its default)
         own = self.stateful_wallet(other, "scansitself")
+        birth = other.getblockcount()
         self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
-        scans = other.debug_log_path.read_text().count("fast variant using block filters")
         addresses = [own.pqgetnewaddress() for _ in range(4 * ready)]
+        waiting = own.pqgetwalletinfo()["stateful_scan_waiting"]
+        assert_greater_than(waiting, 3 * ready - 1)
         coins = [self.fund(address, 1, sync=False)[0] for address in addresses]
         self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
         self.filters_synced(other)
+        whole_scans = other.debug_log_path.read_text(encoding="utf-8").count("Rescan started from block")
         # (the scheduler would get there within a minute: it is moved forward)
         other.mockscheduler(61)
         self.wait_until(lambda: "stateful_scan_waiting" not in own.pqgetwalletinfo(), timeout=120)
-        assert_greater_than(other.debug_log_path.read_text().count("fast variant using block filters"), scans)
         sizes = [len(shrincs_signature(other, self.spend(own, coin))) for coin in coins]
         stateless = sum(1 for size in sizes if size > SHRINCS_LAST_STATEFUL_SIG)
         self.log.info(f"RESULT scansitself: {len(coins)} addresses, {ready} ready: after the scan that the wallet runs by itself "
                       f"{stateless} of {len(coins)} payments sign without a state ({sum(sizes)} bytes of signatures, {sum(sizes) // len(coins)} for a payment)")
         assert_equal(stateless, 0)
+        # It looked for those addresses and no others, in the blocks up to the one they were made
+        # at, and had no block to read: nothing paid them before they were made. The scan of
+        # every script of the wallet did not run.
+        begun, ended = self.own_scans(other, "scansitself")
+        assert_equal(begun, [(birth + 1, birth + 1, waiting)])
+        assert_equal(ended, [(birth + 1, birth + 1, 0)])
+        assert_equal(other.debug_log_path.read_text(encoding="utf-8").count("Rescan started from block"), whole_scans)
+
+        self.log.info("The next time it looks for the addresses made since, and not again for the ones before: the blocks that pay those are not read")
+        self.generate(node, 3, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
+        more = [own.pqgetnewaddress() for _ in range(ready)]
+        made_at = other.getblockcount()
+        assert_equal(own.pqgetwalletinfo()["stateful_scan_waiting"], ready)
+        self.filters_synced(other)
+        other.mockscheduler(61)
+        self.wait_until(lambda: "stateful_scan_waiting" not in own.pqgetwalletinfo(), timeout=120)
+        begun, ended = self.own_scans(other, "scansitself")
+        # (from the block after the permission: no scan before this one looked for these scripts)
+        assert_equal(begun[1:], [(birth + 1, made_at, ready)])
+        assert_equal(ended[1:], [(birth + 1, made_at, 0)])
+        assert_equal(other.debug_log_path.read_text(encoding="utf-8").count("Rescan started from block"), whole_scans)
+        self.log.info(f"RESULT scansitself: the second scan looked for {ready} addresses in blocks {birth + 1} to {made_at}, one of which pays {len(coins)} earlier addresses of the wallet, and read {ended[1][2]} blocks")
+        assert not self.address_info(own, more[-1]).get("shrincs_waits_for_scan")
         own.unloadwallet()
+
+        self.log.info("That scan finds a copy that was at an address before the wallet")
+        there, here, _, _ = self.twins("farauto", 1)
+        far = [there.pqgetnewaddress() for _ in range(9)][-1]
+        there.rescanblockchain(there.pqgetwalletinfo()["stateful_scan_from"])
+        (far_coin,) = self.fund(far, 1)
+        spent = self.spend(there, far_coin)
+        assert_equal(state_of(shrincs_signature(node, spent)), 0)
+        node.sendrawtransaction(spent)
+        self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
+        assert_equal([here.pqgetnewaddress() for _ in range(9)][-1], far)
+        assert_equal(here.pqgetwalletinfo()["stateful_allowed"], True)
+        self.filters_synced(other)
+        other.mockscheduler(61)
+        self.wait_until(lambda: here.pqgetwalletinfo()["stateful_allowed"] is False, timeout=120)
+        assert "another wallet" in here.pqgetwalletinfo()["stateful_ended"]
+        _, ended = self.own_scans(other, "farauto")
+        assert_greater_than(ended[-1][2], 0)
+        here.unloadwallet()
+        there.unloadwallet()
+
+        self.log.info("On a node that has pruned a block which may pay one of the addresses, the wallet stops looking for that address and says so; for the others it goes on")
+        self.sync_blocks()
+        kept = self.stateful_wallet(pruned, "prunedscan")
+        birth = pruned.getblockcount()
+        kept.unloadwallet()
+        self.copy_to_other_datadir("prunedscan", pruned, node)
+        pruned.loadwallet("prunedscan")
+        node.loadwallet("prunedscan")
+        copy = node.get_wallet_rpc("prunedscan")
+        # The copy is paid at an address that the wallet has not made yet
+        far = [copy.pqgetnewaddress() for _ in range(9)][-1]
+        self.fund(far, 1)
+        paid_at = node.getblockcount()
+        # (a file of blocks is pruned when every block in it is old enough)
+        for _ in range(8):
+            self.generate(node, 200)
+            if pruned.pruneblockchain(pruned.getblockcount() - 288) > paid_at:
+                break
+        assert_greater_than(pruned.pruneblockchain(pruned.getblockcount() - 288), paid_at)
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", pruned.getblock, pruned.getblockhash(paid_at))
+        made = [kept.pqgetnewaddress() for _ in range(9)]
+        assert_equal(made[-1], far)
+        made_at = pruned.getblockcount()
+        waiting = kept.pqgetwalletinfo()["stateful_scan_waiting"]
+        assert_greater_than(waiting, 3)
+        assert "pq_stateful_scan_lacks_block" not in kept.getwalletinfo()
+        self.filters_synced(pruned)
+        pruned.mockscheduler(61)
+        self.wait_until(lambda: kept.pqgetwalletinfo()["stateful_scan_waiting"] == 1, timeout=120)
+        info = kept.pqgetwalletinfo()
+        assert_equal((info["stateful_allowed"], info["stateful_scan_lacks_block"], info["stateful_scan_pruned_height"]), (True, 1, paid_at))
+        assert any(f"this node has pruned block {paid_at}" in w for w in info["warnings"]), info["warnings"]
+        assert not any("until the wallet has looked through the chain" in w for w in info["warnings"]), info["warnings"]
+        told = kept.getwalletinfo()["pq_stateful_scan_lacks_block"]
+        assert told.startswith("1 post-quantum addresses") and f"has pruned block {paid_at}" in told, told
+        assert_equal([a for a in made if self.address_info(kept, a).get("shrincs_waits_for_scan")], [far])
+        begun, ended = self.own_scans(pruned, "prunedscan")
+        assert_equal((begun, ended), ([(birth + 1, made_at, waiting)], [(birth + 1, made_at, 0)]))
+        # The address signs, on the stateless path
+        (own_coin,) = self.fund(far, 1, 4)
+        assert_equal(state_of(shrincs_signature(pruned, self.spend(kept, own_coin, 4))), None)
+        # The wallet does not try again for that address. For the ones it makes after, it
+        # looks, and the pruned block does not stop them: its filter does not match them
+        later = [kept.pqgetnewaddress() for _ in range(ready)]
+        later_at = pruned.getblockcount()
+        assert_equal(kept.pqgetwalletinfo()["stateful_scan_waiting"], ready + 1)
+        self.filters_synced(pruned)
+        pruned.mockscheduler(61)
+        self.wait_until(lambda: kept.pqgetwalletinfo()["stateful_scan_waiting"] == 1, timeout=120)
+        begun, ended = self.own_scans(pruned, "prunedscan")
+        assert_equal((begun[1:], ended[1:]), ([(birth + 1, later_at, ready)], [(birth + 1, later_at, 0)]))
+        assert not self.address_info(kept, later[-1]).get("shrincs_waits_for_scan")
+        assert_equal(kept.pqgetwalletinfo()["stateful_scan_lacks_block"], 1)
+        pruned.mockscheduler(61)
+        time.sleep(1)
+        pruned.mockscheduler(61)
+        time.sleep(1)
+        assert_equal(len(self.own_scans(pruned, "prunedscan")[0]), 2)
+
+        self.log.info("In a node that has the block, the wallet goes on from where that scan ended, and finds the copy")
+        kept.unloadwallet()
+        self.copy_to_other_datadir("prunedscan", pruned, other)
+        self.filters_synced(other)
+        other.loadwallet("prunedscan")
+        moved = other.get_wallet_rpc("prunedscan")
+        begun, ended = self.own_scans(other, "prunedscan")
+        assert_equal(begun, [(paid_at, made_at, 1)])
+        assert_greater_than(ended[0][2], 0)
+        info = moved.pqgetwalletinfo()
+        assert_equal(info["stateful_allowed"], False)
+        assert "another wallet" in info["stateful_ended"], info
+        assert "pq_stateful_scan_lacks_block" not in moved.getwalletinfo()
+        moved.unloadwallet()
+        copy.unloadwallet()
 
 
 if __name__ == '__main__':

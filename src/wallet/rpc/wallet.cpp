@@ -26,6 +26,7 @@
 #include <wallet/bip39.h>
 #include <wallet/context.h>
 #include <wallet/receive.h>
+#include <wallet/pqscriptpubkeyman.h>
 #include <wallet/rpc/wallet.h>
 #include <wallet/rpc/util.h>
 #include <wallet/scriptpubkeyman.h>
@@ -166,6 +167,7 @@ static RPCHelpMan getwalletinfo()
                         {RPCResult::Type::BOOL, "external_signer", "whether this wallet is configured to use an external signer such as a hardware wallet"},
                         {RPCResult::Type::BOOL, "blank", "Whether this wallet intentionally does not contain any keys, scripts, or descriptors"},
                         {RPCResult::Type::NUM_TIME, "birthtime", /*optional=*/true, "The start time for blocks scanning. It could be modified by (re)importing any descriptor with an earlier timestamp."},
+                        {RPCResult::Type::STR, "pq_stateful_scan_lacks_block", /*optional=*/true, "Only if post-quantum addresses of this wallet stay on the stateless path because this node has pruned a block that the wallet would have to read for them: how many, and which block (see pqgetwalletinfo)"},
                         RESULT_LAST_PROCESSED_BLOCK,
                     },
                 },
@@ -249,6 +251,11 @@ static RPCHelpMan getwalletinfo()
     obj.pushKV("blank", pwallet->IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET));
     if (int64_t birthtime = pwallet->GetBirthTime(); birthtime != UNKNOWN_TIME) {
         obj.pushKV("birthtime", birthtime);
+    }
+    if (const PQScriptPubKeyMan* pq_man{pwallet->PeekPQScriptPubKeyMan()}) {
+        if (const auto lacking{pq_man->ScanLacksBlocks()}) {
+            obj.pushKV("pq_stateful_scan_lacks_block", strprintf("%u post-quantum addresses made after stateful signing was turned on stay on the stateless path: this node has pruned block %d, which may pay one of them, and the wallet does not look again while it is loaded here", lacking->first, lacking->second));
+        }
     }
 
     AppendLastProcessedBlock(obj, *pwallet);

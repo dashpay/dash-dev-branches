@@ -96,11 +96,20 @@ struct PQKeyState {
     //! Not stored: the record was written by a version without the rule (CommitLoad has
     //! such a key wait for a scan).
     bool before_scan_rule{false};
+    //! While the key waits (scan_to is not -1): -1, or the height up to which a scan that ended
+    //! early has looked for the script, and the block there. The next scan goes on after it
+    //! if that block is still in the chain.
+    int32_t scanned_to{-1};
+    uint256 scanned_to_hash{};
+    //! Not stored: -1, or the height of a block that may pay the key and that this node has
+    //! pruned. No scan on this node gets the key past it.
+    int32_t scan_lacks_block{-1};
 
     template <typename Stream>
     void Serialize(Stream& s) const
     {
         s << next << reused << scan_to << scan_to_hash << made_at_unknown;
+        if (scan_to >= 0 && scanned_to >= 0) s << scanned_to << scanned_to_hash;
     }
 
     template <typename Stream>
@@ -114,6 +123,15 @@ struct PQKeyState {
         if (!s.empty()) s >> scan_to;
         if (!s.empty()) s >> scan_to_hash;
         if (!s.empty()) s >> made_at_unknown;
+        scanned_to = -1;
+        scanned_to_hash.SetNull();
+        scan_lacks_block = -1;
+        if (!s.empty()) s >> scanned_to;
+        if (!s.empty()) s >> scanned_to_hash;
+        if (scan_to < 0 || scanned_to < 0) {
+            scanned_to = -1;
+            scanned_to_hash.SetNull();
+        }
     }
 };
 
@@ -383,6 +401,30 @@ public:
      * Those of them that were made at or before end_height sign with a state from now on.
      */
     void NoteScanned(const std::set<KeyId>& keys, int start_height, int end_height);
+    /** What a scan for one key that waits has to do: look for the script in every block of the chain from one height to another. */
+    struct ScanNeed {
+        KeyId id;
+        CScript script;
+        int from;
+        int to;
+    };
+    /**
+     * That, for every key that waits and that a scan on this node can still do something for.
+     * lower is the first block that may hold something of another signer
+     * (CWallet::PQStatefulScanStart). A key that an earlier scan has looked for up to a block
+     * which is_in_chain says the chain still has at that height begins after it.
+     */
+    std::vector<ScanNeed> ScanNeeds(int lower, const std::function<bool(int, const uint256&)>& is_in_chain) const;
+    /**
+     * A scan has looked for the script of each of these keys in every block from the height
+     * given with the key to end_height, where the block is end_hash. A key made at or before
+     * end_height signs with a state from now on; for another, the next scan goes on from there.
+     */
+    void NoteScannedFor(const std::map<KeyId, int>& from, int end_height, const uint256& end_hash);
+    /** The block at this height may pay these keys, and the node has pruned it: no scan on this node gets them further. */
+    void NoteScanLacksBlock(const std::set<KeyId>& keys, int height);
+    /** How many keys wait for a scan that this node cannot do, and the lowest block that it lacks for one of them. */
+    std::optional<std::pair<unsigned int, int>> ScanLacksBlocks() const;
     /** The block the wallet was at when it was allowed to sign with a state; height -1 if a version that did not record it gave the permission. */
     std::optional<std::pair<int, uint256>> StatefulBirth() const;
     /**

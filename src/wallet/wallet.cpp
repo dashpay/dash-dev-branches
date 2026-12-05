@@ -2632,24 +2632,140 @@ std::optional<int> CWallet::PQStatefulScanStart() const
 
 bool CWallet::ScanForPQStatefulKeys()
 {
-    int start_height;
-    uint256 start_hash;
+    using KeyId = PQScriptPubKeyMan::KeyId;
+    std::vector<PQScriptPubKeyMan::ScanNeed> needs;
+    uint256 tip_hash;
+    int tip_height;
     {
         LOCK(cs_wallet);
-        const auto start{PQStatefulScanStart()};
-        if (!start || !chain().findAncestorByHeight(m_last_block_processed, *start, FoundBlock().hash(start_hash))) return false;
-        start_height = *start;
+        const auto lower{PQStatefulScanStart()};
+        if (!lower) return false;
+        tip_hash = m_last_block_processed;
+        tip_height = m_last_block_processed_height;
+        needs = m_pq_spk_man->ScanNeeds(*lower, [&](int height, const uint256& hash) {
+            uint256 there;
+            return chain().findAncestorByHeight(tip_hash, height, FoundBlock().hash(there)) && there == hash;
+        });
     }
+    if (needs.empty()) return true;
     WalletRescanReserver reserver(*this);
     if (!reserver.reserve()) return false;
-    WalletLogPrintf("Looking through the chain from block %d on for the post-quantum addresses made after stateful signing was turned on\n", start_height);
-    return ScanForWalletTransactions(start_hash, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false).status == ScanResult::SUCCESS;
+
+    GCSFilter::ElementSet scripts;
+    std::map<KeyId, int> begun_at;
+    int first{std::numeric_limits<int>::max()};
+    int last{-1};
+    const auto look_for = [&] {
+        scripts.clear();
+        begun_at.clear();
+        for (const auto& need : needs) {
+            scripts.emplace(need.script.begin(), need.script.end());
+            begun_at.emplace(need.id, need.from);
+        }
+    };
+    look_for();
+    for (const auto& need : needs) {
+        first = std::min(first, need.from);
+        last = std::max(last, need.to);
+    }
+    last = std::min(last, tip_height);
+
+    // The block before the first, which a key whose first block is above its last has been looked for up to
+    int done_height{first - 1};
+    uint256 done_hash;
+    if (done_height >= 0) chain().findAncestorByHeight(tip_hash, done_height, FoundBlock().hash(done_hash));
+    const auto note = [&](const std::map<KeyId, int>& keys) {
+        LOCK(cs_wallet);
+        if (m_pq_spk_man) m_pq_spk_man->NoteScannedFor(keys, done_height, done_hash);
+    };
+    if (first > last) {
+        note(begun_at);
+        return true;
+    }
+    uint256 block_hash;
+    if (!chain().findAncestorByHeight(tip_hash, first, FoundBlock().hash(block_hash))) return false;
+    WalletLogPrintf("Looking through blocks %d to %d for %u post-quantum addresses made after stateful signing was turned on\n", first, last, needs.size());
+
+    unsigned int blocks_read{0};
+    bool completed{false};
+    WalletBatch batch(GetDatabase());
+    for (int height = first; !fAbortRescan && !chain().shutdownRequested(); ++height) {
+        bool still_active{false};
+        bool has_next{false};
+        uint256 next_hash;
+        if (!chain().findBlock(block_hash, FoundBlock().inActiveChain(still_active).nextBlock(FoundBlock().inActiveChain(has_next).hash(next_hash))) || !still_active) break;
+        const std::optional<bool> matches{chain().blockFilterMatchesAny(BlockFilterType::BASIC_FILTER, block_hash, scripts)};
+        if (!matches.has_value() || *matches) {
+            CBlock block;
+            chain().findBlock(block_hash, FoundBlock().data(block));
+            if (block.IsNull()) {
+                if (!chain().havePruned()) break;
+                // The block is gone for good. The keys whose scripts its filter matches, or all
+                // of them if it has no filter, can go no further on this node; the scan goes
+                // on for the others.
+                std::set<KeyId> stuck;
+                std::map<KeyId, int> stuck_begun_at;
+                std::vector<PQScriptPubKeyMan::ScanNeed> others;
+                for (auto& need : needs) {
+                    bool may_be_paid{need.from <= height && height <= need.to};
+                    if (may_be_paid && matches.has_value()) {
+                        GCSFilter::ElementSet its_script;
+                        its_script.emplace(need.script.begin(), need.script.end());
+                        may_be_paid = chain().blockFilterMatchesAny(BlockFilterType::BASIC_FILTER, block_hash, its_script).value_or(true);
+                    }
+                    if (may_be_paid) {
+                        stuck.insert(need.id);
+                        stuck_begun_at.emplace(need.id, need.from);
+                    } else {
+                        others.push_back(std::move(need));
+                    }
+                }
+                note(stuck_begun_at);
+                {
+                    LOCK(cs_wallet);
+                    if (m_pq_spk_man) m_pq_spk_man->NoteScanLacksBlock(stuck, height);
+                }
+                needs = std::move(others);
+                look_for();
+                if (needs.empty()) {
+                    completed = true;
+                    break;
+                }
+            } else {
+                LOCK(cs_wallet);
+                // (a block that left the chain while it was read is not taken for one of the chain)
+                bool active_now{false};
+                if (!chain().findBlock(block_hash, FoundBlock().inActiveChain(active_now)) || !active_now) break;
+                for (size_t pos = 0; pos < block.vtx.size(); ++pos) {
+                    SyncTransaction(block.vtx[pos], TxStateConfirmed{block_hash, height, static_cast<int>(pos)}, batch, /*update_tx=*/true, /*rescanning_old_block=*/true);
+                }
+                ++blocks_read;
+            }
+        }
+        done_height = height;
+        done_hash = block_hash;
+        if (height >= last) {
+            completed = true;
+            break;
+        }
+        if (!has_next) break;
+        block_hash = next_hash;
+    }
+    note(begun_at);
+    WalletLogPrintf("Looked through blocks %d to %d for those addresses and read %u of them%s\n", first, done_height, blocks_read, completed ? "" : ": not to the end, the next time goes on from there");
+    return completed;
 }
 
 void CWallet::MaybeStartPQStatefulScan()
 {
     if (!HaveChain() || IsScanning() || !chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) return;
-    if (WITH_LOCK(cs_wallet, return !m_pq_spk_man || m_pq_spk_man->KeysWaitingForScan().empty())) return;
+    {
+        // (the keys that a scan here can do nothing for, for want of a pruned block, do not start one)
+        LOCK(cs_wallet);
+        if (!m_pq_spk_man) return;
+        const auto lacking{m_pq_spk_man->ScanLacksBlocks()};
+        if (m_pq_spk_man->KeysWaitingForScan().size() <= (lacking ? lacking->first : 0)) return;
+    }
     LOCK(m_pq_scan_mutex);
     if (m_pq_scan_stopped || m_pq_scan_running) return;
     // The one before has ended. If it did not complete (another scan held the wallet, a block

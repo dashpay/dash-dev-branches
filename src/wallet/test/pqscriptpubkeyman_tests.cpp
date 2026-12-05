@@ -1892,6 +1892,101 @@ BOOST_AUTO_TEST_CASE(a_key_made_after_the_permission_waits_for_a_scan)
     BOOST_CHECK(!Spend(a.man, distant, 9).IsStateful());
 }
 
+BOOST_AUTO_TEST_CASE(a_scan_for_late_keys_looks_for_them_alone_and_goes_on_where_the_last_one_ended)
+{
+    TestWallet w{m_node.chain.get(), 47, true};
+    const CTxDestination early{w.NewAddress(PQAddressType::SHRINCS)};
+    const auto chain_has = [](int height, const uint256& hash) { return hash == uint256{static_cast<uint8_t>(height)}; };
+    BOOST_CHECK(w.man.ScanNeeds(101, chain_has).empty());
+
+    w.position = std::pair{120, uint256{120}};
+    CTxDestination late;
+    for (unsigned int i = 0; i < TEST_KEYPOOL + 2; ++i) late = w.NewAddress(PQAddressType::SHRINCS);
+    BOOST_REQUIRE(w.Info(late).waits_for_scan);
+    const auto key_of = [&](const CTxDestination& dest) { return PQScriptPubKeyMan::KeyId{PQAddressType::SHRINCS, w.Info(dest).index}; };
+
+    // What a scan has to do names the keys that wait, each with its script, and no other key of the wallet
+    auto needs{w.man.ScanNeeds(101, chain_has)};
+    BOOST_REQUIRE_EQUAL(needs.size(), w.man.KeysWaitingForScan().size());
+    BOOST_CHECK(std::none_of(needs.begin(), needs.end(), [&](const auto& need) { return need.script == GetScriptForDestination(early); }));
+    const auto of_late{std::find_if(needs.begin(), needs.end(), [&](const auto& need) { return need.id == key_of(late); })};
+    BOOST_REQUIRE(of_late != needs.end());
+    BOOST_CHECK(of_late->script == GetScriptForDestination(late));
+    BOOST_CHECK_EQUAL(of_late->from, 101);
+    BOOST_CHECK_EQUAL(of_late->to, 120);
+    std::map<PQScriptPubKeyMan::KeyId, int> begun;
+    for (const auto& need : needs) begun.emplace(need.id, need.from);
+
+    // A scan that began above the block after the permission has skipped blocks: it counts for nothing
+    std::map<PQScriptPubKeyMan::KeyId, int> skipped;
+    for (const auto& need : needs) skipped.emplace(need.id, 102);
+    w.man.NoteScannedFor(skipped, 120, uint256{120});
+    BOOST_CHECK_EQUAL(w.man.KeysWaitingForScan().size(), needs.size());
+    BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, w.Info(late).index)->scanned_to, -1);
+
+    // One that ended early, at block 110, is kept
+    w.man.NoteScannedFor(begun, 110, uint256{110});
+    BOOST_CHECK(w.Info(late).waits_for_scan);
+    BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, w.Info(late).index)->scanned_to, 110);
+    BOOST_CHECK(w.StoredState(PQAddressType::SHRINCS, w.Info(late).index)->scanned_to_hash == uint256{110});
+    BOOST_CHECK(!Spend(w.man, late, 1).IsStateful());
+    // The next goes on after it while the chain still has that block, and from the beginning when it has not
+    needs = w.man.ScanNeeds(101, chain_has);
+    BOOST_CHECK(std::all_of(needs.begin(), needs.end(), [](const auto& need) { return need.from == 111; }));
+    const auto other_chain{w.man.ScanNeeds(101, [](int, const uint256&) { return false; })};
+    BOOST_CHECK(std::all_of(other_chain.begin(), other_chain.end(), [](const auto& need) { return need.from == 101; }));
+    // (a scan that leaves a gap after the last one counts for nothing)
+    std::map<PQScriptPubKeyMan::KeyId, int> gap;
+    for (const auto& need : needs) gap.emplace(need.id, 112);
+    w.man.NoteScannedFor(gap, 120, uint256{120});
+    BOOST_CHECK(w.Info(late).waits_for_scan);
+
+    // A block that the node has pruned may pay one of the keys: that key is not looked for again
+    // here, and the others are
+    BOOST_CHECK(!w.man.ScanLacksBlocks());
+    w.man.NoteScanLacksBlock({key_of(late)}, 115);
+    const auto lacking{w.man.ScanLacksBlocks()};
+    BOOST_REQUIRE(lacking);
+    BOOST_CHECK_EQUAL(lacking->first, 1U);
+    BOOST_CHECK_EQUAL(lacking->second, 115);
+    needs = w.man.ScanNeeds(101, chain_has);
+    BOOST_CHECK_EQUAL(needs.size() + 1, w.man.KeysWaitingForScan().size());
+    BOOST_CHECK(std::none_of(needs.begin(), needs.end(), [&](const auto& need) { return need.id == key_of(late); }));
+    const auto warnings{w.man.Warnings()};
+    BOOST_CHECK(std::any_of(warnings.begin(), warnings.end(), [](const std::string& warning) { return warning.find("has pruned block 115") != std::string::npos; }));
+    BOOST_CHECK(w.Info(late).waits_for_scan);
+    BOOST_CHECK(!Spend(w.man, late, 2).IsStateful());
+
+    // The rest of the scan lets the others sign with a state
+    begun.clear();
+    for (const auto& need : needs) begun.emplace(need.id, need.from);
+    w.man.NoteScannedFor(begun, 120, uint256{120});
+    BOOST_CHECK_EQUAL(w.man.KeysWaitingForScan().size(), 1U);
+    BOOST_CHECK(w.man.ScanNeeds(101, chain_has).empty());
+    for (const auto& [id, from] : begun) {
+        const auto state{w.StoredState(id.first, id.second)};
+        BOOST_REQUIRE(state);
+        BOOST_CHECK_EQUAL(state->scan_to, -1);
+        BOOST_CHECK_EQUAL(state->scanned_to, -1);
+    }
+
+    // The wallet as it is when it is opened again, in a node which has the blocks: what the scan
+    // has looked through is in the file, and that the other node lacked a block is not. It
+    // looks for the key again, from where the scan ended.
+    {
+        TestWallet elsewhere{m_node.chain.get(), 47, false, w.Records(), w.permit_dir};
+        elsewhere.position = w.position;
+        BOOST_CHECK(!elsewhere.man.ScanLacksBlocks());
+        const auto there{elsewhere.man.ScanNeeds(101, chain_has)};
+        BOOST_REQUIRE_EQUAL(there.size(), 1U);
+        BOOST_CHECK(there.front().id == key_of(late));
+        BOOST_CHECK_EQUAL(there.front().from, 111);
+        elsewhere.man.NoteScannedFor({{there.front().id, there.front().from}}, 120, uint256{120});
+        BOOST_CHECK(elsewhere.man.KeysWaitingForScan().empty());
+        BOOST_CHECK(Spend(elsewhere.man, late, 3).IsStateful());
+    }
+}
+
 BOOST_AUTO_TEST_CASE(a_scan_lets_a_late_key_sign_with_a_state)
 {
     TestWallet w{m_node.chain.get(), 32, true};

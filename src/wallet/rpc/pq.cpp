@@ -211,6 +211,8 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::STR, "stateful_waiting", /*optional=*/true, "Why SHRINCS keys sign on the stateless path for now although stateful signing is allowed: what the wallet waits for"},
                 {RPCResult::Type::NUM, "stateful_scan_waiting", /*optional=*/true, "How many addresses were made after stateful signing was turned on and sign on the stateless path until the chain since then has been looked through for them: another copy of the wallet could have used them first"},
                 {RPCResult::Type::NUM, "stateful_scan_from", /*optional=*/true, "The height to give rescanblockchain for those addresses. With -blockfilterindex the wallet does this itself when it is loaded"},
+                {RPCResult::Type::NUM, "stateful_scan_lacks_block", /*optional=*/true, "How many of those addresses the wallet cannot look through the chain for on this node, which has pruned a block that may pay them. They stay on the stateless path, and the wallet does not try again while it is loaded here"},
+                {RPCResult::Type::NUM, "stateful_scan_pruned_height", /*optional=*/true, "The lowest such block"},
                 {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed, also one that this version does not know (see warnings). Absent while a wallet whose records an earlier version wrote has not been unlocked, and for such records of a seed that the wallet does not hold"},
                 {RPCResult::Type::STR, "cannot_sign", /*optional=*/true, "If this version cannot sign for the coins at this wallet's post-quantum addresses: why. They are not spendable and are not chosen for a payment"},
                 {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes and hands out addresses in this wallet. Not for an earlier derivation, where it signs for the addresses there are so that the coins can be moved to another wallet, and not when the wallet's seed was replaced since its post-quantum addresses were made"},
@@ -262,6 +264,10 @@ RPCHelpMan pqgetwalletinfo()
     if (const auto scan_from{pwallet->PQStatefulScanStart()}) {
         result.pushKV("stateful_scan_waiting", static_cast<uint64_t>(man->KeysWaitingForScan().size()));
         result.pushKV("stateful_scan_from", *scan_from);
+        if (const auto lacking{man->ScanLacksBlocks()}) {
+            result.pushKV("stateful_scan_lacks_block", static_cast<uint64_t>(lacking->first));
+            result.pushKV("stateful_scan_pruned_height", lacking->second);
+        }
     }
     const auto cannot_sign{man->CannotSignReason()};
     if (const auto scheme{man->KeyScheme()}; scheme && *scheme != PQKeyScheme::UNKNOWN) {

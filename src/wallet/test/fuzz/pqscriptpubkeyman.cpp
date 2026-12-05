@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace wallet {
@@ -123,6 +124,25 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
         (void)man.ScanFromHeight();
         (void)man.StatefulBirth();
         man.NoteScanned(waiting, provider.ConsumeIntegralInRange<int>(0, 1000), provider.ConsumeIntegralInRange<int>(0, 1000));
+    }
+    {
+        // The scan that the wallet runs by itself: what it is told to do, and what it says it did
+        const bool chain_has_it{provider.ConsumeBool()};
+        const auto needs{man.ScanNeeds(provider.ConsumeIntegralInRange<int>(0, 1000), [&](int, const uint256&) { return chain_has_it; })};
+        std::map<PQScriptPubKeyMan::KeyId, int> begun;
+        std::set<PQScriptPubKeyMan::KeyId> lacking;
+        for (const auto& need : needs) {
+            assert(need.from >= 0 && need.to >= 0);
+            assert(man.IsMine(need.script) == ISMINE_SPENDABLE);
+            begun.emplace(need.id, provider.ConsumeBool() ? need.from : provider.ConsumeIntegralInRange<int>(0, 1000));
+            if (provider.ConsumeBool()) lacking.insert(need.id);
+        }
+        const int end_height{provider.ConsumeIntegralInRange<int>(-1, 1000)};
+        man.NoteScannedFor(begun, end_height, uint256{static_cast<uint8_t>(end_height & 0xff)});
+        man.NoteScanLacksBlock(lacking, provider.ConsumeIntegralInRange<int>(0, 1000));
+        const auto lacks{man.ScanLacksBlocks()};
+        assert(!lacks || (lacks->first <= man.KeysWaitingForScan().size() && lacks->first <= lacking.size()));
+        for (const auto& need : man.ScanNeeds(0, [](int, const uint256&) { return true; })) assert(!lacking.count(need.id));
     }
     for (const PQAddressType type : PQ_ADDRESS_TYPES) {
         (void)man.PeekPQDestination(type);

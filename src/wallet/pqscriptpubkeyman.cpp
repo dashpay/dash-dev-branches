@@ -1550,9 +1550,14 @@ std::vector<std::string> PQScriptPubKeyMan::Warnings() const
     if (m_meta) {
         if (bilingual_str why; !MayMakeAddresses(why)) out.push_back(why.original);
     }
-    if (const auto waiting{KeysWaitingForScan()}; !waiting.empty()) {
-        out.push_back(strprintf("%u post-quantum addresses were made after stateful signing was turned on and sign on the stateless path until the wallet has looked through the chain since then for them: another copy of this wallet could have used them first. With -blockfilterindex the wallet does that when it is loaded; otherwise run rescanblockchain from the height that pqgetwalletinfo gives as stateful_scan_from.",
-                                waiting.size()));
+    const auto lacking{ScanLacksBlocks()};
+    if (lacking) {
+        out.push_back(strprintf("%u post-quantum addresses were made after stateful signing was turned on and sign on the stateless path, which is safe and costs larger signatures: the wallet has to look through the chain since then for them, and this node has pruned block %d, which may pay one of them. Load the wallet in a node that has the blocks from %d on, or keep to the stateless path.",
+                                lacking->first, lacking->second, ScanStart()));
+    }
+    if (const size_t waiting{KeysWaitingForScan().size() - (lacking ? lacking->first : 0)}; waiting > 0) {
+        out.push_back(strprintf("%zu post-quantum addresses were made after stateful signing was turned on and sign on the stateless path until the wallet has looked through the chain since then for them: another copy of this wallet could have used them first. With -blockfilterindex the wallet does that when it is loaded; otherwise run rescanblockchain from the height that pqgetwalletinfo gives as stateful_scan_from.",
+                                waiting));
     }
     if (const std::string waiting{StatefulWaitingReason()}; !waiting.empty()) {
         out.push_back(strprintf("SHRINCS keys sign on the stateless path until this wallet has caught up with the chain (%s): it may not have seen every signature made with its keys.", waiting));
@@ -1705,11 +1710,103 @@ void PQScriptPubKeyMan::NoteScanned(const std::set<KeyId>& keys, int start_heigh
         updated.scan_to = -1;
         updated.scan_to_hash.SetNull();
         updated.made_at_unknown = false;
+        updated.scanned_to = -1;
+        updated.scanned_to_hash.SetNull();
+        updated.scan_lacks_block = -1;
         if (!batch.WritePQState(static_cast<uint8_t>(id.first), id.second, updated)) continue;
         it->second = updated;
         ++covered;
     }
     if (covered > 0) LogPrintf("PQScriptPubKeyMan: the chain from block %d on was looked through for %u addresses made after stateful signing was turned on: they sign with a state now\n", start_height, covered);
+}
+
+std::vector<PQScriptPubKeyMan::ScanNeed> PQScriptPubKeyMan::ScanNeeds(int lower, const std::function<bool(int, const uint256&)>& is_in_chain) const
+{
+    LOCK(m_wallet_mutex);
+    std::vector<ScanNeed> out;
+    if (!IsStatefulAllowed()) return out;
+    // Keys made in one batch were looked for up to the same block: the chain is asked once
+    std::map<std::pair<int32_t, uint256>, bool> asked;
+    for (const auto& [id, state] : m_states) {
+        if (state.scan_to < 0 || state.next >= SHRINCS_CAPACITY || state.scan_lacks_block >= 0) continue;
+        const auto entry = m_entries.find(id);
+        if (entry == m_entries.end()) continue;
+        int from{lower};
+        if (state.scanned_to >= 0 && state.scanned_to < std::numeric_limits<int32_t>::max()) {
+            const auto [it, is_new] = asked.try_emplace({state.scanned_to, state.scanned_to_hash}, false);
+            if (is_new) it->second = is_in_chain(state.scanned_to, state.scanned_to_hash);
+            if (it->second) from = std::max(from, state.scanned_to + 1);
+        }
+        out.push_back({id, entry->second.script, from, state.scan_to});
+    }
+    return out;
+}
+
+void PQScriptPubKeyMan::NoteScannedFor(const std::map<KeyId, int>& from, int end_height, const uint256& end_hash)
+{
+    LOCK(m_wallet_mutex);
+    if (!IsStatefulAllowed() || from.empty()) return;
+    WalletBatch batch(m_storage.GetDatabase());
+    unsigned int covered{0};
+    for (const auto& [id, start_height] : from) {
+        const auto it = m_states.find(id);
+        if (it == m_states.end() || it->second.scan_to < 0) continue;
+        // Nothing is skipped: the scan began where the one before ended or below, or, if there was none before, at the first block that counts or below
+        const int64_t may_begin_at{it->second.scanned_to >= 0 ? int64_t{it->second.scanned_to} + 1 : int64_t{ScanStart()}};
+        if (start_height > may_begin_at) continue;
+        PQKeyState updated{it->second};
+        if (end_height >= updated.scan_to) {
+            updated.scan_to = -1;
+            updated.scan_to_hash.SetNull();
+            updated.made_at_unknown = false;
+            updated.scanned_to = -1;
+            updated.scanned_to_hash.SetNull();
+            updated.scan_lacks_block = -1;
+            ++covered;
+        } else if (end_height >= start_height && (end_height > updated.scanned_to || start_height <= ScanStart())) {
+            updated.scanned_to = end_height;
+            updated.scanned_to_hash = end_hash;
+        } else {
+            continue;
+        }
+        if (!batch.WritePQState(static_cast<uint8_t>(id.first), id.second, updated)) {
+            if (updated.scan_to < 0) --covered;
+            continue;
+        }
+        it->second = updated;
+    }
+    if (covered > 0) LogPrintf("PQScriptPubKeyMan: the chain up to block %d was looked through for %u addresses made after stateful signing was turned on: they sign with a state now\n", end_height, covered);
+}
+
+void PQScriptPubKeyMan::NoteScanLacksBlock(const std::set<KeyId>& keys, int height)
+{
+    LOCK(m_wallet_mutex);
+    unsigned int stopped{0};
+    for (const KeyId& id : keys) {
+        const auto it = m_states.find(id);
+        if (it == m_states.end() || it->second.scan_to < 0 || it->second.scan_lacks_block >= 0) continue;
+        it->second.scan_lacks_block = height;
+        ++stopped;
+    }
+    if (stopped > 0) {
+        LogPrintf("PQScriptPubKeyMan: block %d may pay %u addresses made after stateful signing was turned on, and this node has pruned it. They sign on the stateless path, and the wallet does not look again while it is loaded here. A node that has the blocks from %d on can look through them (rescanblockchain)\n",
+                  height, stopped, ScanStart());
+    }
+}
+
+std::optional<std::pair<unsigned int, int>> PQScriptPubKeyMan::ScanLacksBlocks() const
+{
+    LOCK(m_wallet_mutex);
+    if (!IsStatefulAllowed()) return std::nullopt;
+    unsigned int count{0};
+    int lowest{std::numeric_limits<int>::max()};
+    for (const auto& [id, state] : m_states) {
+        if (state.scan_to < 0 || state.next >= SHRINCS_CAPACITY || state.scan_lacks_block < 0) continue;
+        ++count;
+        lowest = std::min(lowest, state.scan_lacks_block);
+    }
+    if (count == 0) return std::nullopt;
+    return std::pair{count, lowest};
 }
 
 void PQScriptPubKeyMan::NotePaymentInBlock(const CScript& script, int height, const std::function<bool(const uint256&)>& is_at_or_below)
