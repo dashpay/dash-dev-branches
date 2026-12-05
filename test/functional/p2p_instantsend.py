@@ -422,11 +422,21 @@ class InstantSendTest(DashTestFramework):
         assert not isolated.getrawtransaction(tx.hash, True)['instantlock']
         assert not in_template(tx.hash)
         self.bump_mocktime(60)
+        # Invs a node sends in the same round as a pong arrive after it
+        recorder.sync_with_ping()
         recorder.sync_with_ping()
         with p2p_lock:
             assert tx.sha256 not in recorder.tx_invs
+        # Already in the mempool, but submitted here it would still never leave the node
+        assert_raises_rpc_error(-26, kind, isolated.sendrawtransaction, tx.serialize().hex())
+        # Another reason for refusing it comes first
+        unfunded = CTransaction(tx)
+        unfunded.vin = [CTxIn(COutPoint(0xdead, 0))]
+        assert_equal(isolated.testmempoolaccept([unfunded.serialize().hex()])[0]['reject-reason'], 'missing-inputs')
         peer.send_and_ping(lock)
         assert_bound(tx, conflict_2)
+        # Locked, it may be submitted here like any transaction
+        assert_equal(isolated.sendrawtransaction(tx.serialize().hex()), tx.hash)
         self.log.info("Locked, it is announced")
 
         def announced():
@@ -513,9 +523,10 @@ class InstantSendTest(DashTestFramework):
         self.bump_mocktime(10)
         self.wait_until(lambda: child_id in mn.get_node(self).getrawmempool())
         self.bump_mocktime(601)
-        block = self.generate(node, 1)[0]
-        assert {parent_id, child_id} <= set(node.getblock(block)['tx'])
-        self.wait_until(lambda: node.getrawtransaction(child_id, True)['instantlock_internal'])
+        with mn.get_node(self).assert_debug_log([f"txid={child_id}: retrying to lock"], timeout=30):
+            block = self.generate(node, 1)[0]
+            assert {parent_id, child_id} <= set(node.getblock(block)['tx'])
+            self.wait_until(lambda: node.getrawtransaction(child_id, True)['instantlock_internal'])
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
         self.restart_masternodes([mn])

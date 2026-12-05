@@ -7,5 +7,6 @@ Updated settings
   InstantSend-lock it while it is unconfirmed. Once it is in a block it is locked as before, so
   ChainLocks do not wait for it. An InstantSend-locked transaction is relayed and mined as usual.
   `sendrawtransaction` and `testmempoolaccept` refuse such a transaction submitted to the node itself
-  (reject reason `p2pk`), since the node would not relay it. Spending existing P2PK outputs and coinbase
-  outputs are not affected. The new option `-permitp2pk=1` restores the old behaviour.
+  (reject reason `p2pk`) unless it is InstantSend-locked, since the node would not relay it. Spending
+  existing P2PK outputs, coinbase outputs and asset unlocks are not affected. The new option
+  `-permitp2pk=1` restores the old behaviour.
