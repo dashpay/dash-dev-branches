@@ -348,13 +348,17 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("... also when it is spent to its address: a transaction that is in a block is asked for a lock again, and by then "
                       "its masternode has left the list. A node a block behind would hold that lock against the block that set the address")
         spent = self.new_masternode(22006, withdrawal)
+        self.generate(node, 3)  # every input is old enough for a lock: only the address stands against one
         spent_txid = node.sendrawtransaction(spend_collaterals(bank, [spent], {withdrawal: 1000}))
-        self.bury_tx(node, spent_txid)
-        assert not spent.listed(node)
-        assert not self.wait_until(lambda: any(self.locked_on(n, spent_txid) for n in self.nodes), timeout=8, do_assert=False)
-        self.bump_mocktime(1)
-        self.generate(node, 2)
-        assert not self.wait_until(lambda: any(self.locked_on(n, spent_txid) for n in self.nodes), timeout=4, do_assert=False)
+        # (a lock that is made may be dropped again at once, under a ChainLock: what the quorum's node does is in its log)
+        with self.nodes[3].assert_debug_log([f"txid={spent_txid}: spent a masternode collateral that had a predefined withdrawal address"],
+                                            unexpected_msgs=[f"TrySignInputLocks -- txid={spent_txid}"]):
+            self.bury_tx(node, spent_txid)
+            assert not spent.listed(node)
+            assert not self.wait_until(lambda: any(self.locked_on(n, spent_txid) for n in self.nodes), timeout=4, do_assert=False)
+            self.bump_mocktime(1)
+            self.generate(node, 2)
+            assert not self.wait_until(lambda: any(self.locked_on(n, spent_txid) for n in self.nodes), timeout=2, do_assert=False)
 
         self.generate(node, 8)  # a lock is kept for six blocks: the block that set the address is older than any lock a node weighs
         nothing_frees_it()
@@ -395,15 +399,15 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.connect_nodes(2, 0)
         self.sync_blocks()
         self.wait_until(lambda: to_first_txid not in lone.getrawmempool())
-        self.bump_mocktime(10 * 60 + 1)
-        self.generate(node, 1)
-        for n in self.nodes:
-            assert_equal(n.getrawtransaction(to_second_txid, 1)["confirmations"], 1)
-            assert not kept.listed(n)
-            assert_equal(n.getbestblockhash(), node.getbestblockhash())
-        assert_equal(node.gettxout(to_second_txid, 0)["scriptPubKey"]["address"], second)
-
-        assert not self.wait_until(lambda: any(self.locked_on(n, to_second_txid) for n in self.nodes), timeout=8, do_assert=False)
+        with self.nodes[3].assert_debug_log([], unexpected_msgs=[f"TrySignInputLocks -- txid={to_second_txid}"]):
+            self.bump_mocktime(10 * 60 + 1)
+            self.generate(node, 1)
+            for n in self.nodes:
+                assert_equal(n.getrawtransaction(to_second_txid, 1)["confirmations"], 1)
+                assert not kept.listed(n)
+                assert_equal(n.getbestblockhash(), node.getbestblockhash())
+            assert_equal(node.gettxout(to_second_txid, 0)["scriptPubKey"]["address"], second)
+            assert not self.wait_until(lambda: any(self.locked_on(n, to_second_txid) for n in self.nodes), timeout=4, do_assert=False)
 
 
 if __name__ == '__main__':

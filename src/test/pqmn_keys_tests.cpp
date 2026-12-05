@@ -341,7 +341,9 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
     // no path, nothing above the directory, no directory, and no link to a file elsewhere
     write(outside, hex);
     write(dir / "sub" / "inner", hex);
+#ifndef WIN32
     write(dir / "C:operator", hex); // a name that only the rule about colons refuses
+#endif
     fs::create_symlink(outside, dir / "link");
     for (const std::string& name : {fs::PathToString(outside), std::string{"../outside.seed"}, std::string{"sub/inner"},
                                     std::string{"sub\\inner"}, std::string{"sub"}, std::string{"."}, std::string{".."},

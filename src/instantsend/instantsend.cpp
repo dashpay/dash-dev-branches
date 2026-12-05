@@ -214,6 +214,13 @@ void CInstantSendManager::AddNonLockedTx(const CTransactionRef& tx, const CBlock
              tx->GetHash().ToString(), pindexMined ? pindexMined->GetBlockHash().ToString() : "");
 }
 
+const CBlockIndex* CInstantSendManager::GetNonLockedTxMinedBlock(const uint256& txid) const
+{
+    LOCK(cs_nonLocked);
+    const auto it{nonLockedTxs.find(txid)};
+    return it == nonLockedTxs.end() ? nullptr : it->second.pindexMined;
+}
+
 void CInstantSendManager::RemoveNonLockedTx(const uint256& txid, bool retryChildren, bool keepMined)
 {
     LOCK(cs_nonLocked);

@@ -19,6 +19,7 @@
 #include <llmq/signing_shares.h>
 #include <logging.h>
 #include <masternode/sync.h>
+#include <pqmn/deployment.h>
 #include <spork.h>
 #include <util/check.h>
 #include <util/helpers.h>
@@ -188,37 +189,40 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
         // can't lock TXs without inputs (e.g. quorum commitments)
         return false;
     }
-    {
-        // Where a masternode collateral with a withdrawal address goes is decided by that
-        // address, and no quorum signature has a say in it: a spend of one is confirmed by a
-        // block. An address is never removed, so no later block makes such a coin lockable.
-        // Nor does the block that spends it: the masternode leaves the list with that block, and
-        // a transaction that is in a block is asked for a lock again. It is judged by the list
-        // before its block as well. A node that has not connected that block still has the
-        // address, and would hold a lock on the spend against the block that set it.
-        // Whoever asks for a transaction of a block it has just connected says which block; a
-        // later attempt finds it in the transaction index. (Looked up only on a chain that can
-        // have these rules: elsewhere this costs nothing.)
-        uint256 mined_in_hash;
-        const bool mined{mined_in == nullptr && params.PqmnCanActivate() &&
-                         GetTransaction(nullptr, nullptr, tx.GetHash(), mined_in_hash, m_chainman.m_blockman) != nullptr &&
-                         !mined_in_hash.IsNull()};
+    if (params.PqmnCanActivate()) {
+        // No lock for a spend of a masternode collateral that has a withdrawal address: where it
+        // goes is the address's to say. The spend's own block takes the masternode out of the
+        // list, so a transaction that is in a block is judged by the list before that block; a
+        // node behind that block still has the address and would hold the lock against it.
+        if (mined_in == nullptr) mined_in = m_isman.GetNonLockedTxMinedBlock(tx.GetHash());
         LOCK(::cs_main);
-        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
-        const auto spends_addressed_collateral = [&](const CBlockIndex* index) {
-            const auto locked{chainstate.m_special_tx.LockedCollateralFilter(index)};
-            return locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); });
-        };
-        if (mined) mined_in = m_chainman.m_blockman.LookupBlockIndex(mined_in_hash);
-        const CBlockIndex* const before_its_block{
-            mined_in != nullptr && chainstate.m_chain.Contains(mined_in) ? mined_in->pprev : nullptr};
-        if (spends_addressed_collateral(chainstate.m_chain.Tip()) ||
-            (before_its_block != nullptr && spends_addressed_collateral(before_its_block))) {
-            if (printDebug) {
-                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: spends a masternode collateral that has a predefined withdrawal address\n", __func__,
-                         tx.GetHash().ToString());
+        Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        const CBlockIndex* const tip{chainstate.m_chain.Tip()};
+        if (tip != nullptr && IsPqmnActiveAfter(tip, m_chainman)) {
+            const auto spends_addressed_collateral = [&](const CBlockIndex* index) {
+                const auto locked{chainstate.m_special_tx.LockedCollateralFilter(index)};
+                return locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); });
+            };
+            const char* refusal{nullptr};
+            if (spends_addressed_collateral(tip)) {
+                refusal = "spends a masternode collateral that has a predefined withdrawal address";
+            } else if (mined_in != nullptr && chainstate.m_chain.Contains(mined_in)) {
+                if (mined_in->pprev != nullptr && spends_addressed_collateral(mined_in->pprev)) {
+                    refusal = "spent a masternode collateral that had a predefined withdrawal address";
+                }
+            } else if (std::ranges::any_of(tx.vin, [&](const auto& in) {
+                           return !m_mempool.exists(in.prevout.hash) && !chainstate.CoinsTip().HaveCoin(in.prevout);
+                       })) {
+                // The chain has spent an input, in a block that nobody has named yet: the block's
+                // own notification asks again and says which
+                refusal = "an input is spent in a block that is not known here yet";
             }
-            return false;
+            if (refusal != nullptr) {
+                if (printDebug) {
+                    LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: %s\n", __func__, tx.GetHash().ToString(), refusal);
+                }
+                return false;
+            }
         }
     }
 

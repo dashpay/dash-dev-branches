@@ -107,6 +107,9 @@ public:
 
     void AddNonLockedTx(const CTransactionRef& tx, const CBlockIndex* pindexMined)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks, !cs_timingsTxSeen);
+    //! The block a tracked transaction without a lock was mined in, as its block's notification
+    //! recorded it; nullptr if it is not tracked or not known to be mined
+    [[nodiscard]] const CBlockIndex* GetNonLockedTxMinedBlock(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
     void RemoveNonLockedTx(const uint256& txid, bool retryChildren, bool keepMined = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
     /** Queue every tracked unmined asset unlock for another locking attempt. Whether an unlock

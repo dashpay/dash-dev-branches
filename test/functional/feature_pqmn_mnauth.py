@@ -201,8 +201,9 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         self.wait_until(has_the_block)
         self.wait_until(lambda: all(n.getbestblockhash() == node.getbestblockhash() for n in self.nodes))
         self.disconnect_nodes(0, first.nodeIdx)
+        refused_before = self.log_count(NO_LATTICE_SIGNATURE)  # (one more if the masternode had to connect again for the block)
         self.connect_nodes(first.nodeIdx, 0)
-        self.wait_until(lambda: self.log_count(NO_LATTICE_SIGNATURE) == 1)
+        self.wait_until(lambda: self.log_count(NO_LATTICE_SIGNATURE) == refused_before + 1)
         assert_equal(self.verified_as(first), [])
         self.disconnect_nodes(0, first.nodeIdx)
 
@@ -276,7 +277,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         third_node, controller_address = self.nodes[third.nodeIdx], f"127.0.0.1:{p2p_port(0)}"
 
         def connected_again():
-            if self.verified_as(third):
+            if len(self.verified_as(third)) == 1:
                 return True
             if not any(peer["addr"] == controller_address for peer in third_node.getpeerinfo()):
                 third_node.addnode(controller_address, "onetry")
