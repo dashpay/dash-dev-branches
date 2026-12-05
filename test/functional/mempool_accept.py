@@ -31,6 +31,7 @@ from test_framework.script import (
     sign_input,
 )
 from test_framework.script_util import (
+    key_to_p2pk_script,
     keys_to_multisig_script,
     MIN_STANDARD_TX_SIZE,
     script_to_p2sh_script,
@@ -408,6 +409,47 @@ class MempoolAcceptanceTest(BitcoinTestFramework):
             rawtxs=[tx_spend.serialize().hex()],
             maxfeerate=0,
         )
+
+        self.log.info('A node with -allowcreatepubkeyoutputs=0 refuses to submit P2PK and bare multisig outputs')
+        _, pubkey = generate_keypair()
+        p2pk_tx = self.wallet.create_self_transfer()['tx']
+        p2pk_tx.vout[0].scriptPubKey = key_to_p2pk_script(pubkey)
+        multisig_tx = self.wallet.create_self_transfer()['tx']
+        multisig_tx.vout[0].scriptPubKey = keys_to_multisig_script([pubkey] * 3, k=1)
+        orphan_tx = deepcopy(p2pk_tx)
+        orphan_tx.vin[0].prevout.hash = 0xff
+        known_tx = self.wallet.create_self_transfer()['tx']
+        known_tx.vout[0].scriptPubKey = key_to_p2pk_script(pubkey)
+        assert node.testmempoolaccept([p2pk_tx.serialize().hex()])[0]['allowed']
+        node.sendrawtransaction(known_tx.serialize().hex())
+        self.mempool_size = 1
+        # Without -permitbaremultisig=0, which would refuse bare multisig in the mempool with the same reason
+        self.restart_node(0, extra_args=['-txindex', '-testactivationheight=dip0001@2000', '-allowcreatepubkeyoutputs=0'])
+        for tx, reason in [(p2pk_tx, 'p2pk'), (multisig_tx, 'bare-multisig'), (orphan_tx, 'p2pk')]:
+            self.check_mempool_result(
+                result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': reason}],
+                rawtxs=[tx.serialize().hex()],
+            )
+            assert_raises_rpc_error(-26, f"{reason}: transaction {tx.hash} creates", node.sendrawtransaction, tx.serialize().hex())
+        self.check_mempool_result(
+            result_expected=[{'txid': tx_spend.rehash(), 'allowed': True, 'vsize': tx_spend.get_vsize(), 'fees': { 'base': Decimal('0.00000700')}}],
+            rawtxs=[tx_spend.serialize().hex()],
+            maxfeerate=0,
+        )
+
+        self.log.info('A transaction that already exists is not refused')
+        self.check_mempool_result(
+            result_expected=[{'txid': known_tx.rehash(), 'allowed': False, 'reject-reason': 'txn-already-in-mempool'}],
+            rawtxs=[known_tx.serialize().hex()],
+        )
+        assert_equal(node.sendrawtransaction(known_tx.serialize().hex()), known_tx.hash)
+        self.generate(node, 1)
+        self.mempool_size = 0
+        self.check_mempool_result(
+            result_expected=[{'txid': known_tx.hash, 'allowed': False, 'reject-reason': 'txn-already-known'}],
+            rawtxs=[known_tx.serialize().hex()],
+        )
+        assert_raises_rpc_error(-27, 'Transaction already in block chain', node.sendrawtransaction, known_tx.serialize().hex())
 
 if __name__ == '__main__':
     MempoolAcceptanceTest().main()
