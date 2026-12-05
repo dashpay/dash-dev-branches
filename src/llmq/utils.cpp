@@ -232,9 +232,7 @@ std::vector<QuorumMembers> GetQuorumQuarterMembersBySnapshot(const Consensus::LL
         size_t i{0};
         for (const auto& dmn : sortedAllMns) {
             if (snapshot.activeQuorumMembers[i]) {
-                // A masternode that sat in the last three quarters takes a seat in a new one only
-                // while it may be selected (pqmn: it has its lattice keys from the selection height)
-                if (!dmn->pdmnState->pq.quorumExcluded) usedMNs.push_back(dmn);
+                usedMNs.push_back(dmn);
             } else {
                 if (dmn->pdmnState->IsQuorumSelectable()) {
                     // the list begins with all the unused MNs
@@ -407,6 +405,11 @@ std::vector<QuorumMembers> BuildNewQuorumQuarterMembers(const Consensus::LLMQPar
                 if (allMns.IsMNPoSeBanned(mn->proTxHash)) {
                     continue;
                 }
+                // (pqmn) A masternode that may no longer be selected counts as used no more than
+                // a banned one does: it takes no new seat, and the quarter is filled without it
+                if (const auto current{allMns.GetMN(mn->proTxHash)}; current && current->pdmnState->pq.quorumExcluded) {
+                    continue;
+                }
                 try {
                     MnsUsedAtH.AddMN(mn);
                 } catch (const std::runtime_error& e) {
@@ -431,8 +434,6 @@ std::vector<QuorumMembers> BuildNewQuorumQuarterMembers(const Consensus::LLMQPar
     auto sortedMnsUsedAtHM = CalculateQuorum(MnsUsedAtH, modifier);
     auto sortedCombinedMnsList = CalculateQuorum(std::move(MnsNotUsedAtH), modifier);
     for (auto& m : sortedMnsUsedAtHM) {
-        // m is the entry of an earlier list: whether it may be selected now is in this one
-        if (const auto current{allMns.GetMN(m->proTxHash)}; current && current->pdmnState->pq.quorumExcluded) continue;
         sortedCombinedMnsList.push_back(std::move(m));
     }
 
