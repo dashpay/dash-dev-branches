@@ -502,6 +502,11 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     } else {
         m_peer_manager->PeerRelayInvFiltered(inv, islock->txid);
         m_peer_manager->PeerAskPeersForTransaction(islock->txid);
+        // The transaction may be here already, refused for an input that a block had spent
+        // and kept among the orphans, which is the order in which peers announce the two. No
+        // peer is asked for it then, and nothing offers it to the mempool again, now that the
+        // block is given up: this does.
+        if (ecdsa_retired && at_its_word) m_peer_manager->PeerReconsiderOrphan(islock->txid);
     }
 }
 

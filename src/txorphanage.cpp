@@ -174,6 +174,15 @@ void TxOrphanage::AddChildrenToWorkSet(const CTransaction& tx)
     }
 }
 
+void TxOrphanage::AddToWorkSet(const uint256& txid)
+{
+    LOCK(m_mutex);
+    const auto it{m_orphans.find(Txid::FromUint256(txid))};
+    if (it == m_orphans.end()) return;
+    m_peer_work_set.try_emplace(it->second.fromPeer).first->second.insert(it->first);
+    LogPrint(BCLog::TXPACKAGES, "added %s to peer %d workset again\n", txid.ToString(), it->second.fromPeer);
+}
+
 bool TxOrphanage::HaveTx(const uint256& txid) const
 {
     LOCK(m_mutex);

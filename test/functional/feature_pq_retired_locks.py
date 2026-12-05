@@ -949,12 +949,16 @@ class PQRetiredLocksTest(DashTestFramework):
         gave_the_block_up = dict(without_the_lock, **{"another spend of the coin": "txn-already-in-mempool", "is before the block": True})
         kept_the_block = dict(without_the_lock, **{"another spend of the coin": "txn-already-known", "is before the block": False})
 
-        def expected(taken_at_its_word, order):
+        def expected(taken_at_its_word, order, retired):
             """What a node ends with. taken_at_its_word: the base version's rule, which is also the
             rule with ECDSA retired for a lock of a quorum formed since the retirement was set."""
             if not taken_at_its_word:
                 return kept_the_block
             if order in (block_lock_payment, block_lock_rpc):
+                return binds
+            if order == block_payment_lock and retired:
+                # The one place where a node does more with ECDSA retired than before: the
+                # payment that waits among the orphans is offered to the mempool again
                 return binds
             if order == lock_block_payment:
                 # Nothing makes a node look at a waiting lock again when a block comes
@@ -1003,7 +1007,7 @@ class PQRetiredLocksTest(DashTestFramework):
             for index, order in orders_of[depth].items():
                 n = self.nodes[index]
                 label = f"{', '.join(order)}{' (pruning)' if index == PRUNED else ''}"
-                want = expected(taken_at_its_word, order)
+                want = expected(taken_at_its_word, order, since_the_retirement_was_set is not None)
                 peer = n.add_p2p_connection(Announcer(pay_hex, lock_hex))
                 # Each is sent when the node has what came before it
                 for which in order:
