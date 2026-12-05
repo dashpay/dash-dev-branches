@@ -141,11 +141,8 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
                       pqmn::Verify(pqmn::Role::OPERATOR, *pq_key,
                                    pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, signHash),
                                    pq_sig);
-        if (pq_verified) {
-            // authenticated with both keys
-        } else if (required && pq_key != nullptr) {
-            return MisbehavingError{10, "mnauth lattice signature verification failed"};
-        } else if (required) {
+        if (!pq_verified && required) {
+            if (pq_key != nullptr) return MisbehavingError{10, "mnauth lattice signature verification failed"};
             // Its operator has not given the node the key: not authenticated. Nothing to
             // punish, and nothing more to hear on this connection.
             LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- mnauth without the lattice signature of the operator of %s, peer=%d\n",
@@ -276,9 +273,9 @@ void CMNAuth::DropBlsOnlyPeers(CConnman& connman, const CDeterministicMNList& ti
             pnode->m_mnauth_bls_only_deadline = now + (window > 0 ? GetRand<int64_t>(window) : 0) + 1;
         } else if (required || now >= deadline) {
             LogPrint(BCLog::NET_NETCONN,
-                     "CMNAuth::%s -- Disconnecting MN %s that authenticated without the lattice key its entry names, "
-                     "peer=%d\n",
-                     __func__, pro_tx_hash.ToString(), pnode->GetId());
+                     "CMNAuth::DropBlsOnlyPeers -- Disconnecting MN %s that authenticated without the lattice key its "
+                     "entry names, peer=%d\n",
+                     pro_tx_hash.ToString(), pnode->GetId());
             pnode->fDisconnect = true;
         }
     });

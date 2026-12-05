@@ -632,18 +632,17 @@ static CAmount GetAssetUnlockAmount(const CTransaction& tx, const CAssetUnlockPa
 /** The identifier of the operator lattice key that a transaction gives to a masternode, if it does */
 static std::optional<uint256> PqOperatorKeyOf(const CTransaction& tx)
 {
-    const pqmn::CKeyEntry* entry{nullptr};
-    std::optional<CProRegTx> registration;
-    std::optional<CProUpPqTx> update;
+    const auto operator_key_in = [](const std::vector<pqmn::CKeyEntry>& keys) -> std::optional<uint256> {
+        const pqmn::CKeyEntry* entry{pqmn::FindKeyEntry(keys, pqmn::Role::OPERATOR)};
+        if (entry == nullptr) return std::nullopt;
+        return entry->GetKeyId();
+    };
     if (tx.nType == TRANSACTION_PROVIDER_REGISTER) {
-        registration = GetTxPayload<CProRegTx>(tx);
-        if (registration) entry = pqmn::FindKeyEntry(registration->pqKeys, pqmn::Role::OPERATOR);
+        if (const auto registration{GetTxPayload<CProRegTx>(tx)}) return operator_key_in(registration->pqKeys);
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
-        update = GetTxPayload<CProUpPqTx>(tx);
-        if (update) entry = pqmn::FindKeyEntry(update->keys, pqmn::Role::OPERATOR);
+        if (const auto update{GetTxPayload<CProUpPqTx>(tx)}) return operator_key_in(update->keys);
     }
-    if (entry == nullptr) return std::nullopt;
-    return entry->GetKeyId();
+    return std::nullopt;
 }
 
 bool CTxMemPool::HasPqOperatorKeyConflict(const CTransaction& tx, const std::vector<CTransactionRef>& leaving) const

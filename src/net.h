@@ -261,9 +261,9 @@ public:
     // Network the peer connected through
     Network m_network;
     uint32_t m_mapped_as;
-    // In case this is a verified MN, this value is the proTx of the MN
     // Authenticated as a masternode with its operator's lattice key as well
     bool m_mnauth_pq_verified{false};
+    // In case this is a verified MN, this value is the proTx of the MN
     uint256 verifiedProRegTxHash;
     // In case this is a verified MN, this value is the hashed operator pubkey of the MN
     uint256 verifiedPubKeyHash;

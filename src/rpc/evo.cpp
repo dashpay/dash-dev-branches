@@ -2843,7 +2843,7 @@ static RPCHelpMan protx_pq_withdrawal_consent()
         "\nReturns the message that the key of a masternode's collateral signs to consent to a predefined withdrawal\n"
         "address, and the address whose key signs it. The message begins with the withdrawal address: whoever signs\n"
         "checks, on the device that signs, that it is the address they chose. Every transaction that sets an address\n"
-        "carries the consent to that address; removing an address needs the lattice owner key only.\n"
+        "carries the consent to that address. An address is replaced by another and is never removed.\n"
         "Refused for a masternode that has a lattice owner key whose seed is not given: that key would be the one\n"
         "to use the consent.\n",
         {

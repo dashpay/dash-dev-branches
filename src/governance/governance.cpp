@@ -356,12 +356,7 @@ void CGovernanceManager::CheckOrphanVotes(const std::shared_ptr<CGovernanceObjec
     uint256 nHash = Assert(govobj)->GetHash();
     std::vector<governance::OrphanVote> orphan_votes;
     cmmapOrphanVotes.GetAll(nHash, orphan_votes);
-    {
-        std::vector<governance::OrphanVote> lattice_signed;
-        cmmapOrphanVotesLattice.GetAll(nHash, lattice_signed);
-        for (const auto& orphan_vote : lattice_signed)
-            orphan_votes.push_back(orphan_vote);
-    }
+    cmmapOrphanVotesLattice.GetAll(nHash, orphan_votes);
 
     ScopedLockBool guard(cs_store, fRateChecksEnabled, false);
 
@@ -1241,15 +1236,9 @@ std::vector<uint256> CGovernanceManager::GetOrphanVoteObjectHashes()
     std::vector<uint256> vecHashesFiltered;
     std::vector<uint256> vecHashes;
     cmmapOrphanVotes.GetKeys(vecHashes);
-    {
-        std::vector<uint256> lattice_parents;
-        cmmapOrphanVotesLattice.GetKeys(lattice_parents);
-        if (!lattice_parents.empty()) {
-            vecHashes.insert(vecHashes.end(), lattice_parents.begin(), lattice_parents.end());
-            std::sort(vecHashes.begin(), vecHashes.end());
-            vecHashes.erase(std::unique(vecHashes.begin(), vecHashes.end()), vecHashes.end());
-        }
-    }
+    cmmapOrphanVotesLattice.GetKeys(vecHashes);
+    std::sort(vecHashes.begin(), vecHashes.end());
+    vecHashes.erase(std::unique(vecHashes.begin(), vecHashes.end()), vecHashes.end());
     for (const uint256& nHash : vecHashes) {
         if (mapObjects.find(nHash) == mapObjects.end()) {
             vecHashesFiltered.push_back(nHash);
