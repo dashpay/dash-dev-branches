@@ -7,6 +7,7 @@
 
 #include <bls/bls.h>
 
+#include <chainparams.h>
 #include <primitives/transaction.h>
 
 #include <univalue.h>
@@ -39,6 +40,7 @@ public:
         MERKLE_ROOT_QUORUMS = 2,
         CLSIG_AND_BALANCE = 3,
         MERKLE_ROOT_ASSETUNLOCKS = 4,
+        BLOCK_SIZE_STATE = 5,
         UNKNOWN,
     };
 
@@ -54,6 +56,16 @@ public:
      *  (block order; null when there are none). Their txids exclude the quorum signing info, so
      *  the block's merkle root does not commit to it; this root restores that commitment. */
     uint256 merkleRootAssetUnlocks;
+    /** The Consensus::BlockSizeState the block is mined under, and the serialized size of its
+     *  transactions other than the coinbase: what the state of the next block follows from. */
+    uint64_t blockSizeControl{0};
+    uint64_t blockSizeBuffer{0};
+    uint32_t blockSizeCounted{0};
+
+    /** Whether version BLOCK_SIZE_STATE and its fields exist on the selected chain. Where the
+     *  adaptive block size deployment cannot activate they do not: the version is unknown and a
+     *  payload of it is read as one of the last known version, as it always was. */
+    [[nodiscard]] static bool BlockSizeFieldsExist();
 
     SERIALIZE_METHODS(CCbTx, obj)
     {
@@ -67,6 +79,9 @@ public:
                 READWRITE(obj.creditPoolBalance);
                 if (obj.nVersion >= Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     READWRITE(obj.merkleRootAssetUnlocks);
+                    if (obj.nVersion >= Version::BLOCK_SIZE_STATE && BlockSizeFieldsExist()) {
+                        READWRITE(obj.blockSizeControl, obj.blockSizeBuffer, obj.blockSizeCounted);
+                    }
                 }
             }
         }
@@ -80,7 +95,10 @@ public:
 };
 template<> struct is_serializable_enum<CCbTx::Version> : std::true_type {};
 
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state);
+inline bool CCbTx::BlockSizeFieldsExist() { return Params().GetConsensus().AdaptiveBlockSizeCanActivate(); }
+
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, bool is_adaptive_blocksize_active,
+               TxValidationState& state);
 
 bool CalcCbTxMerkleRootQuorums(const CBlock& block, const CBlockIndex* pindexPrev,
                                const llmq::CQuorumBlockProcessor& quorum_block_processor, uint256& merkleRootRet,
