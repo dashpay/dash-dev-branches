@@ -2187,7 +2187,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         }
         if (status == node::ChainstateLoadStatus::SUCCESS) {
             // Before anything reads a tripwire mark, the check of the loaded blocks included
-            if (bilingual_str marks_error; !WITH_LOCK(::cs_main, return chainman.DropStalePQTripwireMarks(marks_error))) {
+            if (bilingual_str marks_error; !WITH_LOCK(::cs_main, return chainman.CheckPQMlDsaHeightRecord(marks_error) && chainman.DropStalePQTripwireMarks(marks_error))) {
                 return InitError(marks_error);
             }
         }

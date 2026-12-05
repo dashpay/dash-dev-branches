@@ -4173,6 +4173,28 @@ public:
     }
 };
 
+bool ChainstateManager::CheckPQMlDsaHeightRecord(bilingual_str& error)
+{
+    AssertLockHeld(::cs_main);
+    const Consensus::Params& consensus{GetConsensus()};
+    if (consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) return true;
+
+    static const std::string DB_PQ_MLDSA_HEIGHT{"pqmldsaheight"};
+    const auto named = [](int height) { return height == std::numeric_limits<int>::max() ? std::string{"-1 (never)"} : strprintf("%d", height); };
+    int stored;
+    if (m_blockman.m_block_tree_db->Read(DB_PQ_MLDSA_HEIGHT, stored)) {
+        if (stored == consensus.PQMlDsaHeight) return true;
+        error = strprintf(_("The block database was written with ML-DSA-44 keys as a key type of post-quantum outputs from height %s, and this node is started with height %s. Every node of a network has the same height: start this one with the height that its chain was made with (-pqmldsaheight), or rebuild the database with -reindex."),
+                          named(stored), named(consensus.PQMlDsaHeight));
+        return false;
+    }
+    if (!m_blockman.m_block_tree_db->Write(DB_PQ_MLDSA_HEIGHT, consensus.PQMlDsaHeight)) {
+        error = _("Failed to write to the block index database");
+        return false;
+    }
+    return true;
+}
+
 bool ChainstateManager::DropStalePQTripwireMarks(bilingual_str& error)
 {
     AssertLockHeld(::cs_main);

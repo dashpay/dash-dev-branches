@@ -18,6 +18,7 @@ from decimal import Decimal
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, tx_from_hex
 from test_framework.script import CScript, OP_CHECKSIG, pq_output_script
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
 WINDOW = 10
@@ -123,6 +124,32 @@ class PQMlDsaHeightTest(BitcoinTestFramework):
         spend = self.spend_with_any_signature(never, never.later_coin)
         self.generateblock(never, never.getnewaddress(), [spend], sync_fun=self.no_op)
         assert_equal(never.gettxout(tx_from_hex(spend).rehash(), 0)["confirmations"], 1)
+
+        self.log.info("A data directory keeps the height that its blocks were judged by: a node is not started on it with another")
+        tip = node.getbestblockhash()
+        assert_equal(node.pqgetwalletinfo()["warnings"], [])
+        self.stop_node(0)
+        for other_height, said in ((MLDSA_HEIGHT - 1, str(MLDSA_HEIGHT - 1)), (-1, r"-1 \(never\)")):
+            node.assert_start_raises_init_error(
+                extra_args=PQ_ARGS + [f"-pqmldsaheight={other_height}"],
+                expected_msg=f"from height {MLDSA_HEIGHT}, and this node is started with height {said}.*rebuild the database with -reindex",
+                match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(0)
+        assert_equal(node.getbestblockhash(), tip)
+
+        self.log.info("With -reindex the blocks are judged again, by the height that is given, and that one is kept")
+        self.restart_node(0, extra_args=PQ_ARGS + ["-pqmldsaheight=-1", "-reindex"])
+        self.wait_until(lambda: node.getbestblockhash() == tip)
+        assert_equal(node.getpqinfo()["mldsa44"], False)
+        # The wallet holds addresses with an ML-DSA leaf that nobody checks now, and says so
+        warnings = node.pqgetwalletinfo()["warnings"]
+        assert_equal(len(warnings), 1)
+        assert "has given out 1 addresses of the type mldsa" in warnings[0], warnings
+        self.stop_node(0)
+        node.assert_start_raises_init_error(
+            extra_args=PQ_ARGS + [f"-pqmldsaheight={MLDSA_HEIGHT}"],
+            expected_msg=rf"from height -1 \(never\), and this node is started with height {MLDSA_HEIGHT}",
+            match=ErrorMatch.PARTIAL_REGEX)
 
 
 if __name__ == '__main__':
