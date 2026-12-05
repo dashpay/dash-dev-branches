@@ -3,10 +3,13 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <bls/bls.h>
+#include <bls/bls_worker.h>
 #include <bls24/bls24.h>
 #include <bls24/fr.h>
 #include <chainlock/chainlock.h>
 #include <chainparams.h>
+#include <crypto/sha256.h>
+#include <crypto/sha512.h>
 #include <evo/assetlocktx.h>
 #include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
@@ -27,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -412,20 +416,75 @@ FUZZ_TARGET(bls24_recover, .init = initialize_bls24)
     }
 }
 
+namespace {
+//! The pool of the node, with enough workers for a sum to be made in four parts
+CBLSWorker& RevealedSharesWorker()
+{
+    static CBLSWorker worker;
+    static const bool started{(worker.Start(4), true)};
+    (void)started;
+    return worker;
+}
+
+/** Numbers for a target: of the input while it lasts and derived from the whole input after that, so that an input
+ *  of any length gives a polynomial of every degree asked for. A corpus of short inputs then reaches what a node
+ *  runs with 45 to 340 coefficients; an input that is long enough chooses every number itself. */
+class Numbers
+{
+public:
+    Numbers(FuzzedDataProvider& provider, Span<const uint8_t> buffer) :
+        m_provider{provider}
+    {
+        CSHA256().Write(buffer.data(), buffer.size()).Finalize(m_seed.begin());
+    }
+
+    template <size_t SIZE>
+    std::array<uint8_t, SIZE> Next()
+    {
+        std::array<uint8_t, SIZE> out{};
+        if (m_provider.remaining_bytes() >= SIZE) {
+            const std::vector<uint8_t> consumed{m_provider.ConsumeBytes<uint8_t>(SIZE)};
+            std::copy(consumed.begin(), consumed.end(), out.begin());
+            return out;
+        }
+        std::array<uint8_t, CSHA512::OUTPUT_SIZE> derived;
+        const uint64_t count{m_count++};
+        CSHA512()
+            .Write(m_seed.begin(), m_seed.size())
+            .Write(reinterpret_cast<const uint8_t*>(&count), sizeof(count))
+            .Finalize(derived.data());
+        static_assert(SIZE <= CSHA512::OUTPUT_SIZE);
+        std::copy(derived.begin(), derived.begin() + SIZE, out.begin());
+        return out;
+    }
+
+private:
+    FuzzedDataProvider& m_provider;
+    uint256 m_seed;
+    uint64_t m_count{0};
+};
+} // namespace
+
 FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
 {
-    // A polynomial, ids, factors and one error from the input. The one equation that the shares of a DKG
-    // justification are checked by holds for the shares of the polynomial whatever the factors, and for a set
-    // with one wrong share exactly when that share's factor is zero.
+    // A polynomial, ids, factors and one error from the input, with up to 80 coefficients: the sums of more than
+    // ten points are made as a node makes them. The one equation that the shares of a DKG justification are
+    // checked by holds for the shares of the polynomial whatever the factors, and for a set with one wrong share
+    // exactly when that share's factor is zero. Then the same shares through what the DKG calls: the check that
+    // draws its own factors, summed in one to seven parts, and by the workers of the pool.
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
-    const size_t threshold{provider.ConsumeIntegralInRange<size_t>(1, 4)};
-    const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 5)};
+    const size_t threshold{provider.ConsumeIntegralInRange<size_t>(1, 80)};
+    const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 12)};
+    const size_t wrong{provider.ConsumeIntegralInRange<size_t>(0, count - 1)};
+    const size_t parts_asked{provider.ConsumeIntegralInRange<size_t>(1, 7)};
+    Numbers numbers{provider, buffer};
     const ScalarBytes zero{};
     std::vector<ScalarBytes> coefficients(threshold);
     std::vector<const uint8_t*> coefficient_pointers;
     std::vector<bls24::G2> points;
     for (ScalarBytes& coefficient : coefficients) {
-        const ScalarBytes any{ConsumeScalarBytes(provider)};
+        ScalarBytes any{numbers.Next<bls24::SCALAR_SIZE>()};
+        any[0] &= 0x01; // below 2^409, as the bytes of a secret key are
         bls24::ScalarAdd(coefficient.data(), any.data(), zero.data());
         if (!bls24::IsSecretScalar(coefficient.data())) return;
         coefficient_pointers.push_back(coefficient.data());
@@ -440,13 +499,13 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
     std::vector<uint256> ids;
     std::vector<ScalarBytes> shares, factors_of_shares;
     for (size_t i{0}; i < count; i++) {
-        ids.push_back(ConsumeUInt256(provider));
+        ids.emplace_back(numbers.Next<32>());
         if (ids.back().IsNull()) return;
         const bool shared{bls24::SecretKeyShare(shares.emplace_back().data(), coefficient_pointers, ids.back())};
         assert(shared);
         if (!bls24::IsSecretScalar(shares.back().data())) return;
         // 128 bits, as a node draws them
-        const std::vector<uint8_t> drawn{provider.ConsumeBytes<uint8_t>(16)};
+        const auto drawn{numbers.Next<16>()};
         ScalarBytes& factor{factors_of_shares.emplace_back()};
         factor.fill(0);
         std::copy(drawn.begin(), drawn.end(), factor.end() - 16);
@@ -460,14 +519,49 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
     };
     assert(holds(shares));
 
-    const size_t wrong{provider.ConsumeIntegralInRange<size_t>(0, count - 1)};
     ScalarBytes by;
-    bls24::ScalarAdd(by.data(), ConsumeScalarBytes(provider).data(), zero.data());
+    ScalarBytes any{numbers.Next<bls24::SCALAR_SIZE>()};
+    any[0] &= 0x01;
+    bls24::ScalarAdd(by.data(), any.data(), zero.data());
     if (by == zero) return;
     std::vector<ScalarBytes> altered{shares};
     bls24::ScalarAdd(altered[wrong].data(), shares[wrong].data(), by.data());
     if (!bls24::IsSecretScalar(altered[wrong].data())) return;
     assert(holds(altered) == (factors_of_shares[wrong] == zero));
+
+    // As the DKG has them: the vector of a dealer, the ids of the members that complained, the shares revealed
+    auto vvec{std::make_shared<std::vector<CBLSPublicKey>>()};
+    for (const ScalarBytes& coefficient : coefficients) {
+        vvec->push_back(CBLSSecretKey{coefficient, BLSCurve::Bls24_509}.GetPublicKey());
+    }
+    std::vector<CBLSId> member_ids;
+    std::vector<CBLSSecretKey> revealed, revealed_altered;
+    for (size_t i{0}; i < count; i++) {
+        member_ids.emplace_back(ids[i]);
+        revealed.emplace_back(shares[i], BLSCurve::Bls24_509);
+        revealed_altered.emplace_back(altered[i], BLSCurve::Bls24_509);
+    }
+    // A dealer's vector has no coefficient twice (CBLSWorker::VerifyVerificationVector)
+    std::vector<ScalarBytes> sorted{coefficients};
+    std::sort(sorted.begin(), sorted.end());
+    const bool distinct{std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()};
+    const auto in_parts = [&](const std::vector<CBLSSecretKey>& of) {
+        const auto check{CBLSRevealedShares::Make(*vvec, member_ids, of)};
+        assert(check.has_value());
+        const size_t all{check->Points()};
+        assert(all == threshold + 1);
+        const size_t parts{std::min(parts_asked, all)};
+        std::vector<CBLSRevealedShares::Sum> sums;
+        for (size_t part{0}; part < parts; part++) {
+            sums.push_back(check->SumOf(all * part / parts, all * (part + 1) / parts));
+        }
+        return CBLSRevealedShares::Holds(sums);
+    };
+    // The factors are the node's own now, of 128 random bits: a wrong share passes once in 2^128 times
+    assert(in_parts(revealed));
+    assert(!in_parts(revealed_altered));
+    assert(RevealedSharesWorker().VerifyRevealedShares(member_ids, vvec, revealed) == distinct);
+    assert(!RevealedSharesWorker().VerifyRevealedShares(member_ids, vvec, revealed_altered));
 }
 
 FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
