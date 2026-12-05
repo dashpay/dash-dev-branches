@@ -131,21 +131,6 @@ static const uint64_t RANDOMIZER_ID_ADDRCACHE = 0x1cf2e4ddd306dda9ULL; // SHA256
 // Global state variables
 //
 bool fDiscover = true;
-
-static std::atomic<unsigned int> g_max_protocol_message_length{MAX_PROTOCOL_MESSAGE_LENGTH};
-static std::atomic<uint64_t> g_net_block_size_limit{MaxBlockSize()};
-
-unsigned int GetMaxProtocolMessageLength() { return g_max_protocol_message_length; }
-
-void SetNetBlockSizeCeiling(uint64_t max_block_size)
-{
-    g_max_protocol_message_length = std::max<uint64_t>(MAX_PROTOCOL_MESSAGE_LENGTH,
-                                                       std::min<uint64_t>(MAX_SIZE, max_block_size + max_block_size / 2));
-}
-
-uint64_t GetNetBlockSizeLimit() { return g_net_block_size_limit; }
-
-void SetNetBlockSizeLimit(uint64_t block_size_limit) { g_net_block_size_limit = block_size_limit; }
 bool fListen = true;
 GlobalMutex g_maplocalhost_mutex;
 std::map<CNetAddr, LocalServiceInfo> mapLocalHost GUARDED_BY(g_maplocalhost_mutex);
@@ -736,7 +721,9 @@ bool CNode::ReceiveMsgBytes(Span<const uint8_t> msg_bytes, bool& complete)
 }
 
 V1Transport::V1Transport(const NodeId node_id) noexcept
-    : m_magic_bytes{Params().MessageStart()}, m_node_id{node_id}
+    : m_magic_bytes{Params().MessageStart()},
+      m_max_message_length{MaxProtocolMessageLength(Params().GetConsensus().MaxBlockSizeCeiling())},
+      m_node_id{node_id}
 {
     LOCK(m_recv_mutex);
     Reset();
@@ -777,7 +764,7 @@ int V1Transport::readHeader(Span<const uint8_t> msg_bytes)
     }
 
     // reject messages larger than MAX_SIZE or the maximum protocol message length
-    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > GetMaxProtocolMessageLength()) {
+    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > m_max_message_length) {
         LogPrint(BCLog::NET, "Header error: Size too large (%s, %u bytes), peer=%d\n", SanitizeString(hdr.GetCommand()), hdr.nMessageSize, m_node_id);
         return -1;
     }
@@ -1126,6 +1113,8 @@ void V2Transport::StartSendingHandshake() noexcept
 V2Transport::V2Transport(NodeId nodeid, bool initiating, const CKey& key, Span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept
     : m_cipher{key, ent32}, m_initiating{initiating}, m_nodeid{nodeid},
       m_v1_fallback{nodeid},
+      m_max_contents_len{1 + CMessageHeader::COMMAND_SIZE +
+                         std::min<size_t>(MAX_SIZE, MaxProtocolMessageLength(Params().GetConsensus().MaxBlockSizeCeiling()))},
       m_recv_state{initiating ? RecvState::KEY : RecvState::KEY_MAYBE_V1},
       m_send_garbage{std::move(garbage)},
       m_send_state{initiating ? SendState::AWAITING_KEY : SendState::MAYBE_V1}
@@ -1332,17 +1321,10 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
     AssertLockHeld(m_recv_mutex);
     Assume(m_recv_state == RecvState::VERSION || m_recv_state == RecvState::APP);
 
-    // The maximum permitted contents length for a packet, consisting of:
-    // - 0x00 byte: indicating long message type encoding
-    // - 12 bytes of message type
-    // - payload
-    const size_t max_contents_len{1 + CMessageHeader::COMMAND_SIZE +
-                                  std::min<size_t>(MAX_SIZE, GetMaxProtocolMessageLength())};
-
     if (m_recv_buffer.size() == BIP324Cipher::LENGTH_LEN) {
         // Length descriptor received.
         m_recv_len = m_cipher.DecryptLength(MakeByteSpan(m_recv_buffer));
-        if (m_recv_len > max_contents_len) {
+        if (m_recv_len > m_max_contents_len) {
             LogPrint(BCLog::NET, "V2 transport error: packet too large (%u bytes), peer=%d\n", m_recv_len, m_nodeid);
             return false;
         }
@@ -4709,7 +4691,7 @@ bool CConnman::OutboundTargetReached(bool historicalBlockServingLimit) const
     {
         // keep a large enough buffer to at least relay each block once
         const std::chrono::seconds timeLeftInCycle = GetMaxOutboundTimeLeftInCycle_();
-        const uint64_t buffer = timeLeftInCycle / std::chrono::minutes{10} * GetNetBlockSizeLimit();
+        const uint64_t buffer = timeLeftInCycle / std::chrono::minutes{10} * m_block_size_limit;
         if (buffer >= nMaxOutboundLimit || nMaxOutboundTotalBytesSentInCycle >= nMaxOutboundLimit - buffer)
             return true;
     }

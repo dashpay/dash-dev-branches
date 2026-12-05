@@ -227,7 +227,7 @@ BOOST_AUTO_TEST_CASE(activation)
     BOOST_CHECK(Chainman().GetConsensus().AdaptiveBlockSizeCanActivate());
     BOOST_CHECK(CCbTx::BlockSizeFieldsExist());
     BOOST_CHECK_EQUAL(Chainman().GetConsensus().MaxBlockSizeCeiling(), 8'000'000U);
-    BOOST_CHECK_EQUAL(GetMaxProtocolMessageLength(), 12'000'000U);
+    BOOST_CHECK_EQUAL(MaxProtocolMessageLength(Chainman().GetConsensus().MaxBlockSizeCeiling()), 12'000'000U);
 
     MineTo(ACTIVATION_HEIGHT - 2);
     BOOST_CHECK(!StateAfter(Tip()).has_value());

@@ -58,6 +58,7 @@ AdaptiveBlockSizeParams FastParams(uint64_t ceiling_bytes, uint64_t reciprocal)
 
 void CheckStateBounds(const AdaptiveBlockSizeParams& params, const BlockSizeState& state)
 {
+    BOOST_REQUIRE(Consensus::IsBlockSizeStateInRange(params, state));
     BOOST_REQUIRE_GE(state.control, params.control_floor);
     BOOST_REQUIRE_LE(state.control, params.ceiling - params.buffer_floor);
     BOOST_REQUIRE_GE(state.buffer, params.buffer_floor);
@@ -234,9 +235,11 @@ BOOST_AUTO_TEST_CASE(dormant_chains)
         BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit, 23);
         BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime,
                           Consensus::BIP9Deployment::NEVER_ACTIVE);
+        // A masternode signal for the bit is as valid as it was while no deployment had the bit
+        BOOST_CHECK(chain_params->IsValidMNActivation(23, /*timePast=*/1'800'000'000));
+        BOOST_CHECK_EQUAL(MaxProtocolMessageLength(consensus.MaxBlockSizeCeiling()), MAX_PROTOCOL_MESSAGE_LENGTH);
     }
     BOOST_CHECK(!CCbTx::BlockSizeFieldsExist());
-    BOOST_CHECK_EQUAL(GetMaxProtocolMessageLength(), MAX_PROTOCOL_MESSAGE_LENGTH);
 
     // A payload of version 5 is one of an unknown version: its known fields are read and what
     // follows them is left over, as before the version existed
