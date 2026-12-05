@@ -718,6 +718,8 @@ size_t NetQuorum::GetQuorumRecoveryStartOffset(const CQuorum& quorum,
 
 int QuorumDataCleanupOffset(const std::vector<Consensus::LLMQParams>& llmqs)
 {
+    // The block is one of every 576: for a type whose DKGs do not repeat with that it says nothing
+    if (std::ranges::any_of(llmqs, [](const auto& params) { return 576 % params.dkgInterval != 0; })) return 58;
     const auto clear_of_phases = [&](int offset) {
         return std::ranges::all_of(llmqs, [&](const auto& params) {
             return offset % params.dkgInterval >= params.dkgMiningWindowStart;

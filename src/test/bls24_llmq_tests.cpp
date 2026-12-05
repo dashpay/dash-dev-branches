@@ -245,6 +245,10 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK(offset % params.dkgInterval >= params.dkgMiningWindowStart);
         if (params.type == Consensus::LLMQType::LLMQ_60_75_BLS24) BOOST_CHECK(58 < params.dkgMiningWindowStart);
     }
+    // The block is one of every 576. A type whose DKGs do not repeat with that has its phases at another block of
+    // each 576, and nothing is said for it: develop's block
+    llmqs.back().dkgInterval = 100;
+    BOOST_CHECK_EQUAL(llmq::QuorumDataCleanupOffset(llmqs), 58);
 }
 
 BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
