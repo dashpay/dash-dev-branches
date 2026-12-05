@@ -21,7 +21,7 @@ import sys
 import time
 from decimal import Decimal
 
-from test_framework.address import byte_to_base58
+from test_framework.address import program_to_witness
 from test_framework.authproxy import JSONRPCException
 from test_framework.descriptors import descsum_create
 from test_framework.messages import COIN, CTransaction, CTxOut
@@ -32,8 +32,8 @@ WINDOW = 10
 PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
 ROOT = bytes(range(32))
 PQ_SCRIPT = "5220" + ROOT.hex()
-# The address of ROOT on the test networks: a two-byte prefix and the Merkle root
-PQ_ADDRESS = byte_to_base58(bytes([91]) + ROOT, 181)
+# The address of ROOT on regtest: version 2 and the Merkle root, in Bech32m
+PQ_ADDRESS = program_to_witness(2, ROOT)
 
 
 class PQAddressRPCTest(BitcoinTestFramework):

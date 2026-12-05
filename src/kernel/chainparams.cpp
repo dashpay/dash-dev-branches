@@ -329,11 +329,11 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x88, 0xB2, 0x1E};
         // Dash BIP32 prvkeys start with 'xprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x88, 0xAD, 0xE4};
-        // Dash post-quantum output addresses start with 'Xq'
-        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {208, 102};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "dash";
+        // BIP 350 address HRP of Dash Core outputs (bech32m)
+        bech32_hrp = "ds";
 
         // Dash BIP44 coin type is '5'
         nExtCoinType = 5;
@@ -560,11 +560,11 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
         // Testnet Dash BIP32 prvkeys start with 'tprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
-        // Testnet Dash post-quantum output addresses start with 'Tq'
-        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {181, 91};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "tdash";
+        // BIP 350 address HRP of Dash Core outputs (bech32m)
+        bech32_hrp = "tds";
 
         // Testnet Dash BIP44 coin type is '1' (All coin's testnet default)
         nExtCoinType = 1;
@@ -771,11 +771,11 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
         // Testnet Dash BIP32 prvkeys start with 'tprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
-        // Testnet Dash post-quantum output addresses start with 'Tq'
-        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {181, 91};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "tdash";
+        // BIP 350 address HRP of Dash Core outputs (bech32m): devnets share testnet's
+        bech32_hrp = "tds";
 
         // Testnet Dash BIP44 coin type is '1' (All coin's testnet default)
         nExtCoinType = 1;
@@ -1133,11 +1133,11 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
         // Regtest Dash BIP32 prvkeys start with 'tprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
-        // Testnet Dash post-quantum output addresses start with 'Tq'
-        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {181, 91};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "tdash";
+        // BIP 350 address HRP of Dash Core outputs (bech32m)
+        bech32_hrp = "dsrt";
 
         // Regtest Dash BIP44 coin type is '1' (All coin's testnet default)
         nExtCoinType = 1;
