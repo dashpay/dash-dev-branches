@@ -2765,7 +2765,7 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnap
     // Carry a coinbase with a state of its own: seeding does not prove it, only the load gates do.
     const Consensus::BlockSizeState carried{params.control_floor + 123'456'789, params.buffer_floor + 987'654};
     constexpr uint32_t COUNTED{1'500'000};
-    const auto seed = [&](const Consensus::BlockSizeState& state) {
+    const auto seed = [&](const Consensus::BlockSizeState& state, bool readable = true) {
         CMutableTransaction coinbase{*base_block.vtx[0]};
         auto cbtx{*Assert(DecodeCbTxPayload(*base_block.vtx[0]))};
         BOOST_REQUIRE(cbtx.HasBlockSizeState());
@@ -2773,6 +2773,7 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnap
         cbtx.blockSizeBuffer = state.buffer;
         cbtx.blockSizeCounted = COUNTED;
         SetTxPayload(coinbase, cbtx);
+        if (!readable) coinbase.vExtraPayload.pop_back();
         auto evo{EmptyEvoState(m_node, base)};
         LOCK(::cs_main);
         auto tx{evo->evodb->BeginTransaction()};
@@ -2796,6 +2797,8 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnap
         BOOST_CHECK_THROW(seed(damaged)->special_tx->GetBlockSizeState(base, rules), BlockDataReadError);
     }
     BOOST_CHECK(Consensus::IsBlockSizeStateInRange(params, carried));
+    // So is a payload that cannot be read: it is not the payload of a block without a state.
+    BOOST_CHECK_THROW(seed(carried, /*readable=*/false)->special_tx->GetBlockSizeState(base, rules), BlockDataReadError);
     // The limit of B + 1 follows from the carried coinbase alone.
     const auto state{seeded->special_tx->GetBlockSizeState(base, rules)};
     BOOST_REQUIRE(state.has_value());

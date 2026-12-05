@@ -108,7 +108,14 @@ std::optional<CSpecialTxProcessor::BlockSizeCommitment> CSpecialTxProcessor::Get
         return commitment;
     }
     const auto from_coinbase = [&](const CTransaction& coinbase) {
-        if (const auto cbtx{DecodeCbTxPayload(coinbase)}; cbtx && cbtx->HasBlockSizeState()) {
+        const auto cbtx{DecodeCbTxPayload(coinbase)};
+        // A connected block has a payload that can be read. One that cannot is of another layout
+        // (a chain made by a build with other extensions) or damage: not a block without a state.
+        if (!cbtx && coinbase.IsSpecialTxVersion() && coinbase.nType == TRANSACTION_COINBASE) {
+            throw BlockDataReadError(
+                strprintf("coinbase payload of block %s cannot be read", pindex->GetBlockHash().ToString()));
+        }
+        if (cbtx && cbtx->HasBlockSizeState()) {
             commitment = BlockSizeCommitment{{cbtx->blockSizeControl, cbtx->blockSizeBuffer}, cbtx->blockSizeCounted};
             // No block is connected with such a state, so the stored coinbase is not the block's
             if (!Consensus::IsBlockSizeStateInRange(m_consensus_params.adaptive_blocksize, commitment->state)) {

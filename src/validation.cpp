@@ -4693,10 +4693,10 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
  *
  * - Where the adaptive rules cannot come into force, or are known not to be in force for the
  *   block, the limit of today.
- * - Where they are in force and the parent was connected, the block's own limit: whether they are
- *   in force and the state both follow from blocks up to the parent, which this node has then
- *   checked. A block on the active tip, the only kind announced before it is connected, is always
- *   of this kind.
+ * - Where they are in force and the parent was connected or is the active tip, the block's own
+ *   limit: whether they are in force and the state both follow from blocks up to the parent, which
+ *   this node has then checked or, for the base of a snapshot, taken with the snapshot. A block on
+ *   the active tip is the only kind announced before it is connected.
  * - Otherwise the largest limit any block can have. Which of the last two applies depends on the
  *   order in which a block and its ancestors arrived, and so does whether a block over its limit
  *   is stored; whether it is valid, and whether it is relayed, do not.
@@ -4715,7 +4715,8 @@ static uint64_t BlockSizeLimitOnArrival(const CBlockIndex* pindexPrev, const Cha
     const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
     if (by_height_alone && height < consensus.adaptive_blocksize.activation_height) return limit_of_today;
 
-    if (pindexPrev != nullptr && pindexPrev->IsValid(BLOCK_VALID_SCRIPTS)) {
+    // Neither the genesis block nor the base of a snapshot is marked as connected
+    if (pindexPrev != nullptr && (pindexPrev->IsValid(BLOCK_VALID_SCRIPTS) || pindexPrev == chainman.ActiveChain().Tip())) {
         if (!AdaptiveBlockSizeInForce(pindexPrev, chainman)) return limit_of_today;
         try {
             return GetBlockSizeLimit(pindexPrev, chainman.ActiveChainstate());
