@@ -159,7 +159,8 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
         next_owner_key = PqKey(node, ROLE_OWNER)
         self.bump_mocktime(1)
         assert_equal(node.submitblock(block_with(node, rotation_to(next_owner_key, new_owner_key))), None)
-        by_next_key = rotation_to(PqKey(node, ROLE_OWNER), next_owner_key, fee=30000)
+        last_owner_key = PqKey(node, ROLE_OWNER)
+        by_next_key = rotation_to(last_owner_key, next_owner_key, fee=30000)
         by_next_key_txid = node.sendrawtransaction(by_next_key)
         unlisted = rotation_to(PqKey(node, ROLE_OWNER), next_owner_key, fee=30000, masternode=SimpleNamespace(pro_tx_hash="ab" * 32))
         peer = behind.add_p2p_connection(P2PInterface())
@@ -176,6 +177,15 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
         for n in self.nodes:
             assert_equal(n.getrawtransaction(by_next_key_txid, 1)["confirmations"], 1)
             assert_equal(n.getrawmempool(), [])
+
+        self.log.info("Two transactions for one masternode are held apart by what waits, and members of a package do not wait yet: "
+                      "a transaction with lattice keys shares a package with no other provider transaction")
+        pair = [rotation_to(PqKey(node, ROLE_OWNER), last_owner_key, fee=30000) for _ in range(2)]
+        for raw in pair:
+            assert_equal(node.testmempoolaccept([raw])[0]["allowed"], True)
+        assert_equal([result.get("package-error") for result in node.testmempoolaccept(pair)], ["package-protx-pq-not-alone"] * 2)
+        node.sendrawtransaction(pair[0])
+        assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, pair[1])
 
 
 if __name__ == '__main__':

@@ -1574,6 +1574,18 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
         m_viewmempool.PackageAddTransaction(ws.m_ptx);
     }
 
+    // The lattice key rules hold the provider transactions of one masternode, and those that
+    // give away one operator lattice key, apart by what waits in the mempool. The members of a
+    // package do not wait there yet when they are checked, so two of them could claim one
+    // masternode or one key. A transaction under those rules shares a package with no other
+    // provider transaction. (Asked after the members passed alone: where the rules are not
+    // active none of them did.)
+    if (std::ranges::any_of(txns, [](const auto& tx) { return CTxMemPool::IsLatticeProviderTx(*tx); }) &&
+        std::ranges::count_if(txns, [](const auto& tx) { return IsProviderTx(*tx); }) > 1) {
+        package_state.Invalid(PackageValidationResult::PCKG_POLICY, "package-protx-pq-not-alone");
+        return PackageMempoolAcceptResult(package_state, {});
+    }
+
     // Transactions must meet two minimum feerates: the mempool minimum fee and min relay fee.
     // For transactions consisting of exactly one child and its parents, it suffices to use the
     // package feerate (total modified fees / total size) to check this requirement.

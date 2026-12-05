@@ -645,6 +645,14 @@ static std::optional<uint256> PqOperatorKeyOf(const CTransaction& tx)
     return std::nullopt;
 }
 
+bool CTxMemPool::IsLatticeProviderTx(const CTransaction& tx)
+{
+    if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) return true;
+    if (tx.nType != TRANSACTION_PROVIDER_REGISTER) return false;
+    const auto registration{GetTxPayload<CProRegTx>(tx)};
+    return registration && (!registration->pqKeys.empty() || !registration->pqMoveAuth.IsNull());
+}
+
 bool CTxMemPool::HasPqOperatorKeyConflict(const CTransaction& tx, const std::vector<CTransactionRef>& leaving) const
 {
     AssertLockHeld(cs);

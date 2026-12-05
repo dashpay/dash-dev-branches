@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <fstream>
+#include <limits>
 
 namespace pqmn {
 namespace {
@@ -133,7 +134,8 @@ uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const
 int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_height, int32_t grace_blocks)
 {
     const uint256 hash{(HashWriter{} << std::string{"pqmn mnauth height"} << pro_tx_hash << operator_key_height).GetHash()};
-    return operator_key_height + grace_blocks + static_cast<int32_t>(hash.GetUint64(0) % (grace_blocks / 4 + 1));
+    const int64_t height{int64_t{operator_key_height} + grace_blocks + static_cast<int64_t>(hash.GetUint64(0) % (grace_blocks / 4 + 1))};
+    return static_cast<int32_t>(std::min<int64_t>(height, std::numeric_limits<int32_t>::max()));
 }
 
 bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig)
@@ -294,14 +296,17 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         fs::path path{fs::PathFromString(name)};
         if (caller == SeedCaller::CONFIG && path.is_absolute()) {
             // the node's operator names any file
-        } else if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\") != std::string::npos) {
+        } else if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos) {
+            // (a colon: on Windows a drive letter in front of a name leaves the directory)
             error = strprintf("file:<name> names a file in %s, without a path", fs::PathToString(seed_dir));
             return std::nullopt;
         } else {
             path = seed_dir / path;
         }
+        // For an RPC caller a link is no file of the directory: it may point anywhere. The
+        // node's operator may keep a seed behind one (a mounted secret is a link).
         std::error_code ec;
-        if (!fs::is_regular_file(fs::symlink_status(path, ec))) {
+        if (!fs::is_regular_file(caller == SeedCaller::RPC ? fs::symlink_status(path, ec) : fs::status(path, ec))) {
             error = strprintf("%s is not a regular file", fs::PathToString(path));
             return std::nullopt;
         }

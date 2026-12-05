@@ -138,9 +138,9 @@ enum class SeedCaller {
 
 /** A secret key from what a user gives for its seed: 64 hex characters, or `file:<name>` for a
  *  file of `seed_dir` that holds them (so that the seed is in no argument list, shell history
- *  or console history). The name is a file name and nothing else, and the file a regular file
- *  that is no link: whoever may call an RPC makes the node read no other file. What is read
- *  is wiped. nullopt and `error` otherwise. */
+ *  or console history). The name is a file name and nothing else, and for an RPC caller the
+ *  file is a regular file that is no link: whoever may call an RPC makes the node read no
+ *  other file. What is read is wiped. nullopt and `error` otherwise. */
 [[nodiscard]] std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, const fs::path& seed_dir,
                                                           SeedCaller caller, std::string& error);
 

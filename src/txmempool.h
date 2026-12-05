@@ -556,6 +556,10 @@ public:
     /** Remove what sets a withdrawal address for one of these masternodes: an InstantSend lock
      *  on a spend of their collateral was learnt, and the address would make that spend invalid. */
     void removeWithdrawalAddressSetters(const std::vector<uint256>& pro_tx_hashes) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** A provider transaction that the lattice key rules hold apart from others of its
+     *  masternode or of its operator lattice key: a ProUpPqTx, a registration with lattice
+     *  keys, the move of a collateral. */
+    [[nodiscard]] static bool IsLatticeProviderTx(const CTransaction& tx);
     /** Does a waiting transaction, other than `tx` and those in `leaving`, give the operator
      *  lattice key that `tx` names to a masternode? One such key is one masternode's, so the
      *  two could not be in one block. */

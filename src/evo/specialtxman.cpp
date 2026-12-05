@@ -2222,14 +2222,18 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         }
         break;
     case CProUpPqTx::AUTH_PQ_OWNER:
-        if (!pq.HasOwnerKey()) {
+        // Whether the key that signed is the one the entry names is asked here, before any
+        // signature or proof is verified: the answer depends on the tip and scores nobody, so
+        // nothing that costs a verification may come before it
+        if (!pq.HasOwnerKey() || !PqAuthMatchesState(ptx.pqAuth, pqmn::Role::OWNER, pq.ownerKeyId)) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
         }
         break;
     case CProUpPqTx::AUTH_OPERATOR:
         // An operator that was revoked or replaced and not appointed anew has no key to sign with.
         // Its BLS signature is of the basic scheme: there are no lattice keys before v19.
-        if (rules.bls_scheme != BLSScheme::Basic || !mn_state.pubKeyOperator.Get().IsValid() || !pq.OperatorSetsOwnKey()) {
+        if (rules.bls_scheme != BLSScheme::Basic || !mn_state.pubKeyOperator.Get().IsValid() ||
+            !pq.OperatorSetsOwnKey() || !PqAuthMatchesState(ptx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId)) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
         }
         break;

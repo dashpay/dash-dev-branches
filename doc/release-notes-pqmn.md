@@ -76,7 +76,7 @@ Seeds:
   the node's seed directory (`pqseeds` in the data directory of the network, or `-pqseeddir`).
   The name is a file name and nothing else: no path, no `..`, and the file must be a regular
   file, not a link. `-masternodepqkey` in the node's own configuration also takes
-  `file:<absolute path>`. With hex a seed is in the shell history and in the process list;
+  `file:<absolute path>`, and may point at a link (a mounted secret). With hex a seed is in the shell history and in the process list;
   `dash-cli -stdin` and the seed directory avoid both. `protx` and `gobject` commands are kept
   out of the GUI console history.
 - `protx pq_keygen` returns the seed of a key it makes. Given a seed it returns the public key
@@ -119,6 +119,9 @@ For operators:
 - A node refuses to start on a data directory that was written with these rules active if it
   is started without them or with another activation height, and the reverse. A devnet data
   directory written by an earlier build of this code with lattice keys in it needs `-reindex`.
+  A devnet on which an earlier build set a withdrawal address, removed one, or let two
+  masternodes share an operator lattice key has blocks that these rules refuse: it is started
+  anew.
 
 Mempool: a provider transaction signed with the authority of a masternode's owner (a
 `ProUpPqTx` of an owner key, or a move of the collateral) replaces transactions of that
@@ -134,7 +137,10 @@ transaction with a fee near that waiting for your masternode, start the wallet w
 two transactions of the kinds that existed before (a `ProUpRegTx` and a `ProUpServTx`) nothing
 changes: the first to arrive waits and the other is refused. Nothing is replaced inside a
 package: `submitpackage` and `testmempoolaccept` with several transactions refuse a provider
-transaction that would replace a waiting one (`protx-replacement-in-package`). Send it alone.
+transaction that would replace a waiting one (`protx-replacement-in-package`), and a package
+in which a `ProUpPqTx`, a registration with lattice keys or a move of a collateral stands
+next to another provider transaction (`package-protx-pq-not-alone`). Send such a transaction
+alone.
 
 InstantSend: a transaction that gives a collateral a withdrawal address conflicts with an
 InstantSend lock on a spend of that collateral as a second spend would, in the mempool and in

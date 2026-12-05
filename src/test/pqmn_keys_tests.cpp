@@ -30,6 +30,7 @@
 
 #include <array>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -343,7 +344,7 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
     fs::create_symlink(outside, dir / "link");
     for (const std::string& name : {fs::PathToString(outside), std::string{"../outside.seed"}, std::string{"sub/inner"},
                                     std::string{"sub\\inner"}, std::string{"sub"}, std::string{"."}, std::string{".."},
-                                    std::string{""}, std::string{"link"}}) {
+                                    std::string{""}, std::string{"link"}, std::string{"C:operator"}}) {
         error.clear();
         BOOST_CHECK_MESSAGE(!read("file:" + name), name);
         BOOST_CHECK(!error.empty());
@@ -353,7 +354,9 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
     BOOST_CHECK(read("file:" + fs::PathToString(outside), SeedCaller::CONFIG));
     BOOST_CHECK(read("file:operator", SeedCaller::CONFIG));
     BOOST_CHECK(!read("file:../outside.seed", SeedCaller::CONFIG));
-    BOOST_CHECK(!read("file:link", SeedCaller::CONFIG));
+    // ... also behind a link, as a mounted secret is
+    BOOST_CHECK(read("file:link", SeedCaller::CONFIG));
+    BOOST_CHECK(read("file:" + fs::PathToString(dir / "link"), SeedCaller::CONFIG));
 }
 
 BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternode_list)
@@ -463,6 +466,9 @@ BOOST_AUTO_TEST_CASE(the_height_that_requires_an_operator_key_is_the_masternodes
     // without a grace the key is required from its own block, for everyone
     BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 0), 1000);
     BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, 3), 1003);
+    // a grace that no chain lives to see is no height at all, and no overflow
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, std::numeric_limits<int32_t>::max()),
+                      std::numeric_limits<int32_t>::max());
     // Masternodes that got their keys in one block: each is required at a height of its own
     // within a quarter of the grace after it, the same whoever computes it
     std::set<int32_t> heights;
