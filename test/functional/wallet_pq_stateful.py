@@ -988,6 +988,38 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(other, self.spend(indexed, made_coins[0]))), 0)
         indexed.unloadwallet()
 
+        self.log.info("A wallet that is paid at four times as many addresses as it keeps ready: how many payments sign without a state")
+        ready = 5  # (-pqkeypool, its default)
+        for where, name in ((node, "manyplain"), (other, "manyindexed")):
+            many = self.stateful_wallet(where, name)
+            self.generate(node, 1)
+            addresses = [many.pqgetnewaddress() for _ in range(4 * ready)]
+            coins = [self.fund(address, 2)[0:2] for address in addresses]
+            self.sync_all()
+
+            def share(which):
+                sizes = [len(shrincs_signature(where, self.spend(many, coin[which]))) for coin in coins]
+                stateless = sum(1 for size in sizes if size > SHRINCS_LAST_STATEFUL_SIG)
+                return stateless, sum(sizes)
+            # The addresses that were ready when stateful signing was turned on sign with a
+            # state; every one made after that waits for a scan
+            stateless, size = share(0)
+            assert_equal(stateless, 3 * ready)
+            self.log.info(f"RESULT {name}: {len(coins)} addresses, {ready} ready: before a scan {stateless} of {len(coins)} payments sign without a state "
+                          f"({size} bytes of signatures, {size // len(coins)} for a payment)")
+            if where is other:
+                # With an index of block filters, the wallet scans when it is loaded
+                many.unloadwallet()
+                self.filters_synced(other)
+                other.loadwallet(name)
+            else:
+                many.rescanblockchain(many.pqgetwalletinfo()["stateful_scan_from"])
+            stateless, size = share(1)
+            assert_equal(stateless, 0)
+            self.log.info(f"RESULT {name}: after {'a load with the index of block filters' if where is other else 'rescanblockchain'} "
+                          f"{stateless} of {len(coins)} ({size} bytes of signatures, {size // len(coins)} for a payment)")
+            many.unloadwallet()
+
         # and finds a copy that was there before it: here the copy is the one on the first node
         there, here, _, _ = self.twins("farindexed", 1)
         far = [there.pqgetnewaddress() for _ in range(9)][-1]
