@@ -190,7 +190,10 @@ class PqmnMnauthTest(DashTestFramework):
             for _ in range(300):
                 if not attacker.is_connected:
                     break
-                attacker.send_message(msg_mnauth_raw(data))
+                try:
+                    attacker.send_message(msg_mnauth_raw(data))
+                except OSError:
+                    break  # the node has closed the connection between the check and the send
             attacker.wait_for_disconnect(timeout=60)
         assert_equal(self.log_count(NO_LATTICE_SIGNATURE) - before, 1)
         assert_equal(self.verified_as(first), [])
