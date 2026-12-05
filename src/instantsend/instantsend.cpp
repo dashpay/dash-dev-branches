@@ -238,7 +238,7 @@ size_t CInstantSendManager::ForgetWaitingLocksSpentUnder(const CBlockIndex* pind
                  __func__, m_set_aside.at(hash).txid.ToString(), hash.ToString());
         ForgetSetAside(hash, /*order_is_tidied_later=*/true);
     }
-    if (!spent.empty()) std::erase_if(m_set_aside_order, [&](const uint256& hash) { return m_set_aside.count(hash) == 0; });
+    if (!spent.empty()) std::erase_if(m_set_aside_order, [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks) { return m_set_aside.count(hash) == 0; });
     for (const uint256& hash : decided_against) {
         if (!m_decided_against.insert(hash).second) continue;
         m_decided_against_order.push_back(hash);

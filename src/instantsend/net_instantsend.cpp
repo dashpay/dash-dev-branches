@@ -585,7 +585,7 @@ llmq::CInstantSendManager::LockedOutput NetInstantSend::ChainOutputAtTip(const C
     if (!spender) return llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN;
     // The block has it, in what it keeps to be undone with: a node needs no index of
     // transactions for this, and a node that prunes has the undo data of a block this young
-    if (const auto spent{OutputSpentInBlock(*spender->first, *spender->second, outpoint)}) {
+    if (const auto spent{m_spent_in_block.Get(m_chainman.m_blockman, *spender->first, *spender->second, outpoint)}) {
         return llmq::CInstantSendManager::KindOfLockedOutput(spent->scriptPubKey);
     }
     uint256 block_hash;
@@ -609,31 +609,32 @@ bool NetInstantSend::SignedSinceRetirementWasSet(const instantsend::InstantSendL
     return retirement_height.has_value() && cycle->nHeight >= *retirement_height - Params().GetConsensus().nPQRetirementGrace;
 }
 
-std::optional<CTxOut> NetInstantSend::OutputSpentInBlock(const CBlockIndex& index, const CTransaction& spender, const COutPoint& outpoint) const
+std::optional<CTxOut> NetInstantSend::SpentInBlock::Get(const node::BlockManager& blockman, const CBlockIndex& index,
+                                                        const CTransaction& spender, const COutPoint& outpoint)
 {
     // A lock can name many outputs that one transaction of a block spent, and is asked about
     // each: the block and its undo data are read once for that transaction
-    LOCK(m_spent_in_block_mutex);
-    if (m_spent_in_block_index != &index || m_spent_in_block_spender != spender.GetHash()) {
-        m_spent_in_block_index = &index;
-        m_spent_in_block_spender = spender.GetHash();
-        m_spent_in_block.clear();
+    LOCK(m_mutex);
+    if (m_index != &index || m_spender != spender.GetHash()) {
+        m_index = &index;
+        m_spender = spender.GetHash();
+        m_outputs.clear();
         CBlock block;
         CBlockUndo undo;
-        if (!m_chainman.m_blockman.ReadBlockFromDisk(block, index) || !m_chainman.m_blockman.UndoReadFromDisk(undo, index)) {
+        if (!blockman.ReadBlockFromDisk(block, index) || !blockman.UndoReadFromDisk(undo, index)) {
             // (not kept: it is read again when it is asked for again)
-            m_spent_in_block_index = nullptr;
+            m_index = nullptr;
         } else {
             for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
                 if (block.vtx[i]->GetHash() != spender.GetHash()) continue;
                 const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
                 if (coins.size() != block.vtx[i]->vin.size()) break;
-                for (size_t j = 0; j < coins.size(); ++j) m_spent_in_block.emplace_back(block.vtx[i]->vin[j].prevout, coins[j].out);
+                for (size_t j = 0; j < coins.size(); ++j) m_outputs.emplace_back(block.vtx[i]->vin[j].prevout, coins[j].out);
                 break;
             }
         }
     }
-    for (const auto& [spent, output] : m_spent_in_block) {
+    for (const auto& [spent, output] : m_outputs) {
         if (spent == outpoint) return output;
     }
     return std::nullopt;

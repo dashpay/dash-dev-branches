@@ -40,6 +40,9 @@ class CSigningManager;
 class CInstantSendManager;
 class CQuorumManager;
 } // namespace llmq
+namespace node {
+class BlockManager;
+} // namespace node
 
 class NetInstantSend final : public NetHandler, public CValidationInterface
 {
@@ -87,14 +90,21 @@ protected:
      * spends for another transaction counts as it was before that block.
      */
     llmq::CInstantSendManager::LockedOutput ChainOutputAtTip(const COutPoint& outpoint, const instantsend::InstantSendLock* held_against = nullptr) const;
-    //! The output that `spender`, a transaction of the block, spent at `outpoint`, from the block's undo data
-    std::optional<CTxOut> OutputSpentInBlock(const CBlockIndex& index, const CTransaction& spender, const COutPoint& outpoint) const
-        EXCLUSIVE_LOCKS_REQUIRED(!m_spent_in_block_mutex);
-    //! What OutputSpentInBlock read last: the outputs that one transaction of one block spent
-    mutable Mutex m_spent_in_block_mutex;
-    mutable const CBlockIndex* m_spent_in_block_index GUARDED_BY(m_spent_in_block_mutex){nullptr};
-    mutable uint256 m_spent_in_block_spender GUARDED_BY(m_spent_in_block_mutex);
-    mutable std::vector<std::pair<COutPoint, CTxOut>> m_spent_in_block GUARDED_BY(m_spent_in_block_mutex);
+    //! The outputs that one transaction of a block spent, from the block's undo data; what was read last is kept
+    class SpentInBlock
+    {
+    public:
+        //! The output that `spender`, a transaction of the block, spent at `outpoint`
+        std::optional<CTxOut> Get(const node::BlockManager& blockman, const CBlockIndex& index, const CTransaction& spender,
+                                  const COutPoint& outpoint) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    private:
+        Mutex m_mutex;
+        const CBlockIndex* m_index GUARDED_BY(m_mutex){nullptr};
+        uint256 m_spender GUARDED_BY(m_mutex);
+        std::vector<std::pair<COutPoint, CTxOut>> m_outputs GUARDED_BY(m_mutex);
+    };
+    mutable SpentInBlock m_spent_in_block;
 
     /**
      * Whether the quorum that signed the lock was formed in a cycle that began when the
