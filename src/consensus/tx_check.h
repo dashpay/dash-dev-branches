@@ -16,7 +16,11 @@ class CTransaction;
 class TxValidationState;
 
 /** Context-independent validity checks */
-bool CheckTransaction(const CTransaction& tx, TxValidationState& state);
+/** `attestation_payload`: whether an attestation key update (special transaction type 13) may
+ *  carry up to MAX_TX_EXTRA_PAYLOAD_ATTESTATION bytes of payload. False where the caller knows
+ *  that the deployment of that type is not active for the transaction: it is then checked as
+ *  every release from before the deployment checks it. */
+bool CheckTransaction(const CTransaction& tx, TxValidationState& state, bool attestation_payload = true);
 
 /** What the inputs of a transaction say about its witnesses. */
 enum class WitnessForm {

@@ -22,6 +22,11 @@ class CSigSharesManager;
 
 namespace chainlock {
 class ChainlockHandler;
+} // namespace chainlock
+namespace pqattest {
+class Signer;
+} // namespace pqattest
+namespace chainlock {
 
 class ChainLockSigner final : public llmq::CRecoveredSigsListener, public CValidationInterface
 {
@@ -50,6 +55,9 @@ private:
     std::unique_ptr<std::thread> m_scheduler_thread;
     CleanupThrottler<NodeClock> m_cleanup_throttler;
 
+    //! Attests safe tips with this masternode's post-quantum key (DEPLOYMENT_PQCL); may be null
+    pqattest::Signer* m_attestation_signer{nullptr};
+
     BlockTxs blockTxs GUARDED_BY(cs_signer);
     int32_t lastSignedHeight GUARDED_BY(cs_signer){-1};
     uint256 lastSignedRequestId GUARDED_BY(cs_signer);
@@ -67,6 +75,8 @@ public:
 
     void Start();
     void Stop();
+
+    void SetAttestationSigner(pqattest::Signer* signer);
 
     void RegisterRecoveryInterface();
     void UnregisterRecoveryInterface();

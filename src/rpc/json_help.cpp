@@ -19,6 +19,7 @@
 #include <llmq/debug.h>
 #include <llmq/signing.h>
 #include <llmq/snapshot.h>
+#include <pqattest/protx.h>
 #include <rpc/util.h>
 #include <tinyformat.h>
 #include <util/check.h>
@@ -30,21 +31,42 @@ namespace {
 #define RESULT_MAP_ENTRY(name, type, desc) {name, {type, name, desc}}
 const std::map<std::string, RPCResult> RPCRESULT_MAP{{
     {"addresses",
-        {RPCResult::Type::OBJ, "addresses", "Network addresses of the masternode",
-    {
-        {RPCResult::Type::ARR, "core_p2p", /*optional=*/true, "Addresses used for protocol P2P",
-            {{RPCResult::Type::STR, "address", ""}}},
-        {RPCResult::Type::ARR, "platform_p2p", /*optional=*/true, "Addresses used for Platform P2P",
-            {{RPCResult::Type::STR, "address", ""}}},
-        {RPCResult::Type::ARR, "platform_https", /*optional=*/true, "Addresses used for Platform HTTPS API",
-            {{RPCResult::Type::STR, "address", ""}}},
-    }}},
+     {RPCResult::Type::OBJ,
+      "addresses",
+      "Network addresses of the masternode",
+      {
+          {RPCResult::Type::ARR,
+           "core_p2p",
+           /*optional=*/true,
+           "Addresses used for protocol P2P",
+           {{RPCResult::Type::STR, "address", ""}}},
+          {RPCResult::Type::ARR,
+           "platform_p2p",
+           /*optional=*/true,
+           "Addresses used for Platform P2P",
+           {{RPCResult::Type::STR, "address", ""}}},
+          {RPCResult::Type::ARR,
+           "platform_https",
+           /*optional=*/true,
+           "Addresses used for Platform HTTPS API",
+           {{RPCResult::Type::STR, "address", ""}}},
+      }}},
+    {"attestationKeys",
+     {RPCResult::Type::ARR,
+      "attestationKeys",
+      "Post-quantum attestation keys, one per signature scheme",
+      {pqattest::AttestationKeyJsonHelp("")}}},
+    RESULT_MAP_ENTRY("attestationKeysFrozen", RPCResult::Type::BOOL,
+                     "The attestation keys are past the freeze: only they can change the key slots"),
     RESULT_MAP_ENTRY("collateralAddress", RPCResult::Type::STR, "Dash address used for collateral"),
     RESULT_MAP_ENTRY("collateralHash", RPCResult::Type::STR_HEX, "Collateral transaction hash"),
     RESULT_MAP_ENTRY("collateralIndex", RPCResult::Type::NUM, "Collateral transaction output index"),
-    RESULT_MAP_ENTRY("consecutivePayments", RPCResult::Type::NUM, "Consecutive payments masternode has received in payment cycle"),
-    RESULT_MAP_ENTRY("earlyPenalty", RPCResult::Type::NUM, "Penalty in duffs for unilateral dissolution during the early period"),
-    RESULT_MAP_ENTRY("earlyPeriodBlocks", RPCResult::Type::NUM, "Length in blocks of the early period during which unilateral dissolution is penalized"),
+    RESULT_MAP_ENTRY("consecutivePayments", RPCResult::Type::NUM,
+                     "Consecutive payments masternode has received in payment cycle"),
+    RESULT_MAP_ENTRY("earlyPenalty", RPCResult::Type::NUM,
+                     "Penalty in duffs for unilateral dissolution during the early period"),
+    RESULT_MAP_ENTRY("earlyPeriodBlocks", RPCResult::Type::NUM,
+                     "Length in blocks of the early period during which unilateral dissolution is penalized"),
     RESULT_MAP_ENTRY("height", RPCResult::Type::NUM, "Block height"),
     RESULT_MAP_ENTRY("inputsHash", RPCResult::Type::STR_HEX, "Hash of all the outpoints of the transaction inputs"),
     RESULT_MAP_ENTRY("lastPaidHeight", RPCResult::Type::NUM, "Height masternode was last paid"),
@@ -53,8 +75,9 @@ const std::map<std::string, RPCResult> RPCRESULT_MAP{{
     RESULT_MAP_ENTRY("merkleRootMNList", RPCResult::Type::STR_HEX, "Merkle root of the masternode list"),
     RESULT_MAP_ENTRY("merkleRootQuorums", RPCResult::Type::STR_HEX, "Merkle root of the quorum list"),
     RESULT_MAP_ENTRY("operatorPayoutAddress", RPCResult::Type::STR, "Dash address used for operator reward payments"),
-    RESULT_MAP_ENTRY("operatorReward", RPCResult::Type::NUM, "Fraction in % of reward shared with the operator between 0 and 100"),
-    RESULT_MAP_ENTRY("outpoint", RPCResult::Type::STR_HEX,"The outpoint of the masternode"),
+    RESULT_MAP_ENTRY("operatorReward", RPCResult::Type::NUM,
+                     "Fraction in % of reward shared with the operator between 0 and 100"),
+    RESULT_MAP_ENTRY("outpoint", RPCResult::Type::STR_HEX, "The outpoint of the masternode"),
     RESULT_MAP_ENTRY("ownerAddress", RPCResult::Type::STR, "Dash address used for payee updates and proposal voting"),
     RESULT_MAP_ENTRY("payoutAddress", RPCResult::Type::STR, "Dash address used for masternode reward payments"),
     {"payouts",
@@ -76,28 +99,36 @@ const std::map<std::string, RPCResult> RPCRESULT_MAP{{
     RESULT_MAP_ENTRY("platformP2PPort", RPCResult::Type::NUM, "TCP port of Platform P2P (DEPRECATED, returned only if config option -deprecatedrpc=service is passed)"),
     RESULT_MAP_ENTRY("PoSeBanHeight", RPCResult::Type::NUM, "Height masternode was banned for Proof of Service violations"),
     RESULT_MAP_ENTRY("PoSePenalty", RPCResult::Type::NUM, "Proof of Service penalty score"),
-    RESULT_MAP_ENTRY("PoSeRevivedHeight", RPCResult::Type::NUM, "Height masternode recovered from Proof of Service violations"),
+    RESULT_MAP_ENTRY("PoSeRevivedHeight", RPCResult::Type::NUM,
+                     "Height masternode recovered from Proof of Service violations"),
     RESULT_MAP_ENTRY("proTxHash", RPCResult::Type::STR_HEX, "Hash of the masternode's initial ProRegTx"),
     RESULT_MAP_ENTRY("pubKeyOperator", RPCResult::Type::STR, "BLS public key used for operator signing"),
-    RESULT_MAP_ENTRY("quorumIndex", RPCResult::Type::NUM, "Quorum index. Relevant for rotation quorums only, 0 for non-rotating quorums"),
+    RESULT_MAP_ENTRY("quorumIndex", RPCResult::Type::NUM,
+                     "Quorum index. Relevant for rotation quorums only, 0 for non-rotating quorums"),
     RESULT_MAP_ENTRY("quorumHash", RPCResult::Type::STR_HEX, "Hash of the quorum"),
     RESULT_MAP_ENTRY("quorumSig", RPCResult::Type::STR_HEX, "BLS recovered threshold signature of quorum"),
     RESULT_MAP_ENTRY("registeredHeight", RPCResult::Type::NUM, "Height masternode was registered"),
     RESULT_MAP_ENTRY("revocationReason", RPCResult::Type::NUM, "Reason for ProUpRegTx revocation"),
-    RESULT_MAP_ENTRY("service", RPCResult::Type::STR, "IP address and port of the masternode (DEPRECATED, returned only if config option -deprecatedrpc=service is passed)"),
+    RESULT_MAP_ENTRY("service", RPCResult::Type::STR,
+                     "IP address and port of the masternode (DEPRECATED, returned only if config option "
+                     "-deprecatedrpc=service is passed)"),
     {"shares",
-        {RPCResult::Type::ARR, "shares", "Collateral shares of a shared masternode",
-    {
-        {RPCResult::Type::OBJ, "", "",
-        {
-            {RPCResult::Type::NUM, "amount", "Collateral contribution in duffs"},
-            {RPCResult::Type::STR, "refundAddress", "Dash address the principal is refunded to at dissolution"},
-            {RPCResult::Type::STR_HEX, "refundScript", "Refund scriptPubKey"},
-            {RPCResult::Type::STR, "rewardAddress", "Dash address this share's owner rewards are paid to"},
-            {RPCResult::Type::STR_HEX, "rewardScript", "Reward scriptPubKey"},
-            {RPCResult::Type::STR, "ownerAddress", "Dash address of the share owner key"},
-        }},
-    }}},
+     {RPCResult::Type::ARR,
+      "shares",
+      "Collateral shares of a shared masternode",
+      {
+          {RPCResult::Type::OBJ,
+           "",
+           "",
+           {
+               {RPCResult::Type::NUM, "amount", "Collateral contribution in duffs"},
+               {RPCResult::Type::STR, "refundAddress", "Dash address the principal is refunded to at dissolution"},
+               {RPCResult::Type::STR_HEX, "refundScript", "Refund scriptPubKey"},
+               {RPCResult::Type::STR, "rewardAddress", "Dash address this share's owner rewards are paid to"},
+               {RPCResult::Type::STR_HEX, "rewardScript", "Reward scriptPubKey"},
+               {RPCResult::Type::STR, "ownerAddress", "Dash address of the share owner key"},
+           }},
+      }}},
     RESULT_MAP_ENTRY("type", RPCResult::Type::NUM, "Masternode type"),
     RESULT_MAP_ENTRY("type_str", RPCResult::Type::STR, "Masternode type (human-readable string)"),
     RESULT_MAP_ENTRY("version", RPCResult::Type::NUM, "Special transaction version"),
@@ -207,6 +238,8 @@ RPCResult CDeterministicMNState::GetJsonHelp(const std::string& key, bool option
         GetRpcResult("pubKeyOperator"),
         GetRpcResult("operatorPayoutAddress", /*optional=*/true),
         GetRpcResult("pqOperatorPayoutAddress", /*optional=*/true),
+        GetRpcResult("attestationKeys", /*optional=*/true),
+        GetRpcResult("attestationKeysFrozen", /*optional=*/true),
     }};
 }
 
@@ -240,6 +273,7 @@ RPCResult CDeterministicMNStateDiff::GetJsonHelp(const std::string& key, bool op
         GetRpcResult("platformP2PPort", /*optional=*/true),
         GetRpcResult("platformHTTPPort", /*optional=*/true),
         GetRpcResult("addresses", /*optional=*/true),
+        GetRpcResult("attestationKeys", /*optional=*/true),
     }};
 }
 
@@ -318,6 +352,51 @@ RPCResult CProUpShareTx::GetJsonHelp(const std::string& key, bool optional)
         GetRpcResult("inputsHash"),
     }};
 }
+
+RPCResult CProUpAttTx::GetJsonHelp(const std::string& key, bool optional)
+{
+    return {RPCResult::Type::OBJ,
+            key,
+            optional,
+            key.empty() ? "" : "The masternode attestation key update special transaction",
+            {
+                GetRpcResult("version"),
+                GetRpcResult("proTxHash"),
+                pqattest::AttestationKeyJsonHelp("attestationKey"),
+                GetRpcResult("inputsHash"),
+                {RPCResult::Type::NUM, "authType",
+                 "How the update is authorised: 0 by the operator key, 1 by the attestation key it replaces, "
+                 "2 by the attestation key that leaves its slot"},
+                {RPCResult::Type::NUM, "authExpiry",
+                 "Last block height an authorisation by an attestation key is good for (0 for the operator key)"},
+                {RPCResult::Type::STR_HEX, "authKeyId", /*optional=*/true,
+                 "authType 1 and 2: id of the attestation key that signed the authorisation"},
+                {RPCResult::Type::NUM, "authSince", /*optional=*/true,
+                 "authType 1 and 2: block height since which that key holds its slot"},
+            }};
+}
+
+namespace pqattest {
+RPCResult AttestationKeyJsonHelp(const std::string& key)
+{
+    return {RPCResult::Type::OBJ,
+            key,
+            key.empty() ? "" : "The attestation key",
+            {
+                {RPCResult::Type::STR, "scheme", "Signature scheme: mldsa65 or xmss"},
+                {RPCResult::Type::NUM, "schemeId", "Scheme byte"},
+                {RPCResult::Type::STR_HEX, "keyId", "Hash identifying the public key"},
+                {RPCResult::Type::NUM, "startHeight", "First block height the key attests (0 for stateless schemes)"},
+                {RPCResult::Type::NUM, "xmssHeight", /*optional=*/true, "XMSS tree height"},
+                {RPCResult::Type::NUM, "lastHeight", /*optional=*/true, "Last block height an XMSS key can attest"},
+                {RPCResult::Type::STR_HEX, "pubKey", /*optional=*/true,
+                 "The public key; for XMSS the RFC 8391 key followed by the key's SLH-DSA management key. Not in "
+                 "simplified list entries, which name a key by its id"},
+                {RPCResult::Type::NUM, "registeredHeight", /*optional=*/true,
+                 "In a masternode's state: the height of the block that put the key into its slot"},
+            }};
+}
+} // namespace pqattest
 
 RPCResult CProUpSharedRegTx::GetJsonHelp(const std::string& key, bool optional)
 {
@@ -401,6 +480,7 @@ RPCResult CSimplifiedMNListEntry::GetJsonHelp(const std::string& key, bool optio
         GetRpcResult("shares", /*optional=*/true),
         GetRpcResult("operatorPayoutAddress", /*optional=*/true),
         GetRpcResult("pqOperatorPayoutAddress", /*optional=*/true),
+        GetRpcResult("attestationKeys", /*optional=*/true),
     }};
 }
 

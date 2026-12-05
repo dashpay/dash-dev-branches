@@ -650,6 +650,8 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
 
         shutil.rmtree(os.path.join(new_data_dir, self.chain, 'wallets'))
         shutil.rmtree(os.path.join(new_data_dir, self.chain, 'llmq'))
+        # Certificates and attestation keys of the source node, where the pqcl deployment is active
+        shutil.rmtree(os.path.join(new_data_dir, self.chain, 'pqcl'), ignore_errors=True)
 
         for entry in os.listdir(os.path.join(new_data_dir, self.chain)):
             if entry not in ['chainstate', 'blocks', 'indexes', 'evodb']:

@@ -43,6 +43,7 @@ add_executable(bench_bitcoin
   poly1305.cpp
   pool.cpp
   pow_hash.cpp
+  pqattest.cpp
   prevector.cpp
   readblock.cpp
   rollingbloom.cpp

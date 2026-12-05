@@ -6,6 +6,7 @@
 
 #include <evo/assetlocktx.h>
 #include <evo/providertx.h>
+#include <pqattest/protx.h>
 #include <evo/specialtx.h>
 #include <hash.h>
 #include <logging.h>
@@ -205,6 +206,13 @@ bool CBloomFilter::CheckSpecialTransactionMatchesAndUpdate(const CTransaction &t
                     insert(opt_proTx->proTxHash);
                 return true;
             }
+        }
+        return false;
+    }
+    case(TRANSACTION_PROVIDER_UPDATE_ATTESTATION): {
+        if (const auto opt_proTx = GetTxPayload<CProUpAttTx>(tx)) {
+            if (contains(opt_proTx->proTxHash))
+                return true;
         }
         return false;
     }

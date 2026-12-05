@@ -527,6 +527,10 @@ bool BuildEvoSnapshot(const CChainParams& chainparams, const ChainstateManager& 
     // carries; validated state deciding otherwise disagrees with it.
     if (!CheckNextCycleContext(chainman, base_index, error)) return fail(EvoSectionFailure::DISAGREEMENT);
     result.mn_list = dmnman.GetListForBlock(base_index);
+    if (result.mn_list.HasAttestationData()) {
+        error = "the masternode list has attestation keys, which this section does not carry";
+        return fail(EvoSectionFailure::INTERNAL_ERROR);
+    }
     {
         CBlock base_block;
         if (!chainman.m_blockman.ReadBlockFromDisk(base_block, *base_index) || base_block.vtx.empty()) {

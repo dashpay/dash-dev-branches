@@ -70,6 +70,10 @@ from test_framework.messages import (
     msg_notfound,
     msg_ping,
     msg_platformban,
+    msg_attkeys,
+    msg_getattkeys,
+    msg_pqclatt,
+    msg_pqclcert,
     msg_pong,
     msg_qdata,
     msg_qgetdata,
@@ -105,8 +109,9 @@ logger = logging.getLogger("TestFramework.p2p")
 # The minimum P2P version that this test framework supports
 MIN_P2P_VERSION_SUPPORTED = 60001
 # The P2P version that this test framework implements and sends in its `version` message
-# Version 70242 introduced the MSG_ASSET_UNLOCK inventory type; 70241 introduced CoinJoin
-# rebalance (promotion/demotion) sessions and a version-gated flags field in the dsa message
+# Version 70243 introduced attestation keys in simplified masternode list entries; 70242 the
+# MSG_ASSET_UNLOCK inventory type; 70241 CoinJoin rebalance (promotion/demotion) sessions and
+# a version-gated flags field in the dsa message
 P2P_VERSION = 70243
 # The services that this test framework offers in its `version` message
 P2P_SERVICES = NODE_NETWORK | NODE_HEADERS_COMPRESSED
@@ -177,6 +182,10 @@ MESSAGEMAP = {
     b"mnlistdiff": msg_mnlistdiff,
     b"notfound": msg_notfound,
     b"platformban": msg_platformban,
+    b"attkeys": msg_attkeys,
+    b"getattkeys": msg_getattkeys,
+    b"pqclatt": msg_pqclatt,
+    b"pqclcert": msg_pqclcert,
     b"qbsigs": None,
     b"qcomplaint": None,
     b"qcontrib": None,
@@ -632,6 +641,10 @@ class P2PInterface(P2PConnection):
     def on_clsig(self, message): pass
     def on_islock(self, message): pass
     def on_isdlock(self, message): pass
+    def on_attkeys(self, message): pass
+    def on_getattkeys(self, message): pass
+    def on_pqclatt(self, message): pass
+    def on_pqclcert(self, message): pass
 
     def on_platformban(self, message): pass
     def on_qgetdata(self, message): pass

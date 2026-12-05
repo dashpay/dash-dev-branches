@@ -173,7 +173,8 @@ CarrierEntry LoadCarrier(const node::BlockManager& blockman, const CBlockIndex* 
 std::optional<CoinbaseChainLock> CoinbaseChainLockReader::Read(int carrier_height)
 {
     const auto* carrier = m_tip ? m_tip->GetAncestor(carrier_height) : nullptr;
-    if (!carrier || carrier_height < Params().GetConsensus().V20Height) return std::nullopt;
+    if (!carrier || carrier_height < Params().GetConsensus().V20Height || carrier_height >= m_end_height)
+        return std::nullopt;
     if (const auto it = m_cache.find(carrier_height); it != m_cache.end()) return it->second;
     if (ShutdownRequested()) throw std::runtime_error("ChainLock lookup interrupted");
     if (m_cache.size() >= MAX_HISTORICAL_CARRIER_LOOKUPS) throw std::runtime_error("ChainLock lookup budget exhausted");
@@ -208,7 +209,9 @@ ChainLockSig CoinbaseChainLock::Signed() const
 
 std::optional<CoinbaseChainLock> CoinbaseChainLockReader::Find(int minimum_height, int maximum_height)
 {
-    const int tip_height = m_tip ? m_tip->nHeight : -1;
+    // The search below relies on certified heights never decreasing and never returning to
+    // null, which holds for the coinbases before m_end_height.
+    const int tip_height = m_tip ? std::min(m_tip->nHeight, m_end_height - 1) : -1;
     if (minimum_height < 0 || minimum_height > maximum_height || minimum_height >= tip_height)
         return std::nullopt;
     const int first_carrier = std::max(minimum_height + 1, Params().GetConsensus().V20Height);
@@ -264,4 +267,12 @@ llmq::VerifyRecSigStatus VerifyChainLock(const Consensus::Params& params, const 
 
     return llmq::VerifyRecoveredSig(llmqType, qman, pindexStart, request_id, clsig.getBlockHash(), clsig.getSig());
 }
+bool CoinbaseChainLockFieldIsNull(Span<const uint8_t> payload)
+{
+    // bestCLHeightDiff 0 is the single byte 0
+    if (payload.size() < CBTX_CLSIG_OFFSET + 1 + CBLSSignature::SerSize) return false;
+    return std::ranges::all_of(payload.subspan(CBTX_CLSIG_OFFSET, 1 + CBLSSignature::SerSize),
+                               [](uint8_t byte) { return byte == 0; });
+}
+
 } // namespace chainlock

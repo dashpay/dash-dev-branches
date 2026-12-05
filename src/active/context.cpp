@@ -63,6 +63,8 @@ void ActiveContext::Start()
     RegisterValidationInterface(cl_signer.get());
 }
 
+void ActiveContext::SetAttestationSigner(pqattest::Signer* signer) { cl_signer->SetAttestationSigner(signer); }
+
 void ActiveContext::Stop()
 {
     UnregisterValidationInterface(cl_signer.get());

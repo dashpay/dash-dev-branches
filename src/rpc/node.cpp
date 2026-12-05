@@ -904,6 +904,33 @@ static RPCHelpMan getspentinfo()
     };
 }
 
+static RPCHelpMan setclockoffset()
+{
+    return RPCHelpMan{"setclockoffset",
+        "\nSet the local clock ahead of the system clock by the given number of seconds (behind it, if negative)\n"
+        "and let it run (-regtest only). A clock that was set: with setmocktime it stands.\n",
+        {
+            {"seconds", RPCArg::Type::NUM, RPCArg::Optional::NO, "Pass 0 to go back to the system time."},
+        },
+        RPCResult{RPCResult::Type::NONE, "", ""},
+        RPCExamples{""},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+{
+    if (!Params().IsMockableChain()) {
+        throw std::runtime_error("setclockoffset is for regression testing (-regtest mode) only");
+    }
+    const int64_t seconds{request.params[0].getInt<int64_t>()};
+    // Ten years either way: a clock that is set back to before 1970 is none (NodeClock::now())
+    constexpr int64_t max_offset{int64_t{10} * 365 * 24 * 60 * 60};
+    if (seconds < -max_offset || seconds > max_offset) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("The offset must be in the range [-%s, %s], not %s.", max_offset, max_offset, seconds));
+    }
+    SetMockClockOffset(std::chrono::seconds{seconds});
+    return UniValue::VNULL;
+},
+    };
+}
+
 static RPCHelpMan mockscheduler()
 {
     return RPCHelpMan{"mockscheduler",
@@ -1278,6 +1305,7 @@ static const CRPCCommand commands[] =
 
     /* Not shown in help */
     { "hidden",             &setmocktime,             },
+    { "hidden",             &setclockoffset,          },
     { "hidden",             &mockscheduler,           },
     { "hidden",             &echo,                    },
     { "hidden",             &echojson,                },

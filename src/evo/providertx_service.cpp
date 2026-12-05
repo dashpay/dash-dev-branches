@@ -21,6 +21,8 @@
 #include <node/context.h>
 #include <node/transaction.h>
 #include <policy/policy.h>
+#include <pqattest/deployment.h>
+#include <pqattest/protx.h>
 #include <sync.h>
 #include <util/check.h>
 #include <util/message.h>
@@ -33,6 +35,7 @@
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -48,6 +51,7 @@ using interfaces::FundProviderCollateral;
 using interfaces::PreparedProviderRegistration;
 using interfaces::PreparedSharedConsent;
 using interfaces::PreparedSharedRegistration;
+using interfaces::ProviderAttestationRequest;
 using interfaces::ProviderNetInfo;
 using interfaces::ProviderPayout;
 using interfaces::ProviderPlatformEndpoints;
@@ -1126,6 +1130,204 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
     SignPayload(tx, payload, request.operator_key);
     SetTxPayload(tx, payload);
     return Finish(node, wallet, tx, request.submit);
+}
+
+ProviderTxResult<ProviderTxSubmission> UpdateAttestationKey(node::NodeContext& node, Wallet& wallet,
+                                                            const ProviderAttestationRequest& request)
+{
+    if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
+
+    const ChainSnapshot chain_snapshot{SnapshotChain(node, request.pro_tx_hash, std::nullopt)};
+    if (auto error{CheckWallet(wallet)}) return *error;
+    // A holder of frozen keys that is no longer a masternode still changes them
+    const auto dmn{chain_snapshot.dmn ? chain_snapshot.dmn
+                                      : WITH_LOCK(::cs_main, return Assert(node.chainman)
+                                                                 ->ActiveEvo()
+                                                                 .dmnman->GetListAtChainTip()
+                                                                 .GetDepartedAttester(request.pro_tx_hash))};
+    if (!dmn) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
+    }
+
+    if (!request.operator_key.IsValid()) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER, "an operator key is required");
+    }
+    if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperator.Get()) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "the operator key does not belong to the registered public key");
+    }
+    if (auto error{RequireV19ForOperatorSignature(chain_snapshot)}) return *error;
+
+    CProUpAttTx payload;
+    payload.proTxHash = request.pro_tx_hash;
+    payload.key = request.key;
+    payload.vchPopSig = request.pop_sig;
+    payload.authType = CProUpAttTx::AUTH_OPERATOR;
+    // Sized now so that the fee covers the signature added after funding
+    payload.vchAuthSig.assign(CBLSSignature::SerSize, 0);
+
+    CTxDestination fund_destination;
+    if (auto error{ResolveFeeSource(request.fee_source, dmn->pdmnState->scriptOperatorPayout, *dmn->pdmnState,
+                                    "No payout or fee source addresses found, can't register an attestation key",
+                                    fund_destination)}) {
+        return *error;
+    }
+
+    CMutableTransaction tx;
+    tx.nVersion = 3;
+    tx.nType = TRANSACTION_PROVIDER_UPDATE_ATTESTATION;
+    auto funded_result{Fund(wallet, std::move(tx), payload, fund_destination)};
+    if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
+    tx = std::get<CMutableTransaction>(std::move(funded_result));
+    UpdateInputsHash(tx, payload);
+    payload.vchAuthSig = request.operator_key.Sign(::SerializeSigHash(payload)).ToByteVector(BLSScheme::Basic);
+    SetTxPayload(tx, payload);
+    return Finish(node, wallet, tx, request.submit);
+}
+
+namespace {
+//! What PrepareAttestationKeyUpdate() has returned since this node was started and
+//! SubmitAttestationKeyUpdate() has not completed yet: each as the hash of the transaction
+//! without its authorisation and its input scripts
+GlobalMutex g_prepared_updates_mutex;
+std::set<uint256> g_prepared_updates GUARDED_BY(g_prepared_updates_mutex);
+
+uint256 PreparedUpdateId(CMutableTransaction tx, CProUpAttTx payload)
+{
+    payload.vchAuthSig.assign(payload.vchAuthSig.size(), 0);
+    SetTxPayload(tx, payload);
+    for (CTxIn& txin : tx.vin) {
+        txin.scriptSig.clear();
+    }
+    return tx.GetHash();
+}
+} // namespace
+
+ProviderTxResult<CMutableTransaction> PrepareAttestationKeyUpdate(node::NodeContext& node, Wallet& wallet,
+                                                                  const ProviderAttestationRequest& request)
+{
+    if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
+    if (request.auth_type != CProUpAttTx::AUTH_ATTESTATION_KEY && request.auth_type != CProUpAttTx::AUTH_EXIT) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER, "a replacement or an exit is prepared");
+    }
+    const bool is_exit{request.auth_type == CProUpAttTx::AUTH_EXIT};
+
+    const ChainSnapshot chain_snapshot{SnapshotChain(node, request.pro_tx_hash, std::nullopt)};
+    if (auto error{CheckWallet(wallet)}) return *error;
+    const CBlockIndex* const tip{WITH_LOCK(::cs_main, return Assert(node.chainman)->ActiveChain().Tip())};
+    const int tip_height{tip != nullptr ? tip->nHeight : -1};
+    // A holder of frozen keys that is no longer a masternode still changes them
+    const auto dmn{chain_snapshot.dmn ? chain_snapshot.dmn
+                                      : WITH_LOCK(::cs_main, return Assert(node.chainman)
+                                                                 ->ActiveEvo()
+                                                                 .dmnman->GetListAtChainTip()
+                                                                 .GetDepartedAttester(request.pro_tx_hash))};
+    if (!dmn) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
+    }
+    const uint8_t scheme{is_exit ? request.exit_scheme : request.key.SchemeByte()};
+    const pqattest::CAttestationKey* const current{dmn->pdmnState->attKeys.Get(scheme)};
+    if (current == nullptr) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     is_exit ? "the masternode has no key of this scheme" : "the masternode has no key of this scheme to replace");
+    }
+    if (!is_exit && !pqattest::GetStages(tip, *node.chainman).Frozen(tip_height + 1)) {
+        // Said here and not when the transaction is submitted, after its key has signed
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "a key replaces itself only from the freeze on, and the next block is not past it; until then "
+                     "the operator key registers the new key (\"protx pqcl_register\")");
+    }
+
+    CProUpAttTx payload;
+    payload.proTxHash = request.pro_tx_hash;
+    payload.authType = request.auth_type;
+    if (is_exit) {
+        payload.key = *current;
+    } else {
+        payload.key = request.key;
+        payload.vchPopSig = request.pop_sig;
+    }
+    payload.nAuthExpiry = request.auth_expiry != 0 ? request.auth_expiry : tip_height + 576;
+    if (payload.nAuthExpiry <= tip_height || payload.nAuthExpiry > tip_height + CProUpAttTx::MAX_AUTH_VALIDITY) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     strprintf("the expiry height must be above the tip (%d) by at most %d blocks", tip_height,
+                               CProUpAttTx::MAX_AUTH_VALIDITY));
+    }
+    // The tenure the key in the slot is asked to sign for
+    payload.authKeyId = current->GetId();
+    payload.nAuthSince = dmn->pdmnState->attKeys.SinceHeight(scheme);
+    // Sized now so that the fee covers the authorisation added after funding
+    payload.vchAuthSig.assign(pqattest::ManagementSignatureSize(static_cast<pqattest::Scheme>(scheme)), 0);
+
+    CTxDestination fund_destination;
+    if (auto error{ResolveFeeSource(request.fee_source, dmn->pdmnState->scriptOperatorPayout, *dmn->pdmnState,
+                                    "No payout or fee source addresses found, can't update an attestation key",
+                                    fund_destination)}) {
+        return *error;
+    }
+
+    CMutableTransaction tx;
+    tx.nVersion = 3;
+    tx.nType = TRANSACTION_PROVIDER_UPDATE_ATTESTATION;
+    auto funded_result{Fund(wallet, std::move(tx), payload, fund_destination)};
+    if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
+    tx = std::get<CMutableTransaction>(std::move(funded_result));
+    UpdateInputsHash(tx, payload);
+    SetTxPayload(tx, payload);
+    // The authorisation is for these inputs: nothing else of this wallet spends them while the
+    // transaction is with the holder of the key. Until SubmitAttestationKeyUpdate(), a restart
+    // of the wallet or "lockunspent".
+    for (const CTxIn& txin : tx.vin) {
+        wallet.lockCoin(txin.prevout, /*write_to_db=*/false);
+    }
+    {
+        LOCK(g_prepared_updates_mutex);
+        // Far more than a wallet prepares between two restarts
+        if (g_prepared_updates.size() >= 10000) g_prepared_updates.clear();
+        g_prepared_updates.insert(PreparedUpdateId(tx, payload));
+    }
+    return tx;
+}
+
+ProviderTxResult<ProviderTxSubmission> SubmitAttestationKeyUpdate(node::NodeContext& node, Wallet& wallet,
+                                                                  CMutableTransaction tx,
+                                                                  const std::vector<uint8_t>& authorization, bool submit)
+{
+    if (auto error{CheckWallet(wallet)}) return *error;
+    auto payload{tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION ? GetTxPayload<CProUpAttTx>(tx) : std::nullopt};
+    if (!payload || payload->authType == CProUpAttTx::AUTH_OPERATOR) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "not an attestation key update that an attestation key authorises");
+    }
+    if (authorization.size() != payload->vchAuthSig.size()) {
+        // The fee was paid for the size the transaction was prepared with
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     strprintf("the authorisation has %u bytes, the transaction was prepared for %u",
+                               static_cast<unsigned int>(authorization.size()),
+                               static_cast<unsigned int>(payload->vchAuthSig.size())));
+    }
+    // The transaction has been with whoever holds the key, who signs for whatever inputs it
+    // names, and this wallet is about to sign every input of its own in it. So it is taken
+    // back only as it was prepared: with other inputs or outputs it could pay this wallet's
+    // coins to somebody else, or to the miner.
+    const uint256 prepared_id{PreparedUpdateId(tx, *payload)};
+    if (WITH_LOCK(g_prepared_updates_mutex, return g_prepared_updates.count(prepared_id) == 0)) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "not a transaction that this node has prepared since it was started, or not as it was prepared: "
+                     "prepare it again");
+    }
+    payload->vchAuthSig = authorization;
+    SetTxPayload(tx, *payload);
+    auto finished{Finish(node, wallet, tx, submit)};
+    if (std::holds_alternative<ProviderTxSubmission>(finished)) {
+        WITH_LOCK(g_prepared_updates_mutex, g_prepared_updates.erase(prepared_id));
+        for (const CTxIn& txin : tx.vin) {
+            wallet.unlockCoin(txin.prevout);
+        }
+    }
+    return finished;
 }
 
 ProviderTxResult<PreparedSharedRegistration> PrepareSharedRegistration(node::NodeContext& node,

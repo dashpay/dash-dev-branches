@@ -193,6 +193,22 @@ private:
     MnHashSet m_penalized;
     MnHashSet m_consecutively_paid;
 
+    // Attestation keys (DEPLOYMENT_PQCL). The map is empty until a frozen key holder leaves the
+    // list, and a list without it is stored as it was before it existed. A stored diff names
+    // every change to it (BuildStoredDiff): what a block did to it does not follow from the
+    // state of the masternodes before and after it.
+    //
+    // Masternodes that left this list while their attestation keys were frozen. Nothing an
+    // operator, owner or collateral key signs may take a seat in an attestation quorum after the
+    // freeze, and spending the collateral is such a signature: the masternode goes, its seat
+    // stays here, shown in the simplified list as a banned entry.
+    MnMap m_departed_attesters;
+
+    //! Set in the serialized height when the departed attesters follow the masternodes
+    static constexpr int SER_ATTESTERS_FLAG{0x40000000};
+
+    [[nodiscard]] static CDeterministicMNCPtr MakeDepartedAttester(const CDeterministicMN& dmn, int height);
+
     // This SML could be null
     // This cache is used to improve performance and meant to be reused
     // for multiple CDeterministicMNList until mnMap is actually changed.
@@ -229,7 +245,8 @@ public:
         mnUniquePropertyMap(other.mnUniquePropertyMap),
         m_unconfirmed(other.m_unconfirmed),
         m_penalized(other.m_penalized),
-        m_consecutively_paid(other.m_consecutively_paid)
+        m_consecutively_paid(other.m_consecutively_paid),
+        m_departed_attesters(other.m_departed_attesters)
     {
         LOCK(other.m_cached_sml_mutex);
         m_cached_sml = other.m_cached_sml;
@@ -249,6 +266,7 @@ public:
             m_unconfirmed = other.m_unconfirmed;
             m_penalized = other.m_penalized;
             m_consecutively_paid = other.m_consecutively_paid;
+            m_departed_attesters = other.m_departed_attesters;
 
             LOCK2(m_cached_sml_mutex, other.m_cached_sml_mutex);
             m_cached_sml = other.m_cached_sml;
@@ -256,24 +274,28 @@ public:
         return *this;
     }
 
-    template <typename Stream, typename Operation>
-    inline void SerializationOpBase(Stream& s, Operation ser_action)
-    {
-        READWRITE(blockHash);
-        READWRITE(nHeight);
-        READWRITE(nTotalRegisteredCount);
-    }
-
     template<typename Stream>
     void Serialize(Stream& s) const
     {
-        const_cast<CDeterministicMNList*>(this)->SerializationOpBase(s, ActionSerialize());
+        const bool attesters{nHeight >= 0 && !m_departed_attesters.empty()};
+        s << blockHash << (attesters ? nHeight | SER_ATTESTERS_FLAG : nHeight) << nTotalRegisteredCount;
 
         // Serialize the map as a vector
         WriteCompactSize(s, mnMap.size());
         for (const auto& [_, dmn] : mnMap) {
             s << *dmn;
         }
+        if (!attesters) return;
+
+        // In one order whatever the history of the maps
+        std::vector<CDeterministicMNCPtr> departed;
+        for (const auto& [_, dmn] : m_departed_attesters)
+            departed.push_back(dmn);
+        std::sort(departed.begin(), departed.end(),
+                  [](const auto& a, const auto& b) { return a->proTxHash < b->proTxHash; });
+        WriteCompactSize(s, departed.size());
+        for (const auto& dmn : departed)
+            s << *dmn;
     }
 
     template <typename Stream>
@@ -281,11 +303,23 @@ public:
     {
         Clear();
 
-        SerializationOpBase(s, ActionUnserialize());
+        s >> blockHash >> nHeight >> nTotalRegisteredCount;
+        const bool attesters{nHeight >= 0 && (nHeight & SER_ATTESTERS_FLAG) != 0};
+        if (attesters) nHeight &= ~SER_ATTESTERS_FLAG;
 
         for (size_t to_read = ReadCompactSize(s); to_read > 0; --to_read) {
             AddMN(std::make_shared<CDeterministicMN>(deserialize, s), /*fBumpTotalCount=*/false);
         }
+        if (!attesters) return;
+
+        for (size_t to_read = ReadCompactSize(s); to_read > 0; --to_read) {
+            const auto dmn{std::make_shared<CDeterministicMN>(deserialize, s)};
+            if (mnMap.find(dmn->proTxHash) || m_departed_attesters.find(dmn->proTxHash)) {
+                throw std::ios_base::failure("departed attester listed twice");
+            }
+            m_departed_attesters = m_departed_attesters.set(dmn->proTxHash, dmn);
+        }
+        if (m_departed_attesters.empty()) throw std::ios_base::failure("departed attesters announced and absent");
     }
 
     void Clear() EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex)
@@ -299,8 +333,49 @@ public:
         m_unconfirmed = MnHashSet();
         m_penalized = MnHashSet();
         m_consecutively_paid = MnHashSet();
+        m_departed_attesters = MnMap();
         InvalidateSMLCache();
     }
+
+    //! Whether any entry of this list carries attestation data: keys, the freeze mark, or a seat
+    //! that outlived its masternode. Walks the list.
+    [[nodiscard]] bool HasAttestationData() const
+    {
+        if (!m_departed_attesters.empty()) return true;
+        for (const auto& p : mnMap) {
+            if (p.second->pdmnState->HasAttestationData()) return true;
+        }
+        return false;
+    }
+    [[nodiscard]] size_t GetDepartedAttestersCount() const { return m_departed_attesters.size(); }
+    [[nodiscard]] CDeterministicMNCPtr GetDepartedAttester(const uint256& proTxHash) const
+    {
+        const auto* dmn{m_departed_attesters.find(proTxHash)};
+        return dmn ? *dmn : nullptr;
+    }
+    template <typename Callback>
+    void ForEachDepartedAttester(Callback&& cb) const
+    {
+        for (const auto& p : m_departed_attesters)
+            cb(p.second);
+    }
+    //! What the simplified list shows: the masternodes and the departed attesters
+    [[nodiscard]] CDeterministicMNCPtr GetListedMN(const uint256& proTxHash) const
+    {
+        const auto dmn{GetMN(proTxHash)};
+        return dmn ? dmn : GetDepartedAttester(proTxHash);
+    }
+    template <typename Callback>
+    void ForEachListedMN(Callback&& cb) const
+    {
+        for (const auto& p : mnMap)
+            cb(*p.second);
+        for (const auto& p : m_departed_attesters)
+            cb(*p.second);
+    }
+    //! Changes the attestation keys of a departed attester; without keys it is forgotten
+    void UpdateDepartedAttester(const uint256& proTxHash, const std::shared_ptr<const CDeterministicMNState>& pdmnState)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex);
 
     [[nodiscard]] size_t GetAllMNsCount() const { return mnMap.size(); }
 
@@ -472,6 +547,10 @@ public:
     void PoSeDecrease(const CDeterministicMN& dmn) EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex);
 
     [[nodiscard]] CDeterministicMNListDiff BuildDiff(const CDeterministicMNList& to) const;
+    /** The diff from this list to the list of the next block, `to`, with the changes to the
+     *  departed attesters and to the attestation key ids on record. ApplyDiff of it on this
+     *  list gives `to`. */
+    [[nodiscard]] CDeterministicMNListDiff BuildStoredDiff(const CDeterministicMNList& to) const;
     /**
      * Apply Diff modifies current object.
      * It is more efficient than creating a copy due to heavy copy constructor.
@@ -498,7 +577,9 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex);
     void UpdateMN(const CDeterministicMN& oldDmn, const CDeterministicMNStateDiff& stateDiff)
         EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex);
-    void RemoveMN(const uint256& proTxHash) EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex);
+    /** @param retain_attester keep a masternode whose attestation keys are frozen as a departed
+     *  attester. False where a diff is applied: a stored diff names the departed attesters. */
+    void RemoveMN(const uint256& proTxHash, bool retain_attester = true) EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex);
 
     template <typename T>
     [[nodiscard]] bool HasUniqueProperty(const T& v) const
@@ -560,6 +641,18 @@ public:
         if (mnMap.size() != rhs.mnMap.size() ||
             mnInternalIdMap.size() != rhs.mnInternalIdMap.size()) {
             return false;
+        }
+
+        if (m_departed_attesters.size() != rhs.m_departed_attesters.size()) {
+            return false;
+        }
+        for (const auto& [proTxHash, dmn] : m_departed_attesters) {
+            const auto* dmn_rhs = rhs.m_departed_attesters.find(proTxHash);
+            if (dmn_rhs == nullptr || dmn->nType != dmn_rhs->get()->nType ||
+                dmn->collateralOutpoint != dmn_rhs->get()->collateralOutpoint ||
+                SerializeHash(*dmn->pdmnState) != SerializeHash(*dmn_rhs->get()->pdmnState)) {
+                return false;
+            }
         }
 
         // Compare each masternode entry
@@ -690,12 +783,10 @@ private:
 
     friend bool operator==(const CDeterministicMNList& a, const CDeterministicMNList& b)
     {
-        return  a.blockHash == b.blockHash &&
-                a.nHeight == b.nHeight &&
-                a.nTotalRegisteredCount == b.nTotalRegisteredCount &&
-                a.mnMap == b.mnMap &&
-                a.mnInternalIdMap == b.mnInternalIdMap &&
-                a.mnUniquePropertyMap == b.mnUniquePropertyMap;
+        return a.blockHash == b.blockHash && a.nHeight == b.nHeight &&
+               a.nTotalRegisteredCount == b.nTotalRegisteredCount && a.mnMap == b.mnMap &&
+               a.mnInternalIdMap == b.mnInternalIdMap && a.mnUniquePropertyMap == b.mnUniquePropertyMap &&
+               a.m_departed_attesters == b.m_departed_attesters;
     }
 };
 
@@ -710,9 +801,23 @@ public:
     std::unordered_map<uint64_t, CDeterministicMNStateDiff, StaticSaltedHasher> updatedMNs;
     std::set<uint64_t> removedMns;
 
+    // Attestation data (DEPLOYMENT_PQCL), only in a diff that is stored (BuildStoredDiff), each
+    // in ascending order: the departed attesters that are new or changed, by full entry; those
+    // that gave up their last key, by proTxHash.
+    std::vector<CDeterministicMNCPtr> departedAttesters;
+    std::vector<uint256> goneAttesters;
+
+    //! Written in place of the count of added masternodes, which follows it, when the
+    //! attestation data follows the removed masternodes. No vector has that many elements.
+    static constexpr uint64_t SER_ATTESTERS_MARK{std::numeric_limits<uint64_t>::max()};
+
+    [[nodiscard]] bool HasAttesterChanges() const { return !departedAttesters.empty() || !goneAttesters.empty(); }
+
     template<typename Stream>
     void Serialize(Stream& s) const
     {
+        const bool attesters{HasAttesterChanges()};
+        if (attesters) WriteCompactSize(s, SER_ATTESTERS_MARK);
         s << addedMNs;
 
         WriteCompactSize(s, updatedMNs.size());
@@ -731,6 +836,7 @@ public:
         for (const auto& internalId : removedMns) {
             WriteVarInt<Stream, VarIntMode::DEFAULT, uint64_t>(s, internalId);
         }
+        if (attesters) s << departedAttesters << goneAttesters;
     }
 
     template <typename Stream>
@@ -754,8 +860,18 @@ private:
         addedMNs.clear();
         updatedMNs.clear();
         removedMns.clear();
+        departedAttesters.clear();
+        goneAttesters.clear();
 
-        for (size_t to_read = ReadCompactSize(s); to_read > 0; --to_read) {
+        uint64_t added{ReadCompactSize(s, /*range_check=*/false)};
+        const bool attesters{added == SER_ATTESTERS_MARK};
+        if (attesters) {
+            if (isLegacyFormat) throw std::ios_base::failure("attestation data in a legacy masternode list diff");
+            added = ReadCompactSize(s);
+        } else if (added > MAX_SIZE) {
+            throw std::ios_base::failure("ReadCompactSize(): size too large");
+        }
+        for (size_t to_read = added; to_read > 0; --to_read) {
             addedMNs.push_back(std::make_shared<CDeterministicMN>(deserialize, s));
         }
 
@@ -779,12 +895,19 @@ private:
             uint64_t internalId = ReadVarInt<Stream, VarIntMode::DEFAULT, uint64_t>(s);
             removedMns.emplace(internalId);
         }
+        if (!attesters) return;
+
+        for (size_t to_read = ReadCompactSize(s); to_read > 0; --to_read) {
+            departedAttesters.push_back(std::make_shared<CDeterministicMN>(deserialize, s));
+        }
+        s >> goneAttesters;
+        if (!HasAttesterChanges()) throw std::ios_base::failure("attester changes announced and absent");
     }
 
 public:
     bool HasChanges() const
     {
-        return !addedMNs.empty() || !updatedMNs.empty() || !removedMns.empty();
+        return !addedMNs.empty() || !updatedMNs.empty() || !removedMns.empty() || HasAttesterChanges();
     }
 };
 
@@ -884,6 +1007,11 @@ public:
         return GetListForBlockInternal(pindex);
     };
     CDeterministicMNList GetListAtChainTip() EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    /** Whether this node holds what GetListForBlock needs for exactly this block: a list or a
+     *  diff, cached or stored. A block that was validated before the lists were rebuilt
+     *  (-reindex-chainstate) and is not on the chain that was replayed has neither, and asking
+     *  for its list would answer with an empty one. */
+    [[nodiscard]] bool HasListDataForBlock(gsl::not_null<const CBlockIndex*> pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     void SetListForBlockForTesting(const CDeterministicMNList& list) EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
@@ -924,6 +1052,31 @@ public:
 
     // Migration support for nVersion-first CDeterministicMNStateDiff format
     [[nodiscard]] bool IsMigrationRequired() const EXCLUSIVE_LOCKS_REQUIRED(!cs, ::cs_main);
+
+    //! The format of the attestation data (DEPLOYMENT_PQCL) that this build stores and reads,
+    //! and of the rules its chain was built under
+    static constexpr uint32_t ATTESTATION_FORMAT{5};
+    /** Puts on record that this database's chain has attestation data, in this build's format
+     *  and under this build's rules.
+     *
+     *  The invariant: a database whose chain ever connected a block with attestation data
+     *  carries the mark of the build that connected it. It is kept by the one writer of lists:
+     *  a block whose list, or whose predecessor's, holds attestation data calls this inside
+     *  its database transaction, so the mark is committed with the first datum. Nothing takes
+     *  it out again: not the last key leaving its slot, not the block being disconnected. What
+     *  the mark says is about the chain's blocks, which stay. A database without the mark is
+     *  one whose chain never had such data: written by a release that does not know the
+     *  deployment, or with the deployment not configured, however far its tip lies past the
+     *  activation. */
+    void MarkAttestationFormat() EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    /** The mark, if the database has one. */
+    [[nodiscard]] std::optional<uint32_t> AttestationFormatMark() EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    /** The one reader of the mark, asked when the database is opened: whether this build may
+     *  go on with it. With a mark, only if it is this build's, whatever the tip list holds
+     *  today: the blocks that brought the data are in the chain, and this build cannot
+     *  validate another build's again. Without a mark, only if the tip list holds no
+     *  attestation data either (the first builds of the deployment wrote none). */
+    [[nodiscard]] bool CanReadAttestationData(bool tip_holds_attestation_data) EXCLUSIVE_LOCKS_REQUIRED(!cs);
     [[nodiscard]] bool MigrateLegacyDiffs(const CBlockIndex* const tip_index) EXCLUSIVE_LOCKS_REQUIRED(!cs, ::cs_main);
 
 private:

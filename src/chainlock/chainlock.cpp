@@ -30,7 +30,14 @@ Chainlocks::Chainlocks(const CSporkManager& sporkman) :
 {
 }
 
-bool Chainlocks::IsEnabled() const { return m_sporks.IsSporkActive(SPORK_19_CHAINLOCKS_ENABLED); }
+bool Chainlocks::IsSwitchedOn() const
+{
+    return m_certificates_enforced || m_sporks.IsSporkActive(SPORK_19_CHAINLOCKS_ENABLED);
+}
+
+bool Chainlocks::IsEnabled() const { return m_best_is_certificate || IsSwitchedOn(); }
+
+bool Chainlocks::KnownLockCounts() const { return m_best_known_is_certificate || IsSwitchedOn(); }
 
 bool Chainlocks::IsSigningEnabled() const { return m_sporks.GetSporkValue(SPORK_19_CHAINLOCKS_ENABLED) == 0; }
 
@@ -50,7 +57,7 @@ bool Chainlocks::HasChainLock(int nHeight, const uint256& blockHash) const
 {
     LOCK(cs);
 
-    if (!IsEnabled()) {
+    if (!KnownLockCounts()) {
         return false;
     }
 
@@ -74,7 +81,7 @@ bool Chainlocks::HasConflictingChainLock(int nHeight, const uint256& blockHash) 
 {
     LOCK(cs);
 
-    if (!IsEnabled()) {
+    if (!KnownLockCounts()) {
         return false;
     }
 
@@ -115,12 +122,42 @@ bool Chainlocks::CanBuildOn(const CBlockIndex& tip) const
 void Chainlocks::ResetChainlock()
 {
     LOCK(cs);
+    Reset();
+}
+
+void Chainlocks::Reset()
+{
+    AssertLockHeld(cs);
     bestChainLockHash = uint256{};
     bestChainLock = bestChainLockWithKnownBlock = chainlock::ChainLockSig{};
     bestChainLockBlockIndex = nullptr;
+    m_awaits_certified_block = false;
+    m_best_is_certificate = false;
+    m_best_known_is_certificate = false;
 }
 
-bool Chainlocks::UpdateBestChainlock(const uint256& hash, const chainlock::ChainLockSig& clsig, const CBlockIndex* pindex)
+bool Chainlocks::DropLocksSwitchedOff()
+{
+    LOCK(cs);
+    if (!m_best_is_certificate) {
+        const bool held{!bestChainLock.IsNull()};
+        Reset();
+        return held;
+    }
+    if (bestChainLockBlockIndex == nullptr || m_best_known_is_certificate) return false;
+    bestChainLockWithKnownBlock = chainlock::ChainLockSig{};
+    bestChainLockBlockIndex = nullptr;
+    return true;
+}
+
+bool Chainlocks::AwaitsCertifiedBlock() const
+{
+    LOCK(cs);
+    return m_awaits_certified_block;
+}
+
+bool Chainlocks::UpdateBestChainlock(const uint256& hash, const chainlock::ChainLockSig& clsig,
+                                     const CBlockIndex* pindex, bool certificate)
 {
     LOCK(cs);
 
@@ -128,9 +165,12 @@ bool Chainlocks::UpdateBestChainlock(const uint256& hash, const chainlock::Chain
         // no need to process older/same CLSIGs
         return false;
     }
+    if (m_best_is_certificate && !certificate) return false;
 
     bestChainLockHash = hash;
     bestChainLock = clsig;
+    m_best_is_certificate = certificate;
+    m_awaits_certified_block = certificate && pindex == nullptr;
 
     if (pindex) {
         if (pindex->nHeight != clsig.getHeight()) {
@@ -142,6 +182,7 @@ bool Chainlocks::UpdateBestChainlock(const uint256& hash, const chainlock::Chain
         }
         bestChainLockWithKnownBlock = clsig;
         bestChainLockBlockIndex = pindex;
+        m_best_known_is_certificate = certificate;
     }
     // We don't know the block/header for this CLSIG yet, so bail out for now and when the
     // block/header later comes in, we will enforce the correct chain. We still relay further.
@@ -152,6 +193,13 @@ std::pair<chainlock::ChainLockSig, const CBlockIndex*> Chainlocks::GetBestChainl
 {
     LOCK(cs);
     return {bestChainLockWithKnownBlock, bestChainLockBlockIndex};
+}
+
+Chainlocks::LockToEnforce Chainlocks::GetLockToEnforce(bool switched_on) const
+{
+    LOCK(cs);
+    if (!m_best_known_is_certificate && !switched_on) return {};
+    return {bestChainLockWithKnownBlock, bestChainLockBlockIndex, m_best_known_is_certificate};
 }
 
 bool Chainlocks::GetChainLockByHash(const uint256& hash, chainlock::ChainLockSig& ret) const
@@ -186,6 +234,8 @@ void Chainlocks::AcceptedBlockHeader(gsl::not_null<const CBlockIndex*> pindexNew
         // block processing logic will handle this when the block arrives
         bestChainLockWithKnownBlock = bestChainLock;
         bestChainLockBlockIndex = pindexNew;
+        m_best_known_is_certificate = m_best_is_certificate;
+        m_awaits_certified_block = false;
     }
 }
 } // namespace chainlock

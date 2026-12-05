@@ -44,6 +44,7 @@ EXPECTED_DASH_CIRCULAR_DEPENDENCIES = (
     "evo/creditpool -> validation -> evo/creditpool",
     "evo/deterministicmns -> node/blockstorage -> validation -> evo/deterministicmns",
     "evo/deterministicmns -> node/blockstorage -> validation -> masternode/payments -> evo/deterministicmns",
+    "evo/deterministicmns -> node/blockstorage -> validation -> pqattest/protx_check -> evo/deterministicmns",
     "evo/deterministicmns -> node/blockstorage -> validation -> txmempool -> evo/deterministicmns",
     "evo/evochainstate -> validation -> evo/evochainstate",
     "evo/mnhftx -> llmq/commitment -> validation -> evo/mnhftx",

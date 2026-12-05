@@ -29,6 +29,8 @@
 #include <deploymentstatus.h>
 #include <hash.h>
 #include <node/blockstorage.h>
+#include <pqattest/deployment.h>
+#include <pqattest/protx_check.h>
 #include <primitives/block.h>
 #include <util/time.h>
 #include <validation.h>
@@ -56,6 +58,11 @@ CSpecialTxProcessor::CSpecialTxProcessor(CEvoDB& evodb, CDeterministicMNManager&
 }
 
 CSpecialTxProcessor::~CSpecialTxProcessor() = default;
+
+bool CSpecialTxProcessor::ChainLocksAreCertificates(const CBlockIndex* pindexPrev) const
+{
+    return pqattest::GetStages(pindexPrev, m_chainman).Enforced(pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1);
+}
 
 // The coinbase of an assumeutxo snapshot base, carried by the snapshot and
 // proven against the base header. Written only into a snapshot chainstate's
@@ -203,6 +210,17 @@ bool CheckCbTxBestChainlock(const CCbTx& cbTx, const CBlockIndex* pindex, const 
     if (cbTx.nVersion < CCbTx::Version::CLSIG_AND_BALANCE) {
         return true;
     }
+    if (special_tx.ChainLocksAreCertificates(pindex->pprev)) {
+        // A certificate is a hundred kilobytes or more and travels outside blocks, and block
+        // validity must not depend on data a block does not carry. The field keeps its place
+        // in the payload, so that what follows it stays where it was, and must be zero.
+        DataStream sig_bytes{};
+        sig_bytes << cbTx.bestCLSignature;
+        if (cbTx.bestCLHeightDiff != 0 || std::ranges::any_of(sig_bytes, [](std::byte b) { return b != std::byte{0}; })) {
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-clsig-retired");
+        }
+        return true;
+    }
     const CBLSSignature& cbtx_sig{cbTx.bestCLSignature.Get()};
 
     const auto remember = [&](bool verified_here) {
@@ -337,6 +355,9 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
                 return CheckProUpShareTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
             }
             return CheckProUpSharedRegTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
+        case TRANSACTION_PROVIDER_UPDATE_ATTESTATION:
+            return pqattest::CheckProUpAttTx(tx, pindexPrev, m_dmnman, m_consensus_params,
+                                             {rules.pqcl, rules.pqcl_frozen}, state, check_sigs);
         case TRANSACTION_COINBASE: {
             if (!tx.IsCoinBase()) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-invalid");
@@ -447,6 +468,31 @@ CDeterministicMNList CSpecialTxProcessor::BeginListForBlock(gsl::not_null<const 
     });
 
     newList.DecreaseScores();
+
+    // The freeze of DEPLOYMENT_PQCL takes effect in the list itself: from this block on a
+    // masternode that holds attestation keys keeps them, and its seat in attestation quorums,
+    // whatever its operator, owner or collateral key signs.
+    if (pqattest::GetStages(pindexPrev, m_chainman).freeze == nHeight) {
+        std::vector<CDeterministicMNCPtr> holders;
+        newList.ForEachMNShared(/*onlyValid=*/false, [&](const CDeterministicMNCPtr& dmn) {
+            if (!dmn->pdmnState->attKeys.empty() && !dmn->pdmnState->attKeysFrozen) holders.push_back(dmn);
+        });
+        // Until this block the operator key decided the slot, and whoever changed a slot last
+        // would own it for good. A slot that changed in the contest window is frozen empty: a
+        // key put into it that late by a forged signature denies the seat and does not take it,
+        // and an operator who finds a foreign key in its slot can void it the same way.
+        const int contested_from{nHeight - m_consensus_params.pqcl.freezeContestWindow};
+        for (const auto& dmn : holders) {
+            auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
+            newState->attKeysFrozen = true;
+            for (const auto& key : dmn->pdmnState->attKeys.Keys()) {
+                if (dmn->pdmnState->attKeys.SinceHeight(key->SchemeByte()) >= contested_from) {
+                    newState->attKeys.Remove(key->SchemeByte());
+                }
+            }
+            newList.UpdateMN(dmn->proTxHash, newState);
+        }
+    }
 
     return newList;
 }
@@ -664,6 +710,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         if (operator_changed) {
             // reset all operator related fields and put MN into PoSe-banned state in case the operator key changes
             newState->ResetOperatorFields();
+            newState->ResetOperatorAttestationKeys();
             newState->BanIfNotBanned(nHeight);
             newState->pubKeyOperator = opt_proTx->pubKeyOperator;
         }
@@ -710,6 +757,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             target_version = std::max<uint16_t>(old_version, opt_proTx->nVersion);
         }
         newState->ResetOperatorFields();
+        newState->ResetOperatorAttestationKeys();
         if (target_version >= ProTxVersion::BasicBLS && !SetStateVersion(*newState, target_version, dmn->nType, state)) {
             return false;
         }
@@ -773,6 +821,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             // Operator-key change semantics match ProUpRegTx: reset all operator related
             // fields and put the MN into PoSe-banned state until a new ProUpServTx arrives
             newState->ResetOperatorFields();
+            newState->ResetOperatorAttestationKeys();
             newState->BanIfNotBanned(nHeight);
             newState->pubKeyOperator = opt_proTx->pubKeyOperator;
         }
@@ -830,6 +879,10 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             if (!WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, m_chainman).ecdsa_retired)) {
                 HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
             }
+        }
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION) {
+        if (!pqattest::ApplyProUpAttTx(tx, pindexPrev, m_dmnman, newList, debugLogs, state)) {
+            return false;
         }
     }
 
@@ -1103,6 +1156,11 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
             }
             mn_list.SetBlockHash(pindex->GetBlockHash());
 
+            // With the first attestation datum that goes into the database, in the same
+            // database transaction
+            if (!fJustCheck && rules.pqcl && (mn_list.HasAttestationData() || updatesRet.old_list.HasAttestationData())) {
+                m_dmnman.MarkAttestationFormat();
+            }
             if (!fJustCheck && !m_dmnman.ProcessBlock(pindex, state, updatesRet.old_list, mn_list, updatesRet, m_notifications)) {
                 // pass the state returned by the function above
                 return false;
@@ -1150,6 +1208,12 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
             LogPrint(BCLog::BENCHMARK, "      - CalcCbTxMerkleRootQuorums: %.2fms [%.2fs]\n",
                      Ticks<MillisecondsDouble>(nTime6_2 - nTime6_1), Ticks<SecondsDouble>(nTimeMerkleQuorums));
 
+            // The decoded signature reads as null for bytes that are not a valid signature too:
+            // the retired field is checked as it stands in the block.
+            if (opt_cbTx->nVersion >= CCbTx::Version::CLSIG_AND_BALANCE && ChainLocksAreCertificates(pindex->pprev) &&
+                !chainlock::CoinbaseChainLockFieldIsNull(block.vtx[0]->vExtraPayload)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-clsig-retired");
+            }
             if (!CheckCbTxBestChainlock(*opt_cbTx, pindex, m_consensus_params, chain, m_qman, m_chainlocks, *this, state)) {
                 // pass the state returned by the function above
                 return false;

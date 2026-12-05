@@ -9,6 +9,7 @@
 #include <evo/dmn_types.h>
 #include <evo/netinfo.h>
 #include <evo/providertx.h>
+#include <pqattest/attkey.h>
 #include <util/helpers.h>
 
 #include <merkleblock.h>
@@ -48,6 +49,13 @@ public:
     CScript scriptOperatorPayout; // mem-only
     uint16_t nVersion{ProTxVersion::LegacyBLS};
     MnType nType{MnType::Regular};
+    //! Post-quantum attestation keys, each named by scheme, start height and id. The entry hash
+    //! and the network encoding carry the same bytes; a client that needs a key asks for it by
+    //! id (getattkeys) and checks it against the id.
+    std::vector<pqattest::CAttestationKeyRef> attKeys;
+
+    //! Set in the network-encoded nVersion when attestation keys follow the other fields
+    static constexpr uint16_t NET_ATTESTATION_KEYS_FLAG{0x8000};
 
     CSimplifiedMNListEntry() = default;
     CSimplifiedMNListEntry(const uint256& proreg_tx_hash, const uint256& confirmed_hash,
@@ -59,16 +67,11 @@ public:
 
     bool operator==(const CSimplifiedMNListEntry& rhs) const
     {
-        return proRegTxHash == rhs.proRegTxHash &&
-               confirmedHash == rhs.confirmedHash &&
-               util::shared_ptr_equal(netInfo, rhs.netInfo) &&
-               pubKeyOperator == rhs.pubKeyOperator &&
-               keyIDVoting == rhs.keyIDVoting &&
-               isValid == rhs.isValid &&
-               nVersion == rhs.nVersion &&
-               nType == rhs.nType &&
-               platformHTTPPort == rhs.platformHTTPPort &&
-               platformNodeID == rhs.platformNodeID;
+        return proRegTxHash == rhs.proRegTxHash && confirmedHash == rhs.confirmedHash &&
+               util::shared_ptr_equal(netInfo, rhs.netInfo) && pubKeyOperator == rhs.pubKeyOperator &&
+               keyIDVoting == rhs.keyIDVoting && isValid == rhs.isValid && nVersion == rhs.nVersion &&
+               nType == rhs.nType && platformHTTPPort == rhs.platformHTTPPort && platformNodeID == rhs.platformNodeID &&
+               attKeys == rhs.attKeys;
     }
 
     bool operator!=(const CSimplifiedMNListEntry& rhs) const
@@ -80,9 +83,16 @@ public:
     {
         const ProtocolSerParams& params = s.template GetParams<ProtocolSerParams>();
         const bool network{params.fmt == ProtocolSerParams::Format::Network};
+        bool net_attestation_keys{false};
         if (network && params.nVersion >= SMNLE_VERSIONED_PROTO_VERSION) {
-            READWRITE(
-                obj.nVersion);
+            uint16_t net_version{0};
+            // Only a peer that knows the flag gets it. To any other the version would read as
+            // a very high one, and the bytes behind the entry as something they are not.
+            const bool with_keys{params.nVersion >= SMNLE_ATTESTATION_KEYS_PROTO_VERSION && !obj.attKeys.empty()};
+            SER_WRITE(obj, net_version = obj.nVersion | (with_keys ? NET_ATTESTATION_KEYS_FLAG : 0));
+            READWRITE(net_version);
+            SER_READ(obj, obj.nVersion = net_version & ~NET_ATTESTATION_KEYS_FLAG);
+            net_attestation_keys = (net_version & NET_ATTESTATION_KEYS_FLAG) != 0;
         }
         READWRITE(obj.proRegTxHash, obj.confirmedHash,
                   NetInfoSerWrapper(const_cast<std::shared_ptr<NetInfoInterface>&>(obj.netInfo),
@@ -102,6 +112,15 @@ public:
                 }
                 READWRITE(
                 obj.platformNodeID);
+            }
+        }
+        // An entry without keys is written and hashed as it was before attestation keys existed.
+        // On the network a bit of the version says that keys follow; the hashed form has no
+        // version field and is never read back.
+        if (network ? net_attestation_keys : !obj.attKeys.empty()) {
+            READWRITE(obj.attKeys);
+            if (obj.attKeys.empty() || obj.attKeys.size() > pqattest::CAttestationKeySet::MAX_KEYS) {
+                throw std::ios_base::failure("invalid attestation key list");
             }
         }
     }

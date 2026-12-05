@@ -11,6 +11,7 @@
 #include <evo/providertx.h>
 #include <evo/types.h>
 #include <netaddress.h>
+#include <pqattest/attkey.h>
 #include <pubkey.h>
 #include <script/script.h>
 #include <util/helpers.h>
@@ -78,6 +79,17 @@ public:
     uint16_t platformP2PPort{0};
     uint16_t platformHTTPPort{0};
 
+    //! Post-quantum attestation keys, at most one per scheme (ProUpAttTx)
+    pqattest::CAttestationKeySet attKeys;
+    //! Set at the freeze height of DEPLOYMENT_PQCL for a masternode that holds attestation keys.
+    //! From then on only the attestation keys themselves change this masternode's key slots, and
+    //! nothing the operator, owner or collateral key signs takes its seat in attestation quorums.
+    bool attKeysFrozen{false};
+
+    //! Set in the serialized nVersion when attestation keys follow the other fields. States
+    //! without attestation keys keep the encoding they had before the keys existed.
+    static constexpr int SER_ATTESTATION_KEYS_FLAG{0x10000};
+
 public:
     CDeterministicMNState() = default;
     explicit CDeterministicMNState(const CProRegTx& proTx) :
@@ -101,8 +113,11 @@ public:
 
     SERIALIZE_METHODS(CDeterministicMNState, obj)
     {
+        int ser_version{0};
+        SER_WRITE(obj, ser_version = obj.nVersion | (obj.HasAttestationData() ? SER_ATTESTATION_KEYS_FLAG : 0));
+        READWRITE(ser_version);
+        SER_READ(obj, obj.nVersion = ser_version & ~SER_ATTESTATION_KEYS_FLAG);
         READWRITE(
-            obj.nVersion,
             obj.nRegisteredHeight,
             obj.nLastPaidHeight,
             obj.nConsecutivePayments,
@@ -131,8 +146,24 @@ public:
             obj.platformP2PPort,
             obj.platformHTTPPort);
         }
+        if (ser_version & SER_ATTESTATION_KEYS_FLAG) {
+            READWRITE(obj.attKeys, obj.attKeysFrozen);
+            if (!obj.HasAttestationData()) {
+                throw std::ios_base::failure("attestation key flag set without keys");
+            }
+        } else {
+            SER_READ(obj, obj.attKeys.Clear());
+            SER_READ(obj, obj.attKeysFrozen = false);
+        }
     }
 
+    //! Whether the serialized state carries the attestation fields
+    [[nodiscard]] bool HasAttestationData() const { return !attKeys.empty() || attKeysFrozen; }
+    //! The operator role's attestation keys go with the operator key, until the freeze
+    void ResetOperatorAttestationKeys()
+    {
+        if (!attKeysFrozen) attKeys.Clear();
+    }
     void ResetOperatorFields()
     {
         nVersion = ProTxVersion::LegacyBLS;
@@ -210,6 +241,8 @@ public:
         Field_shares = 0x100000,
         Field_nEarlyPeriodBlocks = 0x200000,
         Field_nEarlyPenalty = 0x400000,
+        Field_attKeys = 0x800000,
+        Field_attKeysFrozen = 0x1000000,
     };
 
 private:
@@ -223,30 +256,15 @@ private:
 
 #define DMN_STATE_MEMBER(name) Member<&CDeterministicMNState::name, Field_##name>{}
     static constexpr auto members = boost::hana::make_tuple(
-        DMN_STATE_MEMBER(nVersion),
-        DMN_STATE_MEMBER(nRegisteredHeight),
-        DMN_STATE_MEMBER(nLastPaidHeight),
-        DMN_STATE_MEMBER(nPoSePenalty),
-        DMN_STATE_MEMBER(nPoSeRevivedHeight),
-        DMN_STATE_MEMBER(nPoSeBanHeight),
-        DMN_STATE_MEMBER(nRevocationReason),
-        DMN_STATE_MEMBER(confirmedHash),
-        DMN_STATE_MEMBER(confirmedHashWithProRegTxHash),
-        DMN_STATE_MEMBER(keyIDOwner),
-        DMN_STATE_MEMBER(pubKeyOperator),
-        DMN_STATE_MEMBER(keyIDVoting),
-        DMN_STATE_MEMBER(netInfo),
-        DMN_STATE_MEMBER(scriptPayout),
-        DMN_STATE_MEMBER(payouts),
-        DMN_STATE_MEMBER(shares),
-        DMN_STATE_MEMBER(nEarlyPeriodBlocks),
-        DMN_STATE_MEMBER(nEarlyPenalty),
-        DMN_STATE_MEMBER(scriptOperatorPayout),
-        DMN_STATE_MEMBER(nConsecutivePayments),
-        DMN_STATE_MEMBER(platformNodeID),
-        DMN_STATE_MEMBER(platformP2PPort),
-        DMN_STATE_MEMBER(platformHTTPPort)
-    );
+        DMN_STATE_MEMBER(nVersion), DMN_STATE_MEMBER(nRegisteredHeight), DMN_STATE_MEMBER(nLastPaidHeight),
+        DMN_STATE_MEMBER(nPoSePenalty), DMN_STATE_MEMBER(nPoSeRevivedHeight), DMN_STATE_MEMBER(nPoSeBanHeight),
+        DMN_STATE_MEMBER(nRevocationReason), DMN_STATE_MEMBER(confirmedHash),
+        DMN_STATE_MEMBER(confirmedHashWithProRegTxHash), DMN_STATE_MEMBER(keyIDOwner), DMN_STATE_MEMBER(pubKeyOperator),
+        DMN_STATE_MEMBER(keyIDVoting), DMN_STATE_MEMBER(netInfo), DMN_STATE_MEMBER(scriptPayout),
+        DMN_STATE_MEMBER(payouts), DMN_STATE_MEMBER(shares), DMN_STATE_MEMBER(nEarlyPeriodBlocks),
+        DMN_STATE_MEMBER(nEarlyPenalty), DMN_STATE_MEMBER(scriptOperatorPayout), DMN_STATE_MEMBER(nConsecutivePayments),
+        DMN_STATE_MEMBER(platformNodeID), DMN_STATE_MEMBER(platformP2PPort), DMN_STATE_MEMBER(platformHTTPPort),
+        DMN_STATE_MEMBER(attKeys), DMN_STATE_MEMBER(attKeysFrozen));
 #undef DMN_STATE_MEMBER
 
 public:

@@ -50,6 +50,11 @@ constexpr unsigned int MaxBlockTotalSize(unsigned int max_block_size)
 
 /** The maximum allowed size of version 3 extra payload */
 static const unsigned int MAX_TX_EXTRA_PAYLOAD = 10000;
+/** The same for an attestation key update (special transaction type 13), whose payload carries
+ *  up to two hash-based signatures of 16,224 bytes. It applies where the deployment of that
+ *  type is active. Where it is not, the type is unknown and the limit is the one above, as
+ *  for every node that does not know the deployment: same reason, same place, same score. */
+static const unsigned int MAX_TX_EXTRA_PAYLOAD_ATTESTATION = 33000;
 /** Coinbase transaction outputs can only be spent after this number of new blocks (network rule) */
 static const int COINBASE_MATURITY = 100;
 

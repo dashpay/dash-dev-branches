@@ -89,6 +89,10 @@ static_assert(std::ranges::all_of(std::array{
     NetMsgType::GETQUORUMROTATIONINFO,
     NetMsgType::QUORUMROTATIONINFO,
     NetMsgType::PLATFORMBAN,
+    NetMsgType::PQCLATT,
+    NetMsgType::PQCLCERT,
+    NetMsgType::GETATTKEYS,
+    NetMsgType::ATTKEYS,
 }, [](std::string_view msg_type) { return msg_type.size() <= CMessageHeader::COMMAND_SIZE; }),
               "NetMsgType message types cannot be longer than COMMAND_SIZE");
 
@@ -203,6 +207,8 @@ const char* CInv::GetCommandInternal() const
         case MSG_ISDLOCK:                       return NetMsgType::ISDLOCK;
         case MSG_DSQ:                           return NetMsgType::DSQUEUE;
         case MSG_PLATFORM_BAN:                  return NetMsgType::PLATFORMBAN;
+        case MSG_PQCL_ATT:                      return NetMsgType::PQCLATT;
+        case MSG_PQCL_CERT:                     return NetMsgType::PQCLCERT;
         // Version 2 asset unlocks are announced by instance hash but carried in plain `tx`
         // messages; this also puts them in the blocks-only violation list, like MSG_TX
         case MSG_ASSET_UNLOCK:                  return NetMsgType::TX;

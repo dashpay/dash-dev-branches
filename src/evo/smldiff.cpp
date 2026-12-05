@@ -123,8 +123,9 @@ CSimplifiedMNListDiff BuildSimplifiedDiff(const CDeterministicMNList& from, cons
     diffRet.baseBlockHash = from.GetBlockHash();
     diffRet.blockHash = to.GetBlockHash();
 
-    to.ForEachMN(/*onlyValid=*/false, [&](const auto& toPtr) {
-        auto fromPtr = from.GetMN(toPtr.proTxHash);
+    // Departed attesters are entries of the simplified list like the masternodes
+    to.ForEachListedMN([&](const auto& toPtr) {
+        auto fromPtr = from.GetListedMN(toPtr.proTxHash);
         if (fromPtr == nullptr) {
             CSimplifiedMNListEntry sme{toPtr.to_sml_entry()};
             diffRet.mnList.push_back(std::move(sme));
@@ -140,8 +141,8 @@ CSimplifiedMNListDiff BuildSimplifiedDiff(const CDeterministicMNList& from, cons
         }
     });
 
-    from.ForEachMN(/*onlyValid=*/false, [&](const auto& fromPtr) {
-        auto toPtr = to.GetMN(fromPtr.proTxHash);
+    from.ForEachListedMN([&](const auto& fromPtr) {
+        auto toPtr = to.GetListedMN(fromPtr.proTxHash);
         if (toPtr == nullptr) {
             diffRet.deletedMNs.emplace_back(fromPtr.proTxHash);
         }

@@ -67,12 +67,14 @@
 #include <masternode/meta.h>
 #include <masternode/sync.h>
 #include <msg_result.h>
+#include <pqattest/relay.h>
 #include <spork.h>
 #include <stats/client.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <future>
 #include <list>
 #include <memory>
@@ -91,6 +93,30 @@ static constexpr int32_t MAX_PEER_OBJECT_REQUEST_IN_FLIGHT = 100;
 static constexpr int32_t MAX_PEER_OBJECT_ANNOUNCEMENTS = std::max<int32_t>(5000, 2 * MAX_INV_SZ);
 /** How long to delay requesting transactions from non-preferred peers */
 static constexpr auto NONPREF_PEER_TX_DELAY{2s};
+/** The ids of attestations and ChainLock certificates (MSG_PQCL_ATT, MSG_PQCL_CERT) follow
+ *  from the block alone, so a peer can announce them before they exist and not answer. Such
+ *  an object is asked of whoever announces it first, as a ChainLock signature is. Two things
+ *  keep a peer that does not answer from holding it up:
+ *
+ *  - While the object is asked of a peer this node did not choose, the first preferred peer
+ *    that announces it is asked at once, beside the request that is out. That this was done
+ *    is recorded with the request itself (TxRequestTracker::MarkAskedBeside): nothing that
+ *    other peers announce or withhold takes it away. One such request is made for a request
+ *    that is out: a preferred peer that takes it and does not answer keeps the next preferred
+ *    announcer waiting for the request that is out, as it would if it had announced first,
+ *    and is counted for it as below.
+ *
+ *  - A peer that lets such requests expire this many times within
+ *    PEER_PQCL_REQUESTS_EXPIRED_WINDOW is asked for these objects DEMOTED_PEER_PQCL_DELAY
+ *    after it announces them, and after every other announcer, until the window is over.
+ *    What it answers in between does not count for it: it chooses what it is asked for. It
+ *    is counted by address, not by connection (pqattest::ExpiredRequests).
+ *
+ *  Such a peer is still asked. A node whose peers are all slow, or which is slow itself, gets
+ *  these objects late, and not at all only if no peer has them. */
+static constexpr int MAX_PEER_PQCL_REQUESTS_EXPIRED{8};
+static constexpr auto PEER_PQCL_REQUESTS_EXPIRED_WINDOW{1h};
+static constexpr auto DEMOTED_PEER_PQCL_DELAY{10s};
 /** How long to delay requesting objects from overloaded peers (see
  *  MAX_PEER_OBJECT_REQUEST_IN_FLIGHT). */
 static constexpr auto OVERLOADED_PEER_OBJECT_DELAY{2s};
@@ -454,6 +480,16 @@ struct Peer {
     /** Time offset computed during the version handshake based on the
      * timestamp the peer sent in the version message. */
     std::atomic<std::chrono::seconds> m_time_offset{0s};
+    /** Outbound peers: when m_time_offset was taken, by this node's clock and by the clock that
+     *  cannot be set, and when the peer last sent anything, by the latter
+     *  (PeerManagerImpl::GetOutboundWitness). */
+    std::atomic<std::chrono::seconds> m_time_offset_taken{0s};
+    std::atomic<SteadyClock::time_point> m_time_offset_taken_steady{SteadyClock::time_point{}};
+    std::atomic<SteadyClock::time_point> m_last_message_steady{SteadyClock::time_point{}};
+    /** When the ping that is out was sent, and when the last ping that the peer answered was
+     *  sent, by the clock that cannot be set (GetOutboundWitness). */
+    std::atomic<SteadyClock::time_point> m_ping_sent_steady{SteadyClock::time_point{}};
+    std::atomic<SteadyClock::time_point> m_answered_ping_sent_steady{SteadyClock::time_point{}};
 
     explicit Peer(NodeId id, ServiceFlags our_services)
         : m_id(id)
@@ -574,7 +610,23 @@ struct CNodeState {
     unordered_lru_cache<uint256, RequestedObject, StaticSaltedHasher, MAX_RECENT_OBJECT_REQUESTS>
         m_recent_object_requests;
 
-    CNodeState(bool is_inbound, std::optional<std::pair<bool, uint64_t>> pq_tip_witness) : m_is_inbound(is_inbound), m_pq_tip_witness(pq_tip_witness) {}
+    //! What this peer is counted by when it lets requests for attestations and certificates
+    //! expire (PeerManagerImpl::m_pqcl_requests_expired)
+    const pqattest::ExpiredRequests::Key m_pqcl_expired_key;
+
+    //! The attestations and certificates this peer was asked for beside a request that was out
+    //! (PeerManagerImpl::AddObjectAnnouncement) and has not sent, oldest first, and when. The
+    //! tracker does not know of these requests, so the ones that run out are counted from
+    //! here (PeerManagerImpl::CountBesideRequestsRunOut). An entry goes when the peer sends
+    //! the object, and for nothing else that the peer does.
+    std::deque<std::pair<CInv, std::chrono::microseconds>> m_pqcl_asked_beside;
+
+    CNodeState(bool is_inbound, std::optional<std::pair<bool, uint64_t>> pq_tip_witness, pqattest::ExpiredRequests::Key pqcl_expired_key) :
+        m_is_inbound(is_inbound),
+        m_pq_tip_witness(pq_tip_witness),
+        m_pqcl_expired_key{std::move(pqcl_expired_key)}
+    {
+    }
 };
 
 class PeerManagerImpl final : public PeerManager
@@ -625,6 +677,9 @@ public:
     std::optional<std::string> FetchBlock(NodeId peer_id, const CBlockIndex& block_index) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    OutboundWitness GetOutboundWitness(const OutboundWitnessQuery& query) override
+        EXCLUSIVE_LOCKS_REQUIRED(!::cs_main, !m_peer_mutex);
+    void PingOutboundPeers() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     PeerManagerInfo GetInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SendPings() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);;
     void PushInventory(NodeId nodeid, const CInv& inv) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
@@ -697,8 +752,13 @@ private:
     /** Register with m_object_request that an inv has been received from a peer, computing the
      *  request delay from the peer's preferredness and in-flight load. Returns false if the peer has too
      *  many announcements pending to register another one. */
-    bool AddObjectAnnouncement(const CNode& node, const CInv& inv, std::chrono::microseconds current_time)
+    bool AddObjectAnnouncement(CNode& node, const CInv& inv, std::chrono::microseconds current_time)
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, ::cs_main);
+
+    /** Count, for a peer that is asked last when it does so too often, the requests it was sent
+     *  beside a request that was out and has let run out (CNodeState::m_pqcl_asked_beside). */
+    void CountBesideRequestsRunOut(CNodeState& state, NodeId id, std::chrono::microseconds current_time)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Delete all announcements of a transaction across all peers, under the inv types it may
      *  have been announced with (MSG_TX and MSG_DSTX). */
@@ -1185,6 +1245,10 @@ private:
      *  Acquire cs_main before m_object_request_mutex when both are needed. */
     mutable Mutex m_object_request_mutex;
     TxRequestTracker m_object_request GUARDED_BY(m_object_request_mutex);
+
+    /** Peers that announce attestations and certificates and do not send them (DEPLOYMENT_PQCL) */
+    pqattest::ExpiredRequests m_pqcl_requests_expired GUARDED_BY(::cs_main){MAX_PEER_PQCL_REQUESTS_EXPIRED,
+                                                                            PEER_PQCL_REQUESTS_EXPIRED_WINDOW};
 
     void AddToCompactExtraTransactions(const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(g_msgproc_mutex);
 
@@ -1703,6 +1767,8 @@ std::chrono::microseconds GetObjectInterval(int invType)
         case MSG_QUORUM_RECOVERED_SIG:
             return 15s;
         case MSG_CLSIG:
+        case MSG_PQCL_ATT:
+        case MSG_PQCL_CERT:
             return 5s;
         case MSG_ISDLOCK:
             return 10s;
@@ -1724,6 +1790,8 @@ bool IsGetDataOnlyObject(int invType)
     // all have a legitimate unsolicited-push path.
     switch (invType) {
         case MSG_CLSIG:
+        case MSG_PQCL_ATT:
+        case MSG_PQCL_CERT:
         case MSG_QUORUM_FINAL_COMMITMENT:
         case MSG_QUORUM_CONTRIB:
         case MSG_QUORUM_COMPLAINT:
@@ -1735,12 +1803,33 @@ bool IsGetDataOnlyObject(int invType)
     }
 }
 
-bool PeerManagerImpl::AddObjectAnnouncement(const CNode& node, const CInv& inv, std::chrono::microseconds current_time)
+bool PeerManagerImpl::AddObjectAnnouncement(CNode& node, const CInv& inv, std::chrono::microseconds current_time)
 {
     AssertLockHeld(cs_main);
 
-    const CNodeState* state = State(node.GetId());
+    CNodeState* state = State(node.GetId());
     if (state == nullptr) return true;
+
+    const bool pqcl_object{inv.type == MSG_PQCL_ATT || inv.type == MSG_PQCL_CERT};
+    const bool demoted{pqcl_object && m_pqcl_requests_expired.AskedLast(state->m_pqcl_expired_key, current_time)};
+    const bool preferred = state->fPreferredDownload && !demoted;
+    if (pqcl_object && preferred) {
+        // Asked of a peer this node did not choose, which may never answer: the first peer it
+        // did choose is asked beside it, and not when that request has run out. The tracker has
+        // one request out for an object, and would have this peer wait.
+        // A peer with this many of them out is asked through the tracker, as it would be for
+        // anything else
+        if (state->m_pqcl_asked_beside.size() < MAX_RECENT_OBJECT_REQUESTS &&
+            WITH_LOCK(m_object_request_mutex, return m_object_request.MarkAskedBeside(inv, current_time))) {
+            LogPrint(BCLog::NET, "Requesting %s peer=%d beside the request that is out\n", inv.ToString(), node.GetId());
+            state->m_recent_object_requests.insert(inv.hash, RequestedObject{inv.type, current_time});
+            state->m_pqcl_asked_beside.emplace_back(inv, current_time);
+            MakeAndPushMessage(node, NetMsgType::GETDATA, std::vector<CInv>{inv});
+            // It has been asked: as a candidate of the tracker it would be asked again when the
+            // request that is out has run out
+            return true;
+        }
+    }
 
     LOCK(m_object_request_mutex);
     if (m_object_request.Count(node.GetId()) >= MAX_PEER_OBJECT_ANNOUNCEMENTS) {
@@ -1755,11 +1844,13 @@ bool PeerManagerImpl::AddObjectAnnouncement(const CNode& node, const CInv& inv, 
     //     object types -- including MSG_DSTX (used for the orphan-parent fetch, which wants the
     //     CoinJoin metadata) and the Dash-specific consensus types -- are never delayed, and
     //     neither is anything in masternode mode. This matches the pre-txrequest Dash behavior.
+    //   - DEMOTED_PEER_PQCL_DELAY for MSG_PQCL_ATT and MSG_PQCL_CERT announcements of a peer
+    //     that has let such requests expire too often, which is not preferred for them either.
     //   - OVERLOADED_PEER_OBJECT_DELAY for announcements from peers which have at least
     //     MAX_PEER_OBJECT_REQUEST_IN_FLIGHT requests in flight.
-    const bool preferred = state->fPreferredDownload;
     auto delay{0us};
     if (inv.IsMsgTx() && !preferred && m_nodeman == nullptr) delay += NONPREF_PEER_TX_DELAY;
+    if (demoted) delay += DEMOTED_PEER_PQCL_DELAY;
     const bool overloaded = m_object_request.CountInFlight(node.GetId()) >= MAX_PEER_OBJECT_REQUEST_IN_FLIGHT;
     if (overloaded) delay += OVERLOADED_PEER_OBJECT_DELAY;
 
@@ -1850,7 +1941,10 @@ void PeerManagerImpl::InitializeNode(CNode& node, ServiceFlags our_services) {
     NodeId nodeid = node.GetId();
     {
         LOCK(cs_main);
-        m_node_states.emplace_hint(m_node_states.end(), std::piecewise_construct, std::forward_as_tuple(nodeid), std::forward_as_tuple(node.IsInboundConn(), PQTipWitness(node)));
+        m_node_states.emplace_hint(m_node_states.end(), std::piecewise_construct, std::forward_as_tuple(nodeid),
+                                   std::forward_as_tuple(node.IsInboundConn(), PQTipWitness(node),
+                                                         pqattest::ExpiredRequests::KeyFor(node.addr, node.ConnectedThroughNetwork(),
+                                                                                           node.IsInboundConn(), nodeid)));
         assert(WITH_LOCK(m_object_request_mutex, return m_object_request.Count(nodeid)) == 0);
     }
 
@@ -1923,6 +2017,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node) {
     }
     m_orphanage.EraseForPeer(nodeid);
     WITH_LOCK(m_object_request_mutex, m_object_request.DisconnectedPeer(nodeid));
+    m_pqcl_requests_expired.Disconnected(state->m_pqcl_expired_key);
     if (m_txreconciliation) m_txreconciliation->ForgetPeer(nodeid);
     m_num_preferred_download_peers -= state->fPreferredDownload;
     m_peers_downloading_from -= (!state->vBlocksInFlight.empty());
@@ -1998,6 +2093,88 @@ PeerRef PeerManagerImpl::RemovePeer(NodeId id)
         m_peer_map.erase(it);
     }
     return ret;
+}
+
+//! The peers this node chose and keeps: what GetOutboundWitness() counts
+static bool IsOutboundWitness(const CNode& node)
+{
+    return !node.IsInboundConn() && !node.IsFeelerConn() && !node.IsAddrFetchConn() && !node.m_masternode_probe_connection;
+}
+
+PeerManager::OutboundWitness PeerManagerImpl::GetOutboundWitness(const OutboundWitnessQuery& query)
+{
+    const CBlockIndex* const tip{query.tip};
+    const int depth{query.depth};
+    std::vector<std::pair<NodeId, bool>> outbound;
+    {
+        LOCK(cs_main);
+        m_connman.ForEachNode([&](CNode* pnode) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            if (!IsOutboundWitness(*pnode)) return;
+            bool at_tip{false};
+            if (tip != nullptr) {
+                ProcessBlockAvailability(pnode->GetId());
+                const CNodeState* const state{State(pnode->GetId())};
+                const CBlockIndex* const best{state != nullptr ? state->pindexBestKnownBlock : nullptr};
+                at_tip = best != nullptr && best->nHeight <= tip->nHeight && tip->nHeight - best->nHeight <= depth &&
+                         tip->GetAncestor(best->nHeight) == best;
+            }
+            outbound.emplace_back(pnode->GetId(), at_tip);
+        });
+    }
+    OutboundWitness witness;
+    std::vector<std::chrono::seconds> offsets;
+    std::vector<std::chrono::seconds> fresh_offsets;
+    std::vector<std::chrono::seconds> answered_offsets;
+    const auto steady_now{query.clocks ? query.clocks->second : SteadyClock::now()};
+    const auto now{query.clocks ? query.clocks->first : GetTime<std::chrono::seconds>()};
+    // With a mock time the node's clock does not run: no time has passed since the handshake
+    // but what the clock was set forward by, which the peer's is taken to have been as well
+    const bool clock_runs{GetMockTime() == 0s};
+    for (const auto& [id, at_tip] : outbound) {
+        const PeerRef peer{GetPeerRef(id)};
+        if (!peer) continue;
+        const auto taken_steady{peer->m_time_offset_taken_steady.load()};
+        const auto answered_ping_sent{peer->m_answered_ping_sent_steady.load()};
+        // Read before the clock: what is stamped while this runs must not look like the future
+        const auto last_message{peer->m_last_message_steady.load()};
+        if (!IsLiveWitness(steady_now, SteadyClock::now(), taken_steady, last_message, answered_ping_sent)) continue;
+        ++witness.live;
+        if (at_tip) ++witness.at_tip;
+        std::chrono::seconds offset{peer->m_time_offset.load()};
+        if (clock_runs) {
+            offset = ClockOffsetNow(offset, std::chrono::duration_cast<std::chrono::seconds>(steady_now - taken_steady),
+                                    now - peer->m_time_offset_taken.load());
+        }
+        offsets.push_back(offset);
+        // With a clock that runs every such peer says what this node's clock is now
+        if (clock_runs || taken_steady > query.since) fresh_offsets.push_back(offset);
+        if (answered_ping_sent > query.answered_after) answered_offsets.push_back(offset);
+    }
+    //! The two middle values: the lower and the upper
+    using Middle = std::pair<std::optional<std::chrono::seconds>, std::optional<std::chrono::seconds>>;
+    const auto middle = [](std::vector<std::chrono::seconds>& values) -> Middle {
+        if (values.empty()) return {};
+        std::sort(values.begin(), values.end());
+        return {values[(values.size() - 1) / 2], values[values.size() / 2]};
+    };
+    std::tie(witness.clock_offset, witness.clock_offset_upper) = middle(offsets);
+    witness.fresh = static_cast<int>(fresh_offsets.size());
+    std::tie(witness.fresh_clock_offset, witness.fresh_clock_offset_upper) = middle(fresh_offsets);
+    witness.answered = static_cast<int>(answered_offsets.size());
+    std::tie(witness.answered_clock_offset, witness.answered_clock_offset_upper) = middle(answered_offsets);
+    return witness;
+}
+
+void PeerManagerImpl::PingOutboundPeers()
+{
+    std::vector<NodeId> outbound;
+    m_connman.ForEachNode([&](CNode* pnode) {
+        if (IsOutboundWitness(*pnode)) outbound.push_back(pnode->GetId());
+    });
+    for (const NodeId id : outbound) {
+        // A ping that is not answered stays the one outstanding, so that it times out as ever
+        if (const PeerRef peer{GetPeerRef(id)}; peer && peer->m_ping_nonce_sent == 0) peer->m_ping_queued = true;
+    }
 }
 
 bool PeerManagerImpl::GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const
@@ -2607,6 +2784,8 @@ bool PeerManagerImpl::AlreadyHave(const CInv& inv)
 
     case MSG_GOVERNANCE_OBJECT:
     case MSG_GOVERNANCE_OBJECT_VOTE:
+    case MSG_PQCL_ATT:
+    case MSG_PQCL_CERT:
         for (const auto& handler : m_handlers) {
             if (handler->AlreadyHave(inv)) return true;
         }
@@ -3210,7 +3389,8 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
 
         if (!push && (inv.type == MSG_CLSIG)) {
             chainlock::ChainLockSig o;
-            if (m_chainlocks.GetChainLockByHash(inv.hash, o)) {
+            // A lock established by a certificate has no signature to send (see MSG_PQCL_CERT)
+            if (m_chainlocks.GetChainLockByHash(inv.hash, o) && o.getSig().IsValid()) {
                 MakeAndPushMessage(pfrom, NetMsgType::CLSIG, o);
                 push = true;
             }
@@ -4127,6 +4307,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
 
     PeerRef peer = GetPeerRef(pfrom.GetId());
     if (peer == nullptr) return;
+    if (!pfrom.IsInboundConn()) peer->m_last_message_steady = SteadyClock::now();
 
     if (msg_type == NetMsgType::VERSION) {
         if (pfrom.nVersion != 0) {
@@ -4355,6 +4536,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                   remoteAddr, (mapped_as ? strprintf(", mapped_as=%d", mapped_as) : ""));
 
         peer->m_time_offset = NodeSeconds{std::chrono::seconds{nTime}} - Now<NodeSeconds>();
+        peer->m_time_offset_taken = GetTime<std::chrono::seconds>();
+        peer->m_time_offset_taken_steady = SteadyClock::now();
         if (!pfrom.IsInboundConn()) {
             // Don't use timedata samples from inbound peers to make it
             // harder for others to create false warnings about our clock being out of sync.
@@ -4421,6 +4604,14 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (m_chainparams.IsTestChain()) {
             for (const auto& spork : m_sporkman.ActiveSporks()) {
                 PushInv(*peer, CInv{MSG_SPORK, spork.GetHash()});
+            }
+        }
+
+        // A peer that was away has to learn the lock it missed: until then it can stay on a
+        // branch that the lock rejects.
+        for (const auto& handler : m_handlers) {
+            for (const CInv& best : handler->BestObjects()) {
+                PushInv(*peer, best);
             }
         }
 
@@ -5722,6 +5913,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 if (nonce == peer->m_ping_nonce_sent) {
                     // Matching pong received, this ping is no longer outstanding
                     bPingFinished = true;
+                    peer->m_answered_ping_sent_steady = peer->m_ping_sent_steady.load();
                     const auto ping_time = ping_end - peer->m_ping_start.load();
                     if (ping_time.count() >= 0) {
                         // Let connman know about this successful ping-pong
@@ -6441,6 +6633,7 @@ void PeerManagerImpl::MaybeSendPing(CNode& node_to, Peer& peer, std::chrono::mic
         } while (nonce == 0);
         peer.m_ping_queued = false;
         peer.m_ping_start = now;
+        peer.m_ping_sent_steady = SteadyClock::now();
         peer.m_ping_nonce_sent = nonce;
         MakeAndPushMessage(node_to, NetMsgType::PING, nonce);
     }
@@ -6919,10 +7112,16 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
 
                 // Send an inv for the best ChainLock we have
                 const auto& clsig = m_chainlocks.GetBestChainLock();
-                if (!clsig.IsNull()) {
+                if (!clsig.IsNull() && clsig.getSig().IsValid()) {
                     uint256 chainlockHash{::SerializeHash(clsig)};
                     tx_relay->m_tx_inventory_known_filter.insert(chainlockHash);
                     queueAndMaybePushInv(CInv(MSG_CLSIG, chainlockHash));
+                }
+                for (const auto& handler : m_handlers) {
+                    for (const CInv& best : handler->BestObjects()) {
+                        tx_relay->m_tx_inventory_known_filter.insert(best.hash);
+                        queueAndMaybePushInv(best);
+                    }
                 }
             }
 
@@ -7124,6 +7323,16 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                                  return m_object_request.GetRequestable(pto->GetId(), current_time, &expired));
     for (const auto& entry : expired) {
         LogPrint(BCLog::NET, "timeout of inflight object %s from peer=%d\n", entry.second.ToString(), entry.first);
+        if (entry.second.type == MSG_PQCL_ATT || entry.second.type == MSG_PQCL_CERT) {
+            LOCK(cs_main);
+            const CNodeState* const expired_state{State(entry.first)};
+            if (expired_state != nullptr &&
+                m_pqcl_requests_expired.Expired(expired_state->m_pqcl_expired_key, current_time,
+                                                GetObjectInterval(entry.second.type))) {
+                LogPrint(BCLog::NET, "peer=%d announces attestations and certificates and does not send them: "
+                                     "asking it last for now\n", entry.first);
+            }
+        }
     }
     // Availability checks need cs_main, tracker updates need m_object_request_mutex. Take each
     // once for the whole batch rather than once per inventory.
@@ -7132,6 +7341,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     {
         LOCK(cs_main);
         CNodeState& state{*Assert(State(pto->GetId()))};
+        CountBesideRequestsRunOut(state, pto->GetId(), current_time);
         for (const CInv& inv : requestable) {
             if (AlreadyHave(inv)) {
                 // We have already seen this object, no need to download. This is for belated
@@ -7172,6 +7382,20 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     return true;
 }
 
+void PeerManagerImpl::CountBesideRequestsRunOut(CNodeState& state, NodeId id, std::chrono::microseconds current_time)
+{
+    auto& asked{state.m_pqcl_asked_beside};
+    while (!asked.empty() && asked.front().second + GetObjectInterval(asked.front().first.type) <= current_time) {
+        const CInv inv{asked.front().first};
+        asked.pop_front();
+        LogPrint(BCLog::NET, "timeout of object %s asked beside from peer=%d\n", inv.ToString(), id);
+        if (m_pqcl_requests_expired.Expired(state.m_pqcl_expired_key, current_time, GetObjectInterval(inv.type))) {
+            LogPrint(BCLog::NET, "peer=%d announces attestations and certificates and does not send them: "
+                                 "asking it last for now\n", id);
+        }
+    }
+}
+
 void PeerManagerImpl::PeerMisbehaving(const NodeId pnode, const int howmuch, const std::string& message)
 {
     PeerRef peer = GetPeerRef(pnode);
@@ -7194,6 +7418,8 @@ bool PeerManagerImpl::PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv)
 GetDataResponse PeerManagerImpl::PeerConsumeGetDataResponse(NodeId nodeid, const CInv& inv)
 {
     CNodeState* state = State(nodeid);
+    // It has sent what it was asked for beside a request that was out, if it was
+    if (state != nullptr) std::erase_if(state->m_pqcl_asked_beside, [&](const auto& asked) { return asked.first == inv; });
     if (WITH_LOCK(m_object_request_mutex, return m_object_request.ReceivedRequestedResponse(nodeid, inv))) {
         // Answered on time. Spend the late-answer grace too, so the GETDATA cannot also pay for a
         // replay of the same payload.

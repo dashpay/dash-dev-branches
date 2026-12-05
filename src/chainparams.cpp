@@ -30,6 +30,91 @@
 #include <stdexcept>
 #include <vector>
 
+static void ReadVersionBitsArgs(
+    const ArgsManager& args,
+    std::unordered_map<Consensus::DeploymentPos, CChainParams::VersionBitsParameters>& version_bits_parameters,
+    std::string_view only_deployment = {});
+
+static int ParsePQCLInt(const std::string& value, const std::string& what)
+{
+    int32_t parsed;
+    if (!ParseInt32(value, &parsed)) {
+        throw std::runtime_error(strprintf("Invalid %s (%s)", what, value));
+    }
+    return parsed;
+}
+
+static void ReadPQCLArgs(const ArgsManager& args, CChainParams::PQCLOptions& options)
+{
+    if (args.IsArgSet("-pqclparams")) {
+        const std::vector<std::string> params{SplitString(args.GetArg("-pqclparams", ""), ':')};
+        if (params.size() < 4 || params.size() > 8) {
+            throw std::runtime_error("-pqclparams malformed, expecting <scheme>:<size>:<threshold>:<cycle>"
+                                     "(:<enforce_height>(:<freeze_height>(:<contest_window>(:<registration_lead>))))");
+        }
+        if (params[0] == "mldsa65") {
+            options.scheme = 1;
+        } else if (params[0] == "xmss") {
+            options.scheme = 2;
+        } else {
+            throw std::runtime_error(strprintf("Invalid -pqclparams scheme (%s), expecting mldsa65 or xmss", params[0]));
+        }
+        options.chainlocks = CChainParams::PQCLOptions::Quorum{ParsePQCLInt(params[1], "-pqclparams size"),
+                                                               ParsePQCLInt(params[2], "-pqclparams threshold"),
+                                                               ParsePQCLInt(params[3], "-pqclparams cycle")};
+        if (params.size() > 4) options.enforce_height = ParsePQCLInt(params[4], "-pqclparams enforce_height");
+        if (params.size() > 5) options.freeze_height = ParsePQCLInt(params[5], "-pqclparams freeze_height");
+        if (params.size() > 6) options.freeze_contest_window = ParsePQCLInt(params[6], "-pqclparams contest_window");
+        if (params.size() > 7) {
+            options.freeze_registration_lead = ParsePQCLInt(params[7], "-pqclparams registration_lead");
+            if (*options.freeze_registration_lead < 1) {
+                throw std::runtime_error("-pqclparams registration_lead must be at least one block");
+            }
+        }
+        if ((options.enforce_height && *options.enforce_height < -1) || (options.freeze_height && *options.freeze_height < -1)) {
+            throw std::runtime_error("-pqclparams heights must be -1 (never) or a block height");
+        }
+        if (options.freeze_contest_window &&
+            (*options.freeze_contest_window < 0 ||
+             (*options.freeze_contest_window > 0 && options.freeze_height.value_or(-1) < *options.freeze_contest_window))) {
+            throw std::runtime_error("-pqclparams contest_window must lie between 0 and the freeze height");
+        }
+        LogPrintf("Setting pqcl parameters to %s\n", args.GetArg("-pqclparams", ""));
+    }
+    if (args.IsArgSet("-pqclregschemes")) {
+        uint8_t schemes{0};
+        for (const std::string& name : SplitString(args.GetArg("-pqclregschemes", ""), ',')) {
+            if (name == "mldsa65") {
+                schemes |= 0x01;
+            } else if (name == "xmss") {
+                schemes |= 0x02;
+            } else {
+                throw std::runtime_error(
+                    strprintf("Invalid -pqclregschemes scheme (%s), expecting mldsa65, xmss or both with a comma", name));
+            }
+        }
+        options.registration_schemes = schemes;
+        LogPrintf("Setting pqcl registration schemes to %s\n", args.GetArg("-pqclregschemes", ""));
+    }
+    if (args.IsArgSet("-pqclactivationheight")) {
+        options.activation_height = ParsePQCLInt(args.GetArg("-pqclactivationheight", ""), "-pqclactivationheight");
+        if (*options.activation_height < 1) {
+            throw std::runtime_error("-pqclactivationheight must be a block height above the genesis block");
+        }
+        LogPrintf("Setting pqcl activation height to %d\n", *options.activation_height);
+    }
+    if (args.IsArgSet("-pqclplatformparams")) {
+        const std::vector<std::string> params{SplitString(args.GetArg("-pqclplatformparams", ""), ':')};
+        if (params.size() != 3) {
+            throw std::runtime_error("-pqclplatformparams malformed, expecting <size>:<threshold>:<cycle>");
+        }
+        options.platform = CChainParams::PQCLOptions::Quorum{ParsePQCLInt(params[0], "-pqclplatformparams size"),
+                                                             ParsePQCLInt(params[1], "-pqclplatformparams threshold"),
+                                                             ParsePQCLInt(params[2], "-pqclplatformparams cycle")};
+        LogPrintf("Setting pqcl platform quorum parameters to %s\n", args.GetArg("-pqclplatformparams", ""));
+    }
+}
+
 static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
 {
     for (const std::string& arg : args.GetArgs("-testactivationheight")) {
@@ -52,9 +137,19 @@ static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::Reg
         }
     }
 
+    ReadVersionBitsArgs(args, options.version_bits_parameters);
+}
+
+static void ReadVersionBitsArgs(
+    const ArgsManager& args,
+    std::unordered_map<Consensus::DeploymentPos, CChainParams::VersionBitsParameters>& version_bits_parameters,
+    std::string_view only_deployment)
+{
     if (!args.IsArgSet("-vbparams")) return;
 
     for (const std::string& strDeployment : args.GetArgs("-vbparams")) {
+        // Entries for other deployments are not looked at, well formed or not
+        if (!only_deployment.empty() && !strDeployment.starts_with(std::string{only_deployment} + ":")) continue;
         std::vector<std::string> vDeploymentParams = SplitString(strDeployment, ':');
         if (vDeploymentParams.size() != 3 && vDeploymentParams.size() != 4 && vDeploymentParams.size() != 6 && vDeploymentParams.size() != 9) {
             throw std::runtime_error("Version bits parameters malformed, expecting "
@@ -101,7 +196,7 @@ static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::Reg
             if (vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
                 // Optional Dash fields left at -1 keep any value set by an earlier -vbparams
                 // for the same deployment, as UpdateVersionBitsParameters() did before.
-                auto& entry = options.version_bits_parameters[Consensus::DeploymentPos(j)];
+                auto& entry = version_bits_parameters[Consensus::DeploymentPos(j)];
                 if (vbparams.window_size == -1) vbparams.window_size = entry.window_size;
                 if (vbparams.threshold_start == -1) vbparams.threshold_start = entry.threshold_start;
                 if (vbparams.threshold_min == -1) vbparams.threshold_min = entry.threshold_min;
@@ -277,6 +372,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
     ReadRegTestLLMQInstantSendDIP0024Args(args, options);
+    ReadPQCLArgs(args, options.pqcl);
 }
 
 static void ReadDevNetSubsidyAndDiffArgs(const ArgsManager& args, CChainParams::DevNetOptions& options)
@@ -366,6 +462,10 @@ void ReadDevNetArgs(const ArgsManager& args, CChainParams::DevNetOptions& option
         LogPrintf("Setting ehf_active_quorum activation height to %d\n", height);
     }
     ReadPQArgs(args, options.pq);
+    // On a devnet -vbparams sets the pqcl deployment and nothing else: for every other
+    // deployment it is not read there, as it never was.
+    ReadVersionBitsArgs(args, options.version_bits_parameters, "pqcl");
+    ReadPQCLArgs(args, options.pqcl);
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;
@@ -427,9 +527,13 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-llmqtestplatformparams=<size>:<threshold>", "Override the default LLMQ size for the LLMQ_TEST_PLATFORM quorum (default: 3:2, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-minimumdifficultyblocks=<n>", "The number of blocks that can be mined with the minimum difficulty at the start of a chain (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-ehfactivequorumheight=<n>", "Activation height of ehf_active_quorum: from it, an EHF signal must be signed by a recent quorum (devnet-only)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqclparams=<scheme>:<size>:<threshold>:<cycle>(:<enforce_height>(:<freeze_height>(:<contest_window>(:<registration_lead>))))", "Set the signature scheme (mldsa65 or xmss) and the quorum of ChainLock certificates, the block height from which certificates are enforced and the block height at which attestation key registration is frozen (-1: never, the default; enforcement is reached only if the pqcl deployment is active by then), how many blocks before the freeze a key change voids its slot (default: 0), and how many blocks the activation must lie before the freeze and its contest window for the freeze to be reached (default: 24 on a devnet, 8 on regtest). With -pqclactivationheight an enforcement height fewer than that many blocks above the activation is refused. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqclregschemes=<scheme>(,<scheme>)", "The signature schemes of which a masternode may register an attestation key: mldsa65, xmss or both (default: both). The scheme of -pqclparams must be among them. Consensus, and not to be changed on a chain that has keys. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqclactivationheight=<n>", "Activate the pqcl deployment at this block height instead of by its version bit. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqclplatformparams=<size>:<threshold>:<cycle>", "Set the attestation quorum of the Platform type. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-powtargetspacing=<n>", "Override the default PowTargetSpacing value in seconds (default: 2.5 minutes, devnet-only)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-testactivationheight=name@height.", "Set the activation height of 'name' (bip147, bip34, dersig, cltv, csv, brr, dip0001, dip0008, dip0024, v19, v20, mn_rr, ipv4_optional, ehf_active_quorum). (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-vbparams=<deployment>:<start>:<end>(:min_activation_height(:<window>:<threshold/thresholdstart>(:<thresholdmin>:<falloffcoeff>:<mnactivation>)))",
-                 "Use given start/end times and min_activation_height for specified version bits deployment (regtest-only). "
+                 "Use given start/end times and min_activation_height for specified version bits deployment (devnet and regtest only). "
                  "Specifying window, threshold/thresholdstart, thresholdmin, falloffcoeff and mnactivation is optional.", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
 }

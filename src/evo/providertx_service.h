@@ -47,6 +47,17 @@ interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateRegistrar(
 
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> Revoke(node::NodeContext& node, interfaces::Wallet& wallet,
                                                                       const interfaces::ProviderRevokeRequest& request);
+//! Registers or replaces a masternode's attestation key (ProUpAttTx, DEPLOYMENT_PQCL)
+interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateAttestationKey(
+    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderAttestationRequest& request);
+//! Builds and funds a ProUpAttTx that the attestation key in the slot authorises, without that
+//! authorisation and without input signatures. The key signs for these inputs
+//! (CProUpAttTx::KeyAuthHash); SubmitAttestationKeyUpdate() then completes the transaction.
+interfaces::ProviderTxResult<CMutableTransaction> PrepareAttestationKeyUpdate(
+    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderAttestationRequest& request);
+interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> SubmitAttestationKeyUpdate(
+    node::NodeContext& node, interfaces::Wallet& wallet, CMutableTransaction tx,
+    const std::vector<uint8_t>& authorization, bool submit);
 
 interfaces::ProviderTxResult<interfaces::PreparedSharedRegistration> PrepareSharedRegistration(
     node::NodeContext& node, const interfaces::SharedRegistrationRequest& request);

@@ -111,6 +111,12 @@ void BlockAssembler::resetBlock()
 static bool CalcCbTxBestChainlock(const chainlock::Chainlocks& chainlocks, const CSpecialTxProcessor& special_tx,
                                   const CBlockIndex* pindexPrev, uint32_t& bestCLHeightDiff, CBLSSignature& bestCLSignature)
 {
+    if (special_tx.ChainLocksAreCertificates(pindexPrev)) {
+        // ChainLocks are certificates relayed outside blocks: the coinbase carries none
+        bestCLHeightDiff = 0;
+        bestCLSignature.Reset();
+        return false;
+    }
     auto [best_clsig, pindexCL] = chainlocks.GetBestChainlockWithPindex();
     if (best_clsig.getHeight() < Params().GetConsensus().DeploymentHeight(Consensus::DEPLOYMENT_V19) ||
         pindexPrev->GetAncestor(best_clsig.getHeight()) != pindexCL) {

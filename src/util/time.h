@@ -114,6 +114,10 @@ void SetMockTime(int64_t nMockTimeIn);
 /** For testing. Set e.g. with the setmocktime rpc, or -mocktime argument */
 void SetMockTime(std::chrono::seconds mock_time_in);
 
+/** For testing. Sets the node's clock ahead of the system's by `offset` (behind, if negative)
+ *  and lets it run: a clock that was set, where SetMockTime() makes one that stands. */
+void SetMockClockOffset(std::chrono::seconds offset);
+
 /** For testing */
 std::chrono::seconds GetMockTime();
 

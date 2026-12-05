@@ -407,6 +407,10 @@ private:
     std::map<uint160, uint256> mapProTxPlatformNodeIDs;
     std::map<COutPoint, uint256> mapProTxCollaterals;
     std::map<uint256, int /* expiry height */> mapAssetUnlockExpiry; // tx hash -> height (version 1 only)
+    // Attestation key updates answer to attestation keys from the freeze on, so they are
+    // indexed apart from the transactions that an operator, owner or collateral key can evict.
+    std::map<std::pair<uint256, uint8_t>, uint256> m_att_updates; // (proTxHash, scheme): a slot -> its one pending ProUpAttTx
+    std::map<uint256, uint256> m_att_key_ids; // key id a pending ProUpAttTx registers -> that ProUpAttTx
     /** Instance hash (see CTransaction::GetInstanceHash) -> txid of version 2+ asset unlocks.
      *  Relay identifies the re-signed instances of one withdrawal by instance hash. */
     std::map<uint256, uint256> m_asset_unlock_instances GUARDED_BY(cs);
@@ -537,6 +541,12 @@ public:
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** Remove the MNHF signals for which invalid() returns true, with their descendants */
     void removeInvalidMNHFSignals(const std::function<bool(const CTransaction&)>& invalid) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Removes the pending attestation key updates of which `stale` says so. Asked with every
+     *  block: an update that no block on the new tip can include any more (its authorisation ran
+     *  out, the operator's after the freeze, its slot emptied, its key taken) would keep its
+     *  slot from sending another. */
+    void removeAttestationUpdatesIf(const std::function<bool(const CTxMemPoolEntry&)>& stale) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    [[nodiscard]] bool HasAttestationUpdates() const EXCLUSIVE_LOCKS_REQUIRED(cs) { return !m_att_updates.empty(); }
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that
      *  masternode. Decided against the current list rather than isKeyChangeProTx, which records the list
      *  at admission and goes stale when a reorg changes the key under a transaction staying in the pool. */

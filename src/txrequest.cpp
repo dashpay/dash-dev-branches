@@ -71,6 +71,8 @@ struct Announcement {
 
     /** What state this announcement is in. */
     State m_state : 3 {State::CANDIDATE_DELAYED};
+    /** For REQUESTED: whether another peer has been asked beside this request (MarkAskedBeside). */
+    bool m_asked_beside : 1 {false};
     State GetState() const { return m_state; }
     void SetState(State state) { m_state = state; }
 
@@ -677,6 +679,16 @@ public:
         return true;
     }
 
+    bool MarkAskedBeside(const CInv& txhash, std::chrono::microseconds now)
+    {
+        // There is at most one REQUESTED announcement per txhash
+        auto it = m_index.get<ByTxHash>().lower_bound(ByTxHashView{txhash, State::REQUESTED, 0});
+        if (it == m_index.get<ByTxHash>().end() || it->m_inv != txhash || it->GetState() != State::REQUESTED) return false;
+        if (it->m_time <= now || it->m_preferred || it->m_asked_beside) return false;
+        Modify<ByTxHash>(it, [](Announcement& ann) { ann.m_asked_beside = true; });
+        return true;
+    }
+
     size_t CountInFlight(NodeId peer) const
     {
         auto it = m_peerinfo.find(peer);
@@ -746,6 +758,11 @@ bool TxRequestTracker::ReceivedResponse(NodeId peer, const CInv& txhash)
 bool TxRequestTracker::ReceivedRequestedResponse(NodeId peer, const CInv& txhash)
 {
     return m_impl->ReceivedRequestedResponse(peer, txhash);
+}
+
+bool TxRequestTracker::MarkAskedBeside(const CInv& txhash, std::chrono::microseconds now)
+{
+    return m_impl->MarkAskedBeside(txhash, now);
 }
 
 std::vector<CInv> TxRequestTracker::GetRequestable(NodeId peer, std::chrono::microseconds now,

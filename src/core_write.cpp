@@ -8,6 +8,7 @@
 #include <consensus/amount.h>
 #include <consensus/validation.h>
 #include <key_io.h>
+#include <pqattest/protx.h>
 #include <primitives/transaction.h>
 #include <script/descriptor.h>
 #include <script/script.h>
@@ -360,6 +361,10 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
         if (const auto opt_proTx = GetTxPayload<CProUpSharedRegTx>(tx)) {
             entry.pushKV("proUpSharedRegTx", opt_proTx->ToJson());
+        }
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION) {
+        if (const auto opt_proTx = GetTxPayload<CProUpAttTx>(tx)) {
+            entry.pushKV("proUpAttTx", opt_proTx->ToJson());
         }
     }
 

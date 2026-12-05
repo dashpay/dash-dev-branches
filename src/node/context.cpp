@@ -26,6 +26,9 @@
 #include <active/context.h>
 #include <chainlock/chainlock.h>
 #include <chainlock/handler.h>
+#include <pqattest/keystore.h>
+#include <pqattest/manager.h>
+#include <pqattest/signer.h>
 #include <coinjoin/coinjoin.h>
 #include <coinjoin/walletman.h>
 #include <dsnotificationinterface.h>

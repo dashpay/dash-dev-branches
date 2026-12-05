@@ -7,6 +7,7 @@
 #include <evo/assetlocktx.h>
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
+#include <pqattest/protx.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <span.h>
@@ -133,6 +134,13 @@ void ExtractSpecialTxFilterElements(const CTransaction& tx, const std::function<
 
             // Add new reward script
             AddScriptElement(opt_proTx->scriptReward, addElement);
+        }
+        break;
+    }
+    case TRANSACTION_PROVIDER_UPDATE_ATTESTATION: {
+        if (const auto opt_proTx = GetTxPayload<CProUpAttTx>(tx)) {
+            // Add ProTx hash
+            AddHashElement(opt_proTx->proTxHash, addElement);
         }
         break;
     }

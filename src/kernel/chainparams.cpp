@@ -189,6 +189,95 @@ std::optional<Consensus::LLMQParams> CChainParams::GetLLMQ(Consensus::LLMQType l
     return std::nullopt;
 }
 
+static void ApplyVersionBitsParameters(
+    Consensus::Params& consensus,
+    const std::unordered_map<Consensus::DeploymentPos, CChainParams::VersionBitsParameters>& parameters)
+{
+    for (const auto& [deployment_pos, version_bits_params] : parameters) {
+        consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
+        consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
+        consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
+        if (version_bits_params.window_size != -1) {
+            consensus.vDeployments[deployment_pos].nWindowSize = version_bits_params.window_size;
+        }
+        if (version_bits_params.threshold_start != -1) {
+            consensus.vDeployments[deployment_pos].nThresholdStart = version_bits_params.threshold_start;
+        }
+        if (version_bits_params.threshold_min != -1) {
+            consensus.vDeployments[deployment_pos].nThresholdMin = version_bits_params.threshold_min;
+        }
+        if (version_bits_params.falloff_coeff != -1) {
+            consensus.vDeployments[deployment_pos].nFalloffCoeff = version_bits_params.falloff_coeff;
+        }
+        if (version_bits_params.use_ehf != -1) {
+            consensus.vDeployments[deployment_pos].useEHF = version_bits_params.use_ehf > 0;
+        }
+    }
+}
+
+static void ApplyPQCLOptions(Consensus::Params& consensus, const CChainParams::PQCLOptions& opts)
+{
+    Consensus::PQCLParams& pqcl{consensus.pqcl};
+    const auto apply_quorum = [](Consensus::PQQuorumParams& quorum, const CChainParams::PQCLOptions::Quorum& shape) {
+        if (shape.size < 1 || shape.size > Consensus::MAX_PQ_QUORUM_SIZE || shape.threshold < 1 ||
+            shape.threshold > shape.size || shape.cycle_length < 1) {
+            throw std::runtime_error(strprintf("Invalid attestation quorum parameters for %s", quorum.name));
+        }
+        quorum.size = shape.size;
+        quorum.threshold = shape.threshold;
+        quorum.cycleLength = shape.cycle_length;
+    };
+    if (opts.scheme) pqcl.scheme = *opts.scheme;
+    if (opts.registration_schemes) pqcl.registrationSchemes = *opts.registration_schemes;
+    if (!pqcl.SchemesConsistent()) {
+        throw std::runtime_error(strprintf(
+            "pqcl: certificates of scheme %d on a chain that registers no key of that scheme (registration schemes "
+            "0x%02x): no quorum would ever have a member",
+            pqcl.scheme, pqcl.registrationSchemes));
+    }
+    if (opts.chainlocks) apply_quorum(pqcl.chainlocks, *opts.chainlocks);
+    if (opts.platform) apply_quorum(pqcl.platform, *opts.platform);
+    if (opts.activation_height) pqcl.activationHeight = *opts.activation_height;
+    if (opts.enforce_height) pqcl.enforceHeight = *opts.enforce_height;
+    if (opts.freeze_height) pqcl.freezeHeight = *opts.freeze_height;
+    if (opts.freeze_contest_window) pqcl.freezeContestWindow = *opts.freeze_contest_window;
+    if (opts.freeze_registration_lead) pqcl.freezeRegistrationLead = *opts.freeze_registration_lead;
+    // With the activation at a configured height everything is known now. With a version bit
+    // it is not, and the stage is then not reached (FreezeReachedFrom).
+    if (pqcl.activationHeight != Consensus::PQCLParams::NEVER && pqcl.freezeHeight != Consensus::PQCLParams::NEVER &&
+        !pqcl.FreezeReachedFrom(pqcl.activationHeight)) {
+        throw std::runtime_error(strprintf(
+            "pqcl: the freeze at height %d comes too soon after the activation at %d: with a contest window of %d "
+            "and a registration lead of %d blocks the activation must not lie above %d",
+            pqcl.freezeHeight, pqcl.activationHeight, pqcl.freezeContestWindow, pqcl.freezeRegistrationLead,
+            pqcl.freezeHeight - pqcl.freezeContestWindow - pqcl.freezeRegistrationLead));
+    }
+    if (pqcl.activationHeight != Consensus::PQCLParams::NEVER && pqcl.enforceHeight != Consensus::PQCLParams::NEVER &&
+        int64_t{pqcl.enforceHeight} < int64_t{pqcl.activationHeight} + pqcl.freezeRegistrationLead) {
+        throw std::runtime_error(strprintf(
+            "pqcl: certificates enforced from height %d come too soon after the activation at %d: keys are "
+            "registered from the activation on, and before a quorum has members there is no ChainLock. With a "
+            "registration lead of %d blocks the enforcement height must not lie below %d",
+            pqcl.enforceHeight, pqcl.activationHeight, pqcl.freezeRegistrationLead,
+            int64_t{pqcl.activationHeight} + pqcl.freezeRegistrationLead));
+    }
+    // With a version bit the activation is known to a node only when it is reached
+    const Consensus::BIP9Deployment& bit{consensus.vDeployments[Consensus::DEPLOYMENT_PQCL]};
+    if (pqcl.activationHeight == Consensus::PQCLParams::NEVER && bit.nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE &&
+        bit.nStartTime != Consensus::BIP9Deployment::ALWAYS_ACTIVE) {
+        const int64_t period{bit.nWindowSize ? bit.nWindowSize : consensus.nMinerConfirmationWindow};
+        if (const auto activation{pqcl.ActivationNearEnforcement(period, bit.min_activation_height)}) {
+            throw std::runtime_error(strprintf(
+                "pqcl: certificates enforced from height %d come too soon after height %d, at which the version bit "
+                "can become active (a multiple of its window of %d blocks): a node that is still below the "
+                "activation would take a BLS ChainLock for a height that is a certificate's. The enforcement "
+                "height must lie at least %d blocks above every such height: its remainder by %d at least %d",
+                pqcl.enforceHeight, *activation, period, Consensus::PQCLParams::LOCK_LOOKAHEAD, period,
+                Consensus::PQCLParams::LOCK_LOOKAHEAD));
+        }
+    }
+}
+
 /**
  * Main network on which people trade goods and services.
  */
@@ -286,6 +375,14 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 461;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.pqcl.scheme = 1;              // ML-DSA-65
+        consensus.pqcl.registrationSchemes = 0x01; // ML-DSA-65 alone
+        consensus.pqcl.chainlocks = Consensus::PQ_100_75;
+        consensus.pqcl.platform = Consensus::PQ_100_67_EVO;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -523,6 +620,14 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
         consensus.nPQRetirementGrace = 576;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.pqcl.scheme = 1;              // ML-DSA-65
+        consensus.pqcl.registrationSchemes = 0x01; // ML-DSA-65 alone
+        consensus.pqcl.chainlocks = Consensus::PQ_50_38;
+        consensus.pqcl.platform = Consensus::PQ_25_17_EVO;
+
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
 
@@ -733,6 +838,16 @@ public:
         consensus.nPQRetirementGrace = 576;
         consensus.fPQMasternodePayoutsWithRetirement = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.pqcl.scheme = 2;              // XMSS; -pqclparams
+        consensus.pqcl.registrationSchemes = 0x03; // ML-DSA-65 and XMSS; -pqclregschemes
+        consensus.pqcl.chainlocks = Consensus::PQ_DEVNET;
+        consensus.pqcl.platform = Consensus::PQ_DEVNET_EVO;
+        consensus.pqcl.minXmssHeight = 10; // keys that take a second to generate
+        consensus.pqcl.freezeRegistrationLead = 24; // a cycle of the devnet quorum
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -801,6 +916,8 @@ public:
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
         ApplyPQOptions(opts.pq);
+        ApplyVersionBitsParameters(consensus, opts.version_bits_parameters);
+        ApplyPQCLOptions(consensus, opts.pqcl);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1056,6 +1173,16 @@ public:
         consensus.nPQRetirementGrace = 100;
         consensus.fPQMasternodePayoutsWithRetirement = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.pqcl.scheme = 2;              // XMSS; -pqclparams
+        consensus.pqcl.registrationSchemes = 0x03; // ML-DSA-65 and XMSS; -pqclregschemes
+        consensus.pqcl.chainlocks = Consensus::PQ_TEST;
+        consensus.pqcl.platform = Consensus::PQ_TEST_EVO;
+        consensus.pqcl.minXmssHeight = 10; // keys that take a second to generate
+        consensus.pqcl.freezeRegistrationLead = 8;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -1229,26 +1356,8 @@ private:
             } // no default case, so the compiler can warn about missing cases
         }
 
-        for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
-            consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
-            consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
-            consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
-            if (version_bits_params.window_size != -1) {
-                consensus.vDeployments[deployment_pos].nWindowSize = version_bits_params.window_size;
-            }
-            if (version_bits_params.threshold_start != -1) {
-                consensus.vDeployments[deployment_pos].nThresholdStart = version_bits_params.threshold_start;
-            }
-            if (version_bits_params.threshold_min != -1) {
-                consensus.vDeployments[deployment_pos].nThresholdMin = version_bits_params.threshold_min;
-            }
-            if (version_bits_params.falloff_coeff != -1) {
-                consensus.vDeployments[deployment_pos].nFalloffCoeff = version_bits_params.falloff_coeff;
-            }
-            if (version_bits_params.use_ehf != -1) {
-                consensus.vDeployments[deployment_pos].useEHF = version_bits_params.use_ehf > 0;
-            }
-        }
+        ApplyVersionBitsParameters(consensus, opts.version_bits_parameters);
+        ApplyPQCLOptions(consensus, opts.pqcl);
     }
 
     /**

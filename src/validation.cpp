@@ -39,6 +39,8 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <pow.h>
+#include <pqattest/deployment.h>
+#include <pqattest/protx_check.h>
 #include <pqsig/pqscript.h>
 #include <pqsig/retirement.h>
 #include <primitives/block.h>
@@ -304,10 +306,19 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
     return (nPrevoutHeight > -1 && active_chainstate.m_chain.Tip()) ? active_chainstate.m_chain.Height() - nPrevoutHeight + 1 : -1;
 }
 
-static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev)
+/** `attestation_updates`: whether DEPLOYMENT_PQCL is active for the block after pindexPrev. Until
+ *  it is, special transaction type 13 is an unknown type with every other type's payload limit. */
+static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool attestation_updates)
 {
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
+
+    // CheckBlock() cannot know whether the deployment is active and lets the larger payload
+    // through on a chain where it can ever be
+    if (!attestation_updates && tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION &&
+        tx.vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
+    }
 
     if (fDIP0003Active_context) {
         // check version 3 transaction types
@@ -324,7 +335,8 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_ASSET_UNLOCK &&
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
-                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
+                tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
+                !(attestation_updates && tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -429,9 +441,65 @@ static bool IsCurrentForFeeEstimation(Chainstate& active_chainstate) EXCLUSIVE_L
     return true;
 }
 
+void Chainstate::SetAttestationUpdateAside(const CTransactionRef& tx)
+{
+    AssertLockHeld(::cs_main);
+    if (tx->nType != TRANSACTION_PROVIDER_UPDATE_ATTESTATION) return;
+    const size_t size{tx->GetTotalSize()};
+    // Beyond the bound an update is dropped, and comes back when its wallet sends it again
+    if (m_attestation_updates_aside_bytes + size > MAX_DISCONNECTED_TX_POOL_BYTES) return;
+    m_attestation_updates_aside_bytes += size;
+    m_attestation_updates_aside.push_back(tx);
+}
+
+void Chainstate::ReofferAttestationUpdates()
+{
+    AssertLockHeld(::cs_main);
+    AssertLockHeld(m_mempool->cs);
+    if (m_attestation_updates_aside.empty()) return;
+    // As in MaybeUpdateMempoolForReorg: the notification that moves the list comes after this
+    m_special_tx.UpdatedMNListTip(m_chain.Tip());
+    auto offered{std::exchange(m_attestation_updates_aside, {})};
+    m_attestation_updates_aside_bytes = 0;
+    // Again while any of them goes in: one may spend what another pays back
+    for (bool accepted{true}; accepted;) {
+        const size_t before{offered.size()};
+        std::erase_if(offered, [&](const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_mempool->cs) {
+            return AcceptToMemoryPool(*this, tx, GetTime(), /*bypass_limits=*/false, /*test_accept=*/false).m_result_type ==
+                   MempoolAcceptResult::ResultType::VALID;
+        });
+        accepted = offered.size() != before;
+    }
+}
+
+void Chainstate::RemoveStaleAttestationUpdates(CTxMemPool& pool, gsl::not_null<const CBlockIndex*> tip, bool after_reorg,
+                                               bool set_aside)
+{
+    AssertLockHeld(::cs_main);
+    AssertLockHeld(pool.cs);
+    if (!pool.HasAttestationUpdates()) return;
+    const pqattest::Stages stages{pqattest::GetStages(tip, m_chainman)};
+    const int height{tip->nHeight + 1};
+    const Consensus::Params& params{m_chainman.GetConsensus()};
+    const CDeterministicMNList mn_list{m_evo->dmnman->GetListForBlock(tip)};
+    // One walk of the list for all of them, and no signature: what a key signed does not
+    // change with the tip, and what the operator signed stands as long as the operator key
+    // does. A block that changes that key takes its pending transactions with it; a
+    // reorganisation may have changed it under them.
+    const pqattest::PendingUpdateCheck check{mn_list, height, params, {stages.Active(height), stages.Frozen(height)},
+                                             stages.freeze == height ? height - params.pqcl.freezeContestWindow
+                                                                     : std::numeric_limits<int>::max()};
+    pool.removeAttestationUpdatesIf([&](const CTxMemPoolEntry& entry) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        const bool stale{check.IsStale(entry.GetTx(), after_reorg ? &entry.validForProTxKey : nullptr)};
+        if (stale && set_aside) SetAttestationUpdateAside(entry.GetSharedTx());
+        return stale;
+    });
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
-    bool fAddToMempool)
+    bool fAddToMempool,
+    bool set_updates_aside)
 {
     if (!m_mempool) return;
 
@@ -443,6 +511,11 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     if (fAddToMempool && m_chain.Tip()) {
         m_special_tx.UpdatedMNListTip(m_chain.Tip());
     }
+    // A pending attestation key update that the new tip made impossible goes before the
+    // transactions of the disconnected blocks come back: it would hold its slot's one place
+    // against the transaction that made it possible, and both would be gone. On a tip that
+    // the node only passes, what goes is set aside for the tip it ends on.
+    if (m_chain.Tip()) RemoveStaleAttestationUpdates(*m_mempool, m_chain.Tip(), /*after_reorg=*/true, set_updates_aside);
     std::vector<uint256> vHashUpdate;
     {
         // disconnectpool is ordered so that the front is the most recently-confirmed
@@ -461,6 +534,7 @@ void Chainstate::MaybeUpdateMempoolForReorg(
                 // If the transaction doesn't make it in to the mempool, remove any
                 // transactions that depend on it (which would now be orphans).
                 m_mempool->removeRecursive(**it, MemPoolRemovalReason::REORG);
+                if (set_updates_aside) SetAttestationUpdateAside(*it);
             } else if (m_mempool->exists((*it)->GetHash())) {
                 vHashUpdate.push_back((*it)->GetHash());
             }
@@ -491,7 +565,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         // The transaction must be final.
         if (!CheckFinalTxAtTip(*Assert(m_chain.Tip()), tx)) return true;
 
-        if (IsProviderTx(tx)) {
+        // Attestation key updates were looked at above, and those that came back passed every
+        // check at this tip on their way in
+        if (IsProviderTx(tx) && tx.nType != TRANSACTION_PROVIDER_UPDATE_ATTESTATION) {
             const CBlockIndex* tip{m_chain.Tip()};
             TxValidationState state;
             if (!m_special_tx.CheckSpecialTx(tx, tip, GetSpecialTxRules(tip, m_chainman), CoinsTip(),
@@ -881,11 +957,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     TxValidationState& state = ws.m_state;
     std::unique_ptr<CTxMemPoolEntry>& entry = ws.m_entry;
 
-    if (!CheckTransaction(tx, state)) {
+    // Whether attestation key updates (special transaction type 13) exist for the next block.
+    // Until they do, one is refused where and how a node without the deployment refuses it:
+    // before standardness and inputs are looked at, so that it is no orphan either.
+    const pqattest::Stages pqcl_stages{pqattest::GetStages(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    const int next_height{m_active_chainstate.m_chain.Height() + 1};
+    const bool attestation_updates{pqcl_stages.Active(next_height)};
+    if (!CheckTransaction(tx, state, attestation_updates)) {
         return false; // state filled in by CheckTransaction
     }
 
-    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip())) {
+    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(), attestation_updates)) {
         LogError("%s: ContextualCheckTransaction: %s, %s\n", __func__, hash.ToString(), state.ToString());
         return false;
     }
@@ -1231,7 +1313,29 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // mined
     // NOTE: we use UTXO here and do NOT allow mempool txes as masternode collaterals
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
-    if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
+    const bool attestation_update{tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION && tip != nullptr};
+    if (attestation_update) {
+        // The signatures of an update cost this node up to twelve million instructions each,
+        // and anybody can make an update that is right in everything but them. So they are
+        // verified last of all, in PolicyScriptChecks(): after every rule that needs none,
+        // after the mempool was asked whether it has a place for the update, and after the
+        // input scripts. Whoever gets that far has a valid transaction but for these
+        // signatures, and pays for a failure with its connection.
+        if (!pqattest::CheckProUpAttTx(tx, tip, *m_active_chainstate.Evo().dmnman, chainparams.GetConsensus(),
+                                       {pqcl_stages.Active(next_height), pqcl_stages.Frozen(next_height)}, state,
+                                       /*check_sigs=*/false)) {
+            return false;
+        }
+        // The next block is the freeze block and empties the slot this update names before
+        // the update is looked at: the block may carry it, and nothing would come of it.
+        if (pqcl_stages.freeze == next_height &&
+            pqattest::NamesSlotVoidedAtFreeze(tx, m_active_chainstate.Evo().dmnman->GetListForBlock(tip),
+                                              next_height - chainparams.GetConsensus().pqcl.freezeContestWindow)) {
+            return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "proupatt-slot-voided-at-freeze");
+        }
+    } else if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) {
+        return false;
+    }
 
     // (a provider transaction that a lock waits for has what conflicts with it removed when it is added)
     if ((!ws.m_lock_waits && m_pool.existsProviderTxConflict(tx)) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
@@ -1344,6 +1448,12 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     });
     facts.creates_pq = std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return txout.scriptPubKey.IsPayToMerkleRoot(); });
     ws.m_entry->SetPQFacts(facts);
+
+    // The signatures of an attestation key update, which PreChecks() left for now
+    if (tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION) {
+        const CBlockIndex* const tip{m_active_chainstate.m_chain.Tip()};
+        if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
+    }
 
     return true;
 }
@@ -4259,7 +4369,7 @@ void Chainstate::UpdateMempoolForPQRules()
  *
  * The block is added to connectTrace if connection succeeds.
  */
-bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool)
+bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool, bool reorganising)
 {
     AssertLockHeld(cs_main);
     if (m_mempool) AssertLockHeld(m_mempool->cs);
@@ -4348,6 +4458,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     if (m_mempool) {
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew->pprev);
         m_mempool->removeExpiredAssetUnlock(pindexNew->nHeight);
+        // A pending attestation key update that no block on this tip can include with effect any
+        // more would keep its slot in the mempool to itself. Not while a reorganisation is on
+        // its way: what a block in the middle of the new branch makes of an update says nothing
+        // about the tip the node ends on, and ActivateBestChainStep judges there.
+        if (!reorganising) RemoveStaleAttestationUpdates(*m_mempool, pindexNew, /*after_reorg=*/false);
         disconnectpool.removeForBlock(blockConnecting.vtx);
     }
     // Update m_chain & related variables.
@@ -4526,7 +4641,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
 
         // Connect new blocks.
         for (CBlockIndex* pindexConnect : vpindexToConnect | std::views::reverse) {
-            if (!ConnectTip(state, pindexConnect, pindexConnect == pindexMostWork ? pblock : std::shared_ptr<const CBlock>(), connectTrace, disconnectpool)) {
+            if (!ConnectTip(state, pindexConnect, pindexConnect == pindexMostWork ? pblock : std::shared_ptr<const CBlock>(), connectTrace, disconnectpool, /*reorganising=*/fBlocksDisconnected)) {
                 if (state.IsInvalid()) {
                     // The block violates a consensus rule.
                     if (state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
@@ -4557,7 +4672,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
     if (fBlocksDisconnected) {
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.
-        MaybeUpdateMempoolForReorg(disconnectpool, true);
+        MaybeUpdateMempoolForReorg(disconnectpool, true, /*set_updates_aside=*/m_chain.Tip() != pindexMostWork);
     } else if (m_mempool && m_pq_rules_changed) {
         UpdateMempoolForPQRules();
     }
@@ -4574,6 +4689,10 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
             }
         });
     }
+    // The tip this node was on its way to, in this step or since blocks were disconnected by
+    // InvalidateBlock or MarkConflictingBlock: the updates that a tip on the way had no place
+    // for are judged here
+    if (m_mempool && m_chain.Tip() == pindexMostWork) ReofferAttestationUpdates();
     if (m_mempool) m_mempool->check(this->CoinsTip(), this->m_chain.Height() + 1);
 
     CheckForkWarningConditions();
@@ -4863,7 +4982,8 @@ bool Chainstate::InvalidateBlock(BlockValidationState& state, CBlockIndex* pinde
         // transactions back to the mempool if disconnecting was successful,
         // and we're not doing a very deep invalidation (in which case
         // keeping the mempool up to date is probably futile anyway).
-        MaybeUpdateMempoolForReorg(disconnectpool, /* fAddToMempool = */ (++disconnected <= 10) && ret);
+        MaybeUpdateMempoolForReorg(disconnectpool, /* fAddToMempool = */ (++disconnected <= 10) && ret,
+                                   /*set_updates_aside=*/true);
         if (!ret) return false;
         assert(invalid_walk_tip->pprev == m_chain.Tip());
 
@@ -5031,7 +5151,7 @@ bool Chainstate::MarkConflictingBlock(BlockValidationState& state, CBlockIndex *
 
     // DisconnectTip will add transactions to disconnectpool; try to add these
     // back to the mempool.
-        MaybeUpdateMempoolForReorg(disconnectpool, true);
+        MaybeUpdateMempoolForReorg(disconnectpool, true, /*set_updates_aside=*/true);
     } // m_mempool.cs
 
     // The resulting new best tip may not be in setBlockIndexCandidates anymore, so
@@ -5310,9 +5430,12 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
 
     // Check transactions
     // Must check for duplicate inputs (see CVE-2018-17144)
+    // Without the chain there is no telling whether DEPLOYMENT_PQCL is active for this block.
+    // Where it never can be, its transaction type has no larger payload.
+    const bool attestation_payload{pqattest::CanActivate(consensusParams)};
     for (const auto& tx : block.vtx) {
         TxValidationState tx_state;
-        if (!CheckTransaction(*tx, tx_state)) {
+        if (!CheckTransaction(*tx, tx_state, attestation_payload)) {
             // CheckBlock() does context-free validation checks. The only
             // possible failures are consensus failures.
             assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
@@ -5502,12 +5625,13 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Check that all transactions are finalized and not over-sized
     // Also count sigops
     unsigned int nSigOps = 0;
+    const bool attestation_updates{pqattest::GetStages(pindexPrev, chainman).Active(nHeight)};
     for (const auto& tx : block.vtx) {
         if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
         }
         TxValidationState tx_state;
-        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev)) {
+        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev, attestation_updates)) {
             // ContextCheckTransaction() does validation checks than only should
             // fails as consensus failures.
             assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
@@ -5548,6 +5672,8 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
 
     ASSERT_IF_DEBUG(hash == block.GetHash());
 
+    const bool awaits_certified_block{ActiveChainstate().m_chainlocks.AwaitsCertifiedBlock()};
+
     // TODO : ENABLE BLOCK CACHE IN SPECIFIC CASES
     BlockMap::iterator miSelf{m_blockman.m_block_index.find(hash)};
     if (hash != GetConsensus().hashGenesisBlock) {
@@ -5560,7 +5686,7 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
                 LogPrint(BCLog::VALIDATION, "%s: block %s is marked invalid\n", __func__, hash.ToString());
                 return state.Invalid(BlockValidationResult::BLOCK_CACHED_INVALID, "duplicate");
             }
-            if (pindex->nStatus & BLOCK_CONFLICT_CHAINLOCK) {
+            if ((pindex->nStatus & BLOCK_CONFLICT_CHAINLOCK) && !awaits_certified_block) {
                 LogPrintf("ERROR: %s: block %s is marked conflicting\n", __func__, hash.ToString());
                 return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "duplicate");
             }
@@ -5587,7 +5713,7 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
             return state.Invalid(BlockValidationResult::BLOCK_INVALID_PREV, "bad-prevblk");
         }
 
-        if (pindexPrev->nStatus & BLOCK_CONFLICT_CHAINLOCK) {
+        if ((pindexPrev->nStatus & BLOCK_CONFLICT_CHAINLOCK) && !awaits_certified_block) {
             // it's ok-ish, the other node is probably missing the latest chainlock
             LogPrint(BCLog::VALIDATION, "%s: prev block %s conflicts with chainlock\n", __func__, block.hashPrevBlock.ToString());
             return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "bad-prevblk-chainlock");
@@ -5637,7 +5763,7 @@ bool ChainstateManager::AcceptBlockHeader(const CBlockHeader& block, BlockValida
             }
         }
 
-        if (ActiveChainstate().m_chainlocks.HasConflictingChainLock(pindexPrev->nHeight + 1, hash)) {
+        if (!awaits_certified_block && ActiveChainstate().m_chainlocks.HasConflictingChainLock(pindexPrev->nHeight + 1, hash)) {
             if (miSelf == m_blockman.m_block_index.end()) {
                 m_blockman.AddToBlockIndex(block, hash, m_best_header, BLOCK_CONFLICT_CHAINLOCK);
             }
@@ -7878,9 +8004,16 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
     return false;
 }
 
+pqattest::Stages pqattest::GetStages(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    return GetStages(pindexPrev, chainman.GetConsensus(), chainman.VersionBitsCacheFor(pindexPrev));
+}
+
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     const pqsig::RetirementState pq_state{WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, chainman))};
+    const pqattest::Stages pqcl_stages{pqattest::GetStages(pindexPrev, chainman)};
+    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
@@ -7888,6 +8021,8 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
         .pq_mn_payouts = pqsig::MasternodePayoutsAllowed(pq_state, pindexPrev->nHeight + 1, chainman.GetConsensus()),
         .ecdsa_retired = pq_state.ecdsa_retired,
+        .pqcl = pqcl_stages.Active(height),
+        .pqcl_frozen = pqcl_stages.Frozen(height),
     };
 }
 

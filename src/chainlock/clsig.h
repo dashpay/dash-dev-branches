@@ -7,10 +7,12 @@
 
 #include <bls/bls.h>
 #include <chainlock/chainlock.h>
+#include <span.h>
 #include <uint256.h>
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 
@@ -53,10 +55,18 @@ class CoinbaseChainLockReader
 {
     const CBlockIndex* m_tip;
     const node::BlockManager& m_blockman;
+    //! Coinbases from this height on carry no ChainLock (DEPLOYMENT_PQCL enforcement)
+    const int m_end_height;
     std::map<int, std::optional<CoinbaseChainLock>> m_cache;
 
 public:
-    CoinbaseChainLockReader(const CBlockIndex* tip, const node::BlockManager& blockman) : m_tip(tip), m_blockman(blockman) {}
+    CoinbaseChainLockReader(const CBlockIndex* tip, const node::BlockManager& blockman,
+                            int end_height = std::numeric_limits<int>::max()) :
+        m_tip(tip),
+        m_blockman(blockman),
+        m_end_height(end_height)
+    {
+    }
     std::optional<CoinbaseChainLock> Read(int carrier_height);
     /** First certificate at or above minimum_height, limited by maximum_height. */
     std::optional<CoinbaseChainLock> Find(int minimum_height, int maximum_height);
@@ -73,6 +83,10 @@ llmq::VerifyRecSigStatus VerifyChainLock(const Consensus::Params& params, const 
                                          const llmq::CQuorumManager& qman, const ChainLockSig& clsig);
 llmq::VerifyRecSigStatus VerifyChainLock(const Consensus::Params& params, const llmq::CQuorumManager& qman,
                                          const ChainLockSig& clsig, const CBlockIndex* pindexStart);
+/** Whether the ChainLock field of a CLSIG_AND_BALANCE coinbase payload is empty as written:
+ *  a height offset of 0 and a signature of 96 zero bytes. */
+[[nodiscard]] bool CoinbaseChainLockFieldIsNull(Span<const uint8_t> payload);
+
 } // namespace chainlock
 
 #endif // BITCOIN_CHAINLOCK_CLSIG_H

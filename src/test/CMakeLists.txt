@@ -117,6 +117,11 @@ add_executable(test_bitcoin
   pqsig_shrincs_tests.cpp
   pqsig_mldsa_tests.cpp
   pqsig_slhdsa_tests.cpp
+  pqattest_keystore_tests.cpp
+  pqattest_mldsa_tests.cpp
+  pqattest_slhdsa_tests.cpp
+  pqattest_tests.cpp
+  pqattest_xmss_tests.cpp
   prevector_tests.cpp
   raii_event_tests.cpp
   quorum_proofs_tests.cpp
@@ -191,6 +196,9 @@ target_json_data_sources(test_bitcoin
   data/pqsig_shrincs.json
   data/pqsig_mldsa44_acvp.json
   data/pqsig_slhdsa_acvp.json
+  data/pqattest_mldsa65_acvp.json
+  data/pqattest_slhdsa192s_acvp.json
+  data/pqattest_xmss_kat.json
   data/proposals_valid.json
   data/trivially_invalid.json
   data/trivially_valid.json
@@ -205,6 +213,7 @@ target_link_libraries(test_bitcoin
   test_util
   bitcoin_cli
   bitcoin_node
+  dash_pqattest
   blst
   leveldb
   minisketch

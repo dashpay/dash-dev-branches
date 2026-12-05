@@ -40,6 +40,11 @@ class TimestampIndex;
 struct ActiveContext;
 struct LLMQContext;
 
+namespace pqattest {
+class KeyStore;
+class Manager;
+class Signer;
+} // namespace pqattest
 namespace chainlock {
 class Chainlocks;
 class ChainlockHandler;
@@ -117,6 +122,10 @@ struct NodeContext {
     std::unique_ptr<CSporkManager> sporkman;
     std::unique_ptr<chainlock::Chainlocks> chainlocks;
     std::unique_ptr<chainlock::ChainlockHandler> clhandler;
+    //! ChainLock certificates of masternode attestations (DEPLOYMENT_PQCL)
+    std::unique_ptr<pqattest::Manager> pqcl_manager;
+    std::unique_ptr<pqattest::KeyStore> pqcl_keystore;
+    std::unique_ptr<pqattest::Signer> pqcl_signer;
     //! Dash contexts
     std::unique_ptr<CDSNotificationInterface> ds_notification_interface;
     std::unique_ptr<ActiveContext> active_ctx;

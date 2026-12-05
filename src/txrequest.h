@@ -201,6 +201,20 @@ public:
      */
     bool ReceivedRequestedResponse(NodeId peer, const CInv& txhash);
 
+    /** Marks the request that is out for a txhash as one that another peer has been asked beside.
+     *
+     * Returns whether this call marked it. It does not if no request for the txhash is out or the one
+     * that is out has reached its expiry, if it is out to a peer that announced it as preferred, or if it
+     * was marked before.
+     *
+     * For objects that can be announced before they exist, by peers that need never have them (DASH:
+     * MSG_PQCL_ATT, MSG_PQCL_CERT): the caller asks a preferred announcer at once, beside the request
+     * that is out to a peer it would not have preferred, and once. The mark is part of the announcement
+     * that is in the REQUESTED state: there are as many as there are requests out, and none outlives its
+     * request.
+     */
+    bool MarkAskedBeside(const CInv& txhash, std::chrono::microseconds now);
+
     // The operations below inspect the data structure.
 
     /** Count how many REQUESTED announcements a peer has. */

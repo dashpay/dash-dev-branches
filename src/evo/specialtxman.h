@@ -67,6 +67,10 @@ struct SpecialTxRules {
     bool pq_mn_payouts{false};
     //! ECDSA is retired: a provider transaction authorised by an ECDSA signature alone is invalid
     bool ecdsa_retired{false};
+    //! Attestation keys can be registered (DEPLOYMENT_PQCL is active)
+    bool pqcl{false};
+    //! Attestation keys are no longer authorised by the operator key
+    bool pqcl_frozen{false};
 };
 
 /** The ChainLock a block's coinbase certifies, as far as this node can tell. */
@@ -101,6 +105,10 @@ public:
         //! merely matched the chainlock handler's best lock, whose verification scheme is unknown here
         bool verified_here{false};
     };
+    /** Whether the ChainLock of the block after pindexPrev is a certificate of attestations
+     *  (DEPLOYMENT_PQCL enforcement), so that its coinbase carries no ChainLock signature. */
+    [[nodiscard]] bool ChainLocksAreCertificates(const CBlockIndex* pindexPrev) const;
+
     mutable Mutex m_checked_cbtx_chainlock_mutex;
     mutable std::optional<CheckedCbTxChainlock> m_checked_cbtx_chainlock GUARDED_BY(m_checked_cbtx_chainlock_mutex);
 

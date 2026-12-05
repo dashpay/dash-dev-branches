@@ -434,6 +434,122 @@ BOOST_FIXTURE_TEST_CASE(can_build_only_on_best_chainlock_chain, RegTestingSetup)
     BOOST_CHECK(chainlocks.CanBuildOn(tip));
 }
 
+BOOST_FIXTURE_TEST_CASE(a_certificate_is_the_lock_whatever_the_spork_says, RegTestingSetup)
+{
+    // Heights 0 to 9 on one chain, and 5 to 7 on a branch that leaves it after height 4
+    std::array<CBlockIndex, 13> indexes;
+    std::array<uint256, 13> hashes;
+    for (size_t i = 0; i < indexes.size(); ++i) {
+        hashes[i] = GetTestBlockHash(i);
+        indexes[i].phashBlock = &hashes[i];
+        if (i > 0) indexes[i].pprev = &indexes[i == 10 ? 4 : i - 1];
+        indexes[i].nHeight = indexes[i].pprev ? indexes[i].pprev->nHeight + 1 : 0;
+        indexes[i].BuildSkip();
+    }
+    const CBlockIndex& fork_tip = indexes[12];
+    const auto lock_of = [&](const CBlockIndex& index) { return CreateChainLock(index.nHeight, index.GetBlockHash()); };
+
+    auto& chainlocks = *m_node.chainlocks;
+    // What the handler enforces: it finds out whether locks are switched on, drops what was
+    // held from before if they have just been, and then asks for the lock
+    const auto to_enforce = [&] { return chainlocks.GetLockToEnforce(chainlocks.IsSwitchedOn()); };
+    const auto spork = [&](int64_t value) {
+        BOOST_REQUIRE(m_node.sporkman->UpdateSpork(SPORK_19_CHAINLOCKS_ENABLED, value).has_value());
+    };
+    BOOST_REQUIRE(m_node.sporkman->SetSporkAddress(Params().SporkAddress()));
+    BOOST_REQUIRE(m_node.sporkman->SetPrivKey(REGTEST_SPORK_PRIVKEY));
+    BOOST_REQUIRE(!m_node.sporkman->IsSporkActive(SPORK_19_CHAINLOCKS_ENABLED));
+    BOOST_CHECK(!chainlocks.IsEnabled());
+
+    // With the spork off a BLS signature locks nothing
+    const auto bls{lock_of(indexes[5])};
+    BOOST_REQUIRE(chainlocks.UpdateBestChainlock(::SerializeHash(bls), bls, &indexes[5]));
+    BOOST_CHECK(!chainlocks.IsEnabled());
+    BOOST_CHECK(!chainlocks.BestIsCertificate());
+    BOOST_CHECK(!chainlocks.HasChainLock(5, hashes[5]));
+    BOOST_CHECK(!chainlocks.HasConflictingChainLock(5, hashes[10]));
+    BOOST_CHECK(chainlocks.CanBuildOn(fork_tip));
+    BOOST_CHECK(to_enforce().pindex == nullptr);
+
+    // A certificate does, from the moment it is the lock: the tip need not have reached the
+    // height from which certificates are enforced, and the spork is not asked
+    BOOST_CHECK(!chainlocks.CertificatesEnforced());
+    const auto cert{lock_of(indexes[6])};
+    BOOST_REQUIRE(chainlocks.UpdateBestChainlock(::SerializeHash(cert), cert, &indexes[6], /*certificate=*/true));
+    BOOST_CHECK(chainlocks.IsEnabled());
+    BOOST_CHECK(chainlocks.BestIsCertificate());
+    BOOST_CHECK(chainlocks.HasChainLock(6, hashes[6]));
+    BOOST_CHECK(chainlocks.HasConflictingChainLock(6, hashes[11]));
+    BOOST_CHECK(!chainlocks.CanBuildOn(fork_tip));
+    BOOST_CHECK(to_enforce().certificate);
+    BOOST_CHECK(to_enforce().pindex == &indexes[6]);
+
+    // No BLS signature is above a certificate, with a block or without
+    const auto above{lock_of(indexes[8])};
+    BOOST_CHECK(!chainlocks.UpdateBestChainlock(::SerializeHash(above), above, &indexes[8]));
+    BOOST_CHECK(!chainlocks.UpdateBestChainlock(::SerializeHash(above), above, nullptr));
+    BOOST_CHECK_EQUAL(chainlocks.GetBestChainLockHeight(), 6);
+    BOOST_CHECK(chainlocks.BestIsCertificate());
+
+    // A higher certificate is, also for a block that is not here yet. What is enforced until
+    // its header comes is the certificate before it, as a certificate.
+    const auto higher{lock_of(indexes[9])};
+    BOOST_REQUIRE(chainlocks.UpdateBestChainlock(::SerializeHash(higher), higher, nullptr, /*certificate=*/true));
+    BOOST_CHECK(chainlocks.AwaitsCertifiedBlock());
+    BOOST_CHECK(to_enforce().pindex == &indexes[6]);
+    BOOST_CHECK(to_enforce().certificate);
+    chainlocks.AcceptedBlockHeader(&indexes[9]);
+    BOOST_CHECK(to_enforce().pindex == &indexes[9]);
+    BOOST_CHECK(to_enforce().certificate);
+
+    // A BLS lock whose block comes later is enforced as what it is, while the spork has
+    // locks switched on
+    chainlocks.ResetChainlock();
+    BOOST_CHECK(!chainlocks.IsEnabled());
+    BOOST_CHECK(!chainlocks.BestIsCertificate());
+    spork(0);
+    BOOST_REQUIRE(chainlocks.UpdateBestChainlock(::SerializeHash(bls), bls, nullptr));
+    chainlocks.AcceptedBlockHeader(&indexes[5]);
+    BOOST_CHECK(to_enforce().pindex == &indexes[5]);
+    BOOST_CHECK(!to_enforce().certificate);
+    BOOST_CHECK(chainlocks.HasConflictingChainLock(5, hashes[10]));
+
+    // The spork switches it off. A certificate for a block that is not here yet is then the
+    // best lock, and what it stands on is not built on: but it does not switch the BLS lock
+    // back on, which is still the best lock with a known block
+    spork(4070908800);
+    BOOST_CHECK(!chainlocks.HasConflictingChainLock(5, hashes[10]));
+    BOOST_REQUIRE(chainlocks.UpdateBestChainlock(::SerializeHash(higher), higher, nullptr, /*certificate=*/true));
+    BOOST_CHECK(chainlocks.IsEnabled());
+    BOOST_CHECK(!chainlocks.IsSwitchedOn());
+    BOOST_CHECK(!chainlocks.CanBuildOn(fork_tip));
+    BOOST_CHECK(!chainlocks.HasChainLock(5, hashes[5]));
+    BOOST_CHECK(!chainlocks.HasConflictingChainLock(5, hashes[10]));
+    BOOST_CHECK(to_enforce().pindex == nullptr);
+    // Nor does the spork, when it comes back on: what was held from before is dropped then,
+    // and the certificate is not
+    spork(0);
+    BOOST_CHECK(chainlocks.DropLocksSwitchedOff());
+    BOOST_CHECK(!chainlocks.HasConflictingChainLock(5, hashes[10]));
+    BOOST_CHECK(to_enforce().pindex == nullptr);
+    BOOST_CHECK(chainlocks.BestIsCertificate());
+    BOOST_CHECK_EQUAL(chainlocks.GetBestChainLockHeight(), 9);
+    BOOST_CHECK(!chainlocks.DropLocksSwitchedOff());
+    chainlocks.AcceptedBlockHeader(&indexes[9]);
+    BOOST_CHECK(to_enforce().pindex == &indexes[9]);
+    BOOST_CHECK(to_enforce().certificate);
+    BOOST_CHECK(!chainlocks.DropLocksSwitchedOff());
+    BOOST_CHECK(to_enforce().pindex == &indexes[9]);
+
+    // Without a certificate, switching locks on drops whatever is held
+    chainlocks.ResetChainlock();
+    BOOST_REQUIRE(chainlocks.UpdateBestChainlock(::SerializeHash(bls), bls, &indexes[5]));
+    BOOST_CHECK(chainlocks.DropLocksSwitchedOff());
+    BOOST_CHECK(chainlocks.GetBestChainLock().IsNull());
+    BOOST_CHECK(!chainlocks.DropLocksSwitchedOff());
+    spork(4070908800);
+}
+
 // A CLSIG is only ever sent in reply to a GETDATA, so one that the peer neither announced nor was
 // asked for must be dropped before ProcessNewChainLock -- which would otherwise remember its hash
 // and do that work again for every distinct signature blob, at no cost to the sender.

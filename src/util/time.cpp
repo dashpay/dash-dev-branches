@@ -23,6 +23,7 @@
 void UninterruptibleSleep(const std::chrono::microseconds& n) { std::this_thread::sleep_for(n); }
 
 static std::atomic<std::chrono::seconds> g_mock_time{}; //!< For testing
+static std::atomic<std::chrono::seconds> g_mock_clock_offset{}; //!< For testing
 
 NodeClock::time_point NodeClock::now() noexcept
 {
@@ -30,7 +31,7 @@ NodeClock::time_point NodeClock::now() noexcept
     const auto ret{
         mocktime.count() ?
             mocktime :
-            std::chrono::system_clock::now().time_since_epoch()};
+            std::chrono::system_clock::now().time_since_epoch() + g_mock_clock_offset.load(std::memory_order_relaxed)};
     assert(ret > 0s);
     return time_point{ret};
 };
@@ -40,6 +41,11 @@ void SetMockTime(std::chrono::seconds mock_time_in)
 {
     Assert(mock_time_in >= 0s);
     g_mock_time.store(mock_time_in, std::memory_order_relaxed);
+}
+
+void SetMockClockOffset(std::chrono::seconds offset)
+{
+    g_mock_clock_offset.store(offset, std::memory_order_relaxed);
 }
 
 std::chrono::seconds GetMockTime()

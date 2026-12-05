@@ -8,6 +8,7 @@
 
 #include <uint256.h>
 #include <llmq/params.h>
+#include <pqattest/params.h>
 
 #include <chrono>
 #include <limits>
@@ -47,6 +48,7 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
     DEPLOYMENT_PQ,          // Deployment of post-quantum outputs and the ECDSA tripwire
     DEPLOYMENT_PQ_LOCKDOWN, // Miner signalling that starts the retirement of ECDSA-only spending
+    DEPLOYMENT_PQCL,        // Deployment of masternode attestation keys and ChainLock certificates
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -230,6 +232,9 @@ struct Params {
     LLMQType llmqTypeDIP0024InstantSend{LLMQType::LLMQ_NONE};
     LLMQType llmqTypePlatform{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
+
+    /** Attestation keys and ChainLock certificates (DEPLOYMENT_PQCL) */
+    PQCLParams pqcl;
 
     int DeploymentHeight(BuriedDeployment dep) const
     {

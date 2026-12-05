@@ -47,6 +47,10 @@ namespace util {
 struct DbWrapperParams;
 } // namespace util
 
+namespace pqattest {
+class Signer;
+} // namespace pqattest
+
 struct ActiveContext final : public llmq::QuorumRole, public CValidationInterface {
 private:
     CBLSWorker& m_bls_worker;
@@ -70,6 +74,9 @@ public:
 
     void Start();
     void Stop();
+
+    //! Lets the ChainLock signer also attest with the masternode's attestation key (DEPLOYMENT_PQCL)
+    void SetAttestationSigner(pqattest::Signer* signer);
 
     CCoinJoinServer& GetCJServer() const;
     void SetCJServer(gsl::not_null<CCoinJoinServer*> cj_server);

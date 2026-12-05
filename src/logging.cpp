@@ -187,6 +187,7 @@ static const std::map<std::string, BCLog::LogFlags> LOG_CATEGORIES_BY_STR{
     {"spork", BCLog::SPORK},
     {"netconn", BCLog::NETCONN},
     {"creditpool", BCLog::CREDITPOOL},
+    {"pqcl", BCLog::PQCL},
     {"ehf", BCLog::EHF},
     {"dash", BCLog::DASH},
     //End Dash

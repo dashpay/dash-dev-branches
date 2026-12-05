@@ -88,6 +88,15 @@ public:
 
                                                               const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
+    /** A ChainLock established by a verified certificate of attestations (pqattest::Manager).
+     *  `lock` carries no BLS signature; `lock_id` is the hash of the certificate. */
+    void ProcessCertificateLock(const chainlock::ChainLockSig& lock, const uint256& lock_id, const CBlockIndex* pindex)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs);
+
+    /** Whether the ChainLock of a block at this height is a certificate, so that a BLS
+     *  signature for it is not one (DEPLOYMENT_PQCL enforcement on the active chain). */
+    [[nodiscard]] bool IsCertificateHeight(int height) const;
+
 public:
     void CheckActiveState() EXCLUSIVE_LOCKS_REQUIRED(!cs);
     void EnforceBestChainLock() EXCLUSIVE_LOCKS_REQUIRED(!cs);

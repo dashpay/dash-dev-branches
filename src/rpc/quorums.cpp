@@ -34,7 +34,9 @@
 #include <net_processing.h>
 #include <netmessagemaker.h>
 #include <node/context.h>
+#include <pqattest/deployment.h>
 #include <protocol_ser_params.h>
+#include <rpc/pqcl.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
@@ -194,6 +196,8 @@ static RPCHelpMan quorum_list_extended()
         ret.pushKV(std::string(llmq_params.name), v);
     }
 
+    pqattest::AppendAttestationQuorums(node, pblockindex, ret);
+
     return ret;
 },
     };
@@ -258,7 +262,8 @@ static UniValue BuildQuorumInfo(const llmq::CQuorumBlockProcessor& quorum_block_
 
 static RPCHelpMan quorum_info()
 {
-    return RPCHelpMan{"quorum info",
+    return RPCHelpMan{
+        "quorum info",
         "Return information about a quorum\n",
         {
             {"llmqType", RPCArg::Type::NUM, RPCArg::Optional::NO, "LLMQ type."},
@@ -267,51 +272,88 @@ static RPCHelpMan quorum_info()
              RPCArgOptions{.skip_type_check = true}},
         },
         RPCResult{
-            RPCResult::Type::OBJ, "", "",
+            RPCResult::Type::OBJ,
+            "",
+            "",
             {
                 {RPCResult::Type::NUM, "height", "Quorum Height"},
                 {RPCResult::Type::STR, "type", "Quorum type"},
                 GetRpcResult("quorumHash"),
                 GetRpcResult("quorumIndex"),
                 {RPCResult::Type::STR_HEX, "minedBlock", "Blockhash where the commitment was mined."},
-                {RPCResult::Type::NUM, "previousConsecutiveDKGFailures", /*optional=*/true, "Number of previous consecutive DKG failures. Only present for rotation-enabled quorums."},
-                {RPCResult::Type::ARR, "members", "Members of quorum",
+                {RPCResult::Type::NUM, "previousConsecutiveDKGFailures", /*optional=*/true,
+                 "Number of previous consecutive DKG failures. Only present for rotation-enabled quorums."},
+                {
+                    RPCResult::Type::ARR,
+                    "members",
+                    "Members of quorum",
                     {
-                        {RPCResult::Type::OBJ, "", "",
-                        {
-                            GetRpcResult("proTxHash"),
-                            GetRpcResult("service", /*optional=*/true),
-                            GetRpcResult("addresses"),
-                            GetRpcResult("pubKeyOperator"),
-                            {RPCResult::Type::BOOL, "valid", "True if member is valid for this DKG"},
-                            {RPCResult::Type::STR_HEX, "pubKeyShare", /*optional=*/true, "Share of BLS public key of the member. Only present if member is valid."}
-                        }},
+                        {RPCResult::Type::OBJ,
+                         "",
+                         "",
+                         {
+                             GetRpcResult("proTxHash"),
+                             GetRpcResult("service", /*optional=*/true),
+                             GetRpcResult("addresses"),
+                             GetRpcResult("pubKeyOperator"),
+                             {RPCResult::Type::BOOL, "valid", "True if member is valid for this DKG"},
+                             {RPCResult::Type::STR_HEX, "pubKeyShare", /*optional=*/true,
+                              "Share of BLS public key of the member. Only present if member is valid."},
+                             {RPCResult::Type::OBJ,
+                              "attestationKey",
+                              /*optional=*/true,
+                              "Attestation quorums only: the member's attestation key",
+                              {},
+                              /*skip_type_check=*/true},
+                         }},
                     },
                 },
-                {RPCResult::Type::STR_HEX, "quorumPublicKey", "BLS public key of the quorum"},
-                {RPCResult::Type::STR_HEX, "secretKeyShare", /*optional=*/true, "Share of the BLS secret key of the quorum. Only present if includeSkShare is set and the share is valid."},
+                {RPCResult::Type::STR_HEX, "quorumPublicKey", /*optional=*/true,
+                 "BLS public key of the quorum. Absent for attestation quorums, which have none."},
+                {RPCResult::Type::STR_HEX, "secretKeyShare", /*optional=*/true,
+                 "Share of the BLS secret key of the quorum. Only present if includeSkShare is set and the share is "
+                 "valid."},
+                {RPCResult::Type::NUM, "llmqType", /*optional=*/true, "Attestation quorums only: the quorum type number"},
+                {RPCResult::Type::NUM, "lastHeight", /*optional=*/true,
+                 "Attestation quorums only: last block height the quorum attests"},
+                {RPCResult::Type::STR_HEX, "workBlockHash", /*optional=*/true,
+                 "Attestation quorums only: the block whose masternode list the members were drawn from"},
+                {RPCResult::Type::NUM, "workBlockHeight", /*optional=*/true, "Attestation quorums only: its height"},
+                {RPCResult::Type::STR_HEX, "modifier", /*optional=*/true, "Attestation quorums only: the selection modifier"},
+                {RPCResult::Type::STR, "scheme", /*optional=*/true, "Attestation quorums only: signature scheme"},
+                {RPCResult::Type::NUM, "schemeId", /*optional=*/true, "Attestation quorums only: scheme byte"},
+                {RPCResult::Type::NUM, "size", /*optional=*/true, "Attestation quorums only: number of members"},
+                {RPCResult::Type::NUM, "threshold", /*optional=*/true,
+                 "Attestation quorums only: signatures a certificate needs"},
+                {RPCResult::Type::BOOL, "valid", /*optional=*/true,
+                 "Attestation quorums only: whether enough masternodes were eligible"},
             },
         },
         RPCExamples{""},
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-{
-    const NodeContext& node = EnsureAnyNodeContext(request.context);
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const NodeContext& node = EnsureAnyNodeContext(request.context);
 
-    const Consensus::LLMQType llmqType{ParseLLMQType(request.params[0])};
+            // Attestation quorums have no DKG: members and their attestation keys, no quorum public key
+            if (const auto pq_type{static_cast<Consensus::LLMQType>(request.params[0].getInt<uint8_t>())};
+                pqattest::IsAttestationQuorumType(pq_type)) {
+                return pqattest::AttestationQuorumInfo(node, pq_type, ParseHashV(request.params[1], "quorumHash"));
+            }
 
-    const uint256 quorumHash(ParseHashV(request.params[1], "quorumHash"));
-    bool includeSkShare = false;
-    if (!request.params[2].isNull()) {
-        includeSkShare = ParseBoolV(request.params[2], "includeSkShare");
-    }
+            const Consensus::LLMQType llmqType{ParseLLMQType(request.params[0])};
 
-    const auto quorum = EnsureActiveEvo(node).qman->GetQuorum(llmqType, quorumHash);
-    if (!quorum) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "quorum not found");
-    }
+            const uint256 quorumHash(ParseHashV(request.params[1], "quorumHash"));
+            bool includeSkShare = false;
+            if (!request.params[2].isNull()) {
+                includeSkShare = ParseBoolV(request.params[2], "includeSkShare");
+            }
 
-    return BuildQuorumInfo(*EnsureActiveEvo(node).quorum_block_processor, *quorum, true, includeSkShare);
-},
+            const auto quorum = EnsureActiveEvo(node).qman->GetQuorum(llmqType, quorumHash);
+            if (!quorum) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "quorum not found");
+            }
+
+            return BuildQuorumInfo(*EnsureActiveEvo(node).quorum_block_processor, *quorum, true, includeSkShare);
+        },
     };
 }
 
@@ -1250,6 +1292,12 @@ static RPCHelpMan verifychainlock()
         }
     }
 
+    // In place of a BLS signature: a ChainLock certificate, or the hash of one this node holds
+    if (const auto proof_valid{pqattest::VerifyChainLockProof(node, nBlockHash, request.params[2].isNull() ? -1 : nBlockHeight,
+                                                              request.params[1].get_str())}) {
+        return *proof_valid;
+    }
+
     CBLSSignature sig;
     if (pIndex) {
         const BLSScheme scheme{BLSSchemeAfter(pIndex, chainman.GetConsensus())};
@@ -1373,6 +1421,11 @@ static RPCHelpMan submitchainlock()
     const int32_t bestCLHeight = node.chainlocks->GetBestChainLock().getHeight();
     if (nBlockHeight <= bestCLHeight) return bestCLHeight;
 
+    // In place of a BLS signature: a ChainLock certificate, or the hash of one this node holds
+    if (const auto best_height{pqattest::SubmitChainLockProof(node, nBlockHash, nBlockHeight, request.params[1].get_str())}) {
+        return *best_height;
+    }
+
     CBLSSignature sig;
     if (!sig.SetHexStr(request.params[1].get_str(), BLSScheme::Basic) &&
         !sig.SetHexStr(request.params[1].get_str(), BLSScheme::Legacy)) { // NOLINT(bls-legacy-scheme)
@@ -1436,7 +1489,8 @@ static RPCHelpMan getchainlockbyheight()
             CBlockIndex* tip = WITH_LOCK(cs_main, return chainman.ActiveChain().Tip());
             CHECK_NONFATAL(tip != nullptr);
             try {
-                chainlock::CoinbaseChainLockReader reader(tip, chainman.m_blockman);
+                chainlock::CoinbaseChainLockReader reader(tip, chainman.m_blockman,
+                                                          pqattest::GetStages(tip, chainman).enforcement);
                 const auto entry = reader.Find(height, height);
                 if (!entry) throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Chainlock not found for height");
                 {
@@ -1502,7 +1556,8 @@ static RPCHelpMan getquorumproofchain()
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "Checkpoint is not on the active chain");
             }
             try {
-                chainlock::CoinbaseChainLockReader reader(tip, chainman.m_blockman);
+                chainlock::CoinbaseChainLockReader reader(tip, chainman.m_blockman,
+                                                          pqattest::GetStages(tip, chainman).enforcement);
                 const int64_t start = std::max<int64_t>(minimum, int64_t{checkpoint->nHeight} + 1);
                 if (start > tip->nHeight) throw std::runtime_error("No archived certificate within search budget");
                 const int maximum = static_cast<int>(std::min<int64_t>(tip->nHeight, start + int64_t{llmq::MAX_PROOF_HEADERS}));

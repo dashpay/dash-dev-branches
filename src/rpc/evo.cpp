@@ -22,6 +22,8 @@
 #include <masternode/meta.h>
 #include <node/context.h>
 #include <node/transaction.h>
+#include <pqattest/protx.h>
+#include <pqattest/registration.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
@@ -1246,6 +1248,189 @@ static RPCHelpMan protx_revoke()
     };
 }
 
+static pqattest::Registration ParseRegistration(const UniValue& param, const uint256& pro_tx_hash)
+{
+    pqattest::Registration registration;
+    try {
+        DataStream stream{ParseHexV(param, "registration")};
+        stream >> registration;
+        if (!stream.empty()) throw std::ios_base::failure("trailing data");
+    } catch (const std::ios_base::failure&) {
+        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "registration does not decode");
+    }
+    if (registration.proTxHash != pro_tx_hash) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "the registration was made for another masternode");
+    }
+    return registration;
+}
+
+static RPCHelpMan protx_pqcl_register()
+{
+    return RPCHelpMan{
+        "protx pqcl_register",
+        "\nCreates and sends a ProUpAttTx to the network that the masternode's operator key authorises. It\n"
+        "registers a post-quantum attestation key for the masternode or replaces the key it has for the same\n"
+        "signature scheme. The key and its proof of possession come from \"pqcl registration\" on the node that\n"
+        "holds the key.\n"
+        "The operator key authorises updates until registration is frozen. From then on only the key in a slot\n"
+        "does: see \"protx pqcl_prepare_rotate\" and \"protx pqcl_prepare_exit\".\n" +
+            HELP_REQUIRING_PASSPHRASE,
+        {
+            GetRpcArg("proTxHash"),
+            {"registration", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The registration, from \"pqcl registration\"."},
+            {"operatorKey", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The operator BLS private key."},
+            GetRpcArg("feeSourceAddress"),
+            GetRpcArg("submit"),
+        },
+        {
+            RPCResult{"if \"submit\" is not set or set to true", RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+            RPCResult{"if \"submit\" is set to false", RPCResult::Type::STR_HEX, "hex",
+                      "The serialized signed ProTx in hex format"},
+        },
+        RPCExamples{HelpExampleCli("protx", "pqcl_register \"proTxHash\" \"registration\" \"operatorKey\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            NodeContext& node{EnsureAnyNodeContext(request.context)};
+            std::shared_ptr<CWallet> const pwallet{GetWalletForJSONRPCRequest(request)};
+            if (!pwallet) return UniValue::VNULL;
+            EnsureWalletIsUnlocked(*pwallet);
+
+            interfaces::ProviderAttestationRequest typed_request;
+            typed_request.pro_tx_hash = ParseHashV(request.params[0], "proTxHash");
+            const pqattest::Registration registration{ParseRegistration(request.params[1], typed_request.pro_tx_hash)};
+            typed_request.key = registration.key;
+            typed_request.pop_sig = registration.vchPopSig;
+            typed_request.operator_key = ParseBLSSecretKey(request.params[2].get_str(), "operatorKey");
+            typed_request.fee_source = ParseFeeSource(request.params[3]);
+            if (!request.params[4].isNull()) {
+                typed_request.submit = ParseBoolV(request.params[4], "submit");
+            }
+
+            auto wallet_interface{MakeWalletInterface(node, pwallet)};
+            return SubmissionToString(
+                UnwrapOrThrow(evo::provider::UpdateAttestationKey(node, *wallet_interface, typed_request)));
+        },
+    };
+}
+
+static const std::string PQCL_PREPARE_HELP{
+    "The transaction is funded by this wallet and is not complete: it lacks the authorisation by the key\n"
+    "in the slot and the signatures of its inputs. Pass it to \"pqcl authorize\" on the node that holds\n"
+    "that key, and the authorisation with the transaction to \"protx pqcl_submit\" on this wallet.\n"
+    "The authorisation is for these inputs: nobody else can put it on another transaction.\n"
+    "The wallet keeps the inputs for it (as \"lockunspent\" does, until \"protx pqcl_submit\" or a\n"
+    "restart), and \"protx pqcl_submit\" takes the transaction back only as it was prepared, and\n"
+    "until this node is restarted: prepare it again then.\n"};
+
+static UniValue PrepareAttestationKeyUpdate(const JSONRPCRequest& request,
+                                            interfaces::ProviderAttestationRequest&& typed_request)
+{
+    NodeContext& node{EnsureAnyNodeContext(request.context)};
+    std::shared_ptr<CWallet> const pwallet{GetWalletForJSONRPCRequest(request)};
+    if (!pwallet) return UniValue::VNULL;
+    EnsureWalletIsUnlocked(*pwallet);
+    typed_request.fee_source = ParseFeeSource(request.params[2]);
+    if (!request.params[3].isNull()) typed_request.auth_expiry = request.params[3].getInt<int>();
+    auto wallet_interface{MakeWalletInterface(node, pwallet)};
+    return EncodeHexTx(CTransaction{
+        UnwrapOrThrow(evo::provider::PrepareAttestationKeyUpdate(node, *wallet_interface, typed_request))});
+}
+
+static RPCHelpMan protx_pqcl_prepare_rotate()
+{
+    return RPCHelpMan{
+        "protx pqcl_prepare_rotate",
+        "\nCreates a ProUpAttTx that replaces a masternode's attestation key with another of the same signature\n"
+        "scheme, authorised by the key it replaces. This is how a key is rotated once registration by operator\n"
+        "key is frozen.\n" +
+            PQCL_PREPARE_HELP + HELP_REQUIRING_PASSPHRASE,
+        {
+            GetRpcArg("proTxHash"),
+            {"registration", RPCArg::Type::STR_HEX, RPCArg::Optional::NO,
+             "The registration of the new key, from \"pqcl registration\"."},
+            GetRpcArg("feeSourceAddress"),
+            {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"576 blocks above the tip"},
+             "Last block height the authorisation is good for"},
+        },
+        RPCResult{RPCResult::Type::STR_HEX, "hex", "The transaction without authorisation and input signatures"},
+        RPCExamples{HelpExampleCli("protx", "pqcl_prepare_rotate \"proTxHash\" \"registration\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            interfaces::ProviderAttestationRequest typed_request;
+            typed_request.pro_tx_hash = ParseHashV(request.params[0], "proTxHash");
+            const pqattest::Registration registration{ParseRegistration(request.params[1], typed_request.pro_tx_hash)};
+            typed_request.key = registration.key;
+            typed_request.pop_sig = registration.vchPopSig;
+            typed_request.auth_type = CProUpAttTx::AUTH_ATTESTATION_KEY;
+            return PrepareAttestationKeyUpdate(request, std::move(typed_request));
+        },
+    };
+}
+
+static RPCHelpMan protx_pqcl_prepare_exit()
+{
+    return RPCHelpMan{
+        "protx pqcl_prepare_exit",
+        "\nCreates a ProUpAttTx by which a masternode's attestation key of one signature scheme leaves its\n"
+        "slot, authorised by that key. From the freeze on the slot stays empty for good and the masternode is\n"
+        "no longer selected for attestation quorums of that scheme.\n" +
+            PQCL_PREPARE_HELP + HELP_REQUIRING_PASSPHRASE,
+        {
+            GetRpcArg("proTxHash"),
+            {"scheme", RPCArg::Type::STR, RPCArg::Optional::NO, "The scheme of the key that leaves: \"mldsa65\" or \"xmss\""},
+            GetRpcArg("feeSourceAddress"),
+            {"expiry_height", RPCArg::Type::NUM, RPCArg::DefaultHint{"576 blocks above the tip"},
+             "Last block height the authorisation is good for"},
+        },
+        RPCResult{RPCResult::Type::STR_HEX, "hex", "The transaction without authorisation and input signatures"},
+        RPCExamples{HelpExampleCli("protx", "pqcl_prepare_exit \"proTxHash\" \"xmss\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            interfaces::ProviderAttestationRequest typed_request;
+            typed_request.pro_tx_hash = ParseHashV(request.params[0], "proTxHash");
+            const auto scheme{pqattest::SchemeFromName(request.params[1].get_str())};
+            if (!scheme) throw JSONRPCError(RPC_INVALID_PARAMETER, "scheme must be \"mldsa65\" or \"xmss\"");
+            typed_request.exit_scheme = static_cast<uint8_t>(*scheme);
+            typed_request.auth_type = CProUpAttTx::AUTH_EXIT;
+            return PrepareAttestationKeyUpdate(request, std::move(typed_request));
+        },
+    };
+}
+
+static RPCHelpMan protx_pqcl_submit()
+{
+    return RPCHelpMan{
+        "protx pqcl_submit",
+        "\nCompletes a transaction of \"protx pqcl_prepare_rotate\" or \"protx pqcl_prepare_exit\" with the\n"
+        "authorisation that \"pqcl authorize\" made for it, signs its inputs and sends it to the network.\n"
+        "The transaction is taken once: with \"submit\" false, send what is returned with\n"
+        "\"sendrawtransaction\".\n" +
+            HELP_REQUIRING_PASSPHRASE,
+        {
+            {"tx", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The prepared transaction."},
+            {"authorization", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The authorisation, from \"pqcl authorize\"."},
+            GetRpcArg("submit"),
+        },
+        {
+            RPCResult{"if \"submit\" is not set or set to true", RPCResult::Type::STR_HEX, "txid", "The transaction id"},
+            RPCResult{"if \"submit\" is set to false", RPCResult::Type::STR_HEX, "hex",
+                      "The serialized signed ProTx in hex format"},
+        },
+        RPCExamples{HelpExampleCli("protx", "pqcl_submit \"tx\" \"authorization\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            NodeContext& node{EnsureAnyNodeContext(request.context)};
+            std::shared_ptr<CWallet> const pwallet{GetWalletForJSONRPCRequest(request)};
+            if (!pwallet) return UniValue::VNULL;
+            EnsureWalletIsUnlocked(*pwallet);
+            CMutableTransaction tx;
+            if (!DecodeHexTx(tx, request.params[0].get_str())) {
+                throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "TX decode failed");
+            }
+            const bool submit{request.params[2].isNull() || ParseBoolV(request.params[2], "submit")};
+            auto wallet_interface{MakeWalletInterface(node, pwallet)};
+            return SubmissionToString(UnwrapOrThrow(evo::provider::SubmitAttestationKeyUpdate(
+                node, *wallet_interface, std::move(tx), ParseHexV(request.params[1], "authorization"), submit)));
+        },
+    };
+}
+
 static RPCHelpMan protx_shared_sign()
 {
     return RPCHelpMan{"protx shared_sign",
@@ -2381,8 +2566,10 @@ static RPCHelpMan protx_help()
         "  register_evo             - Create and send ProTx to network for an EvoNode\n"
         "  register_fund_evo        - Fund, create and send ProTx to network for an EvoNode\n"
         "  register_prepare_evo     - Create an unsigned ProTx for an EvoNode\n"
-        "  register_legacy          - (DEPRECATED) Create a ProTx by parsing BLS using the legacy scheme and send it to network\n"
-        "  register_fund_legacy     - (DEPRECATED) Fund and create a ProTx by parsing BLS using the legacy scheme, then send it to network\n"
+        "  register_legacy          - (DEPRECATED) Create a ProTx by parsing BLS using the legacy scheme and send it "
+        "to network\n"
+        "  register_fund_legacy     - (DEPRECATED) Fund and create a ProTx by parsing BLS using the legacy scheme, "
+        "then send it to network\n"
         "  register_prepare_legacy  - (DEPRECATED) Create an unsigned ProTx by parsing BLS using the legacy scheme\n"
         "  register_submit          - Sign and submit a ProTx\n"
 #endif
@@ -2392,8 +2579,13 @@ static RPCHelpMan protx_help()
         "  update_service           - Create and send ProUpServTx to network\n"
         "  update_service_evo       - Create and send ProUpServTx to network for an EvoNode\n"
         "  update_registrar         - Create and send ProUpRegTx to network\n"
-        "  update_registrar_legacy  - (DEPRECATED) Create ProUpRegTx by parsing BLS using the legacy scheme, then send it to network\n"
+        "  update_registrar_legacy  - (DEPRECATED) Create ProUpRegTx by parsing BLS using the legacy scheme, then send "
+        "it to network\n"
         "  revoke                   - Create and send ProUpRevTx to network\n"
+        "  pqcl_register            - Create and send ProUpAttTx (attestation key, by operator key) to network\n"
+        "  pqcl_prepare_rotate      - Create a ProUpAttTx that replaces an attestation key, for that key to authorise\n"
+        "  pqcl_prepare_exit        - Create a ProUpAttTx that empties an attestation key's slot, for that key to authorise\n"
+        "  pqcl_submit              - Complete a prepared ProUpAttTx with its authorisation and send it to network\n"
         "  shared_register_prepare         - Create an unsigned shared masternode ProTx\n"
         "  shared_register_prepare_evo     - Create an unsigned shared masternode ProTx for an EvoNode\n"
         "  shared_sign                     - Sign a shared masternode transaction with this wallet's share owner keys\n"
@@ -2410,10 +2602,9 @@ static RPCHelpMan protx_help()
         },
         RPCResult{RPCResult::Type::NONE, "", ""},
         RPCExamples{""},
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-{
-    throw JSONRPCError(RPC_INVALID_PARAMETER, "Must be a valid command");
-},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Must be a valid command");
+        },
     };
 }
 
@@ -2671,6 +2862,10 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_register_submit},
         {"evo", &protx_update_registrar},
         {"evo", &protx_revoke},
+        {"evo", &protx_pqcl_register},
+        {"evo", &protx_pqcl_prepare_rotate},
+        {"evo", &protx_pqcl_prepare_exit},
+        {"evo", &protx_pqcl_submit},
         {"evo", &protx_shared_register_prepare},
         {"evo", &protx_shared_register_prepare_evo},
         {"evo", &protx_shared_sign},

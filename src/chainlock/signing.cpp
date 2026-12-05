@@ -12,6 +12,8 @@
 #include <masternode/sync.h>
 #include <msg_result.h>
 #include <node/blockstorage.h>
+#include <pqattest/deployment.h>
+#include <pqattest/signer.h>
 #include <scheduler.h>
 #include <util/thread.h>
 #include <validation.h>
@@ -44,7 +46,10 @@ void ChainLockSigner::Start()
 {
     m_scheduler->scheduleEvery(
         [&]() {
-            if (!m_chainlocks.IsSigningEnabled()) return;
+            // Attestations do not wait for a spork: where this node attests, the tip is looked at
+            // again whatever the spork says about BLS signing
+            const bool attests{m_attestation_signer != nullptr && pqattest::CanActivate(Params().GetConsensus())};
+            if (!attests && !m_chainlocks.IsSigningEnabled()) return;
             // regularly retry signing the current chaintip as it might have failed before due to missing islocks
             TrySignChainTip();
             Cleanup();
@@ -56,6 +61,12 @@ void ChainLockSigner::Stop()
 {
     m_scheduler->stop();
     if (m_scheduler_thread->joinable()) m_scheduler_thread->join();
+}
+
+void ChainLockSigner::SetAttestationSigner(pqattest::Signer* signer)
+{
+    m_attestation_signer = signer;
+    if (signer != nullptr) signer->SetRetry([this] { TrySignChainTip(); });
 }
 
 void ChainLockSigner::RegisterRecoveryInterface()
@@ -84,14 +95,30 @@ void ChainLockSigner::TrySignChainTip()
         return;
     }
 
-    if (!m_chainlocks.IsEnabled() || !m_chainlocks.IsSigningEnabled()) {
-        return;
-    }
-
     const CBlockIndex* pindex = WITH_LOCK(::cs_main, return m_chainman.ActiveChain().Tip());
 
     if (!pindex || !pindex->pprev) {
         return;
+    }
+
+    // Under DEPLOYMENT_PQCL every tip that is safe to sign is also attested with this
+    // masternode's attestation key. Before certificates are enforced that changes nothing
+    // (the attestations are collected into certificates nobody depends on); from then on the
+    // attestation is the ChainLock vote and there is no BLS share.
+    const pqattest::Stages pqcl_stages{pqattest::GetStages(pindex, m_chainman)};
+    const bool attest{m_attestation_signer != nullptr && pqcl_stages.Active(pindex->nHeight)};
+    const bool certificates{pqcl_stages.Enforced(pindex->nHeight)};
+
+    if (!certificates && (!m_chainlocks.IsEnabled() || !m_chainlocks.IsSigningEnabled())) {
+        // Sporks govern BLS ChainLocks only. Without them, a block the quorum has not locked is
+        // still attested once its transactions are safe, which the checks below establish.
+        if (!attest) return;
+    }
+    const bool bls_signing{!certificates && m_chainlocks.IsEnabled() && m_chainlocks.IsSigningEnabled()};
+
+    if (attest && m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash())) {
+        // Locked already (by the BLS quorum while certificates are not enforced): safe by definition.
+        m_attestation_signer->Attest(*pindex);
     }
 
     // DIP8 defines a process called "Signing attempts" which should run before the CLSIG is finalized
@@ -99,23 +126,31 @@ void ChainLockSigner::TrySignChainTip()
     // This will fail when multiple blocks compete, but we accept this for the initial implementation.
     // Later, we'll add the multiple attempts process.
 
+    // The attestation of this tip was put off while the attestation signer waited for its peers,
+    // and it no longer waits: the tip goes through the checks below again, since what held when
+    // it came need not hold now, and is attested if it passes. Its BLS share is out.
+    bool attest_again{false};
     {
         LOCK(cs_signer);
 
         if (pindex->nHeight == lastSignedHeight) {
             // already signed this one
-            return;
+            attest_again = attest && lastSignedMsgHash == pindex->GetBlockHash() &&
+                           m_attestation_signer->Waiting(*pindex);
+            if (!attest_again) return;
         }
     }
 
     if (m_chainlocks.GetBestChainLockHeight() >= pindex->nHeight) {
         // already got the same CLSIG or a better one
+        if (attest_again) m_attestation_signer->Declined(*pindex);
         return;
     }
 
     if (m_chainlocks.HasConflictingChainLock(pindex->nHeight, pindex->GetBlockHash())) {
         // don't sign if another conflicting CLSIG is already present. EnforceBestChainLock will later enforce
         // the correct chain.
+        if (attest_again) m_attestation_signer->Declined(*pindex);
         return;
     }
 
@@ -173,6 +208,9 @@ void ChainLockSigner::TrySignChainTip()
         lastSignedRequestId = requestId;
         lastSignedMsgHash = msgHash;
     }
+
+    if (attest) m_attestation_signer->Attest(*pindex);
+    if (!bls_signing || attest_again) return;
 
     m_shareman.AsyncSignIfMember(Params().GetConsensus().llmqTypeChainLocks, requestId, msgHash);
 }

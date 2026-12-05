@@ -558,6 +558,11 @@ protected:
     //! Only the active chainstate has a mempool.
     CTxMemPool* m_mempool;
 
+    //! Pending attestation key updates that a tip had no place for which this node only passed
+    //! on its way to another: see RemoveStaleAttestationUpdates()
+    std::vector<CTransactionRef> m_attestation_updates_aside GUARDED_BY(::cs_main);
+    size_t m_attestation_updates_aside_bytes GUARDED_BY(::cs_main){0};
+
     //! Manages the UTXO set, which is a reflection of the contents of `m_chain`.
     std::unique_ptr<CoinsViews> m_coins_views;
 
@@ -840,7 +845,7 @@ private:
     bool IsSuperblockValidationRequired(const CBlockIndex* const pindex) const;
 
     bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostWork, const std::shared_ptr<const CBlock>& pblock, bool& fInvalidFound, ConnectTrace& connectTrace) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
-    bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool, bool reorganising) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     /** Drop mempool transactions that the next block rejects, after the post-quantum rules changed. */
     void UpdateMempoolForPQRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     //! The post-quantum rules of the next block changed since the mempool was last checked against them.
@@ -873,7 +878,23 @@ private:
      */
     void MaybeUpdateMempoolForReorg(
         DisconnectedBlockTransactions& disconnectpool,
-        bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+        bool fAddToMempool,
+        bool set_updates_aside = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+
+    /** Removes the pending attestation key updates (special transaction type 13) that no block
+     *  on `tip` can include with effect any more. After a reorganisation the operator key an
+     *  update was verified under may have changed without a block having said so.
+     *
+     *  A tip that the node only passes on its way to another (the fork point after blocks were
+     *  disconnected by InvalidateBlock or MarkConflictingBlock, the end of a step of a long
+     *  reorganisation) says nothing about the tip it ends on: with `set_aside` what is removed
+     *  is kept for ReofferAttestationUpdates(). */
+    void RemoveStaleAttestationUpdates(CTxMemPool& pool, gsl::not_null<const CBlockIndex*> tip, bool after_reorg,
+                                       bool set_aside = false)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_main, pool.cs);
+    void SetAttestationUpdateAside(const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Offers the mempool what was set aside, at the tip the node was on its way to. */
+    void ReofferAttestationUpdates() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
     /** Check warning conditions and do some notifications on new chain tip set. */
     void UpdateTip(const CBlockIndex* pindexNew)

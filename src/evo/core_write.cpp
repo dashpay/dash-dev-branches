@@ -197,6 +197,12 @@ UniValue CDeterministicMNState::ToJson(MnType nType) const
     if (ExtractDestination(scriptOperatorPayout, dest)) {
         obj.pushKV(IsLegacyAddressDestination(dest) ? "operatorPayoutAddress" : "pqOperatorPayoutAddress", EncodeDestination(dest));
     }
+    if (!attKeys.empty()) {
+        obj.pushKV("attestationKeys", attKeys.ToJson());
+    }
+    if (attKeysFrozen) {
+        obj.pushKV("attestationKeysFrozen", true);
+    }
     return obj;
 }
 
@@ -255,6 +261,12 @@ UniValue CDeterministicMNStateDiff::ToJson(MnType nType) const
     }
     if (fields & Field_nEarlyPenalty) {
         obj.pushKV("earlyPenalty", state.nEarlyPenalty);
+    }
+    if (fields & Field_attKeys) {
+        obj.pushKV("attestationKeys", state.attKeys.ToJson());
+    }
+    if (fields & Field_attKeysFrozen) {
+        obj.pushKV("attestationKeysFrozen", state.attKeysFrozen);
     }
     if (fields & Field_scriptOperatorPayout) {
         CTxDestination dest;
@@ -541,6 +553,12 @@ UniValue CSimplifiedMNListEntry::ToJson(bool extended) const
         if (ExtractDestination(scriptOperatorPayout, dest)) {
             obj.pushKV(IsLegacyAddressDestination(dest) ? "operatorPayoutAddress" : "pqOperatorPayoutAddress", EncodeDestination(dest));
         }
+    }
+    if (!attKeys.empty()) {
+        UniValue keys{UniValue::VARR};
+        for (const auto& ref : attKeys)
+            keys.push_back(ref.ToJson());
+        obj.pushKV("attestationKeys", keys);
     }
     return obj;
 }

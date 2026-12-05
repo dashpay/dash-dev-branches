@@ -9,6 +9,7 @@
 #include <bls/bls.h>
 #include <consensus/amount.h>
 #include <evo/dmn_types.h>
+#include <pqattest/attkey.h>
 #include <primitives/transaction.h>
 #include <pubkey.h>
 #include <uint256.h>
@@ -139,6 +140,25 @@ struct ProviderRevokeRequest {
     uint256 pro_tx_hash;
     CBLSSecretKey operator_key;
     uint16_t reason{0};
+    std::optional<CTxDestination> fee_source;
+    bool submit{true};
+};
+
+//! Registers or replaces a masternode's post-quantum attestation key (ProUpAttTx)
+struct ProviderAttestationRequest {
+    uint256 pro_tx_hash;
+    pqattest::CAttestationKey key;
+    //! The key's proof of possession for this masternode
+    std::vector<uint8_t> pop_sig;
+    //! UpdateAttestationKey: authorises the update until registration by operator key is frozen
+    CBLSSecretKey operator_key;
+    //! PrepareAttestationKeyUpdate: how the attestation key in the slot authorises the update,
+    //! by replacing itself (CProUpAttTx::AUTH_ATTESTATION_KEY) or by leaving (AUTH_EXIT)
+    uint8_t auth_type{0};
+    //! AUTH_EXIT: the scheme of the slot that is emptied (`key` and `pop_sig` are not used)
+    uint8_t exit_scheme{0};
+    //! Last block height the authorisation is good for; 0 for 576 blocks above the tip
+    int32_t auth_expiry{0};
     std::optional<CTxDestination> fee_source;
     bool submit{true};
 };

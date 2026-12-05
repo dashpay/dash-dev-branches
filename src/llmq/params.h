@@ -44,6 +44,17 @@ enum class LLMQType : uint8_t {
 
     // for devnets only. rotated version (v2) for devnets
     LLMQ_DEVNET_DIP0024 = 105, // 8 members, 4 (50%) threshold, one per hour. Params might differ when -llmqdevnetparams is used
+
+    // Quorums of post-quantum attestation keys, selected without a DKG. They are described by
+    // Consensus::PQQuorumParams (pqattest/params.h) and are never part of Consensus::Params::llmqs.
+    LLMQ_PQ_100_75 = 130,     // 100 members, 75 threshold, one per hour: ChainLock certificates
+    LLMQ_PQ_100_67_EVO = 131, // 100 EvoNodes, 67 threshold, one per hour: Platform
+    LLMQ_PQ_50_38 = 132,      // 50 members, 38 threshold, one per hour: testnet ChainLock certificates
+    LLMQ_PQ_25_17_EVO = 133,  // 25 EvoNodes, 17 threshold, one per hour: testnet Platform
+    LLMQ_PQ_TEST = 134,       // 4 members, 3 threshold, 8 blocks. Regtest; -pqclparams may change it
+    LLMQ_PQ_TEST_EVO = 135,   // 4 EvoNodes, 3 threshold, 8 blocks. Regtest; -pqclplatformparams may change it
+    LLMQ_PQ_DEVNET = 136,     // 12 members, 9 threshold, one per hour. Devnets; -pqclparams may change it
+    LLMQ_PQ_DEVNET_EVO = 137, // 12 EvoNodes, 8 threshold, one per hour. Devnets; -pqclplatformparams may change it
 };
 
 // Configures a LLMQ and its DKG

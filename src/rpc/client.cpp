@@ -35,6 +35,7 @@ public:
 static const CRPCConvertParam vRPCConvertParams[] =
 {
     { "setmocktime", 0, "timestamp" },
+    { "setclockoffset", 0, "seconds" },
     { "mockscheduler", 0, "delta_time" },
     { "utxoupdatepsbt", 1, "descriptors" },
 #ifdef ENABLE_MINER
@@ -383,6 +384,10 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "protx register_evo", 10, "platformP2PAddrs", true },
     { "protx register_evo", 11, "platformHTTPSAddrs", true },
     { "protx register_evo", 13, "submit" },
+    { "protx pqcl_register", 5, "submit" },
+    { "protx pqcl_prepare_rotate", 4, "expiry_height" },
+    { "protx pqcl_prepare_exit", 4, "expiry_height" },
+    { "protx pqcl_submit", 3, "submit" },
     { "protx register_fund", 2, "coreP2PAddrs", true },
     { "protx register_fund", 7, "payoutAddress", true },
     { "protx register_fund", 9, "submit" },
@@ -442,6 +447,13 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "getquorumproofchain", 1, "height" },
     { "getquorumproofchain", 3, "llmq_type" },
     { "getquorumproofchain", 4, "node_count" },
+    { "pqcl authorize", 3, "force" },
+    { "pqcl keygen", 2, "xmss_height" },
+    { "pqcl keygen", 3, "threads" },
+    { "pqcl keygen", 4, "start_height" },
+    { "pqcl quorum", 1, "height" },
+    { "pqcl quorum", 2, "llmqType" },
+    { "pqcl getcert", 1, "height" },
     { "quorum dkgsimerror", 2, "rate" },
     { "quorum dkgstatus", 1, "detail_level" },
     { "quorum getdata", 1, "nodeId" },

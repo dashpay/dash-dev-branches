@@ -71,6 +71,8 @@ MSG_GOVERNANCE_OBJECT_VOTE = 18
 MSG_CMPCT_BLOCK = 20
 MSG_ASSET_UNLOCK = 34
 MSG_WITNESS_FLAG = 1 << 30
+MSG_PQCL_ATT = 130
+MSG_PQCL_CERT = 131
 MSG_TYPE_MASK = 0xffffffff >> 2
 MSG_WITNESS_TX = MSG_TX | MSG_WITNESS_FLAG
 MSG_WITNESS_BLOCK = MSG_BLOCK | MSG_WITNESS_FLAG
@@ -437,6 +439,8 @@ class CInv:
         MSG_GOVERNANCE_OBJECT_VOTE: "Governance Vote",
         MSG_CMPCT_BLOCK: "CompactBlock",
         MSG_ASSET_UNLOCK: "Asset Unlock",
+        MSG_PQCL_ATT: "Attestation",
+        MSG_PQCL_CERT: "ChainLock Certificate",
     }
 
     def __init__(self, t=0, h=0):
@@ -1509,7 +1513,9 @@ class CMnEhf:
 
 
 class CSimplifiedMNListEntry:
-    __slots__ = ("proRegTxHash", "confirmedHash", "service", "pubKeyOperator", "keyIDVoting", "isValid", "nVersion", "type", "platformHTTPPort", "platformNodeID")
+    __slots__ = ("proRegTxHash", "confirmedHash", "service", "pubKeyOperator", "keyIDVoting", "isValid", "nVersion", "type", "platformHTTPPort", "platformNodeID", "attKeys")
+    #: Bit of the version on the network that says attestation keys follow the entry
+    NET_ATTESTATION_KEYS_FLAG = 0x8000
 
     def __init__(self):
         self.set_null()
@@ -1525,9 +1531,12 @@ class CSimplifiedMNListEntry:
         self.type = 0
         self.platformHTTPPort = 0
         self.platformNodeID = b'\x00' * 20
+        # (scheme, start height, key id, height since which the key holds its slot) of each attestation key
+        self.attKeys = []
 
     def deserialize(self, f):
-        self.nVersion = int.from_bytes(f.read(2), "little")
+        net_version = int.from_bytes(f.read(2), "little")
+        self.nVersion = net_version & ~self.NET_ATTESTATION_KEYS_FLAG
         self.proRegTxHash = deser_uint256(f)
         self.confirmedHash = deser_uint256(f)
         self.service.deserialize(f)
@@ -1539,11 +1548,18 @@ class CSimplifiedMNListEntry:
             if self.type == 1:
                 self.platformHTTPPort = int.from_bytes(f.read(2), "little")
                 self.platformNodeID = f.read(20)
+        self.attKeys = []
+        if net_version & self.NET_ATTESTATION_KEYS_FLAG:
+            for _ in range(deser_compact_size(f)):
+                scheme = int.from_bytes(f.read(1), "little")
+                start_height = int.from_bytes(f.read(4), "little", signed=True)
+                key_id = deser_uint256(f)
+                self.attKeys.append((scheme, start_height, key_id, int.from_bytes(f.read(4), "little", signed=True)))
 
     def serialize(self, with_version = True):
         r = b""
         if with_version:
-            r += self.nVersion.to_bytes(2, "little")
+            r += (self.nVersion | (self.NET_ATTESTATION_KEYS_FLAG if self.attKeys else 0)).to_bytes(2, "little")
         r += ser_uint256(self.proRegTxHash)
         r += ser_uint256(self.confirmedHash)
         r += self.service.serialize()
@@ -1555,6 +1571,12 @@ class CSimplifiedMNListEntry:
             if self.type == 1:
                 r += self.platformHTTPPort.to_bytes(2, "little")
                 r += self.platformNodeID
+        # Without keys the entry is what it was before there were any, also in its hash
+        if self.attKeys:
+            r += ser_compact_size(len(self.attKeys))
+            for scheme, start_height, key_id, since_height in self.attKeys:
+                r += scheme.to_bytes(1, "little") + start_height.to_bytes(4, "little", signed=True) + ser_uint256(key_id)
+                r += since_height.to_bytes(4, "little", signed=True)
         return r
 
 
@@ -2655,6 +2677,141 @@ class msg_isdlock:
     def __repr__(self):
         return "msg_isdlock(nVersion=%d, inputs=%s, txid=%064x, cycleHash=%064x)" % \
                (self.nVersion, repr(self.inputs), self.txid, self.cycleHash)
+
+
+class msg_pqclatt:
+    """One masternode's post-quantum attestation of a block."""
+    __slots__ = ("height", "blockHash", "proTxHash", "scheme", "sig")
+    msgtype = b"pqclatt"
+
+    def __init__(self, height=-1, blockHash=0, proTxHash=0, scheme=0, sig=b""):
+        self.height = height
+        self.blockHash = blockHash
+        self.proTxHash = proTxHash
+        self.scheme = scheme
+        self.sig = sig
+
+    def deserialize(self, f):
+        self.height = int.from_bytes(f.read(4), "little", signed=True)
+        self.blockHash = deser_uint256(f)
+        self.proTxHash = deser_uint256(f)
+        self.scheme = int.from_bytes(f.read(1), "little")
+        self.sig = deser_string(f)
+
+    def serialize(self):
+        r = b""
+        r += self.height.to_bytes(4, "little", signed=True)
+        r += ser_uint256(self.blockHash)
+        r += ser_uint256(self.proTxHash)
+        r += self.scheme.to_bytes(1, "little")
+        r += ser_string(self.sig)
+        return r
+
+    def inv_id(self):
+        """What an inv announces: one id per block and member, whatever the signature bytes."""
+        return uint256_from_str(hash256(ser_string(b"DashPQCL/attid/v1") + self.height.to_bytes(4, "little", signed=True)
+                                        + ser_uint256(self.blockHash) + ser_uint256(self.proTxHash)))
+
+    def __repr__(self):
+        return "msg_pqclatt(height=%d, blockHash=%064x, proTxHash=%064x, scheme=%d)" % \
+               (self.height, self.blockHash, self.proTxHash, self.scheme)
+
+
+class msg_getattkeys:
+    """Asks for registered attestation keys by id."""
+    __slots__ = ("key_ids",)
+    msgtype = b"getattkeys"
+
+    def __init__(self, key_ids=None):
+        self.key_ids = key_ids if key_ids is not None else []
+
+    def deserialize(self, f):
+        self.key_ids = deser_uint256_vector(f)
+
+    def serialize(self):
+        return ser_uint256_vector(self.key_ids)
+
+    def __repr__(self):
+        return "msg_getattkeys(%d ids)" % len(self.key_ids)
+
+
+class msg_attkeys:
+    """Attestation keys: (scheme, start height, public key) each."""
+    __slots__ = ("keys",)
+    msgtype = b"attkeys"
+
+    def __init__(self, keys=None):
+        self.keys = keys if keys is not None else []
+
+    def deserialize(self, f):
+        self.keys = []
+        for _ in range(deser_compact_size(f)):
+            scheme = int.from_bytes(f.read(1), "little")
+            start_height = int.from_bytes(f.read(4), "little", signed=True)
+            self.keys.append((scheme, start_height, deser_string(f)))
+
+    def serialize(self):
+        r = ser_compact_size(len(self.keys))
+        for scheme, start_height, pubkey in self.keys:
+            r += scheme.to_bytes(1, "little") + start_height.to_bytes(4, "little", signed=True) + ser_string(pubkey)
+        return r
+
+    @staticmethod
+    def key_id(scheme, pubkey):
+        """The id a simplified masternode list names a key by."""
+        return hash256(scheme.to_bytes(1, "little") + ser_string(pubkey))[::-1].hex()
+
+    def __repr__(self):
+        return "msg_attkeys(%d keys)" % len(self.keys)
+
+
+class msg_pqclcert:
+    """A ChainLock as a certificate of attestations. `signers` has one bool per quorum member."""
+    __slots__ = ("version", "scheme", "height", "blockHash", "signers", "sigs")
+    msgtype = b"pqclcert"
+
+    def __init__(self, scheme=0, height=-1, blockHash=0, signers=None, sigs=None):
+        self.version = 1
+        self.scheme = scheme
+        self.height = height
+        self.blockHash = blockHash
+        self.signers = signers if signers is not None else []
+        self.sigs = sigs if sigs is not None else []
+
+    def deserialize(self, f):
+        self.version = int.from_bytes(f.read(1), "little")
+        self.scheme = int.from_bytes(f.read(1), "little")
+        self.height = int.from_bytes(f.read(4), "little", signed=True)
+        self.blockHash = deser_uint256(f)
+        count = deser_compact_size(f)
+        bits = f.read((count + 7) // 8)
+        self.signers = [bool(bits[i // 8] & (1 << (i % 8))) for i in range(count)]
+        self.sigs = [deser_string(f) for _ in range(sum(self.signers))]
+
+    def serialize(self):
+        r = b""
+        r += self.version.to_bytes(1, "little")
+        r += self.scheme.to_bytes(1, "little")
+        r += self.height.to_bytes(4, "little", signed=True)
+        r += ser_uint256(self.blockHash)
+        r += ser_compact_size(len(self.signers))
+        bits = bytearray((len(self.signers) + 7) // 8)
+        for i, signer in enumerate(self.signers):
+            if signer:
+                bits[i // 8] |= 1 << (i % 8)
+        r += bytes(bits)
+        for sig in self.sigs:
+            r += ser_string(sig)
+        return r
+
+    def inv_id(self):
+        """What an inv announces: one id per block."""
+        return uint256_from_str(hash256(ser_string(b"DashPQCL/certid/v1") + self.height.to_bytes(4, "little", signed=True)
+                                        + ser_uint256(self.blockHash)))
+
+    def __repr__(self):
+        return "msg_pqclcert(scheme=%d, height=%d, blockHash=%064x, signers=%d/%d)" % \
+               (self.scheme, self.height, self.blockHash, sum(self.signers), len(self.signers))
 
 
 class msg_qsigrec:
