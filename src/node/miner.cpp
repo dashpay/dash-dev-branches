@@ -23,6 +23,7 @@
 #include <pqsig/retirement.h>
 #include <primitives/transaction.h>
 #include <util/moneystr.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <chainlock/chainlock.h>

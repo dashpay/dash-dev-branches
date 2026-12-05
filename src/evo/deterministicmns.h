@@ -19,6 +19,7 @@
 #include <sync.h>
 
 #include <gsl/pointers.h>
+#include <immer/flex_vector.hpp>
 #include <immer/map.hpp>
 #include <immer/set.hpp>
 
@@ -170,6 +171,19 @@ public:
     using MnUniquePropertyMap = immer::map<uint256, std::pair<uint256, uint32_t>, ImmerHasher>;
     using MnHashSet = immer::set<uint256, ImmerHasher>;
 
+    //! Position of a masternode in the payment order: the height it was last paid at (or
+    //! registered or revived, whichever is later), ties broken by proTxHash.
+    struct PayeeKey {
+        int height{0};
+        uint256 proTxHash;
+
+        friend bool operator<(const PayeeKey& a, const PayeeKey& b)
+        {
+            return a.height != b.height ? a.height < b.height : a.proTxHash < b.proTxHash;
+        }
+    };
+    using PayeeQueue = immer::flex_vector<PayeeKey>;
+
     struct Counts {
         size_t m_total_evo{0};
         size_t m_total_mn{0};
@@ -200,6 +214,8 @@ private:
     MnHashSet m_unconfirmed;
     MnHashSet m_penalized;
     MnHashSet m_consecutively_paid;
+    //! Non-banned masternodes sorted by PayeeKey; the front is the next payee.
+    PayeeQueue m_payee_queue;
 
     // Attestation keys (DEPLOYMENT_PQCL). The map is empty until a frozen key holder leaves the
     // list, and a list without it is stored as it was before it existed. A stored diff names
@@ -225,6 +241,9 @@ private:
     // Thread safety: Protected by its own mutex for thread-safe access
     mutable Mutex m_cached_sml_mutex;
     mutable std::shared_ptr<const CSimplifiedMNList> m_cached_sml GUARDED_BY(m_cached_sml_mutex);
+
+    void PayeeQueueInsert(const PayeeKey& key);
+    void PayeeQueueErase(const PayeeKey& key);
 
     // Private helper method to invalidate SML cache
     void InvalidateSMLCache() EXCLUSIVE_LOCKS_REQUIRED(!m_cached_sml_mutex)
@@ -254,6 +273,7 @@ public:
         m_unconfirmed(other.m_unconfirmed),
         m_penalized(other.m_penalized),
         m_consecutively_paid(other.m_consecutively_paid),
+        m_payee_queue(other.m_payee_queue),
         m_departed_attesters(other.m_departed_attesters)
     {
         LOCK(other.m_cached_sml_mutex);
@@ -274,6 +294,7 @@ public:
             m_unconfirmed = other.m_unconfirmed;
             m_penalized = other.m_penalized;
             m_consecutively_paid = other.m_consecutively_paid;
+            m_payee_queue = other.m_payee_queue;
             m_departed_attesters = other.m_departed_attesters;
 
             LOCK2(m_cached_sml_mutex, other.m_cached_sml_mutex);
@@ -341,6 +362,7 @@ public:
         m_unconfirmed = MnHashSet();
         m_penalized = MnHashSet();
         m_consecutively_paid = MnHashSet();
+        m_payee_queue = PayeeQueue();
         m_departed_attesters = MnMap();
         InvalidateSMLCache();
     }
