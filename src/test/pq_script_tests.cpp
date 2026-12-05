@@ -504,84 +504,120 @@ BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
     BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), tenth->GetBlockTime()));
 }
 
-BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_bytes)
+BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_is_bounded_by_the_size_of_the_block)
 {
     const CScript post_quantum{CScript{} << OP_2 << std::vector<unsigned char>(32, 1)};
     BOOST_REQUIRE(post_quantum.IsPayToMerkleRoot());
     struct Spend {
         size_t inputs;
+        //! The script of the outputs that the inputs after the first spend
         size_t script_size;
+        //! What each of those inputs takes of the block: 41 bytes and its signature
+        size_t input_size;
         bool spends_pq{true};
+        //! What the first input takes of the block, if not the same
+        size_t first_input_size{0};
     };
     // A block of a coinbase and these transactions, in this order. The first input of each
     // spends a post-quantum output if asked, the others an output with a script of
-    // script_size. What is told: which of the transactions have their outputs kept.
-    const auto kept{[&](const std::vector<Spend>& spends) {
-        CBlock block;
+    // script_size.
+    const auto block_of{[&](const std::vector<Spend>& spends) {
+        std::pair<CBlock, CBlockUndo> made;
+        auto& [block, undo]{made};
         block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
-        CBlockUndo undo;
         for (size_t t = 0; t < spends.size(); ++t) {
             CMutableTransaction tx;
             undo.vtxundo.emplace_back();
             for (size_t i = 0; i < spends[t].inputs; ++i) {
                 uint256 of_transaction;
                 WriteLE32(of_transaction.begin(), static_cast<uint32_t>(t + 1));
-                tx.vin.emplace_back(COutPoint{of_transaction, static_cast<uint32_t>(i)});
+                const size_t input_size{i == 0 && spends[t].first_input_size != 0 ? spends[t].first_input_size : spends[t].input_size};
+                // (36 bytes of outpoint, the length of the script, the script and 4 of sequence)
+                const std::vector<unsigned char> signature(input_size - (input_size - 41 < 253 ? 41 : 43), 0x30);
+                tx.vin.emplace_back(COutPoint{of_transaction, static_cast<uint32_t>(i)}, CScript(signature.begin(), signature.end()));
                 const std::vector<unsigned char> filler(spends[t].script_size, OP_NOP);
                 const CScript script{i == 0 && spends[t].spends_pq ? post_quantum : CScript(filler.begin(), filler.end())};
                 undo.vtxundo.back().vprevout.emplace_back(CTxOut{1, script}, 1, false);
             }
             block.vtx.push_back(MakeTransactionRef(tx));
         }
+        return made;
+    }};
+    // Which of the transactions have their outputs kept, and what those count
+    const auto kept_and_counted{[&](const std::vector<Spend>& spends) {
+        const auto [block, undo]{block_of(spends)};
         std::map<size_t, size_t> outputs_of;
-        for (const auto& [outpoint, output] : PQRecentlySpent::OfBlock(block, undo)) ++outputs_of[ReadLE32(outpoint.hash.begin()) - 1];
+        size_t counted{0};
+        for (const auto& [outpoint, output] : PQRecentlySpent::OfBlock(block, undo)) {
+            ++outputs_of[ReadLE32(outpoint.hash.begin()) - 1];
+            counted += PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + output.scriptPubKey.size();
+        }
         std::vector<size_t> which;
         for (const auto& [t, outputs] : outputs_of) {
             BOOST_CHECK_EQUAL(outputs, spends[t].inputs);
             which.push_back(t);
         }
-        return which;
+        BOOST_CHECK_LE(counted, PQRecentlySpent::MaxBytesOf(block));
+        return std::pair{which, counted};
     }};
+    const auto kept{[&](const std::vector<Spend>& spends) { return kept_and_counted(spends).first; }};
     using Kept = std::vector<size_t>;
     // Every output of a transaction that spends a post-quantum output, and none of another
-    BOOST_CHECK((kept({{3, 25}, {3, 25, false}, {1, 0}}) == Kept{0, 2}));
-    // Up to the bound, whatever the scripts are
+    BOOST_CHECK((kept({{3, 25, 148}, {3, 25, 148, false}, {1, 0, 589}}) == Kept{0, 2}));
+
+    // Up to five times the bytes of the block itself, whatever the scripts are
+    BOOST_CHECK_EQUAL(PQRecentlySpent::MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK, 5U);
     const size_t each{PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT};
-    const size_t room{PQRecentlySpent::MAX_BYTES_OF_A_BLOCK - (each + post_quantum.size()) - each};
-    BOOST_CHECK((kept({{2, room}}) == Kept{0}));
-    BOOST_CHECK((kept({{2, room + 1}}) == Kept{}));
-    BOOST_CHECK((kept({{1 + 447, 10'000}}) == Kept{0}));
-    BOOST_CHECK((kept({{1 + 448, 10'000}}) == Kept{}));
+    const size_t of_two_inputs{PQRecentlySpent::MaxBytesOf(block_of({{2, 0, 148}}).first)};
+    BOOST_CHECK_EQUAL(of_two_inputs, 5 * ::GetSerializeSize(block_of({{2, 0, 148}}).first));
+    const size_t room{of_two_inputs - (each + post_quantum.size()) - each};
+    BOOST_CHECK((kept({{2, room, 148}}) == Kept{0}));
+    BOOST_CHECK((kept({{2, room + 1, 148}}) == Kept{}));
     // Over the bound the smallest are kept, wherever they stand in the block: outputs with
     // long scripts, which whoever makes the block can put in it, do not push out a payment
     // that is smaller than they are
-    BOOST_CHECK((kept({{2, room + 1}, {2, 25}, {1 + 150, 10'000}, {3, 25}}) == Kept{1, 2, 3}));
-    BOOST_CHECK((kept({{1 + 300, 10'000}, {1 + 200, 10'000}, {2, 25}}) == Kept{1, 2}));
+    BOOST_CHECK((kept({{2, 200'000, 148}, {2, 25, 148}, {1 + 150, 25, 148}, {3, 25, 148}}) == Kept{1, 2, 3}));
+    BOOST_CHECK((kept({{1 + 30, 4'000, 148}, {1 + 20, 4'000, 148}, {2, 25, 148}}) == Kept{2}));
 
-    // No block of standard transactions is over the bound. Of the outputs that such
-    // transactions make, a bare multisig of one of three keys of 65 bytes has the longest
-    // script for the bytes that spending it takes: 201 bytes, spent with 114.
-    constexpr size_t MULTISIG_SCRIPT{201}, MULTISIG_INPUT{114}, POST_QUANTUM_INPUT{41 + 548};
+    // No block of standard transactions is over the bound, at any size that blocks may have,
+    // and that by counting bytes. Of the outputs that such transactions make, a bare multisig
+    // of one of three keys of 65 bytes has the longest script for the bytes that spending it
+    // takes: 201 bytes. It is spent with 114 bytes; with 103 by whoever signs with the nonce
+    // one half, at no cost (review 9); with a few less by whoever tries for a short s as
+    // well; and with 52, which is 41 bytes, an empty element and the shortest signature there
+    // is, by whoever spends it with SIGHASH_SINGLE in an input that has no output of its
+    // number: the message is then the number one for every transaction, and a key for which
+    // a signature of 9 bytes signs it is easily made. No input is shorter.
+    constexpr size_t MULTISIG_SCRIPT{201}, POST_QUANTUM_INPUT{41 + 548}, SHORTEST_MULTISIG_INPUT{41 + 1 + 1 + 9};
+    BOOST_CHECK_LT(each + MULTISIG_SCRIPT, PQRecentlySpent::MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK * SHORTEST_MULTISIG_INPUT);
+    for (const size_t multisig_input : {size_t{114}, size_t{103}, size_t{99}, SHORTEST_MULTISIG_INPUT}) {
+        // Transactions of the largest standard size, nothing but such inputs behind the one
+        // post-quantum input that each needs
+        const size_t inputs_of_one{(MAX_STANDARD_TX_SIZE - 10 - POST_QUANTUM_INPUT - 34) / multisig_input};
+        const size_t size_of_one{10 + POST_QUANTUM_INPUT + inputs_of_one * multisig_input + 34};
+        for (const size_t block_size : {size_t{1'000'000}, size_t{MaxBlockSize()}, size_t{2} * MaxBlockSize()}) {
+            const std::vector<Spend> spends(block_size / size_of_one, Spend{1 + inputs_of_one, MULTISIG_SCRIPT, multisig_input, true, POST_QUANTUM_INPUT});
+            const auto [which, counted]{kept_and_counted(spends)};
+            BOOST_CHECK_EQUAL(which.size(), spends.size());
+            const size_t bytes_of_block{::GetSerializeSize(block_of(spends).first)};
+            // More than twice the block; with the short signatures more than nine fourths of
+            // it, which was the bound before, as a number of bytes for every block; and with
+            // the shortest more than three times
+            BOOST_CHECK_GT(counted, 2 * bytes_of_block);
+            BOOST_CHECK_EQUAL(4 * counted > 9 * bytes_of_block, multisig_input < 114);
+            BOOST_CHECK_EQUAL(counted > 3 * bytes_of_block, multisig_input == SHORTEST_MULTISIG_INPUT);
+            BOOST_CHECK_LT(counted, 5 * bytes_of_block);
+        }
+    }
     // What someone who is no miner did against a payment with 29 ordinary inputs, when the
-    // bound was 2,000,000: 978 transactions of one post-quantum input and eight of those,
-    // each counted a little less than the payment, in 1.6 MB of a block. The payment went.
+    // bound was 2,000,000 bytes: 978 transactions of one post-quantum input and eight of
+    // those, each counted a little less than the payment, in 1.6 MB of a block. The payment went.
     {
-        std::vector<Spend> spends{{1 + 29, 25}};
-        for (int i = 0; i < 978; ++i) spends.push_back({1 + 8, MULTISIG_SCRIPT});
-        BOOST_CHECK_LT(978 * (10 + POST_QUANTUM_INPUT + 8 * MULTISIG_INPUT + 34), MaxBlockSize());
+        std::vector<Spend> spends{{1 + 29, 25, 148, true, POST_QUANTUM_INPUT}};
+        for (int i = 0; i < 978; ++i) spends.push_back({1 + 8, MULTISIG_SCRIPT, 114, true, POST_QUANTUM_INPUT});
+        BOOST_CHECK_LT(::GetSerializeSize(block_of(spends).first), MaxBlockSize());
         BOOST_CHECK_GT(978 * (each + post_quantum.size() + 8 * (each + MULTISIG_SCRIPT)), 2'000'000U);
         BOOST_CHECK_EQUAL(kept(spends).size(), spends.size());
-    }
-    // And the most that a block of them can count: transactions of the largest standard
-    // size, nothing but such inputs behind the one post-quantum input that each needs
-    {
-        const size_t inputs_of_one{(MAX_STANDARD_TX_SIZE - 10 - POST_QUANTUM_INPUT - 34) / MULTISIG_INPUT};
-        const size_t transactions{MaxBlockSize() / (10 + POST_QUANTUM_INPUT + inputs_of_one * MULTISIG_INPUT + 34)};
-        const std::vector<Spend> spends(transactions, Spend{1 + inputs_of_one, MULTISIG_SCRIPT});
-        BOOST_CHECK_GT(transactions * (each + post_quantum.size() + inputs_of_one * (each + MULTISIG_SCRIPT)), 4'000'000U);
-        BOOST_CHECK_EQUAL(kept(spends).size(), spends.size());
-        // (and a block that were nothing but such inputs)
-        BOOST_CHECK_LT(MaxBlockSize() / MULTISIG_INPUT * (each + MULTISIG_SCRIPT), PQRecentlySpent::MAX_BYTES_OF_A_BLOCK);
     }
 }
 

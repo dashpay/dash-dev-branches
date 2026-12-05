@@ -381,7 +381,7 @@ static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
  * to verify a signature in it (CheckRefusedPQSpend) takes every output it spends, which the
  * chain state no longer has. Nothing here depends on a wallet, and nothing in consensus or in
  * what the mempool accepts depends on it. It is empty after a start and for blocks connected
- * during the initial download, and of one block it keeps no more than MAX_BYTES_OF_A_BLOCK:
+ * during the initial download, and of one block it keeps no more than MaxBytesOf() that block:
  * what is missing here is a refused spend that is not looked at, and nothing else.
  */
 class PQRecentlySpent
@@ -392,20 +392,27 @@ public:
     static constexpr size_t MAX_BLOCKS{6};
     static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
     //! What is kept of one block, counted as the outputs with their outpoints (the memory it
-    //! takes is two to three times that). With MAX_BLOCKS it bounds what is kept.
+    //! takes is two to three times that), is at most this many times the size of the block
+    //! itself. With MAX_BLOCKS that bounds what is kept by the size that a block may have,
+    //! whatever that is: the bound follows the block, and is no constant of this software.
     //!
     //! No block of standard transactions reaches it, so that nobody but a miner decides what
-    //! is kept. An input is at least 41 bytes of a block and its signature. Of the outputs
-    //! that a standard transaction makes, the one with the longest script for the bytes that
+    //! is kept, and that is so by counting bytes: it rests on nothing that a signer cannot
+    //! do. An input is 41 bytes of a block and what unlocks the output. Of the outputs that a
+    //! standard transaction makes, the one with the longest script for the bytes that
     //! spending it takes is a bare multisig of one of three keys of 65 bytes: a script of 201
-    //! bytes, counted here as 246, spent with 114 bytes, a ratio of 2.16. (For a shorter
-    //! signature the signer grinds, 2**40 tries for each input to get past 9/4.) A block of
-    //! those inputs alone, which it cannot be, would count 2.16 times its size. Longer
-    //! scripts are in outputs that only a miner puts into a block.
-    static constexpr size_t MAX_BYTES_OF_A_BLOCK{size_t{MaxBlockSize()} * 9 / 4};
+    //! bytes, counted here as 246. It is spent with an empty element and one signature, and
+    //! no signature is shorter than 9 bytes: an input of 52 bytes, 4.73 times. (Such a
+    //! signature exists for whoever wants one: the message of a SIGHASH_SINGLE input without
+    //! an output of its number is the number one for every transaction, and a key is easily
+    //! made for which a given short signature signs that. With signatures that sign their
+    //! transaction it is 2.39 times, with the nonce one half.) Longer scripts are in outputs
+    //! that only a miner puts into a block or spends.
+    static constexpr size_t MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK{5};
+    static size_t MaxBytesOf(const CBlock& block);
 
     //! What is kept of a block: every output spent by a transaction of it that spends a
-    //! post-quantum output; if that is over MAX_BYTES_OF_A_BLOCK, of the transactions with
+    //! post-quantum output; if that is over MaxBytesOf() the block, of the transactions with
     //! the fewest bytes, as many as fit.
     static std::vector<std::pair<COutPoint, CTxOut>> OfBlock(const CBlock& block, const CBlockUndo& undo);
     void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);

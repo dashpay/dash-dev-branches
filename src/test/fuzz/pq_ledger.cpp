@@ -338,7 +338,7 @@ FUZZ_TARGET(pq_recently_spent_of_block)
     CBlock block;
     CBlockUndo undo;
     block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
-    size_t long_scripts_left{2 * PQRecentlySpent::MAX_BYTES_OF_A_BLOCK};
+    size_t long_scripts_left{1'000'000};
     LIMITED_WHILE(provider.ConsumeBool(), 400)
     {
         CMutableTransaction tx;
@@ -347,7 +347,9 @@ FUZZ_TARGET(pq_recently_spent_of_block)
         for (size_t j = 0; j < inputs; ++j) {
             uint256 of_transaction;
             WriteLE32(of_transaction.begin(), static_cast<uint32_t>(block.vtx.size()));
-            tx.vin.emplace_back(COutPoint{of_transaction, static_cast<uint32_t>(j)});
+            // (with a signature of some size: the bound is in the bytes of the block itself)
+            const std::vector<unsigned char> signature(provider.ConsumeIntegralInRange<size_t>(0, 700), 0x30);
+            tx.vin.emplace_back(COutPoint{of_transaction, static_cast<uint32_t>(j)}, CScript(signature.begin(), signature.end()));
             CScript script;
             switch (provider.ConsumeIntegralInRange<int>(0, 2)) {
             case 0:
@@ -357,7 +359,7 @@ FUZZ_TARGET(pq_recently_spent_of_block)
                 script << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 1) << OP_EQUALVERIFY << OP_CHECKSIG;
                 break;
             default: {
-                const size_t size{std::min(long_scripts_left, provider.ConsumeIntegralInRange<size_t>(0, 600'000))};
+                const size_t size{std::min(long_scripts_left, provider.ConsumeIntegralInRange<size_t>(0, 10'000))};
                 long_scripts_left -= size;
                 const std::vector<unsigned char> filler(size, OP_NOP);
                 script = CScript(filler.begin(), filler.end());
@@ -382,10 +384,12 @@ FUZZ_TARGET(pq_recently_spent_of_block)
         wanted.emplace_back(bytes, i);
     }
     std::sort(wanted.begin(), wanted.end());
+    const size_t max_bytes{5 * ::GetSerializeSize(block)};
+    assert(PQRecentlySpent::MaxBytesOf(block) == max_bytes);
     size_t total{0};
     std::multiset<std::pair<COutPoint, CScript>> expected, kept;
     for (const auto& [bytes, i] : wanted) {
-        if (total + bytes > PQRecentlySpent::MAX_BYTES_OF_A_BLOCK) break;
+        if (total + bytes > max_bytes) break;
         total += bytes;
         for (size_t j = 0; j < block.vtx[i]->vin.size(); ++j) expected.emplace(block.vtx[i]->vin[j].prevout, undo.vtxundo[i - 1].vprevout[j].out.scriptPubKey);
     }
@@ -396,5 +400,5 @@ FUZZ_TARGET(pq_recently_spent_of_block)
     }
     assert(kept == expected);
     assert(counted == total);
-    assert(counted <= PQRecentlySpent::MAX_BYTES_OF_A_BLOCK);
+    assert(counted <= max_bytes);
 }

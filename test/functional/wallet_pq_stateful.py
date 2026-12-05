@@ -808,12 +808,12 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.connect_nodes(0, 1)
         self.generate(node, 1, sync_fun=self.sync_blocks)
 
-        # Of one block the node keeps no more than 4.5 MB of such outputs, which no block of
-        # standard transactions reaches, the transactions with the fewest bytes first. A miner
-        # can go over it: a block has an ordinary payment of one wallet and, of another, a
-        # payment that spends its coin next to 451 outputs with scripts of 10 kB, which are
-        # not standard. The first is kept, and its copy found out; the second is not, and its
-        # copy's payment is not looked at.
+        # Of one block the node keeps no more of such outputs than five times the bytes of the
+        # block, which no block of standard transactions reaches, the transactions with the
+        # fewest bytes first. A miner can go over it: a block has an ordinary payment of one
+        # wallet and, of another, a payment that spends its coin next to 451 outputs with
+        # scripts of 10 kB, which are not standard. The first is kept, and its copy found out;
+        # the second is not, and its copy's payment is not looked at.
         wallet, copy, address, coins, far = pair("bound_kept", 1)
         # (a second pair, made by hand: twins() would give the first pair's copy the permit of its original)
         self.connect_nodes(0, 1)
@@ -859,8 +859,10 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         there = self.spend(copy, coins[0], fee=Decimal("0.02"))
         big_there = self.spend(big_copy, big_coins[0], fee=Decimal("0.02"))
         assert_equal((state_of(shrincs_signature(node, there)), state_of(shrincs_signature(node, big_there))), (0, 0))
-        with node.assert_debug_log(["take more than 4500000 bytes: those of 1 of 2 transactions are kept"]):
-            self.generateblock(node, self.dest, [large, ordinary], sync_fun=self.no_op)
+        with node.assert_debug_log(["bytes: those of 1 of 2 transactions are kept"]):
+            over = self.generateblock(node, self.dest, [large, ordinary], sync_fun=self.no_op)["hash"]
+        # (the bound is that block's own: five times its size)
+        assert f"take more than {5 * node.getblock(over)['size']} bytes: those of 1 of 2 transactions are kept" in node.debug_log_path.read_text(encoding="utf-8")
         self.wait_until(lambda: big_wallet.gettransaction(node.decoderawtransaction(large)["txid"])["confirmations"] == 1)
         assert_equal((wallet.pqgetwalletinfo()["stateful_allowed"], big_wallet.pqgetwalletinfo()["stateful_allowed"]), (True, True))
         peer = node.add_p2p_connection(P2PInterface())

@@ -1868,6 +1868,11 @@ std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const C
     return any_rests_on_ecdsa_alone;
 }
 
+size_t PQRecentlySpent::MaxBytesOf(const CBlock& block)
+{
+    return MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK * ::GetSerializeSize(block);
+}
+
 std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock& block, const CBlockUndo& undo)
 {
     // The transactions that spend a post-quantum output, each with what keeping its outputs counts
@@ -1884,12 +1889,14 @@ std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock&
     // over the bound, with outputs that are not standard; taken in this order they do not
     // push out a payment that is smaller than they are, and a block has room for only so
     // many transactions.
-    std::sort(wanted.begin(), wanted.end());
     std::vector<std::pair<COutPoint, CTxOut>> spent;
+    if (wanted.empty()) return spent;
+    std::sort(wanted.begin(), wanted.end());
+    const size_t max_bytes{MaxBytesOf(block)};
     size_t bytes{0};
     size_t kept{0};
     for (const auto& [tx_bytes, i] : wanted) {
-        if (tx_bytes > MAX_BYTES_OF_A_BLOCK - bytes) break;
+        if (tx_bytes > max_bytes - bytes) break;
         bytes += tx_bytes;
         ++kept;
         const CTransaction& tx{*block.vtx[i]};
@@ -1898,7 +1905,7 @@ std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock&
     }
     if (kept < wanted.size()) {
         LogPrintf("%s: the outputs that block %s spends next to post-quantum outputs take more than %u bytes: those of %u of %u transactions are kept, the smallest, and a spend of one of the others again is not looked at\n",
-                  __func__, block.GetHash().ToString(), MAX_BYTES_OF_A_BLOCK, kept, wanted.size());
+                  __func__, block.GetHash().ToString(), max_bytes, kept, wanted.size());
     }
     return spent;
 }
