@@ -2,6 +2,7 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <banman.h>
 #include <bls/bls.h>
 #include <bls/bls_ies.h>
 #include <bls24/bls24.h>
@@ -29,13 +30,22 @@
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
 #include <llmq/utils.h>
+#include <net.h>
+#include <net_processing.h>
+#include <netmessagemaker.h>
 #include <node/protocol_version.h>
 #include <primitives/transaction.h>
 #include <streams.h>
+#include <test/data/bls24_vectors.json.h>
+#include <test/util/json.h>
+#include <test/util/net.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
+#include <util/time.h>
 #include <versionbits.h>
+
+#include <univalue.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -1444,6 +1454,73 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
     // A new operator key on BLS12-381 is a new operator: the key on BLS24-509 goes with the old one
     changed.ResetOperatorFields();
     BOOST_CHECK(!changed.HasBls24OperatorKey());
+}
+
+//! A node with a chain on which the deployment is active
+struct Bls24ActiveChainSetup : TestChain100Setup {
+    Bls24ActiveChainSetup() :
+        TestChain100Setup{ChainType::REGTEST, {"-bls24activationheight=50"}}
+    {
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(commitment_not_asked_of_a_discouraged_address, Bls24ActiveChainSetup)
+{
+    // An address is discouraged for a commitment that failed, and is taken again as an inbound connection while the
+    // node has room. Its next connection announces a commitment and is not asked for it: no verification for a
+    // connection, however often the address comes back. A peer at any other address is asked.
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    BOOST_REQUIRE(llmq::GetBls24State(*m_node.chainman, WITH_LOCK(::cs_main, return m_node.chainman->ActiveTip())).enabled);
+
+    BanMan* const banman{Assert(m_node.banman.get())};
+    auto* const connman{static_cast<ConnmanTestMsg*>(m_node.connman.get())};
+    PeerManager* const peerman{m_node.peerman.get()};
+    const auto address = [](uint32_t number) {
+        struct in_addr in;
+        in.s_addr = number;
+        return CAddress{CService{CNetAddr{in}, Params().GetDefaultPort()}, NODE_NONE};
+    };
+    const CAddress discouraged{address(0xa0b0c001)}, other{address(0xa0b0c002)};
+    banman->Discourage(discouraged);
+    BOOST_REQUIRE(banman->IsDiscouraged(discouraged) && !banman->IsDiscouraged(other));
+
+    NodeId id{0};
+    const auto asked_for_commitment = [&](const CAddress& addr, ConnectionType type,
+                                          uint8_t tag) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        CNode* node{new CNode{id++, /*sock=*/nullptr, addr, /*nKeyedNetGroupIn=*/0, /*nLocalHostNonceIn=*/0, CAddress(),
+                              /*addrNameIn=*/"", type, /*inbound_onion=*/false}};
+        connman->AddTestNode(*node);
+        connman->Handshake(*node, /*successfully_connected=*/true, ServiceFlags(NODE_NETWORK),
+                           ServiceFlags(NODE_NETWORK), PROTOCOL_VERSION, /*relay_txs=*/true);
+        uint256 hash;
+        *hash.begin() = tag;
+        (void)connman->ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::INV,
+                                                          std::vector<CInv>{CInv{MSG_QUORUM_FINAL_COMMITMENT, hash}}));
+        node->fPauseSend = false;
+        connman->ProcessMessagesOnce(*node);
+        // What was announced is asked for some seconds later
+        bool asked{false};
+        for (int second{0}; second < 90 && !asked; second += 5) {
+            SetMockTime(GetTime() + 5);
+            peerman->SendMessages(node);
+            LOCK(node->cs_vSend);
+            asked = std::ranges::any_of(node->vSendMsg,
+                                        [](const CSerializedNetMsg& msg) { return msg.m_type == NetMsgType::GETDATA; });
+        }
+        BOOST_CHECK(!node->fDisconnect);
+        return asked;
+    };
+    SetMockTime(GetTime());
+    BOOST_CHECK(asked_for_commitment(other, ConnectionType::INBOUND, 1));
+    BOOST_CHECK(!asked_for_commitment(discouraged, ConnectionType::INBOUND, 2));
+    // A peer that the operator added is asked, whatever is held against its address
+    BOOST_CHECK(asked_for_commitment(discouraged, ConnectionType::MANUAL, 3));
+    SetMockTime(0);
+
+    for (CNode* node : connman->TestNodes()) {
+        peerman->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
 }
 
 BOOST_AUTO_TEST_SUITE_END()

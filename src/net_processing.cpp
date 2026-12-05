@@ -897,6 +897,13 @@ private:
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
+    /** Whether a final commitment that this peer announces is left to the other peers that announce it. With the
+     *  quorums on BLS24-509 a commitment that fails costs its receiver two verifications of that curve and its
+     *  sender the connection, and an address that was discouraged for it is taken again while there is room
+     *  (CConnman::AcceptConnection): the next connection from it is not asked. Not before the deployment is
+     *  active, and not for a peer that the operator added or exempted. */
+    bool CommitmentNotAskedOf(const CNode& peer) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     /** Whether we've completed initial sync yet, for determining when to turn
       * on extra block-relay-only peers. */
     bool m_initial_sync_finished GUARDED_BY(cs_main){false};
@@ -2531,7 +2538,8 @@ bool PeerManagerImpl::AlreadyHave(const CInv& inv)
         return false;
 
     case MSG_QUORUM_FINAL_COMMITMENT:
-        return m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(inv.hash);
+        return m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(inv.hash) ||
+               m_chainman.ActiveEvo().quorum_block_processor->IsRefusedCommitment(inv.hash);
     case MSG_QUORUM_RECOVERED_SIG:
     // TODO: move it to NetSigning
         return m_llmq_ctx.sigman->AlreadyHave(inv);
@@ -4703,6 +4711,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                         pfrom.fDisconnect = true;
                         return;
                     }
+                    if (inv.type == MSG_QUORUM_FINAL_COMMITMENT && CommitmentNotAskedOf(pfrom)) {
+                        LogPrint(BCLog::NET, "not asking peer=%d at a discouraged address for commitment %s\n", pfrom.GetId(), inv.hash.ToString());
+                        continue;
+                    }
                     bool allowWhileInIBD = allowWhileInIBDObjs.count(inv.type);
                     if (allowWhileInIBD || !m_chainman.IsInitialBlockDownload()) {
                         AddObjectAnnouncement(pfrom, inv, current_time);
@@ -6454,6 +6466,14 @@ public:
     }
 };
 } // namespace
+
+bool PeerManagerImpl::CommitmentNotAskedOf(const CNode& peer) const
+{
+    AssertLockHeld(::cs_main);
+    if (!m_banman || peer.IsManualConn() || peer.HasPermission(NetPermissionFlags::NoBan)) return false;
+    if (!m_banman->IsDiscouraged(peer.addr)) return false;
+    return llmq::GetBls24State(m_chainman, m_chainman.ActiveTip()).enabled;
+}
 
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
 {

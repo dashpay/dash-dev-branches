@@ -271,6 +271,7 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
         LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- commitment for quorum %s:%d is not valid quorumIndex[%d] nversion[%d], peer=%d\n",
                  __func__, qc.quorumHash.ToString(),
                  std23::to_underlying(qc.llmqType), qc.quorumIndex, qc.nVersion, peer.GetId());
+        if (bls24_message) WITH_LOCK(minableCommitmentsCs, m_refused_commitments.insert(raw_hash));
         ret.m_error = MisbehavingError{100};
         return ret;
     }
@@ -1369,6 +1370,12 @@ bool CQuorumBlockProcessor::HasMineableCommitment(const uint256& hash) const
 {
     LOCK(minableCommitmentsCs);
     return minableCommitments.count(hash) != 0;
+}
+
+bool CQuorumBlockProcessor::IsRefusedCommitment(const uint256& hash) const
+{
+    LOCK(minableCommitmentsCs);
+    return m_refused_commitments.contains(hash);
 }
 
 std::optional<CInv> CQuorumBlockProcessor::AddMineableCommitment(const CFinalCommitment& fqc)

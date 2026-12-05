@@ -7,6 +7,7 @@
 
 #include <bls/bls.h>
 #include <checkqueue.h>
+#include <common/bloom.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <llmq/cache.h>
 #include <llmq/params.h>
@@ -113,6 +114,12 @@ private:
     mutable Mutex minableCommitmentsCs;
     std::map<std::pair<Consensus::LLMQType, uint256>, uint256> minableCommitmentsByQuorum GUARDED_BY(minableCommitmentsCs);
     std::map<uint256, CFinalCommitment> minableCommitments GUARDED_BY(minableCommitmentsCs);
+    //! Commitments of BLS24-509 from peers that failed their verification, by the hash of their bytes, so that
+    //! the same bytes are not asked for and verified again with every connection that announces them
+    //! (PeerManagerImpl::AlreadyHave). The bytes name the quorum, and a quorum's members and their keys do not
+    //! change: what failed fails again. The filter forgets its oldest entries, each of which cost its sender a
+    //! connection, and it knows nothing of a commitment that differs in a byte.
+    mutable CRollingBloomFilter m_refused_commitments GUARDED_BY(minableCommitmentsCs){2000, 0.000001};
 
     // Cache the block in which a commitment was mined. Membership in a
     // particular chain is checked on every call so reorgs need no cache flush.
@@ -202,6 +209,8 @@ public:
     //! it returns hash of commitment if it should be relay, otherwise nullopt
     std::optional<CInv> AddMineableCommitment(const CFinalCommitment& fqc) EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     bool HasMineableCommitment(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
+    //! Whether these are the bytes of a commitment that a peer sent and that failed its verification
+    bool IsRefusedCommitment(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     bool GetMineableCommitmentByHash(const uint256& commitmentHash, CFinalCommitment& ret) const
         EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
     std::optional<std::vector<CFinalCommitment>> GetMineableCommitments(const Consensus::LLMQParams& llmqParams,

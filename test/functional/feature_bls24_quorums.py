@@ -962,7 +962,7 @@ class Bls24QuorumsTest(DashTestFramework):
             peer.sync_with_ping()
         node.disconnect_p2ps()
 
-        self.log.info("Every commitment that fails its verification ends the connection it came on, as one of BLS12-381 does: nothing is counted, and nothing is remembered")
+        self.log.info("Every commitment that fails its verification ends the connection it came on, as one of BLS12-381 does: nothing is counted")
         # The verification is two signatures whatever the number of signers. A commitment that differs in a byte
         # costs its sender a signature and a connection
         for secret in (0x5678, 0x9abc, 0xdef0):
@@ -970,6 +970,15 @@ class Bls24QuorumsTest(DashTestFramework):
             with node.assert_debug_log(["invalid aggregated members signature", "is not valid"]):
                 peer.announce(commitment(LLMQ_TEST_BLS24, secret, secret))
                 peer.wait_for_disconnect()
+        # The same bytes from the next connection are not asked for: what failed fails again
+        peer = node.add_p2p_connection(CommitmentPeer())
+        with node.assert_debug_log([], unexpected_msgs=["is not valid", "Misbehaving"]):
+            again = peer.announce(commitment(LLMQ_TEST_BLS24, 0x9abc, 0x9abc), wait=False)
+            for _ in range(3):
+                self.bump_mocktime(30)
+                peer.sync_with_ping()
+        assert again in peer.commitments
+        node.disconnect_p2ps()
         # One that ends inside its signatures is refused by its length, before a key or a signature is read
         peer = node.add_p2p_connection(CommitmentPeer())
         with node.assert_debug_log(["bytes after its members", "malformed quorum commitment"], unexpected_msgs=["is not valid"]):
