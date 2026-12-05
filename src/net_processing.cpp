@@ -2187,8 +2187,9 @@ static uint32_t GetFetchFlags(const CNode& node)
 /** An entry of a getdata message as the node serves it: the type that is asked for, and whether with witnesses. */
 static std::pair<CInv, bool> ReadFetchFlags(const CInv& requested)
 {
-    if (IsTxWitnessKnown() && (requested.type == MSG_WITNESS_TX || requested.type == MSG_WITNESS_BLOCK)) {
-        return {CInv{requested.type & ~MSG_WITNESS_FLAG, requested.hash}, true};
+    const uint32_t type{requested.type & ~MSG_WITNESS_FLAG};
+    if (IsTxWitnessKnown() && type != requested.type && (type == MSG_TX || type == MSG_DSTX || type == MSG_BLOCK)) {
+        return {CInv{type, requested.hash}, true};
     }
     return {requested, false};
 }
@@ -5083,30 +5084,41 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (is_stable_unlock && pfrom.GetCommonVersion() < ASSET_UNLOCK_INV_VERSION) AddKnownInv(*peer, txid);
 
         CInv inv(nInvType, relay_hash);
+        const WitnessForm form{IsTxWitnessKnown() ? GetWitnessForm(tx) : WitnessForm::COMPLETE};
+        // A copy without its witnesses, from a peer that serves them, is not that peer's answer
+        // unless it was asked: the peer has the transaction, and is asked for it whole.
+        const bool ask_whole{form == WitnessForm::STRIPPED && GetFetchFlags(pfrom) != 0};
+        bool was_asked{false};
         {
             LOCK(cs_main);
             // A MSG_TX request may be answered with a DSTX message and vice versa (a getdata for
             // either type serves the underlying transaction), so complete whichever announcement
             // type the request was tracked under.
             LOCK(m_object_request_mutex);
-            m_object_request.ReceivedResponse(pfrom.GetId(), CInv(MSG_TX, txid));
-            m_object_request.ReceivedResponse(pfrom.GetId(), CInv(MSG_DSTX, txid));
+            for (const CInv& asked : {CInv(MSG_TX, txid), CInv(MSG_DSTX, txid)}) {
+                if (ask_whole) {
+                    was_asked |= m_object_request.ReceivedRequestedResponse(pfrom.GetId(), asked);
+                } else {
+                    m_object_request.ReceivedResponse(pfrom.GetId(), asked);
+                }
+            }
             if (is_stable_unlock) {
                 m_object_request.ReceivedResponse(pfrom.GetId(), CInv(MSG_ASSET_UNLOCK, relay_hash));
             }
         }
 
-        if (IsTxWitnessKnown()) {
+        if (form != WitnessForm::COMPLETE) {
             // A copy of a transaction without its witnesses, or with others, has its txid.
             // Nothing is done or remembered under that txid for such a copy: the transaction
             // is taken from whoever sends it whole.
-            const WitnessForm form{GetWitnessForm(tx)};
-            if (form != WitnessForm::COMPLETE) {
-                LogPrint(BCLog::MEMPOOLREJ, "%s from peer=%d came %s\n", txid.ToString(), pfrom.GetId(),
-                         form == WitnessForm::STRIPPED ? "without witnesses that it commits to" : "with witnesses that are not its own");
-                if (form == WitnessForm::MALFORMED) Misbehaving(*peer, 100, "transaction with witnesses that are not its own");
-                return;
+            LogPrint(BCLog::MEMPOOLREJ, "%s from peer=%d came %s\n", txid.ToString(), pfrom.GetId(),
+                     form == WitnessForm::STRIPPED ? "without witnesses that it commits to" : "with witnesses that are not its own");
+            if (form == WitnessForm::MALFORMED) Misbehaving(*peer, 100, "transaction with witnesses that are not its own");
+            if (ask_whole && !was_asked) {
+                LOCK(cs_main);
+                if (!AlreadyHave(inv)) AddObjectAnnouncement(pfrom, inv, GetTime<std::chrono::microseconds>());
             }
+            return;
         }
 
         // Process custom logic, no matter if tx will be accepted to mempool later or not
@@ -7110,7 +7122,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 continue;
             }
             LogPrint(BCLog::NET, "Requesting %s peer=%d\n", inv.ToString(), pto->GetId());
-            vGetData.push_back(inv.IsMsgTx() ? CInv{inv.type | GetFetchFlags(*pto), inv.hash} : inv);
+            vGetData.push_back(inv.IsMsgTx() || inv.IsMsgDstx() ? CInv{inv.type | GetFetchFlags(*pto), inv.hash} : inv);
             requested.push_back(inv);
             if (vGetData.size() >= MAX_GETDATA_SZ) {
                 MakeAndPushMessage(*pto, NetMsgType::GETDATA, vGetData);

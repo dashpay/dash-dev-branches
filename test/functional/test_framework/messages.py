@@ -636,7 +636,7 @@ class CTransaction:
             if not self.has_witness():
                 raise ValueError("Superfluous witness record")
         self.nLockTime = int.from_bytes(f.read(4), "little")
-        if self.nType != 0:
+        if self.nVersion >= 3 and self.nType != 0:
             self.vExtraPayload = deser_string(f)
 
     def deserialize(self, f):
@@ -664,7 +664,7 @@ class CTransaction:
 
     def may_have_witness(self):
         """A coinbase, a quorum commitment, an EHF signal and an asset unlock are never in the extended serialization."""
-        return not (self.nVersion >= 3 and self.nType in (5, 6, 7, 9))
+        return self.nType not in (5, 6, 7, 9)
 
     def serialize_without_witness(self):
         r = b""
@@ -673,7 +673,7 @@ class CTransaction:
         r += ser_vector(self.vin)
         r += ser_vector(self.vout)
         r += self.nLockTime.to_bytes(4, "little")
-        if self.nType != 0:
+        if self.nVersion >= 3 and self.nType != 0:
             r += ser_string(self.vExtraPayload)
         return r
 
@@ -689,7 +689,7 @@ class CTransaction:
         for txin in self.vin:
             r += txin.scriptWitness.serialize()
         r += self.nLockTime.to_bytes(4, "little")
-        if self.nType != 0:
+        if self.nVersion >= 3 and self.nType != 0:
             r += ser_string(self.vExtraPayload)
         return r
 

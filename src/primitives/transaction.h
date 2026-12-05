@@ -297,16 +297,35 @@ constexpr bool TxHasExtraPayloadField(int16_t nVersion, uint16_t nType)
 }
 
 /**
- * Whether a transaction of this version and type can be in the extended serialization. A
- * coinbase, a quorum commitment, an EHF signal and an asset unlock cannot: none of them has an
- * input that spends anything, so none has a witness, and an asset unlock with one output
- * begins in its basic serialization with the two bytes that mark the extended one.
+ * Whether a transaction of this type can be in the extended serialization. A coinbase, a
+ * quorum commitment, an EHF signal and an asset unlock cannot: none of them has an input that
+ * spends anything, so none has a witness, and an asset unlock with one output begins in its
+ * basic serialization with the two bytes that mark the extended one.
+ *
+ * By the type field alone, whatever the version, as CheckTransaction allows a transaction
+ * without inputs by the type field alone: below DIP0003 nothing asks the version of such a
+ * transaction to be 3, and a block with one must be read as every version read it.
  */
-constexpr bool TxMayHaveWitness(int16_t nVersion, uint16_t nType)
+constexpr bool TxMayHaveWitness(uint16_t nType)
 {
-    if (nVersion < 3) return true;
     return nType != TRANSACTION_COINBASE && nType != TRANSACTION_QUORUM_COMMITMENT &&
            nType != TRANSACTION_MNHF_SIGNAL && nType != TRANSACTION_ASSET_UNLOCK;
+}
+
+/**
+ * Read the witness of one input. A witness of more items than a script may have on its stack
+ * is in no valid transaction (VerifyPQMerkleRootSpend refuses it whatever the leaf), so it is
+ * refused here, before memory is taken for it: an empty item is one byte in a message and a
+ * vector in memory.
+ */
+template <typename Stream>
+void UnserializeWitnessStack(Stream& s, std::vector<std::vector<unsigned char>>& stack)
+{
+    const uint64_t count{ReadCompactSize(s)};
+    if (count > MAX_STACK_SIZE) throw std::ios_base::failure("Witness has more items than a script stack may");
+    stack.clear();
+    stack.resize(count);
+    for (std::vector<unsigned char>& item : stack) s >> item;
 }
 
 /**
@@ -335,7 +354,7 @@ void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& p
     s >> n32bitVersion;
     tx.nVersion = static_cast<int16_t>(n32bitVersion & 0xffff);
     tx.nType = static_cast<uint16_t>((n32bitVersion >> 16) & 0xffff);
-    const bool fAllowWitness = params.allow_witness && TxMayHaveWitness(tx.nVersion, tx.nType) && (params.any_chain || IsTxWitnessKnown());
+    const bool fAllowWitness = params.allow_witness && TxMayHaveWitness(tx.nType) && (params.any_chain || IsTxWitnessKnown());
 
     unsigned char flags = 0;
     tx.vin.clear();
@@ -357,7 +376,7 @@ void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& p
         /* The witness flag is present, and we support witnesses. */
         flags ^= 1;
         for (size_t i = 0; i < tx.vin.size(); i++) {
-            s >> tx.vin[i].scriptWitness.stack;
+            UnserializeWitnessStack(s, tx.vin[i].scriptWitness.stack);
         }
         if (!tx.HasWitness()) {
             /* It's illegal to encode witnesses when all witness stacks are empty. */
@@ -378,7 +397,7 @@ void UnserializeTransaction(TxType& tx, Stream& s, const TransactionSerParams& p
 template<typename Stream, typename TxType>
 void SerializeTransaction(const TxType& tx, Stream& s, const TransactionSerParams& params)
 {
-    const bool fAllowWitness = params.allow_witness && TxMayHaveWitness(tx.nVersion, tx.nType);
+    const bool fAllowWitness = params.allow_witness && TxMayHaveWitness(tx.nType);
 
     s << PackVersionAndType(tx.nVersion, tx.nType);
     unsigned char flags = 0;

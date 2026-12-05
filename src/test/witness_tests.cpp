@@ -9,23 +9,30 @@
 #include <core_io.h>
 #include <crypto/sha256.h>
 #include <hash.h>
+#include <net.h>
 #include <node/blockstorage.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <protocol.h>
 #include <psbt.h>
+#include <random.h>
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <script/solver.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+#include <txorphanage.h>
 #include <uint256.h>
 #include <util/strencodings.h>
 #include <validation.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <numeric>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -288,11 +295,14 @@ BOOST_AUTO_TEST_CASE(transactions_without_inputs)
         SetWitness(odd.vin[0], {valtype{1}});
         BOOST_CHECK(Ser(odd) == Ser(TX_NO_WITNESS(odd)));
     }
-    // Below version 3 the type is not a type
+    // The version is not asked: the rule that a transaction needs inputs has always gone by
+    // the type alone, also below version 3, where the type is otherwise not a type
     {
         CMutableTransaction old{LegacyAndWitnessInput()};
         old.nVersion = 2;
         old.nType = TRANSACTION_ASSET_UNLOCK;
+        BOOST_CHECK(Ser(old) == Ser(TX_NO_WITNESS(old)));
+        old.nType = TRANSACTION_PROVIDER_REGISTER;
         BOOST_CHECK(Ser(old) != Ser(TX_NO_WITNESS(old)));
     }
 
@@ -361,6 +371,221 @@ BOOST_AUTO_TEST_CASE(transactions_without_inputs)
         BOOST_CHECK(decoded.GetHash() == with_witness.GetHash());
         BOOST_CHECK(!decoded.HasWitness());
     }
+}
+
+BOOST_AUTO_TEST_CASE(what_was_valid_without_inputs_is_read_as_it_was)
+{
+    // Every transaction without inputs that the rules before witnesses let through, of any
+    // version and type, is read from the same bytes as the same transaction on a chain that
+    // knows witnesses: no block that was valid has become one that cannot be read. The cases
+    // are every version from 1 to 4 and every type from 0 to 13 and the highest, with no
+    // output (the bytes 00 00 after the version), one (00 01, the marker and flag of the
+    // extended serialization) and more (00 02 and 00 03, a marker and a flag that is not known).
+    std::vector<uint16_t> types(14);
+    std::iota(types.begin(), types.end(), uint16_t{0});
+    types.push_back(0xffff);
+    std::set<uint16_t> valid_types;
+    for (const int16_t version : {int16_t{1}, int16_t{2}, int16_t{3}, int16_t{4}}) {
+        for (const uint16_t type : types) {
+            for (const size_t outputs : {size_t{0}, size_t{1}, size_t{2}, size_t{3}}) {
+                CMutableTransaction tx;
+                tx.nVersion = version;
+                tx.nType = type;
+                for (size_t i = 0; i < outputs; ++i) tx.vout.emplace_back(i, P2PKH);
+                tx.vExtraPayload = {1, 2, 3};
+                const valtype bytes{Ser(TX_NO_WITNESS(tx))};
+
+                // As a node read it before witnesses, and as one reads it on a chain without them
+                SetTxWitnessKnown(false);
+                DataStream before{bytes};
+                const CMutableTransaction read_before{deserialize, TX_NO_WITNESS, before};
+                BOOST_REQUIRE(before.empty());
+                BOOST_REQUIRE(read_before.vin.empty());
+                BOOST_REQUIRE_EQUAL(read_before.vout.size(), outputs);
+                DataStream unscheduled{bytes};
+                const CMutableTransaction read_unscheduled{deserialize, unscheduled};
+                BOOST_CHECK(unscheduled.empty());
+                BOOST_CHECK(read_unscheduled.GetHash() == read_before.GetHash());
+                SetTxWitnessKnown(true);
+
+                TxValidationState state;
+                if (!CheckTransaction(CTransaction{read_before}, state)) {
+                    BOOST_CHECK_MESSAGE(state.GetRejectReason() == "bad-txns-vin-empty" || state.GetRejectReason() == "bad-txns-vout-empty", state.GetRejectReason());
+                    continue;
+                }
+                valid_types.insert(type);
+                BOOST_CHECK_MESSAGE(!TxMayHaveWitness(type), strprintf("version %d type %d", version, type));
+                DataStream now{bytes};
+                CMutableTransaction read_now;
+                BOOST_REQUIRE_NO_THROW(now >> read_now);
+                BOOST_CHECK(now.empty());
+                BOOST_CHECK(read_now.GetHash() == read_before.GetHash());
+                BOOST_CHECK(read_now.vin.empty());
+                BOOST_CHECK_EQUAL(read_now.vout.size(), outputs);
+                BOOST_CHECK(read_now.vExtraPayload == read_before.vExtraPayload);
+                BOOST_CHECK(Ser(read_now) == bytes);
+            }
+        }
+    }
+    // They are the three types that the rule excepts, whatever the version
+    BOOST_CHECK((valid_types == std::set<uint16_t>{TRANSACTION_QUORUM_COMMITMENT, TRANSACTION_MNHF_SIGNAL, TRANSACTION_ASSET_UNLOCK}));
+
+    // With an input the bytes after the version are not 00, and nothing is read differently
+    for (const int16_t version : {int16_t{1}, int16_t{2}, int16_t{3}, int16_t{4}}) {
+        for (const uint16_t type : types) {
+            CMutableTransaction tx;
+            tx.nVersion = version;
+            tx.nType = type;
+            tx.vin.emplace_back(COutPoint{uint256::ONE, 0}, CScript{} << valtype(72, 1));
+            tx.vout.emplace_back(COIN, P2PKH);
+            const valtype bytes{Ser(TX_NO_WITNESS(tx))};
+            BOOST_CHECK(Ser(tx) == bytes);
+            DataStream now{bytes};
+            const CMutableTransaction read_now{deserialize, now};
+            BOOST_CHECK(now.empty());
+            BOOST_CHECK(read_now.GetHash() == tx.GetHash());
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_witness_of_more_items_than_a_stack_holds_is_not_read)
+{
+    // One byte of a message is one item of a witness, and 24 bytes of memory: a witness is not
+    // read beyond what any valid one has
+    CMutableTransaction tx{LegacyAndWitnessInput()};
+    SetWitness(tx.vin[1], std::vector<valtype>(MAX_STACK_SIZE));
+    {
+        DataStream ss{Ser(tx)};
+        const CMutableTransaction read{deserialize, ss};
+        BOOST_CHECK(ss.empty());
+        BOOST_CHECK_EQUAL(read.vin[1].scriptWitness.stack.size(), size_t{MAX_STACK_SIZE});
+    }
+    SetWitness(tx.vin[1], std::vector<valtype>(MAX_STACK_SIZE + 1));
+    const valtype bytes{Ser(tx)};
+    {
+        DataStream ss{bytes};
+        CMutableTransaction read;
+        BOOST_CHECK_EXCEPTION(ss >> read, std::ios_base::failure, HasReason("Witness has more items than a script stack may"));
+        // and no more of it is taken from the stream than the count
+        BOOST_CHECK_GT(ss.size(), size_t{MAX_STACK_SIZE});
+    }
+    // nor from hex, nor in a block
+    CMutableTransaction decoded;
+    BOOST_CHECK(!DecodeHexTx(decoded, HexStr(bytes)));
+    CBlock block;
+    block.vtx.push_back(MakeTransactionRef(tx));
+    {
+        DataStream ss{Ser(block)};
+        CBlock read;
+        BOOST_CHECK_THROW(ss >> read, std::ios_base::failure);
+    }
+    // No valid transaction is among those: a spend of a post-quantum output with such a
+    // witness fails whatever its leaf, and any other input must have no witness at all
+    const uint256 root{Sha("root")};
+    const CScript pq_output{CScript{} << OP_2 << valtype{root.begin(), root.end()}};
+    ScriptError error;
+    BOOST_CHECK(!VerifyScript(tx.vin[1].scriptSig, pq_output, &tx.vin[1].scriptWitness, STANDARD_PQ_SCRIPT_VERIFY_FLAGS, BaseSignatureChecker{}, &error));
+    BOOST_CHECK_EQUAL(error, SCRIPT_ERR_STACK_SIZE);
+    // What a node stored of a block it took before this limit is still read: the record of
+    // the witnesses of a block is not a transaction
+    const node::BlockWitnesses record{block, block.GetHash()};
+    DataStream stored;
+    stored << record;
+    node::BlockWitnesses read_record;
+    stored >> read_record;
+    BOOST_CHECK(read_record.txs == record.txs);
+}
+
+BOOST_AUTO_TEST_CASE(only_what_carries_a_block_may_be_as_long_as_one)
+{
+    BOOST_CHECK_EQUAL(MaxProtocolMessageLength(), 6'048'576U);
+    for (const std::string_view type : {NetMsgType::BLOCK, NetMsgType::BLOCKTXN, NetMsgType::CMPCTBLOCK}) {
+        BOOST_CHECK_EQUAL(MaxProtocolMessageLength(type), 6'048'576U);
+    }
+    size_t others{0};
+    for (const std::string& type : ALL_NET_MESSAGE_TYPES) {
+        if (type == NetMsgType::BLOCK || type == NetMsgType::BLOCKTXN || type == NetMsgType::CMPCTBLOCK) continue;
+        BOOST_CHECK_MESSAGE(MaxProtocolMessageLength(type) == MAX_PROTOCOL_MESSAGE_LENGTH, type);
+        ++others;
+    }
+    BOOST_CHECK_EQUAL(others, ALL_NET_MESSAGE_TYPES.size() - 3);
+    BOOST_CHECK_EQUAL(MaxProtocolMessageLength("unknown"), MAX_PROTOCOL_MESSAGE_LENGTH);
+
+    // Whether a transport reads on after the header of a message of this type and length
+    const auto header_taken = [](const std::string& type, uint32_t length, bool handshake_completed) {
+        V1Transport transport{NodeId{0}};
+        if (handshake_completed) transport.HandshakeCompleted();
+        DataStream ser;
+        ser << CMessageHeader{Params().MessageStart(), type.c_str(), length};
+        Span<const uint8_t> bytes{MakeUCharSpan(ser)};
+        return transport.ReceivedBytes(bytes);
+    };
+    BOOST_CHECK(header_taken(NetMsgType::BLOCK, 6'048'576, true));
+    BOOST_CHECK(!header_taken(NetMsgType::BLOCK, 6'048'577, true));
+    BOOST_CHECK(header_taken(NetMsgType::CMPCTBLOCK, MAX_PROTOCOL_MESSAGE_LENGTH + 1, true));
+    BOOST_CHECK(header_taken(NetMsgType::BLOCKTXN, MAX_PROTOCOL_MESSAGE_LENGTH + 1, true));
+    BOOST_CHECK(header_taken(NetMsgType::TX, MAX_PROTOCOL_MESSAGE_LENGTH, true));
+    BOOST_CHECK(!header_taken(NetMsgType::TX, MAX_PROTOCOL_MESSAGE_LENGTH + 1, true));
+    BOOST_CHECK(!header_taken(NetMsgType::HEADERS, MAX_PROTOCOL_MESSAGE_LENGTH + 1, true));
+    // A peer that has not completed the handshake is held to what every message was held to
+    BOOST_CHECK(header_taken(NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH, false));
+    BOOST_CHECK(!header_taken(NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH + 1, false));
+    BOOST_CHECK(!header_taken(NetMsgType::VERSION, MAX_PROTOCOL_MESSAGE_LENGTH + 1, false));
+
+    // On a chain without witnesses nothing is longer than it was
+    SetTxWitnessKnown(false);
+    BOOST_CHECK_EQUAL(MaxProtocolMessageLength(), MAX_PROTOCOL_MESSAGE_LENGTH);
+    BOOST_CHECK_EQUAL(MaxProtocolMessageLength(NetMsgType::BLOCK), MAX_PROTOCOL_MESSAGE_LENGTH);
+    BOOST_CHECK(!header_taken(NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH + 1, true));
+    SetTxWitnessKnown(true);
+}
+
+BOOST_AUTO_TEST_CASE(orphans_are_bounded_as_standard_transactions_are)
+{
+    TxOrphanage orphanage;
+    const auto orphan_with_witnesses = [](size_t inputs, size_t item_size) {
+        CMutableTransaction tx;
+        tx.nVersion = 2;
+        for (size_t i = 0; i < inputs; ++i) {
+            tx.vin.emplace_back(COutPoint{Sha("parent"), static_cast<uint32_t>(i)});
+            SetWitness(tx.vin.back(), std::vector<valtype>(12, valtype(item_size, 7)));
+        }
+        tx.vout.emplace_back(COIN, P2PKH);
+        return MakeTransactionRef(tx);
+    };
+    // Five inputs with 24 kB of witness each: more than 100,000 bytes, and standard by its weight
+    const CTransactionRef consolidation{orphan_with_witnesses(5, 2000)};
+    BOOST_CHECK_GT(consolidation->GetTotalSize(), MAX_STANDARD_TX_SIZE);
+    BOOST_CHECK_LT(GetTransactionWeight(*consolidation), MAX_STANDARD_TX_WEIGHT);
+    BOOST_CHECK(orphanage.AddTx(consolidation, /*peer=*/1));
+    // Above the weight of a standard transaction it is not kept
+    const CTransactionRef heavy{orphan_with_witnesses(17, 2000)};
+    BOOST_CHECK_GT(GetTransactionWeight(*heavy), MAX_STANDARD_TX_WEIGHT);
+    BOOST_CHECK(!orphanage.AddTx(heavy, /*peer=*/1));
+    // The pool is bounded by the bytes it holds, witnesses included
+    BOOST_CHECK(orphanage.AddTx(orphan_with_witnesses(4, 2000), /*peer=*/1));
+    FastRandomContext rng{/*fDeterministic=*/true};
+    orphanage.LimitOrphans(/*max_orphans_size=*/consolidation->GetTotalSize(), rng);
+    BOOST_CHECK(!(orphanage.HaveTx(consolidation->GetHash()) && orphanage.HaveTx(orphan_with_witnesses(4, 2000)->GetHash())));
+
+    // Without witnesses the bound is where it was: 100,000 bytes are kept, one more is not
+    const auto orphan_of_size = [](size_t size) {
+        CMutableTransaction tx;
+        tx.nVersion = 2;
+        tx.vin.emplace_back(COutPoint{Sha("other parent"), static_cast<uint32_t>(size)});
+        tx.vout.emplace_back(COIN, CScript{} << OP_RETURN);
+        tx.vout[0].scriptPubKey = CScript{} << OP_RETURN << valtype(size, 1);
+        const size_t around_the_data{::GetSerializeSize(tx) - size};
+        tx.vout[0].scriptPubKey = CScript{} << OP_RETURN << valtype(size - around_the_data, 1);
+        return tx;
+    };
+    CMutableTransaction at_limit{orphan_of_size(MAX_STANDARD_TX_SIZE)};
+    BOOST_REQUIRE_EQUAL(::GetSerializeSize(at_limit), MAX_STANDARD_TX_SIZE);
+    TxOrphanage legacy;
+    BOOST_CHECK(legacy.AddTx(MakeTransactionRef(at_limit), /*peer=*/1));
+    at_limit.vout[0].scriptPubKey << OP_NOP;
+    BOOST_REQUIRE_EQUAL(::GetSerializeSize(at_limit), MAX_STANDARD_TX_SIZE + 1);
+    BOOST_CHECK(!legacy.AddTx(MakeTransactionRef(at_limit), /*peer=*/1));
 }
 
 BOOST_AUTO_TEST_CASE(the_commitment_to_a_witness)

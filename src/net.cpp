@@ -144,6 +144,12 @@ unsigned int MaxProtocolMessageLength()
     return std::max<unsigned int>(MAX_PROTOCOL_MESSAGE_LENGTH, MaxBlockTotalSize(MaxBlockSize()) + 1024 * 1024);
 }
 
+unsigned int MaxProtocolMessageLength(std::string_view msg_type)
+{
+    const bool carries_a_block{msg_type == NetMsgType::BLOCK || msg_type == NetMsgType::BLOCKTXN || msg_type == NetMsgType::CMPCTBLOCK};
+    return carries_a_block ? MaxProtocolMessageLength() : MAX_PROTOCOL_MESSAGE_LENGTH;
+}
+
 size_t CSerializedNetMsg::GetMemoryUsage() const noexcept
 {
     // Don't count the dynamic memory used for the m_type string, by assuming it fits in the
@@ -690,6 +696,7 @@ bool CNode::ReceiveMsgBytes(Span<const uint8_t> msg_bytes, bool& complete)
     LOCK(cs_vRecv);
     m_last_recv = std::chrono::duration_cast<std::chrono::seconds>(time);
     nRecvBytes += msg_bytes.size();
+    if (fSuccessfullyConnected) m_transport->HandshakeCompleted();
     while (msg_bytes.size() > 0) {
         // absorb network data
         if (!m_transport->ReceivedBytes(msg_bytes)) {
@@ -769,8 +776,8 @@ int V1Transport::readHeader(Span<const uint8_t> msg_bytes)
         return -1;
     }
 
-    // reject messages larger than MAX_SIZE or MAX_PROTOCOL_MESSAGE_LENGTH
-    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MaxProtocolMessageLength()) {
+    // reject messages larger than MAX_SIZE or what a message of this type may be
+    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MaxMessageLength(hdr.GetCommand())) {
         LogPrint(BCLog::NET, "Header error: Size too large (%s, %u bytes), peer=%d\n", SanitizeString(hdr.GetCommand()), hdr.nMessageSize, m_node_id);
         return -1;
     }
@@ -1331,7 +1338,7 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
     // - payload
     const size_t MAX_CONTENTS_LEN =
         1 + CMessageHeader::COMMAND_SIZE +
-        std::min<size_t>(MAX_SIZE, MaxProtocolMessageLength());
+        std::min<size_t>(MAX_SIZE, MaxMessageLength(std::nullopt));
 
     if (m_recv_buffer.size() == BIP324Cipher::LENGTH_LEN) {
         // Length descriptor received.
@@ -1369,10 +1376,19 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
                 // ignored, but can be used for future extensions.
                 SetReceiveState(RecvState::APP);
                 break;
-            case RecvState::APP:
-                // Application message decrypted correctly. It can be extracted using GetMessage().
+            case RecvState::APP: {
+                // Application message decrypted correctly. Its type is known only now: the
+                // length limit of the type is applied here, as the other transport applies it
+                // when it has read the header.
+                Span<const uint8_t> contents{m_recv_decode_buffer};
+                if (const auto msg_type{GetMessageType(contents)}; msg_type && contents.size() > MaxMessageLength(*msg_type)) {
+                    LogPrint(BCLog::NET, "V2 transport error: message too large (%s, %u bytes), peer=%d\n", SanitizeString(*msg_type), contents.size(), m_nodeid);
+                    return false;
+                }
+                // It can be extracted using GetMessage().
                 SetReceiveState(RecvState::APP_READY);
                 break;
+            }
             default:
                 // Any other state is invalid (this function should not have been called).
                 Assume(false);
