@@ -183,6 +183,19 @@ EXPECTED = json.loads(r"""
    "parse_exception": false,
    "unknown_command": true
   },
+  "qcomplaint_type110": {
+   "accounted_as": "qcomplaint",
+   "connected": true,
+   "misbehaving": [
+    [
+     0,
+     10,
+     "DKG message from non-verified peer"
+    ]
+   ],
+   "parse_exception": false,
+   "unknown_command": false
+  },
   "qcontrib_type110": {
    "accounted_as": "qcontrib",
    "connected": true,
@@ -233,6 +246,13 @@ EXPECTED = json.loads(r"""
    "connected": true,
    "misbehaving": []
   },
+  "qfcommit_v5_bls24_truncated": {
+   "accounted_as": "qfcommit",
+   "connected": true,
+   "misbehaving": [],
+   "parse_exception": true,
+   "unknown_command": false
+  },
   "qfcommit_v5_type110_as_bls12": {
    "accounted_as": "qfcommit",
    "connected": true,
@@ -269,6 +289,19 @@ EXPECTED = json.loads(r"""
    "connected": true,
    "misbehaving": [],
    "parse_exception": true,
+   "unknown_command": false
+  },
+  "qjustify_type110": {
+   "accounted_as": "qjustify",
+   "connected": true,
+   "misbehaving": [
+    [
+     0,
+     10,
+     "DKG message from non-verified peer"
+    ]
+   ],
+   "parse_exception": false,
    "unknown_command": false
   },
   "qpcommit_type110": {
@@ -615,6 +648,12 @@ class Bls24DormantTest(DashTestFramework):
                                  ser_compact_size(2) + key24 + key24 + key24 + ser_compact_size(0) + sig24),
             "qpcommit_type110": (b"qpcommit", struct.pack("<B", LLMQ_TEST_BLS24) + quorum_bytes + ser_uint256(int(mn.proTxHash, 16)) +
                                  ser_compact_size(3) + b"\x07" + key24 + b"\x44" * 32 + sig24 + sig24),
+            "qcomplaint_type110": (b"qcomplaint", struct.pack("<B", LLMQ_TEST_BLS24) + quorum_bytes + ser_uint256(int(mn.proTxHash, 16)) +
+                                   ser_compact_size(3) + b"\x00" + ser_compact_size(3) + b"\x07" + sig24),
+            "qjustify_type110": (b"qjustify", struct.pack("<B", LLMQ_TEST_BLS24) + quorum_bytes + ser_uint256(int(mn.proTxHash, 16)) +
+                                 ser_compact_size(1) + struct.pack("<I", 0) + b"\x01" * 32 + sig24),
+            # A commitment that ends after the type of BLS24-509 it names
+            "qfcommit_v5_bls24_truncated": (b"qfcommit", struct.pack("<HB", 5, LLMQ_TEST_BLS24)),
             # A governance vote with a signature of 64 bytes
             "govobjvote_64": (b"govobjvote", outpoint + b"\x55" * 32 + struct.pack("<iiq", 1, 1, self.mocktime) + ser_compact_size(SIG_BLS24_509) + sig24),
         }
