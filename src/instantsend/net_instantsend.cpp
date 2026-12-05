@@ -452,7 +452,7 @@ void NetInstantSend::ListAgain(const std::vector<uint256>& txids)
         added |= WITH_LOCK(cs_relock, return m_list_again.insert(txid).second);
     }
     // The work thread makes the list anew at its next step
-    if (added) m_listed_waiting_at = 0;
+    if (added) m_listed_waiting_at = -RELIST_SECONDS;
 }
 
 void NetInstantSend::FetchAnswered(NodeId from, const uint256& txid)
@@ -660,8 +660,7 @@ void NetInstantSend::WorkThreadMain()
             if (m_signer) {
                 m_signer->ProcessPendingRetryLockTxs(m_is_manager.PrepareTxToRetry());
             }
-            if (m_mn_sync.IsBlockchainSynced() &&
-                GetTime<std::chrono::seconds>().count() - m_listed_waiting_at >= RELIST_SECONDS) {
+            if (m_mn_sync.IsBlockchainSynced() && RelockSeconds() - m_listed_waiting_at >= RELIST_SECONDS) {
                 // Not only at a block: a node that has just started, or whose mempool was filled since, does not
                 // wait for the next one
                 if (const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())})
@@ -825,18 +824,38 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     // Until the switch the quorum members sign for what they list (RelockStep): for a transaction that waits
     // with a lock of BLS12-381 alone, so that the lock that still binds at the switch exists long before it, and
     // behind those for one that has no lock, whose signing began on the other curve and ended with it.
-    m_listed_waiting_at = GetTime<std::chrono::seconds>().count();
-    std::vector<uint256> relock_locked, relock_unlocked;
+    //
+    // The order in which the members sign comes from a block that all of them have, some blocks below the tip,
+    // and not from the tip, which they have at different times (instantsend::RelockWalk).
+    m_listed_waiting_at = RelockSeconds();
+    std::vector<uint256> relock_locked, relock_before, relock_since;
     std::vector<uint256> fetch;
+    const int basis_height{instantsend::RelockWalk::BasisHeight(pindex->nHeight)};
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
     if (switch_height != 0 && pindex->nHeight + 1 < switch_height + Params().GetConsensus().nBls24SwitchWindow) {
         const bool signs{m_signer != nullptr && pindex->nHeight + 1 < switch_height};
-        for (const auto& info : m_mempool.infoAll()) {
-            const auto islock{m_is_manager.GetInstantSendLockByTxid(info.tx->GetHash())};
+        //! The transactions of the mempool, each with the height of this node's chain when it came
+        std::vector<std::pair<CTransactionRef, int>> entries;
+        {
+            LOCK(m_mempool.cs);
+            entries.reserve(m_mempool.mapTx.size());
+            for (const CTxMemPoolEntry& entry : m_mempool.mapTx)
+                entries.emplace_back(entry.GetSharedTx(), static_cast<int>(entry.GetHeight()));
+        }
+        for (const auto& [tx, entry_height] : entries) {
+            const uint256& txid{tx->GetHash()};
+            const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
             if (islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) continue;
-            if (islock == nullptr && !instantsend::HasLockInputs(*info.tx)) continue;
-            fetch.push_back(info.tx->GetHash());
-            if (signs) (islock != nullptr ? relock_locked : relock_unlocked).push_back(info.tx->GetHash());
+            if (islock == nullptr && !instantsend::HasLockInputs(*tx)) continue;
+            fetch.push_back(txid);
+            if (!signs) continue;
+            if (islock != nullptr) {
+                relock_locked.push_back(txid);
+            } else if (instantsend::RelockWalk::BeforeBasis(entry_height, basis_height)) {
+                relock_before.push_back(txid);
+            } else {
+                relock_since.push_back(txid);
+            }
         }
     }
     LOCK(cs_relock);
@@ -852,7 +871,8 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
     std::erase_if(m_fetch_answered,
                   [&](const auto& entry) { return !std::binary_search(fetch.begin(), fetch.end(), entry.first); });
-    m_relock.SetList(pindex->GetBlockHash(), relock_locked, relock_unlocked);
+    m_relock.SetList(Assert(pindex->GetAncestor(basis_height))->GetBlockHash(), relock_locked, relock_before,
+                     relock_since);
     m_fetch_queue = std::move(fetch);
     // On from where the last list was left: a list that is made anew every minute is longer than a minute's requests
     m_fetch_next = std::upper_bound(m_fetch_queue.begin(), m_fetch_queue.end(), m_fetch_cursor) - m_fetch_queue.begin();
@@ -1026,6 +1046,14 @@ void NetInstantSend::FetchStep()
     }
 }
 
+int64_t NetInstantSend::RelockSeconds()
+{
+    // Lengths of time alone are taken from it: of a clock that does not go back when the time of day is set. A
+    // test's mocked time, where there is one, so that a test can let that time pass.
+    if (const auto mocked{GetMockTime()}; mocked.count() != 0) return mocked.count();
+    return std::chrono::duration_cast<std::chrono::seconds>(SteadyClock::now().time_since_epoch()).count();
+}
+
 void NetInstantSend::RelockStep()
 {
     if (m_signer == nullptr) return;
@@ -1033,7 +1061,7 @@ void NetInstantSend::RelockStep()
     if (m_relock.Idle()) return;
 
     m_relock.Step(
-        GetTime<std::chrono::seconds>().count(), [&](const uint256& txid) { return WaitsForBls24Lock(txid); },
+        RelockSeconds(), [&](const uint256& txid) { return WaitsForBls24Lock(txid); },
         [&](const uint256& txid, uint256& parent) -> size_t {
             const CTransactionRef tx{m_mempool.get(txid)};
             if (tx == nullptr) return 0;

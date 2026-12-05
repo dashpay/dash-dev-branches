@@ -112,6 +112,8 @@ private:
     void ListWaitingForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Starts the next of them, as many as fit the budget of signing sessions, and tries again those that ran out
     void RelockStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Seconds of the clock that the lengths of time of the walk and of its lists are measured on
+    [[nodiscard]] static int64_t RelockSeconds();
     //! Asks a peer for the locks of BLS24-509 of the next of them
     void FetchStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Unverified locks of BLS24-509 on these transactions were dropped with the source that sent them. Those
@@ -170,7 +172,7 @@ private:
     int64_t m_fetch_asked GUARDED_BY(cs_relock){0};
     //! The list is made at each block, and again when it is this old
     static constexpr int64_t RELIST_SECONDS{60};
-    std::atomic<int64_t> m_listed_waiting_at{0};
+    std::atomic<int64_t> m_listed_waiting_at{-RELIST_SECONDS};
 
     Uint256HashSet ProcessPendingInstantSendLocks(const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
                                                   const std::vector<instantsend::PendingISLockEntry>& pend)
