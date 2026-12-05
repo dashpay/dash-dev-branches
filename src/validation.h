@@ -406,9 +406,9 @@ public:
     //! is kept, and that is so by counting bytes: it rests on nothing that a signer cannot
     //! do. An output that is kept counts 246 bytes at the most (MAX_SCRIPT_SIZE and 45). An
     //! input is 41 bytes of a block and what unlocks the output, and a standard transaction
-    //! unlocks nothing with less than a signature, which is no shorter than 9 bytes with the
-    //! byte that pushes it: for the bare multisig, an empty element and the signature, an
-    //! input of 52 bytes, 4.73 times. (Such a signature exists for whoever wants one: the
+    //! unlocks nothing with less than a signature, which is no shorter than 9 bytes with its
+    //! type, and 10 with the byte that pushes it: for the bare multisig, an empty element and
+    //! the signature, an input of 52 bytes, 4.73 times. (Such a signature exists for whoever wants one: the
     //! message of a SIGHASH_SINGLE input without an output of its number is the number one
     //! for every transaction, and a key is easily made for which a given short signature
     //! signs that. With signatures that sign their transaction it is 2.39 times, with the
