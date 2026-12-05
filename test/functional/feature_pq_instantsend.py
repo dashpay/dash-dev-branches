@@ -265,11 +265,13 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         self.log.info("A miner puts a locked payment that the retirement will remove ahead of what pays more")
         # A miner that has said nothing about them has them first in its block template, before
         # one that pays a hundred times the fee. The miner that said it will not have them has none.
-        assert not any(tx["hash"] in locked_before for tx in node.getblocktemplate()["transactions"])
+        # (A template has transactions with witnesses for a miner that names the rule.)
+        knows_witnesses = {"rules": ["pq"]}
+        assert not any(tx["hash"] in locked_before for tx in node.getblocktemplate(knows_witnesses)["transactions"])
         self.let_into_blocks(early, mixed, early_child, away_locked)
         rich = node.sendtoaddress(address=node.pqgetnewaddress(), amount=1, fee_rate=100)
         self.bump_mocktime(10 * 60 + 1)
-        template = [tx["hash"] for tx in node.getblocktemplate()["transactions"]]
+        template = [tx["hash"] for tx in node.getblocktemplate(knows_witnesses)["transactions"]]
         first = template[:len(locked_before) + 1]
         assert_equal(sorted(first), sorted(locked_before + (away_locked,)))
         assert template.index(early) < template.index(early_child)

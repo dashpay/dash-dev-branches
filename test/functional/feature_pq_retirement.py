@@ -27,10 +27,6 @@ RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone afte
 SHRINCS_STATELESS_SIG = 5777
 
 
-def pushed_elements(script_sig_hex):
-    return [op for op in CScript(bytes.fromhex(script_sig_hex)) if isinstance(op, bytes)]
-
-
 class PQRetirementTest(BitcoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser, legacy=False)
@@ -221,8 +217,8 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(change["scriptPubKey"]["type"], "pqmerkleroot")
         # The two-leaf address is spent through its SHRINCS leaf from now on
         fallback_spend = self.spend(node, *utxos["fallback"].pop(), Decimal(5), addresses["shrincs"])
-        elements = pushed_elements(node.decoderawtransaction(fallback_spend)["vin"][0]["scriptSig"]["hex"])
-        assert_equal(len(elements[0]), SHRINCS_STATELESS_SIG + 1)
+        elements = node.decoderawtransaction(fallback_spend)["vin"][0]["txinwitness"]
+        assert_equal(len(elements[0]) // 2, SHRINCS_STATELESS_SIG + 1)
         node.sendrawtransaction(fallback_spend)
         self.sync_mempools(self.net())
         legacy_spend = self.spend(legacy_node, *legacy_utxos.pop(), Decimal(5), legacy_address)
