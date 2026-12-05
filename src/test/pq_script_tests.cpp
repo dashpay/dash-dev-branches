@@ -5,6 +5,7 @@
 #include <addresstype.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <consensus/consensus.h>
 #include <core_io.h>
 #include <crypto/common.h>
 #include <hash.h>
@@ -480,7 +481,9 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_b
             CMutableTransaction tx;
             undo.vtxundo.emplace_back();
             for (size_t i = 0; i < spends[t].inputs; ++i) {
-                tx.vin.emplace_back(COutPoint{uint256{static_cast<uint8_t>(t + 1)}, static_cast<uint32_t>(i)});
+                uint256 of_transaction;
+                WriteLE32(of_transaction.begin(), static_cast<uint32_t>(t + 1));
+                tx.vin.emplace_back(COutPoint{of_transaction, static_cast<uint32_t>(i)});
                 const std::vector<unsigned char> filler(spends[t].script_size, OP_NOP);
                 const CScript script{i == 0 && spends[t].spends_pq ? post_quantum : CScript(filler.begin(), filler.end())};
                 undo.vtxundo.back().vprevout.emplace_back(CTxOut{1, script}, 1, false);
@@ -488,7 +491,7 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_b
             block.vtx.push_back(MakeTransactionRef(tx));
         }
         std::map<size_t, size_t> outputs_of;
-        for (const auto& [outpoint, output] : PQRecentlySpent::OfBlock(block, undo)) ++outputs_of[outpoint.hash.begin()[0] - 1];
+        for (const auto& [outpoint, output] : PQRecentlySpent::OfBlock(block, undo)) ++outputs_of[ReadLE32(outpoint.hash.begin()) - 1];
         std::vector<size_t> which;
         for (const auto& [t, outputs] : outputs_of) {
             BOOST_CHECK_EQUAL(outputs, spends[t].inputs);
@@ -504,13 +507,39 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_b
     const size_t room{PQRecentlySpent::MAX_BYTES_OF_A_BLOCK - (each + post_quantum.size()) - each};
     BOOST_CHECK((kept({{2, room}}) == Kept{0}));
     BOOST_CHECK((kept({{2, room + 1}}) == Kept{}));
-    BOOST_CHECK((kept({{1 + 199, 10'000}}) == Kept{0}));
-    BOOST_CHECK((kept({{1 + 200, 10'000}}) == Kept{}));
+    BOOST_CHECK((kept({{1 + 447, 10'000}}) == Kept{0}));
+    BOOST_CHECK((kept({{1 + 448, 10'000}}) == Kept{}));
     // Over the bound the smallest are kept, wherever they stand in the block: outputs with
     // long scripts, which whoever makes the block can put in it, do not push out a payment
     // that is smaller than they are
     BOOST_CHECK((kept({{2, room + 1}, {2, 25}, {1 + 150, 10'000}, {3, 25}}) == Kept{1, 2, 3}));
-    BOOST_CHECK((kept({{1 + 150, 10'000}, {1 + 100, 10'000}, {2, 25}}) == Kept{1, 2}));
+    BOOST_CHECK((kept({{1 + 300, 10'000}, {1 + 200, 10'000}, {2, 25}}) == Kept{1, 2}));
+
+    // No block of standard transactions is over the bound. Of the outputs that such
+    // transactions make, a bare multisig of one of three keys of 65 bytes has the longest
+    // script for the bytes that spending it takes: 201 bytes, spent with 114.
+    constexpr size_t MULTISIG_SCRIPT{201}, MULTISIG_INPUT{114}, POST_QUANTUM_INPUT{41 + 548};
+    // What someone who is no miner did against a payment with 29 ordinary inputs, when the
+    // bound was 2,000,000: 978 transactions of one post-quantum input and eight of those,
+    // each counted a little less than the payment, in 1.6 MB of a block. The payment went.
+    {
+        std::vector<Spend> spends{{1 + 29, 25}};
+        for (int i = 0; i < 978; ++i) spends.push_back({1 + 8, MULTISIG_SCRIPT});
+        BOOST_CHECK_LT(978 * (10 + POST_QUANTUM_INPUT + 8 * MULTISIG_INPUT + 34), MaxBlockSize());
+        BOOST_CHECK_GT(978 * (each + post_quantum.size() + 8 * (each + MULTISIG_SCRIPT)), 2'000'000U);
+        BOOST_CHECK_EQUAL(kept(spends).size(), spends.size());
+    }
+    // And the most that a block of them can count: transactions of the largest standard
+    // size, nothing but such inputs behind the one post-quantum input that each needs
+    {
+        const size_t inputs_of_one{(MAX_STANDARD_TX_SIZE - 10 - POST_QUANTUM_INPUT - 34) / MULTISIG_INPUT};
+        const size_t transactions{MaxBlockSize() / (10 + POST_QUANTUM_INPUT + inputs_of_one * MULTISIG_INPUT + 34)};
+        const std::vector<Spend> spends(transactions, Spend{1 + inputs_of_one, MULTISIG_SCRIPT});
+        BOOST_CHECK_GT(transactions * (each + post_quantum.size() + inputs_of_one * (each + MULTISIG_SCRIPT)), 4'000'000U);
+        BOOST_CHECK_EQUAL(kept(spends).size(), spends.size());
+        // (and a block that were nothing but such inputs)
+        BOOST_CHECK_LT(MaxBlockSize() / MULTISIG_INPUT * (each + MULTISIG_SCRIPT), PQRecentlySpent::MAX_BYTES_OF_A_BLOCK);
+    }
 }
 
 namespace {

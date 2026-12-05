@@ -1880,9 +1880,10 @@ std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock&
         for (const Coin& coin : coins) bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
         wanted.emplace_back(bytes, i);
     }
-    // The smallest first, until the next does not fit. Whoever makes the block can fill it
-    // with outputs of his own; taken in this order they do not push out a payment that is
-    // smaller than they are, and a block has room for only so many transactions.
+    // The smallest first, until the next does not fit. Only whoever makes the block can go
+    // over the bound, with outputs that are not standard; taken in this order they do not
+    // push out a payment that is smaller than they are, and a block has room for only so
+    // many transactions.
     std::sort(wanted.begin(), wanted.end());
     std::vector<std::pair<COutPoint, CTxOut>> spent;
     size_t bytes{0};

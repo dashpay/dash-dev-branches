@@ -33,9 +33,9 @@ import threading
 import time
 from decimal import Decimal
 
-from test_framework.messages import CBlockHeader, CInv, COIN, MSG_TX, from_hex, msg_headers, msg_inv, msg_tx, tx_from_hex
+from test_framework.messages import CBlockHeader, CInv, COIN, CTransaction, CTxOut, MSG_TX, from_hex, msg_headers, msg_inv, msg_tx, tx_from_hex
 from test_framework.p2p import P2PInterface
-from test_framework.script import CScript
+from test_framework.script import CScript, OP_DROP, OP_TRUE
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error, get_rpc_proxy
 
@@ -804,6 +804,68 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         copy.unloadwallet()
         self.connect_nodes(0, 1)
         self.generate(node, 1, sync_fun=self.sync_blocks)
+
+        # Of one block the node keeps no more than 4.5 MB of such outputs, which no block of
+        # standard transactions reaches, the transactions with the fewest bytes first. A miner
+        # can go over it: a block has an ordinary payment of one wallet and, of another, a
+        # payment that spends its coin next to 451 outputs with scripts of 10 kB, which are
+        # not standard. The first is kept, and its copy found out; the second is not, and its
+        # copy's payment is not looked at.
+        wallet, copy, address, coins, far = pair("bound_kept", 1)
+        # (a second pair, made by hand: twins() would give the first pair's copy the permit of its original)
+        self.connect_nodes(0, 1)
+        permits = node.chain_path / "pqpermits"
+        known = {permit.name for permit in permits.iterdir()}
+        big_wallet = self.stateful_wallet(node, "bound_over")
+        big_coins = self.fund(big_wallet.pqgetnewaddress(), 2)
+        self.sync_blocks()
+        node.unloadwallet("bound_over")
+        shutil.copytree(self.wallet_dir(node, "bound_over"), self.wallet_dir(other, "bound_over"))
+        for permit in permits.iterdir():
+            if permit.name not in known:
+                shutil.copy(permit, other.chain_path / "pqpermits" / permit.name)
+        node.loadwallet("bound_over")
+        other.loadwallet("bound_over")
+        big_copy = other.get_wallet_rpc("bound_over")
+        assert_equal((big_wallet.pqgetwalletinfo()["stateful_allowed"], big_copy.pqgetwalletinfo()["stateful_allowed"]), (True, True))
+        self.disconnect_nodes(0, 1)
+        funder = node.get_wallet_rpc(self.default_wallet_name)
+        long_script = CScript([bytes(520), OP_DROP] * 19 + [OP_TRUE])
+        assert_equal(len(long_script), 9957)
+        # (such outputs are not standard: every transaction that makes or spends them goes into a block as it is)
+        long_outputs, fundings = [], []
+        for _ in range(51):
+            funding = CTransaction()
+            funding.nVersion = 2
+            funding.vout = [CTxOut(100000, long_script)] * 9
+            funded = funder.signrawtransactionwithwallet(funder.fundrawtransaction(funding.serialize().hex(), {"lockUnspents": True})["hex"])["hex"]
+            decoded = node.decoderawtransaction(funded)
+            fundings.append(funded)
+            long_outputs += [{"txid": decoded["txid"], "vout": o["n"]} for o in decoded["vout"] if o["scriptPubKey"]["hex"] == long_script.hex()]
+        funder.lockunspent(True)
+        for part in (fundings[:17], fundings[17:34], fundings[34:]):
+            self.generateblock(node, self.dest, part, sync_fun=self.no_op)
+        long_outputs = long_outputs[:451]
+        raw = big_wallet.createrawtransaction([big_coins[0]] + long_outputs, {self.dest: Decimal("2.19")})
+        large = big_wallet.signrawtransactionwithwallet(raw)["hex"]
+        assert_equal(state_of(shrincs_signature(node, large)), 0)
+        ordinary = self.spend(wallet, coins[0])
+        there = self.spend(copy, coins[0], fee=Decimal("0.02"))
+        big_there = self.spend(big_copy, big_coins[0], fee=Decimal("0.02"))
+        assert_equal((state_of(shrincs_signature(node, there)), state_of(shrincs_signature(node, big_there))), (0, 0))
+        with node.assert_debug_log(["take more than 4500000 bytes: those of 1 of 2 transactions are kept"]):
+            self.generateblock(node, self.dest, [large, ordinary], sync_fun=self.no_op)
+        self.wait_until(lambda: big_wallet.gettransaction(node.decoderawtransaction(large)["txid"])["confirmations"] == 1)
+        assert_equal((wallet.pqgetwalletinfo()["stateful_allowed"], big_wallet.pqgetwalletinfo()["stateful_allowed"]), (True, True))
+        peer = node.add_p2p_connection(P2PInterface())
+        with node.assert_debug_log([NOT_AT_HAND]):
+            peer.send_and_ping(msg_tx(tx_from_hex(big_there)))
+        node.syncwithvalidationinterfacequeue()
+        assert_equal((big_wallet.pqgetwalletinfo()["stateful_allowed"], self.reused(big_wallet)), (True, []))
+        node.disconnect_p2ps()
+        big_wallet.unloadwallet()
+        big_copy.unloadwallet()
+        found_out(wallet, copy, address, coins, lambda peer: peer.send_and_ping(msg_tx(tx_from_hex(there))))
 
         # A coin whose transaction this node has not seen yet: there is nothing to check the
         # signature against. The node has refused the payment for the wallet's own, which is in
