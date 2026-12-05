@@ -118,6 +118,11 @@ private:
     void ListWaitingForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Starts the next of them, as many as fit the budget of signing sessions, and tries again those that ran out
     void RelockStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! Each of these transactions with what it spends below the basis (instantsend::RelockWeight), read from
+    //! the unspent outputs of this node's chain
+    [[nodiscard]] std::vector<std::pair<uint256, uint64_t>> RelockWeights(const uint256& basis, int basis_height,
+                                                                          const std::vector<CTransactionRef>& txs)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Seconds of the clock that the lengths of time of the walk and of its lists are measured on
     [[nodiscard]] static int64_t RelockSeconds();
     //! Asks a peer for the locks of BLS24-509 of the next of them
@@ -137,6 +142,11 @@ private:
     mutable Mutex cs_relock;
     //! The transactions that wait with a lock of BLS12-381, and which of them this member signs for now
     instantsend::RelockWalk m_relock GUARDED_BY(cs_relock);
+    //! What the listed transactions with no lock spend under the basis of the last list
+    uint256 m_relock_weights_basis GUARDED_BY(cs_relock);
+    Uint256HashMap<uint64_t> m_relock_weights GUARDED_BY(cs_relock);
+    //! Transactions whose coins are read while cs_main is held once
+    static constexpr size_t RELOCK_WEIGHTS_AT_ONCE{256};
     //! Transactions asked for in one request, and the time between two requests: a request of 36 bytes for a
     //! transaction, answered with the lock by a peer that has it. The locks that come back are unverified locks of
     //! that one peer, so a request asks for fewer than a peer may have waiting

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -26,12 +27,21 @@ namespace instantsend {
  *  A transaction is locked when a threshold of the members sign for it within the life of a signing session,
  *  and a member keeps a few sessions open at a time. So the members have to be at the same transactions, with
  *  nothing between them that says so. What a member signs for is a function of what all members have: a block
- *  that all of them have, the transactions that wait, and the locks that have come. No member's time of day is
- *  in it, and neither is the block that a member has last.
- *  - The order of the list is that of the hashes of the basis' hash with each transaction's. The basis is the
- *    block at BasisHeight of the member's tip: BASIS_BLOCKS or more below it, and the same block for
- *    BASIS_BLOCKS blocks. Members that are blocks apart have the same basis, but for the time by which they
- *    differ at one block in BASIS_BLOCKS.
+ *  that all of them have, the chain below it, the transactions that wait, and the locks that have come. No
+ *  member's time of day is in it, nor the block that a member has last, nor anything that was shown to one member
+ *  and not to another.
+ *  - The basis is the block at BasisHeight of the member's tip: BASIS_BLOCKS or more below it, and the same block
+ *    for BASIS_BLOCKS blocks. Members that are blocks apart have the same basis, but for the time by which they
+ *    differ at one block in BASIS_BLOCKS. The transactions with a lock of BLS12-381, which were shown as final,
+ *    come first, in the order of the hashes of the basis' hash with each transaction's.
+ *  - Those with no lock come behind them, the ones that spend the most coin age first (Weight: the value of
+ *    each input that is in a block below the basis times the blocks it is below it, by the signing sessions the
+ *    transaction takes), and by the hash where that is equal. Both are the chain's and the transaction's: a
+ *    member reads them from its own unspent outputs, which hold every output below the basis that a waiting
+ *    transaction spends, the same at every tip above the basis. A payer can make two transactions that spend the
+ *    same input, each sent to a part of the members, which members sign for and never lock. It cannot make them
+ *    for the first places: a hash can be tried until it is small, the age of a coin cannot, and a place before a
+ *    waiting transaction costs the payer more coin age for each session than that transaction spends.
  *  - A member signs for the first transactions of that order that still wait and that it has not passed over,
  *    as many as fit SESSION_BUDGET. A transaction leaves when its lock comes, which every member sees, and the
  *    next of the order takes its place. Members with the same basis are at the same transactions, whenever
@@ -69,15 +79,6 @@ namespace instantsend {
  *    to leave everything where it is, since the others may only be slow, and a member that gave up what slower
  *    members are on their way to would be past them when they come. The lock has to be of a transaction that
  *    waited when the basis began: one that came since and was locked says nothing of the list.
- *  - The transactions with a lock of BLS12-381, which were shown as final, come before those with no lock. Of
- *    those with no lock, the ones of which the network has shown another spend of an input come last. Two
- *    transactions that spend the same input, each sent to a part of the members, are what a payer can make at
- *    will that members sign for and never lock, and can make for the first places of an order once its basis
- *    is known. Every node that has one of the two is offered the other by those that have it, so the members
- *    know both for what they are whenever each of them got its own. (When a member got a transaction is not in
- *    here: the height at which it entered the member's mempool was, and members whose mempools took the same
- *    transactions at different heights were at different transactions for it.) A member that signed for such
- *    a transaction before it saw the other gives the place to one that has none as soon as one needs it.
  */
 class RelockWalk
 {
@@ -109,16 +110,33 @@ public:
     {
         return tip_height < BASIS_BLOCKS ? 0 : (tip_height - BASIS_BLOCKS) / BASIS_BLOCKS * BASIS_BLOCKS;
     }
-    //! The place of a transaction in the list under a basis
+    //! The place of a transaction in the list under a basis, among those that are equal otherwise
     [[nodiscard]] static uint256 Place(const uint256& basis, const uint256& txid)
     {
         return ::SerializeHash(std::make_pair(basis, txid));
     }
+    /** The coin age that a transaction spends, by signing session. coins: the value and the height of the coin
+     *  of each input that is in a block. One at the basis' height or above it counts nothing, and neither does
+     *  an input whose coin is not in a block yet: what is younger than the basis can be made for it. The value
+     *  is in duffs and the age in blocks, and the sum stops at the largest number (18,000 coins from ten
+     *  million blocks below), which is the same on every member. */
+    [[nodiscard]] static uint64_t Weight(const std::vector<std::pair<int64_t, int>>& coins, size_t sessions, int basis_height)
+    {
+        constexpr uint64_t MOST{std::numeric_limits<uint64_t>::max()};
+        uint64_t sum{0};
+        for (const auto& [value, height] : coins) {
+            if (value <= 0 || height < 0 || height >= basis_height) continue;
+            const uint64_t amount{static_cast<uint64_t>(value)}, age{static_cast<uint64_t>(basis_height - height)};
+            const uint64_t product{amount > MOST / age ? MOST : amount * age};
+            sum = product > MOST - sum ? MOST : sum + product;
+        }
+        return sessions == 0 ? 0 : sum / sessions;
+    }
 
-    /** The list anew: the transactions that wait with a lock of BLS12-381, those with no lock, and those with no
-     *  lock of which the network has shown another spend of one of their inputs. */
-    void SetList(const uint256& basis, const std::vector<uint256>& locked, const std::vector<uint256>& unlocked,
-                 const std::vector<uint256>& contested)
+    /** The list anew: the transactions that wait with a lock of BLS12-381, and those with no lock, each with its
+     *  Weight under this basis. */
+    void SetList(const uint256& basis, const std::vector<uint256>& locked,
+                 const std::vector<std::pair<uint256, uint64_t>>& unlocked)
     {
         const bool new_basis{basis != m_basis};
         if (new_basis) {
@@ -143,22 +161,30 @@ public:
         m_queue.clear();
         m_rank.clear();
         m_counted.clear();
-        m_queue.reserve(locked.size() + unlocked.size() + contested.size());
-        m_contested = {contested.begin(), contested.end()};
+        m_queue.reserve(locked.size() + unlocked.size());
         std::set<uint256> left_behind;
-        for (const auto* part : {&locked, &unlocked, &contested}) {
-            //! Whether the others have left it behind before, its place, the transaction
-            std::vector<std::tuple<bool, uint256, uint256>> placed;
-            placed.reserve(part->size());
-            for (const uint256& txid : *part) {
-                const bool behind{m_left_behind.count(txid) != 0};
-                if (behind) left_behind.insert(txid);
-                placed.emplace_back(behind, Place(basis, txid), txid);
-            }
+        //! Whether the others have left it behind before, what its weight lacks of the most, its place, the
+        //! transaction
+        std::vector<std::tuple<bool, uint64_t, uint256, uint256>> placed;
+        const auto place = [&](const uint256& txid, uint64_t weight) {
+            const bool behind{m_left_behind.count(txid) != 0};
+            if (behind) left_behind.insert(txid);
+            placed.emplace_back(behind, std::numeric_limits<uint64_t>::max() - weight, Place(basis, txid), txid);
+        };
+        const auto queue = [&] {
             std::sort(placed.begin(), placed.end());
             for (const auto& entry : placed)
-                m_queue.push_back(std::get<2>(entry));
-        }
+                m_queue.push_back(std::get<3>(entry));
+            placed.clear();
+        };
+        for (const uint256& txid : locked)
+            place(txid, 0);
+        queue();
+        for (const auto& [txid, weight] : unlocked)
+            place(txid, weight);
+        queue();
+        m_weights = unlocked;
+        std::sort(m_weights.begin(), m_weights.end());
         m_rank.reserve(m_queue.size());
         for (size_t rank{0}; rank < m_queue.size(); rank++)
             m_rank.emplace_back(m_queue[rank], rank);
@@ -209,6 +235,8 @@ public:
         }
     }
 
+    //! The list in its order
+    [[nodiscard]] const std::vector<uint256>& Queue() const { return m_queue; }
     [[nodiscard]] bool Idle() const { return m_queue.empty() && m_placed.empty() && m_open.empty(); }
     [[nodiscard]] bool HasPlace(const uint256& txid) const { return m_placed.count(txid) != 0; }
     [[nodiscard]] bool PassedOver(const uint256& txid) const { return m_passed.count(txid) != 0; }
@@ -315,16 +343,23 @@ public:
                     most = it;
                 }
             }
-            if (most == m_placed.end() && m_contested.count(for_txid) == 0) {
-                // Or one that the member signed for before it saw another spend of its input, for one that has
-                // none
-                most = std::find_if(m_placed.begin(), m_placed.end(),
-                                    [&](const auto& placed) { return m_contested.count(placed.first) != 0; });
+            const bool been_past{most != m_placed.end()};
+            if (const auto wanted{ListedWeight(for_txid)}; !been_past && wanted) {
+                // Or, of those with no lock, the one that spends the least coin age, for one that spends more: it
+                // stands behind that one in the order of every member, whenever each of them listed it
+                uint64_t least{*wanted};
+                for (auto it = m_placed.begin(); it != m_placed.end(); ++it) {
+                    if (const auto weight{ListedWeight(it->first)}; weight && *weight < least) {
+                        least = *weight;
+                        most = it;
+                    }
+                }
             }
             if (most == m_placed.end()) return false;
             if (most->second.Recent(now)) recent -= most->second.sessions;
             m_passed.insert(most->first);
-            m_left_behind.insert(most->first);
+            // Only what the others were past stands behind from now on
+            if (been_past) m_left_behind.insert(most->first);
             m_open.insert(*most);
             m_placed.erase(most);
             return true;
@@ -388,6 +423,14 @@ private:
         return it->second;
     }
 
+    //! The weight of a listed transaction that has no lock
+    [[nodiscard]] std::optional<uint64_t> ListedWeight(const uint256& txid) const
+    {
+        const auto it{std::lower_bound(m_weights.begin(), m_weights.end(), std::make_pair(txid, uint64_t{0}))};
+        if (it == m_weights.end() || it->first != txid) return std::nullopt;
+        return it->second;
+    }
+
     //! The transactions that waited for this one's lock can be signed for
     void Wake(const uint256& parent)
     {
@@ -401,6 +444,8 @@ private:
     uint256 m_basis;
     std::vector<uint256> m_queue;
     std::vector<std::pair<uint256, size_t>> m_rank;
+    //! The listed transactions that have no lock, each with its weight, by transaction
+    std::vector<std::pair<uint256, uint64_t>> m_weights;
     //! Those whose lock has come since the list was made
     std::set<uint256> m_counted;
     //! The first of the list that was not looked at since it was made
@@ -414,8 +459,6 @@ private:
     bool m_lock_of_this_basis{false};
     //! What was listed when the basis began, sorted
     std::vector<uint256> m_at_basis;
-    //! The listed transactions of which another spend of an input was seen
-    std::set<uint256> m_contested;
     //! The transactions that the member signs for
     std::map<uint256, Entry> m_placed;
     //! Signed for, then passed over or of another basis, and neither locked nor run out since

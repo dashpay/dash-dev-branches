@@ -16,6 +16,7 @@
 #include <vector>
 
 class CBlockIndex;
+class CCoinsView;
 class COutPoint;
 class CTransaction;
 
@@ -120,6 +121,14 @@ std::vector<COutPoint> GetLockInputs(const CTransaction& tx);
  *  Coinbase, quorum commitment and other input-less special transactions cannot be locked or
  *  conflict with a lock. */
 bool HasLockInputs(const CTransaction& tx);
+
+/** The coin age that a transaction which waits without a lock spends, by signing session: its place in the order
+ *  in which quorum members lock such transactions again (RelockWalk::Weight). `coins` are the unspent outputs of
+ *  a chain that has the block at basis_height. A transaction that waits spends only outputs that are unspent
+ *  there or that another waiting transaction makes, and an output that is not in a block below the basis counts
+ *  nothing, so the number is the same at every tip above the basis, with no index and no block read. An asset
+ *  unlock spends no output: a quorum signed it and nobody can make one at will, and it has the most. */
+uint64_t RelockWeight(const CTransaction& tx, const CCoinsView& coins, int basis_height);
 
 using InstantSendLockPtr = std::shared_ptr<InstantSendLock>;
 } // namespace instantsend

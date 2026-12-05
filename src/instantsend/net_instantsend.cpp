@@ -857,21 +857,21 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     // The order in which the members sign comes from a block that all of them have, some blocks below the tip,
     // and not from the tip, which they have at different times (instantsend::RelockWalk).
     m_listed_waiting_at = RelockSeconds();
-    std::vector<uint256> relock_locked, relock_unlocked, relock_contested;
+    std::vector<uint256> relock_locked;
+    std::vector<CTransactionRef> relock_unlocked;
     std::vector<uint256> fetch;
     const int basis_height{instantsend::RelockWalk::BasisHeight(pindex->nHeight)};
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
     if (switch_height != 0 && pindex->nHeight + 1 < switch_height + Params().GetConsensus().nBls24SwitchWindow) {
         const bool signs{m_signer != nullptr && pindex->nHeight + 1 < switch_height};
-        //! The transactions of the mempool, and whether another spend of one of their inputs was seen
-        std::vector<std::pair<CTransactionRef, bool>> entries;
+        std::vector<CTransactionRef> entries;
         {
             LOCK(m_mempool.cs);
             entries.reserve(m_mempool.mapTx.size());
             for (const CTxMemPoolEntry& entry : m_mempool.mapTx)
-                entries.emplace_back(entry.GetSharedTx(), m_mempool.IsContested(entry.GetTx().GetHash()));
+                entries.push_back(entry.GetSharedTx());
         }
-        for (const auto& [tx, contested] : entries) {
+        for (const CTransactionRef& tx : entries) {
             const uint256& txid{tx->GetHash()};
             const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
             if (islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) continue;
@@ -880,13 +880,13 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
             if (!signs) continue;
             if (islock != nullptr) {
                 relock_locked.push_back(txid);
-            } else if (contested) {
-                relock_contested.push_back(txid);
             } else {
-                relock_unlocked.push_back(txid);
+                relock_unlocked.push_back(tx);
             }
         }
     }
+    const uint256 basis{Assert(pindex->GetAncestor(basis_height))->GetBlockHash()};
+    const auto weights{RelockWeights(basis, basis_height, relock_unlocked)};
     LOCK(cs_relock);
     for (auto it = m_list_again.begin(); it != m_list_again.end();) {
         if (WaitsForBls24Lock(*it)) {
@@ -900,15 +900,55 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
     std::erase_if(m_fetch_answered,
                   [&](const auto& entry) { return !std::binary_search(fetch.begin(), fetch.end(), entry.first); });
-    if (!relock_locked.empty() || !relock_unlocked.empty() || !relock_contested.empty()) {
-        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- to lock again: %d with a lock of BLS12-381, %d without a lock, %d of those contested\n",
-                 __func__, relock_locked.size(), relock_unlocked.size() + relock_contested.size(), relock_contested.size());
+    if (!relock_locked.empty() || !weights.empty()) {
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- to lock again: %d with a lock of BLS12-381, %d without a lock\n",
+                 __func__, relock_locked.size(), weights.size());
     }
-    m_relock.SetList(Assert(pindex->GetAncestor(basis_height))->GetBlockHash(), relock_locked, relock_unlocked,
-                     relock_contested);
+    m_relock.SetList(basis, relock_locked, weights);
     m_fetch_queue = std::move(fetch);
     // On from where the last list was left: a list that is made anew every minute is longer than a minute's requests
     m_fetch_next = std::upper_bound(m_fetch_queue.begin(), m_fetch_queue.end(), m_fetch_cursor) - m_fetch_queue.begin();
+}
+
+std::vector<std::pair<uint256, uint64_t>> NetInstantSend::RelockWeights(const uint256& basis, int basis_height,
+                                                                        const std::vector<CTransactionRef>& txs)
+{
+    // What a waiting transaction spends below a basis does not change while it waits: once for each basis
+    std::vector<std::pair<uint256, uint64_t>> weights;
+    weights.reserve(txs.size());
+    std::vector<CTransactionRef> unknown;
+    {
+        LOCK(cs_relock);
+        if (m_relock_weights_basis != basis) {
+            m_relock_weights_basis = basis;
+            m_relock_weights.clear();
+        }
+        for (const CTransactionRef& tx : txs) {
+            if (const auto it{m_relock_weights.find(tx->GetHash())}; it != m_relock_weights.end()) {
+                weights.emplace_back(*it);
+            } else {
+                unknown.push_back(tx);
+            }
+        }
+    }
+    for (size_t begin{0}; begin < unknown.size(); begin += RELOCK_WEIGHTS_AT_ONCE) {
+        LOCK(::cs_main);
+        const CCoinsViewCache& coins{m_chainman.ActiveChainstate().CoinsTip()};
+        for (size_t i{begin}; i < std::min(unknown.size(), begin + RELOCK_WEIGHTS_AT_ONCE); i++) {
+            weights.emplace_back(unknown[i]->GetHash(), instantsend::RelockWeight(*unknown[i], coins, basis_height));
+            LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- %s spends %d below the basis %s at height %d\n", __func__,
+                     weights.back().first.ToString(), weights.back().second, basis.ToString(), basis_height);
+        }
+    }
+    LOCK(cs_relock);
+    if (m_relock_weights_basis == basis) {
+        Uint256HashMap<uint64_t> listed;
+        listed.reserve(weights.size());
+        for (const auto& weight : weights)
+            listed.insert(weight);
+        m_relock_weights = std::move(listed);
+    }
+    return weights;
 }
 
 void NetInstantSend::FetchStep()

@@ -987,7 +987,10 @@ struct RelockModel {
     struct Pair {
         uint256 a, b;
         int64_t came_at{-1};
+        int made_at_height{0};
     };
+    //! What a transaction with no lock spends, for those that are not named in `weights`
+    static constexpr uint64_t WEIGHT{1'000};
 
     const int threshold;
     const size_t sessions_of_a_tx;
@@ -999,10 +1002,11 @@ struct RelockModel {
     std::vector<uint256> all;
     std::vector<uint256> unlocked;
     std::vector<Pair> pairs;
-    //! A member has been offered the other transaction of a pair this long after its own, as nodes that relay
-    //! what they refused for one of their own are; the first `unseeing` members never are
-    int64_t seen_after{3 * TICKS_A_SECOND};
-    size_t unseeing{0};
+    //! What each transaction of a pair spends: the coin age of the input that the two share
+    uint64_t pair_weight{0};
+    //! A block has one of the two this many blocks after the pair was made, and both leave; 0: never
+    int pair_life_blocks{0};
+    Uint256HashMap<uint64_t> weights;
     //! The blocks, and each member's height
     std::vector<uint256> chain;
     std::vector<int> height;
@@ -1045,20 +1049,23 @@ struct RelockModel {
     void List(size_t m)
     {
         const int basis_height{instantsend::RelockWalk::BasisHeight(height[m])};
-        std::vector<uint256> with_lock, without, contested;
+        std::vector<uint256> with_lock;
+        std::vector<std::pair<uint256, uint64_t>> without;
         for (const uint256& txid : all) {
             if (known.count(txid) == 0) with_lock.push_back(txid);
         }
         for (const uint256& txid : unlocked) {
-            if (known.count(txid) == 0) without.push_back(txid);
+            if (known.count(txid) != 0) continue;
+            const auto weight{weights.find(txid)};
+            without.emplace_back(txid, weight == weights.end() ? WEIGHT : weight->second);
         }
         for (const Pair& pair : pairs) {
-            // Not before it has reached the members
+            // Not before it has reached the members, nor when a block has one of the two
             if (pair.came_at < 0) continue;
-            (m >= unseeing && tick - pair.came_at >= seen_after ? contested : without)
-                .push_back(m < walks.size() / 2 ? pair.a : pair.b);
+            if (pair_life_blocks != 0 && height[m] >= pair.made_at_height + pair_life_blocks) continue;
+            without.emplace_back(m < walks.size() / 2 ? pair.a : pair.b, pair_weight);
         }
-        walks[m].SetList(chain[basis_height], with_lock, without, contested);
+        walks[m].SetList(chain[basis_height], with_lock, without);
         listed_at[m] = tick;
     }
     void ListAll()
@@ -1120,11 +1127,12 @@ struct RelockModel {
 
     /** Runs with a block every `block_seconds`, which member m has (m % 5) ticks after the first, and the first
      *  `late_members` another `late_seconds` after that. Each member lists at each block it gets and every minute.
-     *  With `ground` a payer makes that many pairs at every block, half of them to stand first under the basis
-     *  that the block's height has and half under the one that comes next, and they reach every member five
-     *  seconds after the block. Returns the seconds after which every member had every lock, or -1. */
+     *  With `ground` a payer makes that many pairs at every block until `ground_until_seconds`, half of them to
+     *  stand first among those that spend as much under the basis that the block's height has and half under the
+     *  one that comes next, and they reach every member five seconds after the block. Returns the seconds after
+     *  which every member had every lock, or -1. */
     int64_t Run(int64_t limit_seconds, int64_t block_seconds, size_t late_members = 0, int64_t late_seconds = 0,
-                int ground = 0)
+                int ground = 0, int64_t ground_until_seconds = std::numeric_limits<int64_t>::max())
     {
         using instantsend::RelockWalk;
         struct Arrival {
@@ -1145,7 +1153,7 @@ struct RelockModel {
                 }
                 const uint256 targets[2]{chain[RelockWalk::BasisHeight(at_height)],
                                          chain[at_height / RelockWalk::BASIS_BLOCKS * RelockWalk::BASIS_BLOCKS]};
-                for (int i{0}; i < ground; i++) {
+                for (int i{0}; i < ground && tick / TICKS_A_SECOND < ground_until_seconds; i++) {
                     const auto first_of = [&] {
                         uint256 txid;
                         do {
@@ -1154,7 +1162,7 @@ struct RelockModel {
                         return txid;
                     };
                     pairs_on_the_way.emplace_back(tick + 5 * TICKS_A_SECOND, pairs.size());
-                    pairs.push_back({first_of(), first_of()});
+                    pairs.push_back({first_of(), first_of(), -1, at_height});
                 }
             }
             std::erase_if(pairs_on_the_way, [&](const auto& arrival) {
@@ -1240,7 +1248,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     RelockModel apart{model()};
     apart.chain = together.chain;
     for (size_t m{0}; m < 4; m++)
-        apart.walks[m].SetList(basis, m < 2 ? even : odd, {}, {});
+        apart.walks[m].SetList(basis, m < 2 ? even : odd, {});
     BOOST_CHECK_EQUAL(apart.RunTo(3), -1);
     BOOST_CHECK_EQUAL(apart.known.size(), 0U);
     apart.ListAll();
@@ -1288,7 +1296,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     std::vector<uint256> with_one_more{all};
     with_one_more.push_back(extra);
     for (size_t m{0}; m < 4; m++)
-        short_of_signers.walks[m].SetList(basis, m < 2 ? with_one_more : all, {}, {});
+        short_of_signers.walks[m].SetList(basis, m < 2 ? with_one_more : all, {});
     bool passed_over{false};
     while (short_of_signers.tick < 400 * RelockModel::TICKS_A_SECOND && !short_of_signers.Done()) {
         short_of_signers.Tick();
@@ -1310,9 +1318,9 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     // No block changes that, and under the next basis it is signed for anew
     const size_t open_then{short_of_signers.walks[0].OpenSessions()};
     for (size_t m{0}; m < 2; m++) {
-        short_of_signers.walks[m].SetList(basis, {extra}, {}, {});
+        short_of_signers.walks[m].SetList(basis, {extra}, {});
         BOOST_CHECK(short_of_signers.walks[m].HasPlace(extra) && !short_of_signers.walks[m].PassedOver(extra));
-        short_of_signers.walks[m].SetList(InsecureRand256(), {extra}, {}, {});
+        short_of_signers.walks[m].SetList(InsecureRand256(), {extra}, {});
         BOOST_CHECK(!short_of_signers.walks[m].HasPlace(extra) && !short_of_signers.walks[m].PassedOver(extra));
     }
     short_of_signers.Tick();
@@ -1363,9 +1371,9 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
                     return 2;
                 });
         };
-        carried.SetList(InsecureRand256(), {parent}, {}, {});
+        carried.SetList(InsecureRand256(), {parent}, {});
         step();
-        carried.SetList(basis, ordered, {}, {});
+        carried.SetList(basis, ordered, {});
         step();
         // The twelve between the two have the budget, and the parent's sessions are those of the basis before
         BOOST_CHECK_EQUAL(signed_for, 13U);
@@ -1382,7 +1390,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     // more than MAX_OPEN sessions however many bases it is given. Nothing locks here: one member alone.
     RelockModel burst{model()};
     for (int bases{0}; bases < 10; bases++) {
-        burst.walks[0].SetList(InsecureRand256(), all, {}, {});
+        burst.walks[0].SetList(InsecureRand256(), all, {});
         burst.Step(0);
         BOOST_CHECK(burst.walks[0].PlacedSessions() <= RelockWalk::SESSION_BUDGET);
         BOOST_CHECK(burst.walks[0].OpenSessions() <= RelockWalk::MAX_OPEN);
@@ -1391,19 +1399,26 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     BOOST_CHECK_EQUAL(burst.walks[0].OpenSessions(), RelockWalk::MAX_OPEN);
     BOOST_CHECK(burst.starts >= RelockWalk::MAX_OPEN / 2);
     // A list that is made again under the same basis signs for nothing again
-    burst.walks[0].SetList(basis, all, {}, {});
+    burst.walks[0].SetList(basis, all, {});
     burst.Step(0);
     const size_t burst_starts{burst.starts};
-    burst.walks[0].SetList(basis, all, {}, {});
+    burst.walks[0].SetList(basis, all, {});
     burst.Step(0);
     BOOST_CHECK_EQUAL(burst.starts, burst_starts);
 
-    // The transactions that have a lock of BLS12-381 come before those that have none, and of those the ones of
-    // which another spend of an input was seen come last; each part in the order of the basis
+    // The transactions that have a lock of BLS12-381 come before those that have none, in the order of the
+    // basis. Those that have none are in the order of the coin age they spend, the most first, and in the order
+    // of the basis where that is equal: the first three spend 9, the next three 5, and the rest nothing.
     RelockWalk classes;
     std::vector<uint256> order;
-    classes.SetList(basis, {all.begin(), all.begin() + 4}, {all.begin() + 4, all.begin() + 7},
-                    {all.begin() + 7, all.begin() + 30});
+    {
+        std::vector<std::pair<uint256, uint64_t>> without;
+        for (size_t i{4}; i < 30; i++)
+            without.emplace_back(all[i], i < 7 ? 9 : i < 10 ? 5 : 0);
+        // Whatever order they are given in
+        std::reverse(without.begin(), without.end());
+        classes.SetList(basis, {all.begin(), all.begin() + 4}, without);
+    }
     classes.Step(
         0, [](const uint256&) { return true; },
         [&](const uint256& txid, uint256&) {
@@ -1414,13 +1429,33 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     for (size_t i{0}; i < order.size(); i++) {
         const auto part_of = [&](const uint256& txid) {
             const auto at{std::find(all.begin(), all.end(), txid) - all.begin()};
-            return at < 4 ? 0 : at < 7 ? 1 : 2;
+            return at < 4 ? 0 : at < 7 ? 1 : at < 10 ? 2 : 3;
         };
-        BOOST_CHECK_EQUAL(part_of(order[i]), i < 4 ? 0 : i < 7 ? 1 : 2);
+        BOOST_CHECK_EQUAL(part_of(order[i]), i < 4 ? 0 : i < 7 ? 1 : i < 10 ? 2 : 3);
         if (i > 0 && part_of(order[i - 1]) == part_of(order[i])) {
             BOOST_CHECK(RelockWalk::Place(basis, order[i - 1]) < RelockWalk::Place(basis, order[i]));
         }
     }
+    BOOST_CHECK(std::equal(order.begin(), order.end(), classes.Queue().begin()));
+
+    // What a transaction spends: the value of each coin below the basis times the blocks it is below it, by
+    // session. A coin at the basis or above it counts nothing, and neither does one that is in no block.
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}}, 2, 100), 500U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}, {7, 99}, {1'000, 100}, {1'000, 101}, {1'000, -1}}, 2, 100), 503U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}, {7, 99}}, 3, 100), 335U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({}, 1, 100), 0U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}}, 0, 100), 0U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{-5, 90}}, 1, 100), 0U);
+    // A thousand coins from two million blocks below fit the number. A hundred thousand do not, nor does all
+    // the money there is: the sum stops at the most, on every member alike
+    constexpr uint64_t MOST{std::numeric_limits<uint64_t>::max()};
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{int64_t{1'000} * 100'000'000, 0}}, 1, 2'000'000),
+                      uint64_t{1'000} * 100'000'000 * 2'000'000);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{int64_t{100'000} * 100'000'000, 0}}, 1, 2'000'000), MOST);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{int64_t{21'000'000} * 100'000'000, 0}}, 1, 4'000'000), MOST);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{std::numeric_limits<int64_t>::max(), 0}}, 1, 3), MOST);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{std::numeric_limits<int64_t>::max(), 0}, {std::numeric_limits<int64_t>::max(), 1}}, 2, 2),
+                      MOST / 2);
 
     // What a member has passed over once stands behind what it has not, under every basis: a transaction that
     // is never locked is not among the first of every order
@@ -1436,7 +1471,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
             memory.Step(
                 0, [&](const uint256& txid) { return gone.count(txid) == 0; }, [](const uint256&, uint256&) { return size_t{2}; });
         };
-        memory.SetList(basis, ordered, {}, {});
+        memory.SetList(basis, ordered, {});
         step();
         BOOST_CHECK(memory.HasPlace(never));
         // Transactions that stand behind it are locked. The member takes the next ones for them and then needs a
@@ -1459,9 +1494,9 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
             };
             // The last of the list are signed for under one basis, and locked under the next, where they stand
             // behind what the member signs for
-            other_order.SetList(InsecureRand256(), {ordered.end() - 6, ordered.end()}, {}, {});
+            other_order.SetList(InsecureRand256(), {ordered.end() - 6, ordered.end()}, {});
             other_step();
-            other_order.SetList(basis, ordered, {}, {});
+            other_order.SetList(basis, ordered, {});
             other_step();
             for (auto it = ordered.end() - 6; it != ordered.end(); ++it) {
                 locked.insert(*it);
@@ -1481,12 +1516,12 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
         for (const uint256& txid : ordered) {
             if (gone.count(txid) == 0) waiting.push_back(txid);
         }
-        memory.SetList(other, waiting, {}, {});
+        memory.SetList(other, waiting, {});
         step();
         BOOST_CHECK(!memory.HasPlace(never) && !memory.PassedOver(never));
         // A member that has no such memory, as after a restart, signs for it first
         RelockWalk restarted;
-        restarted.SetList(other, waiting, {}, {});
+        restarted.SetList(other, waiting, {});
         restarted.Step(
             0, [&](const uint256& txid) { return gone.count(txid) == 0; }, [](const uint256&, uint256&) { return size_t{2}; });
         BOOST_CHECK(restarted.HasPlace(never));
@@ -1516,7 +1551,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
             return std::none_of(ordered.begin() + first, ordered.begin() + last,
                                 [&](const uint256& txid) { return stale.HasPlace(txid); });
         };
-        stale.SetList(basis, ordered, {}, {});
+        stale.SetList(basis, ordered, {});
         step(0);
         BOOST_CHECK(placed(0, 12) && none_placed(12, 40));
         // The last three of those are locked: the nine before them have been passed by the others
@@ -1580,7 +1615,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
             held.Step(
                 now, [](const uint256&) { return true; }, [](const uint256&, uint256&) { return size_t{2}; });
         };
-        held.SetList(basis, listed, {}, {});
+        held.SetList(basis, listed, {});
         // Twelve at once, twelve more each time the sessions of the last have run out, and there the member stops
         step(0);
         step(RelockWalk::RETRY_SECONDS);
@@ -1593,7 +1628,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
         // the third: the first 24 stand behind the other sixteen, which are in the order of the new basis. The
         // member signs for those when the sessions of the basis before have run out.
         const uint256 next{InsecureRand256()};
-        held.SetList(next, listed, {}, {});
+        held.SetList(next, listed, {});
         step(4 * RelockWalk::RETRY_SECONDS);
         BOOST_CHECK_EQUAL(held.PlacedSessions(), 0U);
         BOOST_CHECK_EQUAL(held.OpenSessions(), RelockWalk::MAX_OPEN);
@@ -1611,10 +1646,10 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
             quick.Step(
                 now, [](const uint256&) { return true; }, [](const uint256&, uint256&) { return size_t{2}; });
         };
-        quick.SetList(basis, listed, {}, {});
+        quick.SetList(basis, listed, {});
         quick_step(0);
         quick_step(RelockWalk::STALE_SECONDS - 1);
-        quick.SetList(next, listed, {}, {});
+        quick.SetList(next, listed, {});
         quick_step(RelockWalk::STALE_SECONDS - 1 + RelockWalk::RETRY_SECONDS);
         const std::vector<uint256> reordered{ordered_by(next, listed)};
         for (size_t i{0}; i < reordered.size(); i++)
@@ -1628,14 +1663,14 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
                 now, [&](const uint256& txid) { return locked.count(txid) == 0; },
                 [](const uint256&, uint256&) { return size_t{2}; });
         };
-        slow.SetList(basis, listed, {}, {});
+        slow.SetList(basis, listed, {});
         slow_step(0);
         locked.insert(ordered[11]);
         slow.Locked(ordered[11]);
         slow_step(RelockWalk::RETRY_SECONDS);
         slow_step(2 * RelockWalk::RETRY_SECONDS);
         slow_step(4 * RelockWalk::RETRY_SECONDS);
-        slow.SetList(next, listed, {}, {});
+        slow.SetList(next, listed, {});
         slow_step(5 * RelockWalk::RETRY_SECONDS);
         std::vector<uint256> waiting{listed};
         std::erase(waiting, ordered[11]);
@@ -1658,9 +1693,9 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
                 now, [&](const uint256& txid) { return locked.count(txid) == 0; },
                 [](const uint256&, uint256&) { return size_t{2}; });
         };
-        since.SetList(basis, listed, {}, {});
+        since.SetList(basis, listed, {});
         since_step(0);
-        since.SetList(basis, with_came, {}, {});
+        since.SetList(basis, with_came, {});
         since_step(1);
         BOOST_CHECK(since.HasPlace(came));
         locked.insert(came);
@@ -1670,7 +1705,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
         since_step(4 * RelockWalk::RETRY_SECONDS);
         for (size_t i{0}; i < 40; i++)
             BOOST_CHECK_EQUAL(since.HasPlace(ordered[i]), i < 36);
-        since.SetList(next, listed, {}, {});
+        since.SetList(next, listed, {});
         since_step(5 * RelockWalk::RETRY_SECONDS);
         for (size_t i{0}; i < 24; i++)
             BOOST_CHECK(!since.HasPlace(ordered[i]) && !since.PassedOver(ordered[i]));
@@ -1678,44 +1713,59 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
             BOOST_CHECK_EQUAL(since.HasPlace(fresh[i]), i < 12);
     }
 
-    // A transaction that the member signed for before it saw another spend of its input gives its place to one
-    // of which no such spend was seen, without a lock; to another such it does not
+    // A transaction with no lock that the member signed for gives its place to one that spends more coin age
+    // when that one needs it, without a lock: the one that spends the least first. To one that spends as much
+    // or less it does not, and it stands behind nothing for it afterwards.
     {
         const std::vector<uint256> listed{all.begin(), all.begin() + 40};
         std::vector<uint256> ordered{listed};
         std::sort(ordered.begin(), ordered.end(), [&](const uint256& a, const uint256& b) {
             return RelockWalk::Place(basis, a) < RelockWalk::Place(basis, b);
         });
-        const std::vector<uint256> first{ordered.begin(), ordered.begin() + 36};
-        const std::vector<uint256> last{ordered.begin() + 36, ordered.end()};
-        for (const bool others_wait : {true, false}) {
-            RelockWalk seen;
+        const auto weighing = [&](uint64_t first_36, uint64_t last_4) {
+            std::vector<std::pair<uint256, uint64_t>> list;
+            for (size_t i{0}; i < ordered.size(); i++)
+                list.emplace_back(ordered[i], i < 36 ? first_36 : last_4);
+            return list;
+        };
+        for (const bool others_spend_more : {true, false}) {
+            RelockWalk held;
             const auto step = [&](int64_t now) {
-                seen.Step(
+                held.Step(
                     now, [](const uint256&) { return true; }, [](const uint256&, uint256&) { return size_t{2}; });
             };
-            // The member has signed for 36 and keeps as many sessions open as it may
-            seen.SetList(basis, {}, listed, {});
+            // The member has signed for 36 and keeps as many sessions open as it may; four came after them
+            held.SetList(basis, {}, weighing(3, 3));
             step(0);
             step(RelockWalk::RETRY_SECONDS);
             step(2 * RelockWalk::RETRY_SECONDS);
-            BOOST_CHECK_EQUAL(seen.OpenSessions(), RelockWalk::MAX_OPEN);
-            // Then it sees another spend of each of the 36, or of all 40
-            if (others_wait) {
-                seen.SetList(basis, {}, last, first);
-            } else {
-                seen.SetList(basis, {}, {}, listed);
-            }
+            BOOST_CHECK_EQUAL(held.OpenSessions(), RelockWalk::MAX_OPEN);
+            for (size_t i{0}; i < 40; i++)
+                BOOST_CHECK_EQUAL(held.HasPlace(ordered[i]), i < 36);
+            // The four spend more than the 36, or less
+            held.SetList(basis, {}, weighing(3, others_spend_more ? 4 : 2));
             step(2 * RelockWalk::RETRY_SECONDS + 1);
             for (size_t i{0}; i < 36; i++) {
-                BOOST_CHECK_EQUAL(seen.HasPlace(ordered[i]), !others_wait);
-                BOOST_CHECK_EQUAL(seen.PassedOver(ordered[i]), others_wait);
+                BOOST_CHECK_EQUAL(held.HasPlace(ordered[i]), !others_spend_more);
+                BOOST_CHECK_EQUAL(held.PassedOver(ordered[i]), others_spend_more);
             }
             // Their sessions are open until they have run out; then the other four are signed for
-            BOOST_CHECK_EQUAL(seen.OpenSessions(), RelockWalk::MAX_OPEN);
+            BOOST_CHECK_EQUAL(held.OpenSessions(), RelockWalk::MAX_OPEN);
             step(3 * RelockWalk::RETRY_SECONDS + 1);
             for (size_t i{36}; i < 40; i++)
-                BOOST_CHECK_EQUAL(seen.HasPlace(ordered[i]), others_wait);
+                BOOST_CHECK_EQUAL(held.HasPlace(ordered[i]), others_spend_more);
+            if (!others_spend_more) continue;
+            // Under the next basis the 36 are in their order again, behind the four and before one that spends
+            // nothing: they were passed over for those that spend more, not because the others were past them
+            const uint256 next{InsecureRand256()};
+            auto list{weighing(3, 4)};
+            list.emplace_back(all[40], 0);
+            held.SetList(next, {}, list);
+            const auto& queue{held.Queue()};
+            BOOST_REQUIRE_EQUAL(queue.size(), 41U);
+            for (size_t i{0}; i < 4; i++)
+                BOOST_CHECK(std::find(ordered.begin() + 36, ordered.end(), queue[i]) != ordered.end());
+            BOOST_CHECK(queue.back() == all[40]);
         }
     }
 
@@ -1723,7 +1773,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     // inputs, five sessions each, one fewer and those of one transaction can be
     {
         RelockWalk wide;
-        wide.SetList(basis, all, {}, {});
+        wide.SetList(basis, all, {});
         size_t most{0};
         for (int64_t now{0}; now < 10 * RelockWalk::RETRY_SECONDS; now += 13) {
             wide.Step(
@@ -1796,30 +1846,58 @@ BOOST_AUTO_TEST_CASE(locking_again_while_a_payer_makes_transactions_for_the_firs
     // 45 of 60 and 2,000 transactions with no lock. A payer knows the block that gives the order as soon as it
     // is mined and makes pairs of transactions that spend the same input, one for each half of the members, so
     // that neither is ever locked, whose places under that block begin with a zero byte: 200 pairs at every
-    // block. On the head that the seventh review read, where the order was that of the tip, 60 such pairs a
-    // block left 293 of the 2,000 waiting after four hours. Each member is offered the other transaction of a
-    // pair by the nodes that have it, and from then on its own stands behind every transaction of which it has
-    // seen no other spend, whenever the pair came and whatever the member's chain was then.
-    const auto run = [](int ground, int64_t seen_after_seconds, size_t unseeing) {
+    // block. On the head that the seventh review read, where the order was that of the hashes under the tip, 60
+    // such pairs a block left 293 of the 2,000 waiting after four hours. The order is that of the coin age a
+    // transaction spends, which a payer cannot try until it is large, and of the hashes only where that is
+    // equal. No member is told anything of a pair, so there is nothing that one member knows of it and another
+    // does not.
+    struct Result {
+        int64_t all_after;
+        size_t locked;
+        size_t heavy_locked;
+    };
+    //! `heavy` of the 2,000 spend ten times what the others do. A pair is in the members' lists until the
+    //! second block after it was made has one of the two, or for ever.
+    const auto run = [](int ground, uint64_t pair_weight, size_t heavy = 0,
+                        int64_t ground_until_seconds = std::numeric_limits<int64_t>::max(), int pair_life_blocks = 2) {
         FastRandomContext rng{uint256{43}};
         SeedInsecureRand(SeedRand::ZEROS);
         RelockModel model{60, 45, 3, 1.0, 0.5};
         for (int i{0}; i < 2000; i++)
             model.unlocked.push_back(rng.rand256());
-        model.seen_after = seen_after_seconds * RelockModel::TICKS_A_SECOND;
-        model.unseeing = unseeing;
-        const int64_t after{model.Run(/*limit_seconds=*/4 * 3600, /*block_seconds=*/150, 0, 0, ground)};
+        for (size_t i{0}; i < heavy; i++)
+            model.weights.emplace(model.unlocked[i], 10 * RelockModel::WEIGHT);
+        model.pair_weight = pair_weight;
+        model.pair_life_blocks = pair_life_blocks;
+        const int64_t after{model.Run(/*limit_seconds=*/4 * 3600, /*block_seconds=*/150, 0, 0, ground, ground_until_seconds)};
         BOOST_CHECK(model.most_open <= instantsend::RelockWalk::MAX_OPEN);
-        return after;
+        size_t heavy_locked{0};
+        for (size_t i{0}; i < heavy; i++)
+            heavy_locked += model.known.count(model.unlocked[i]);
+        return Result{after, model.known.size(), heavy_locked};
     };
-    const int64_t alone{run(0, 3, 0)};
+    const int64_t alone{run(0, 0).all_after};
     BOOST_CHECK(alone > 0 && alone < 2000 * 2 / 8);
-    const int64_t beside_pairs{run(200, 3, 0)};
-    BOOST_CHECK_MESSAGE(beside_pairs > 0 && beside_pairs <= alone + 2, beside_pairs << " s against " << alone);
-    // Members that learn of the other transaction half a minute after their own have signed for some of the
-    // pairs by then, and give those places up when they learn
-    const int64_t seen_late{run(200, 30, 0)};
-    BOOST_CHECK_MESSAGE(seen_late > 0 && seen_late <= alone * 2, seen_late << " s against " << alone);
+    // Pairs that spend coins younger than the basis, or less coin age than the transactions that wait, and
+    // that no block ever takes: as alone
+    for (const uint64_t pair_weight : {uint64_t{0}, RelockModel::WEIGHT - 1}) {
+        const int64_t beside_pairs{run(200, pair_weight, 0, std::numeric_limits<int64_t>::max(), /*pair_life_blocks=*/0).all_after};
+        BOOST_CHECK_MESSAGE(beside_pairs > 0 && beside_pairs <= alone + 2, beside_pairs << " s against " << alone);
+    }
+    // What is still the payer's: pairs that spend more coin age than a waiting transaction stand before it, for
+    // as long as the payer makes them, 24 at every block here. The transactions that spend more than the pairs
+    // are locked as if there were no payer, and the others when the payer has stopped.
+    const Result outspent{run(24, 2 * RelockModel::WEIGHT, /*heavy=*/500)};
+    BOOST_CHECK_EQUAL(outspent.all_after, -1);
+    BOOST_CHECK_EQUAL(outspent.heavy_locked, 500U);
+    BOOST_CHECK_MESSAGE(outspent.locked < 1000, outspent.locked);
+    const Result stopped{run(24, 2 * RelockModel::WEIGHT, /*heavy=*/500, /*ground_until_seconds=*/3600)};
+    BOOST_CHECK_MESSAGE(stopped.all_after > 3600 && stopped.all_after <= 3600 + 2 * alone, stopped.all_after << " s");
+    // Fewer pairs than fill a member's sessions do not hold the others back for good: the members pass them over
+    // when three locks have come behind them, or when their sessions have run out and the next are signed for
+    // (in this model every member is at the same step, and it is the second; 635 s)
+    const int64_t few{run(8, 2 * RelockModel::WEIGHT).all_after};
+    BOOST_CHECK_MESSAGE(few > 0 && few <= 2 * alone, few << " s against " << alone);
 }
 
 BOOST_AUTO_TEST_CASE(ehf_signal_version_2)
@@ -2458,6 +2536,75 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
 }
 
 //! A node with a chain on which the deployment is active
+BOOST_FIXTURE_TEST_CASE(coin_age_of_a_waiting_transaction_is_the_same_at_every_tip, TestChain100Setup)
+{
+    // The order in which quorum members lock again what waits without a lock is that of the coin age a
+    // transaction spends below the basis (instantsend::RelockWeight). A member reads it from its own unspent
+    // outputs, and members whose tips differ read the same number: a waiting transaction spends what is unspent
+    // on every chain that has the basis, or what another waiting transaction makes.
+    using instantsend::RelockWalk;
+    const auto weight = [&](const CMutableTransaction& tx, int basis_height) {
+        LOCK(::cs_main);
+        return instantsend::RelockWeight(CTransaction{tx}, m_node.chainman->ActiveChainstate().CoinsTip(), basis_height);
+    };
+    const auto spending = [](const std::vector<COutPoint>& outpoints) {
+        CMutableTransaction tx;
+        for (const COutPoint& outpoint : outpoints)
+            tx.vin.emplace_back(outpoint);
+        tx.vout.emplace_back(1, CScript{} << OP_TRUE);
+        return tx;
+    };
+    const CScript script{CScript{} << ToByteVector(coinbaseKey.GetPubKey()) << OP_CHECKSIG};
+    //! The coinbases of blocks 5 and 20
+    const COutPoint old_coin{m_coinbase_txns[4]->GetHash(), 0}, younger_coin{m_coinbase_txns[19]->GetHash(), 0};
+    const uint64_t value{static_cast<uint64_t>(m_coinbase_txns[4]->vout[0].nValue)};
+    BOOST_REQUIRE_EQUAL(m_coinbase_txns[19]->vout[0].nValue, m_coinbase_txns[4]->vout[0].nValue);
+
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return m_node.chainman->ActiveHeight()), 100);
+    const int basis{RelockWalk::BasisHeight(100)};
+    BOOST_REQUIRE_EQUAL(basis, 88);
+    const auto one{spending({old_coin})}, two{spending({old_coin, younger_coin})};
+    BOOST_CHECK_EQUAL(weight(one, basis), value * (88 - 5) / 2);
+    BOOST_CHECK_EQUAL(weight(two, basis), (value * (88 - 5) + value * (88 - 20)) / 3);
+
+    // A member that is three blocks ahead has the same basis, and reads the same
+    std::vector<CBlock> blocks;
+    for (int i{0}; i < 3; i++)
+        blocks.push_back(CreateAndProcessBlock({}, script));
+    BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return m_node.chainman->ActiveHeight()), 103);
+    BOOST_CHECK_EQUAL(RelockWalk::BasisHeight(103), basis);
+    BOOST_CHECK_EQUAL(weight(one, basis), value * (88 - 5) / 2);
+    BOOST_CHECK_EQUAL(weight(two, basis), (value * (88 - 5) + value * (88 - 20)) / 3);
+
+    // An output that is in a block at the basis or above it counts nothing, at a member that has the block; one
+    // that is in no block counts nothing, which is what a member reads that does not have the block yet
+    const COutPoint young{blocks[0].vtx[0]->GetHash(), 0}, unmined{InsecureRand256(), 0};
+    //! The coinbase of the basis block itself
+    const COutPoint at_basis{m_coinbase_txns[87]->GetHash(), 0};
+    BOOST_CHECK_EQUAL(weight(spending({young}), basis), 0U);
+    BOOST_CHECK_EQUAL(weight(spending({unmined}), basis), 0U);
+    BOOST_CHECK_EQUAL(weight(spending({at_basis}), basis), 0U);
+    BOOST_CHECK_EQUAL(weight(spending({old_coin, young}), basis), value * (88 - 5) / 3);
+    BOOST_CHECK_EQUAL(weight(spending({old_coin, unmined}), basis), value * (88 - 5) / 3);
+
+    // The next basis is the same for the members above it, and everything below it is older by its eight blocks
+    blocks.push_back(CreateAndProcessBlock({}, script));
+    BOOST_CHECK_EQUAL(RelockWalk::BasisHeight(104), 96);
+    BOOST_CHECK_EQUAL(weight(one, 96), value * (96 - 5) / 2);
+    BOOST_CHECK_EQUAL(weight(spending({at_basis}), 96), value * (96 - 88) / 2);
+    // A member that is still below it has the basis before, and the number of that
+    BOOST_CHECK_EQUAL(weight(one, basis), value * (88 - 5) / 2);
+
+    // An asset unlock spends no output; a quorum signed it and nobody can make one at will
+    CMutableTransaction unlock;
+    unlock.nVersion = CTransaction::SPECIAL_VERSION;
+    unlock.nType = TRANSACTION_ASSET_UNLOCK;
+    unlock.vExtraPayload.assign(ASSET_UNLOCK_PAYLOAD_SIZE, 0);
+    unlock.vExtraPayload[0] = 1;
+    BOOST_REQUIRE(IsAssetUnlockPayload(unlock));
+    BOOST_CHECK_EQUAL(weight(unlock, basis), std::numeric_limits<uint64_t>::max());
+}
+
 struct Bls24ActiveChainSetup : TestChain100Setup {
     Bls24ActiveChainSetup() :
         TestChain100Setup{ChainType::REGTEST, {"-bls24activationheight=50"}}

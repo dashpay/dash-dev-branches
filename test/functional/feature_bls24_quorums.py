@@ -17,6 +17,7 @@ import importlib.util
 from io import BytesIO
 import os
 import random
+import re
 import shutil
 import struct
 import time
@@ -243,6 +244,7 @@ class Bls24QuorumsTest(DashTestFramework):
         return addresses
 
     def run_test(self):
+        self.coin_spent_by = {}
         self.nodes[0].sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
         self.nodes[0].sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.nodes[0].sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
@@ -612,7 +614,33 @@ class Bls24QuorumsTest(DashTestFramework):
         change = utxo["amount"] - amount - Decimal("0.001")
         raw = node.createrawtransaction([{"txid": utxo["txid"], "vout": utxo["vout"]}],
                                         {address: str(amount), node.getrawchangeaddress(): str(change)})
-        return node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
+        txid = node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
+        # The value of the one coin it spends, in duffs, and the height of that coin's block
+        self.coin_spent_by[txid] = (int(utxo["amount"] * COIN), node.getblockcount() - utxo["confirmations"] + 1)
+        return txid
+
+    def check_coin_age_order(self, nodes, txids):
+        """The order in which the members sign for what waits with no lock is that of the coin age a transaction
+        spends below the basis, by signing session. Each masternode reads that from its own unspent outputs: all of
+        them the same number for a transaction under a basis, whatever their tips were, and the number the chain
+        gives."""
+        line = re.compile(r"RelockWeights -- ([0-9a-f]{64}) spends (\d+) below the basis ([0-9a-f]{64}) at height (\d+)")
+        read = {}
+        for n in nodes:
+            with open(n.debug_log_path, encoding="utf-8") as log:
+                for txid, weight, basis, basis_height in line.findall(log.read()):
+                    if txid in txids:
+                        read.setdefault((txid, basis, int(basis_height)), {})[n.index] = int(weight)
+        for txid in txids:
+            assert sum(len(by_node) for (of, _, _), by_node in read.items() if of == txid) >= 2, read
+        for (txid, basis, basis_height), by_node in read.items():
+            value, coin_height = self.coin_spent_by[txid]
+            assert_equal(nodes[0].getblockhash(basis_height), basis)
+            # One input: two signing sessions
+            expected = value * (basis_height - coin_height) // 2 if coin_height < basis_height else 0
+            assert expected > 0
+            assert_equal(set(by_node.values()), {expected})
+        self.log.info(f"{len(read)} readings of the coin age of {len(txids)} transactions, each the same on every masternode that made it")
 
     def chain_with_children_first(self):
         """A transaction and twelve that spend it, each with a hash below its parent's: what waits is locked again
@@ -800,6 +828,7 @@ class Bls24QuorumsTest(DashTestFramework):
                        for n in connected for start in range(0, len(waiting), 100))
         self.wait_until(locked_again, timeout=60 + 2 * len(waiting))
         self.log.info(f"{len(waiting)} transactions locked again on all nodes {time.time() - relock_started:.1f} s after the deciding block")
+        self.check_coin_age_order(connected, self.unlocked_at_decision)
         for n in connected:
             for bls12_lock in self.bls12_locks:
                 assert self.is_locked(n, bls12_lock["txid"])
