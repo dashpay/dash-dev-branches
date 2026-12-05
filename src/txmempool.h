@@ -603,6 +603,11 @@ public:
     bool IsContested(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs) { return m_contested.count(txid) != 0; }
     //! How often a transaction of the pool became contested
     uint64_t ContestedMarks() const { return m_contested_marks; }
+    std::set<uint256> GetContested() const
+    {
+        LOCK(cs);
+        return m_contested;
+    }
 
     /** Returns an iterator to the given hash, if found */
     std::optional<txiter> GetIter(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);

@@ -5,9 +5,9 @@
 """A node that refuses a transaction for one of its mempool tells its peers of it, once.
 
 The nodes that have one of two spends of an input learn of the other from that, also those none of whose
-peers has it: the node says of its own transaction that it is contested (the debug log is where that shows),
-and relays the one it refused to the peers, which do the same. A second spend is not relayed again, one that
-is not signed for the input says nothing, and neither does a test of acceptance.
+peers has it: the node says of its own transaction that it is contested (getmempoolentry), and relays the one
+it refused to the peers, which do the same. A second spend is not relayed again, one that is not signed for
+the input says nothing, and neither does a test of acceptance. A node that is restarted knows it still.
 """
 
 from decimal import Decimal
@@ -23,9 +23,8 @@ class ConflictingSpendTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 3
 
-    def marked(self, node, spend, of):
-        with open(node.debug_log_path, encoding="utf-8") as log:
-            return f"{spend} spends an input of {of}, which is in the mempool and is contested from now" in log.read()
+    def contested(self, node, tx):
+        return node.getmempoolentry(tx["txid"])["contested"]
 
     def run_test(self):
         # A line: the last node has no peer but the middle one
@@ -52,12 +51,13 @@ class ConflictingSpendTest(BitcoinTestFramework):
 
         self.log.info("Another spend, sent to the node in the middle: all three know of it")
         first, second, third = two_spends(third=True)
+        assert not any(self.contested(node, first) for node in self.nodes)
         sender.send_and_ping(msg_tx(second["tx"]))
-        assert self.marked(middle, second["txid"], first["txid"])
+        assert self.contested(middle, first)
 
         def everywhere():
             self.bump_mocktime(5)
-            return all(self.marked(node, second["txid"], first["txid"]) for node in self.nodes)
+            return all(self.contested(node, first) for node in self.nodes)
         self.wait_until(everywhere)
         self.wait_until(lambda: announced(second))
         for node in self.nodes:
@@ -67,24 +67,30 @@ class ConflictingSpendTest(BitcoinTestFramework):
         sender.send_and_ping(msg_tx(third["tx"]))
         for _ in range(3):
             assert not announced(third)
-        for node in self.nodes:
-            assert not self.marked(node, third["txid"], first["txid"])
+
+        self.log.info("A node that is restarted knows it of the transactions it loads again")
+        self.restart_node(2)
+        assert_equal(far.getrawmempool(), [first["txid"]])
+        assert self.contested(far, first)
+        self.connect_nodes(2, 1)
 
         self.log.info("A spend that is not signed for the input says nothing of the transaction")
+        contested_before = first
         first, second = two_spends()
         forged = second["tx"]
         forged.vout[0].nValue -= 1
         forged.rehash()
-        with middle.assert_debug_log(["txn-mempool-conflict"], unexpected_msgs=["contested from now"]):
+        with middle.assert_debug_log(["txn-mempool-conflict"]):
             sender.send_and_ping(msg_tx(forged))
         for _ in range(3):
             assert not announced({"txid": forged.hash})
+        assert not any(self.contested(node, first) for node in self.nodes)
 
         self.log.info("Neither does a test of acceptance")
-        first, second = two_spends()
-        with middle.assert_debug_log([], unexpected_msgs=["contested from now"]):
-            assert_equal(middle.testmempoolaccept([second["hex"]])[0]["reject-reason"], "txn-mempool-conflict")
+        assert_equal(middle.testmempoolaccept([second["hex"]])[0]["reject-reason"], "txn-mempool-conflict")
         assert not announced(second)
+        assert not self.contested(middle, first)
+        assert all(self.contested(node, contested_before) for node in self.nodes)
 
         self.log.info("The transaction that is mined is the one the nodes had")
         self.generate(near, 1)
