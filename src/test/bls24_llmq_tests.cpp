@@ -2945,6 +2945,17 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
         // What was of no use from the one peer is not asked of another that connected to the node
         BOOST_CHECK(!asked(::SerializeHash(useless_1), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
         BOOST_CHECK(asked(::SerializeHash(useless_1), ConnectionType::OUTBOUND_FULL_RELAY, fresh_address()));
+        // Nor of one that announced it while the first peer was being asked: it would be asked when the first
+        // has answered, and the answer was of no use
+        const auto useless_3{commitment_of(Consensus::LLMQType::LLMQ_TEST_BLS24, InsecureRand256())};
+        const NodeId asked_first{id}, announced_meanwhile{id + 1};
+        BOOST_CHECK(asked(::SerializeHash(useless_3), ConnectionType::OUTBOUND_FULL_RELAY, fresh_address()));
+        BOOST_CHECK(!asked(::SerializeHash(useless_3), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/5));
+        answer(asked_first, useless_3);
+        size_t asked_after{0};
+        for (int i{0}; i < 60; i++)
+            asked_after += requests(announced_meanwhile);
+        BOOST_CHECK_EQUAL(asked_after, 0U);
     }
     SetMockTime(0);
 

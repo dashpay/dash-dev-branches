@@ -943,6 +943,9 @@ private:
     //! nothing, an answer with it was of no use, or this node holds it for mining or has seen it mined
     enum class CommitmentSeen : uint8_t { ASKED, MISSED, NO_USE, TAKEN };
     void CommitmentAnnounced(const uint256& hash, CommitmentSeen seen) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! Whether an answer with the commitment was of no use and the peer is one whose announcements are counted:
+    //! it is not asked for it, whether it announced before that answer or after
+    bool CommitmentOfNoUseFrom(const CNode& peer, const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool CommitmentAddressComesLast(const CNetAddr& addr) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     static constexpr int COMMITMENTS_OF_INBOUND_PER_TIP{16};
     static constexpr int COMMITMENTS_OF_AN_ADDRESS_PER_TIP{4};
@@ -6596,6 +6599,14 @@ bool PeerManagerImpl::CommitmentAddressComesLast(const CNetAddr& addr) const
     return it != m_commitment_misses.end() && it->second >= COMMITMENT_MISSES_IN_A_ROW;
 }
 
+bool PeerManagerImpl::CommitmentOfNoUseFrom(const CNode& peer, const uint256& hash) const
+{
+    AssertLockHeld(::cs_main);
+    if (!peer.IsInboundConn() || peer.HasPermission(NetPermissionFlags::NoBan)) return false;
+    const auto it{m_commitments_announced.find(hash)};
+    return it != m_commitments_announced.end() && it->second == CommitmentSeen::NO_USE;
+}
+
 bool PeerManagerImpl::TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash)
 {
     AssertLockHeld(::cs_main);
@@ -6608,7 +6619,7 @@ bool PeerManagerImpl::TakesCommitmentAnnouncement(const CNode& peer, const uint2
         // that was of no use is the same bytes from whoever sends them: only a peer that the node chose is asked
         // for it again, since the node may know more by now
         if (it->second == CommitmentSeen::TAKEN) return false;
-        return it->second != CommitmentSeen::NO_USE || !counted;
+        return !CommitmentOfNoUseFrom(peer, hash);
     }
     if (counted) {
         if (m_banman && m_banman->IsDiscouraged(peer.addr)) return false;
@@ -7346,6 +7357,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     // once for the whole batch rather than once per inventory.
     std::vector<CInv> requested;
     std::vector<CInv> already_have;
+    std::vector<CInv> of_no_use;
     {
         LOCK(cs_main);
         CNodeState& state{*Assert(State(pto->GetId()))};
@@ -7355,6 +7367,11 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 // announcements of objects which arrived via another peer; the tracker has no
                 // direct means to remove them once the object is received elsewhere.
                 already_have.push_back(inv);
+                continue;
+            }
+            if (inv.type == MSG_QUORUM_FINAL_COMMITMENT && m_commitments_counted && CommitmentOfNoUseFrom(*pto, inv.hash)) {
+                // Announced by this peer while another was being asked, and that one's answer was of no use
+                of_no_use.push_back(inv);
                 continue;
             }
             LogPrint(BCLog::NET, "Requesting %s peer=%d\n", inv.ToString(), pto->GetId());
@@ -7379,6 +7396,9 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
         }
         for (const CInv& inv : already_have) {
             m_object_request.ForgetTxHash(inv);
+        }
+        for (const CInv& inv : of_no_use) {
+            m_object_request.ReceivedResponse(pto->GetId(), inv);
         }
     }
 
