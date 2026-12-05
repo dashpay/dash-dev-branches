@@ -104,6 +104,8 @@ bool CalcCbTxMerkleRootQuorums(const CBlock& block, const CBlockIndex* pindexPre
                                const llmq::CQuorumBlockProcessor& quorum_block_processor, uint256& merkleRootRet,
                                BlockValidationState& state);
 uint256 CalcCbTxMerkleRootAssetUnlocks(const CBlock& block);
+/** What CCbTx::blockSizeCounted of the block's coinbase has to be */
+uint64_t CalcBlockSizeCounted(const CBlock& block);
 
 /** Decode a coinbase's CbTx payload; nothing may follow it. The ChainLock
  *  signature is decoded on first use, as in block validation. */

@@ -26,7 +26,9 @@
 #include <key_io.h>
 #include <llmq/blockprocessor.h>
 #include <llmq/context.h>
+#include <evo/cbtx.h>
 #include <evo/evodb.h>
+#include <evo/specialtx.h>
 #include <masternode/sync.h>
 #include <net.h>
 #include <node/context.h>
@@ -389,6 +391,12 @@ static RPCHelpMan generateblock()
 
     // Add transactions
     block.vtx.insert(block.vtx.end(), txs.begin(), txs.end());
+    if (auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])}; cbtx && cbtx->nVersion >= CCbTx::Version::BLOCK_SIZE_STATE) {
+        cbtx->blockSizeCounted = CalcBlockSizeCounted(block);
+        CMutableTransaction coinbase{*block.vtx[0]};
+        SetTxPayload(coinbase, *cbtx);
+        block.vtx[0] = MakeTransactionRef(std::move(coinbase));
+    }
 
     {
         BlockValidationState state;

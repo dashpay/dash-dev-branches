@@ -25,6 +25,7 @@
 #include <coins.h>
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <hash.h>
@@ -103,6 +104,11 @@ std::optional<CSpecialTxProcessor::BlockSizeCommitment> CSpecialTxProcessor::Get
     const auto from_coinbase = [&](const CTransaction& coinbase) {
         if (const auto cbtx{DecodeCbTxPayload(coinbase)}; cbtx && cbtx->nVersion >= CCbTx::Version::BLOCK_SIZE_STATE) {
             commitment = BlockSizeCommitment{{cbtx->blockSizeControl, cbtx->blockSizeBuffer}, cbtx->blockSizeCounted};
+            // No block is connected with such a state, so the stored coinbase is not the block's
+            if (!Consensus::IsBlockSizeStateInRange(m_consensus_params.adaptive_blocksize, commitment->state)) {
+                throw BlockDataReadError(
+                    strprintf("block size state of block %s is out of range", pindex->GetBlockHash().ToString()));
+            }
         }
         LOCK(m_block_size_commitments_mutex);
         m_block_size_commitments.insert(pindex->GetBlockHash(), commitment);
@@ -121,7 +127,10 @@ std::optional<CSpecialTxProcessor::BlockSizeCommitment> CSpecialTxProcessor::Get
             strprintf("block size state of block %s is not available", pindex->GetBlockHash().ToString()));
     }
     CBlock block;
-    if (m_blockman.ReadBlockFromDisk(block, block_pos) != pindex->GetBlockHash() || block.vtx.empty()) {
+    // The state decides the validity of the next block, so the coinbase read back has to be the
+    // one the header commits to
+    if (m_blockman.ReadBlockFromDisk(block, block_pos) != pindex->GetBlockHash() || block.vtx.empty() ||
+        BlockMerkleRoot(block) != block.hashMerkleRoot) {
         throw BlockDataReadError(strprintf("coinbase of block %s cannot be read", pindex->GetBlockHash().ToString()));
     }
     return from_coinbase(*block.vtx[0]);
@@ -159,10 +168,7 @@ std::optional<uint64_t> CSpecialTxProcessor::CheckBlockSize(const CBlock& block,
                                 cbtx->blockSizeBuffer, expected->control, expected->buffer));
         return std::nullopt;
     }
-    uint64_t counted{0};
-    for (size_t i{1}; i < block.vtx.size(); ++i) {
-        counted += block.vtx[i]->GetTotalSize();
-    }
+    const uint64_t counted{CalcBlockSizeCounted(block)};
     if (cbtx->blockSizeCounted != counted) {
         state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-blocksize-counted",
                       strprintf("counted %d, expected %d", cbtx->blockSizeCounted, counted));

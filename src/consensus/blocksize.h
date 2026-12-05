@@ -61,6 +61,14 @@ BlockSizeState InitialBlockSizeState(const AdaptiveBlockSizeParams& params);
 BlockSizeState NextBlockSizeState(const AdaptiveBlockSizeParams& params, const BlockSizeState& state,
                                   uint64_t counted_size);
 
+/** Whether a block can be mined under `state`: every state NextBlockSizeState() returns is, and it
+ *  takes no other. */
+constexpr bool IsBlockSizeStateInRange(const AdaptiveBlockSizeParams& params, const BlockSizeState& state)
+{
+    return state.control >= params.control_floor && state.control <= params.ceiling - params.buffer_floor &&
+           state.buffer >= params.buffer_floor && state.buffer <= params.ceiling - state.control;
+}
+
 /** Largest serialized size, in bytes, of a block mined under `state` */
 constexpr uint64_t BlockSizeLimit(const BlockSizeState& state)
 {

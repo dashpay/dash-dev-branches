@@ -343,9 +343,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             cbTx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
             cbTx.blockSizeControl = block_size_state->control;
             cbTx.blockSizeBuffer = block_size_state->buffer;
-            for (size_t i{1}; i < pblock->vtx.size(); ++i) {
-                cbTx.blockSizeCounted += pblock->vtx[i]->GetTotalSize();
-            }
+            cbTx.blockSizeCounted = CalcBlockSizeCounted(*pblock);
         } else if (fV24Active_context && fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS;
         } else if (fV20Active_context) {

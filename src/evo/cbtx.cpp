@@ -177,6 +177,15 @@ bool CalcCbTxMerkleRootQuorums(const CBlock& block, const CBlockIndex* pindexPre
     return true;
 }
 
+uint64_t CalcBlockSizeCounted(const CBlock& block)
+{
+    uint64_t counted{0};
+    for (size_t i{1}; i < block.vtx.size(); ++i) {
+        counted += block.vtx[i]->GetTotalSize();
+    }
+    return counted;
+}
+
 uint256 CalcCbTxMerkleRootAssetUnlocks(const CBlock& block)
 {
     // Instance hashes cover the quorum signing info that the txids of these transactions - and
