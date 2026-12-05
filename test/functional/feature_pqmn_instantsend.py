@@ -22,10 +22,11 @@ import time
 
 from test_framework.address import key_to_p2pkh
 from test_framework.key import ECKey
-from test_framework.messages import COutPoint, CInv, hash256, msg_inv, msg_isdlock, msg_tx, ser_string, tx_from_hex, uint256_from_str
+from test_framework.messages import COutPoint, msg_isdlock, msg_tx, ser_string, tx_from_hex
 from test_framework.p2p import P2PInterface
 from test_framework.pqmn import (
     LOCK_UNKNOWN,
+    LockHolder,
     NoClockJumpInFlight,
     PqKey,
     PqMasternode,
@@ -41,35 +42,6 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 from test_framework.wallet_util import bytes_to_wif
 
 PQMN_HEIGHT = 150
-MSG_TX = 1
-MSG_ISDLOCK = 31
-
-
-class LockHolder(P2PInterface):
-    """A peer that has a transaction and its InstantSend lock, and gives them to whoever asks"""
-
-    def __init__(self, tx, lock):
-        super().__init__()
-        self.tx = tx
-        self.lock = lock
-        self.lock_hash = uint256_from_str(hash256(lock.serialize()))
-        self.tx_requests = 0
-
-    def on_getdata(self, message):
-        for inv in message.inv:
-            if inv.hash == self.tx.sha256:
-                self.tx_requests += 1
-                self.send_message(msg_tx(self.tx))
-            elif inv.hash == self.lock_hash:
-                self.send_message(self.lock)
-
-    def announce_tx(self):
-        self.send_message(msg_inv([CInv(MSG_TX, self.tx.sha256)]))
-
-    def announce_lock(self):
-        self.send_message(msg_inv([CInv(MSG_ISDLOCK, self.lock_hash)]))
-
-
 class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)

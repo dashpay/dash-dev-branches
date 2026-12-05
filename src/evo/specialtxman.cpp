@@ -1173,8 +1173,15 @@ const CBlockIndex* CSpecialTxProcessor::FindWithdrawalAddressSetBlock(const COut
         const auto dmn{m_dmnman.GetListForBlock(index).GetMNByCollateral(collateral)};
         return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
     };
-    if (!has_address(tip)) return nullptr;
-    const CBlockIndex* set_block{tip};
+    // The last block at which the collateral had an address: the tip, or the block before the
+    // one that spent the collateral, which took its masternode out of the list and the address
+    // with it. A node that has connected the spend and one that has not must name the same block.
+    const CBlockIndex* last{tip};
+    while (!has_address(last)) {
+        if (last->pprev == nullptr || last->nHeight <= floor_height) return nullptr;
+        last = last->pprev;
+    }
+    const CBlockIndex* set_block{last};
     while (set_block->pprev != nullptr && set_block->nHeight - 1 > floor_height && has_address(set_block->pprev)) {
         set_block = set_block->pprev;
     }

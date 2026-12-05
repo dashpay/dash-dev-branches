@@ -13,7 +13,8 @@ from hashlib import sha256
 
 from .address import address_to_scriptpubkey
 from .blocktools import create_block, create_coinbase
-from .messages import CTxOut, hash256, ser_string, tx_from_hex
+from .messages import CInv, CTxOut, hash256, msg_inv, msg_tx, ser_string, tx_from_hex, uint256_from_str
+from .p2p import P2PInterface
 from .script import CScript
 from .util import p2p_port
 
@@ -340,6 +341,45 @@ class PqMasternode:
 
     def listed(self, node):
         return any(mn["proTxHash"] == self.pro_tx_hash for mn in node.protx("list", "registered", True))
+
+
+MSG_TX = 1
+MSG_CLSIG = 29
+MSG_ISDLOCK = 31
+
+
+class LockHolder(P2PInterface):
+    """A peer that has a transaction and its InstantSend lock, and a ChainLock if it is given
+    one, and gives them to whoever asks"""
+
+    def __init__(self, tx, lock):
+        super().__init__()
+        self.tx = tx
+        self.lock = lock
+        self.lock_hash = uint256_from_str(hash256(lock.serialize()))
+        self.tx_requests = 0
+        self.clsig = self.clsig_hash = None
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.tx.sha256:
+                self.tx_requests += 1
+                self.send_message(msg_tx(self.tx))
+            elif inv.hash == self.lock_hash:
+                self.send_message(self.lock)
+            elif inv.hash == self.clsig_hash:
+                self.send_message(self.clsig)
+
+    def announce_tx(self):
+        self.send_message(msg_inv([CInv(MSG_TX, self.tx.sha256)]))
+
+    def announce_lock(self):
+        self.send_message(msg_inv([CInv(MSG_ISDLOCK, self.lock_hash)]))
+
+    def give_chainlock(self, clsig):
+        self.clsig = clsig
+        self.clsig_hash = uint256_from_str(hash256(clsig.serialize()))
+        self.send_message(msg_inv([CInv(MSG_CLSIG, self.clsig_hash)]))
 
 
 def height_of(node, txid):

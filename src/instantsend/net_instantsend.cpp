@@ -637,14 +637,15 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
-    auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock, LockedCollateralFilter());
-
     // A block that gave a collateral this lock spends a withdrawal address conflicts with the
-    // lock as a block with a second spend does. (Once the locked transaction is in the chain
-    // the collateral is spent and its masternode is gone, with the address.) The search goes back to the last block a
-    // ChainLock covers, or as far as a lock is kept: an address that is older stands, and the
-    // lock gives way to it as to any ChainLocked conflict.
+    // lock as a block with a second spend does, whether the collateral still has the address at
+    // the tip or a later block has spent it (to the address; that block goes with the one that
+    // set it). The search goes back to the last block a ChainLock covers, or as far as a lock
+    // is kept: an address that is older stands, and the lock gives way to it as to any
+    // ChainLocked conflict.
     bool address_stands{false};
+    std::set<COutPoint> had_address;
+    std::vector<const CBlockIndex*> set_blocks;
     {
         LOCK(::cs_main);
         const Chainstate& chainstate{m_chainman.ActiveChainstate()};
@@ -662,12 +663,13 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
                 const CBlockIndex* set_block{
                     chainstate.m_special_tx.FindWithdrawalAddressSetBlock(outpoint, tip, floor_height, set_below_floor)};
                 address_stands |= set_below_floor;
+                if (set_below_floor || set_block != nullptr) had_address.insert(outpoint);
                 if (set_block != nullptr) {
                     LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: block %s gave collateral %s a withdrawal "
                               "address\n",
                               __func__, islock.txid.ToString(), islockHash.ToString(),
                               set_block->GetBlockHash().ToString(), outpoint.ToStringShort());
-                    conflicts.try_emplace(set_block);
+                    set_blocks.push_back(set_block);
                 }
             }
         }
@@ -679,6 +681,12 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
         m_is_manager.RemoveConflictingLock(islockHash, islock);
         return;
     }
+
+    // A spend of a collateral that had an address when it was spent is no conflict of its own:
+    // its block stands or falls with the block that set the address
+    auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock,
+                                                      [&](const COutPoint& outpoint) { return had_address.contains(outpoint); });
+    for (const CBlockIndex* set_block : set_blocks) conflicts.try_emplace(set_block);
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block
     bool hasChainLockedConflict = false;

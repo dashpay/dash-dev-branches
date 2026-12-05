@@ -127,6 +127,7 @@ BASE_SCRIPTS = [
     'feature_pqmn_consent.py',
     'feature_pqmn_mnauth.py',
     'feature_pqmn_instantsend.py',
+    'feature_pqmn_instantsend_tips.py',
     'feature_pqmn_mempool.py',
     'feature_pqmn_dkg_grace.py',
     'feature_pqmn_deadline.py',

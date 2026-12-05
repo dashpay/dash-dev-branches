@@ -174,8 +174,10 @@ public:
     //! The block of the active chain, at or below `tip`, that first gave the collateral a
     //! withdrawal address, searched down to `floor_height` (exclusive). There is one such
     //! block on a chain: an address is replaced and never removed, and a block that replaces
-    //! one is not it. nullptr with `set_below_floor` false: the collateral has no address at
-    //! `tip`. nullptr with it true: it had one at the floor already.
+    //! one is not it. The answer is the same at every tip above the block that spent the
+    //! collateral as at the tip before it: the search starts at the last block whose list has
+    //! the address. nullptr with `set_below_floor` false: the collateral had no address at any
+    //! block above the floor. nullptr with it true: it had one at the floor already.
     [[nodiscard]] const CBlockIndex* FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* tip,
                                                                    int floor_height, bool& set_below_floor) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
