@@ -76,6 +76,17 @@ public:
      *  names that key as this masternode's. Empty otherwise: nobody expects a lattice signature
      *  of a masternode whose entry has no such key, and one by another key verifies nowhere. */
     [[nodiscard]] std::vector<uint8_t> SignPq(const uint256& message) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    /** The operator lattice key this masternode's entry names at the chain tip against the one
+     *  the node was started with. A node without the key its entry names authenticates to no
+     *  peer once the key is asked for, and then takes part in no DKG. */
+    struct PqKeyStatus {
+        uint256 registered;      //!< operatorKeyId of the entry, or null
+        uint256 configured;      //!< the key of -masternodepqkey, or null
+        int required_height{-1}; //!< the height from which peers ask for the key's signature
+        [[nodiscard]] bool Missing() const { return !registered.IsNull() && registered != configured; }
+        [[nodiscard]] std::string ToString() const;
+    };
+    [[nodiscard]] PqKeyStatus GetPqKeyStatus() const EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     [[nodiscard]] COutPoint GetOutPoint() const { READ_LOCK(cs); return m_outpoint; }
     [[nodiscard]] uint256 GetProTxHash() const { READ_LOCK(cs); return m_protx_hash; }

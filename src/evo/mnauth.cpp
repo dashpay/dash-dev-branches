@@ -17,6 +17,7 @@
 #include <logging.h>
 #include <net.h>
 #include <netmessagemaker.h>
+#include <random.h>
 #include <util/time.h>
 
 void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternodeManager& mn_activeman)
@@ -78,6 +79,11 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
     if (!peer.GetVerifiedProRegTxHash().IsNull()) {
         return MisbehavingError{100, "duplicate mnauth"};
     }
+    // ... also after one that left the peer unauthenticated without a score (the lattice
+    // signature was missing): the BLS signature of a second one is not verified for nothing
+    if (peer.m_mnauth_unscored.load()) {
+        return MisbehavingError{100, "duplicate mnauth"};
+    }
 
     if ((~node_services) & (NODE_NETWORK | NODE_BLOOM)) {
         // either NODE_NETWORK or NODE_BLOOM bit is missing in node's services
@@ -113,29 +119,36 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         return MisbehavingError{10, "mnauth signature verification failed"};
     }
 
+    bool pq_verified{false};
     if (const pqmn::CMnState& pq{dmn->pdmnState->pq}; pq.HasOperatorKey()) {
-        // The operator of this masternode authenticates with both its keys
+        // The operator of this masternode authenticates with both its keys. For a number of
+        // blocks after the key is mined its BLS key alone is enough: the owner may have
+        // registered the key before the operator's node holds it, and a node may be a block
+        // behind. A peer that is let in that way is marked, and is dropped within that time
+        // (CMNAuth::DropBlsOnlyPeers).
+        const bool required{tip_mn_list.GetHeight() >=
+                            pq.operatorKeyHeight + Params().GetConsensus().pqmn.mnauthGraceBlocks};
         std::vector<uint8_t> pq_sig;
         try {
             vRecv >> LIMITED_VECTOR(pq_sig, pqmn::RoleSigSize(pqmn::Role::OPERATOR));
         } catch (const std::ios_base::failure&) {
-            // The masternode may be a block behind the one that named its key, or its operator
-            // has not given it the key yet: not authenticated, and nothing to punish
+            pq_sig.clear();
+        }
+        const auto pq_key{pq_sig.empty() || pq_keys == nullptr ? nullptr : pq_keys->GetPqKey(pq.operatorKeyId)};
+        if (pq_key != nullptr) {
+            if (!pqmn::Verify(pqmn::Role::OPERATOR, *pq_key,
+                              pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, signHash),
+                              pq_sig)) {
+                return MisbehavingError{10, "mnauth lattice signature verification failed"};
+            }
+            pq_verified = true;
+        } else if (required) {
+            // Its operator has not given the node the key: not authenticated. Nothing to
+            // punish, and nothing more to hear on this connection.
             LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- mnauth without the lattice signature of the operator of %s, peer=%d\n",
                      __func__, mnauth.proRegTxHash.ToString(), peer.GetId());
+            peer.m_mnauth_unscored = true;
             return {};
-        }
-        const auto pq_key{pq_keys != nullptr ? pq_keys->GetPqKey(pq.operatorKeyId) : nullptr};
-        if (pq_key == nullptr) {
-            // The key is in a block this node has not read (a chainstate from a snapshot): the
-            // peer may be who it says, and stays an ordinary peer
-            LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- lattice operator key %s of %s not known, peer=%d\n", __func__,
-                     pq.operatorKeyId.ToString(), mnauth.proRegTxHash.ToString(), peer.GetId());
-            return {};
-        }
-        if (!pqmn::Verify(pqmn::Role::OPERATOR, *pq_key,
-                          pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, signHash), pq_sig)) {
-            return MisbehavingError{10, "mnauth lattice signature verification failed"};
         }
     }
 
@@ -158,6 +171,16 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         }
 
         if (pnode2->GetVerifiedProRegTxHash() == mnauth.proRegTxHash) {
+            if (pq_verified && !pnode2->m_mnauth_pq_verified.load()) {
+                // The masternode is here with both its keys, and the older connection has its
+                // identity by the BLS key alone: the older one goes
+                LogPrint(BCLog::NET_NETCONN,
+                         "CMNAuth::ProcessMessage -- Masternode %s authenticated with its lattice key, dropping peer "
+                         "%d that did not, peer=%d\n",
+                         mnauth.proRegTxHash.ToString(), pnode2->GetId(), peer.GetId());
+                pnode2->fDisconnect = true;
+                return;
+            }
             if (mn_activeman != nullptr && !myProTxHash.IsNull()) {
                 const auto deterministicOutbound = llmq::utils::DeterministicOutboundConnection(myProTxHash, mnauth.proRegTxHash);
                 LogPrint(BCLog::NET_NETCONN, "CMNAuth::ProcessMessage -- Masternode %s has already verified as peer %d, deterministicOutbound=%s. peer=%d\n",
@@ -199,6 +222,7 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         peer.fDisconnect = true;
         return {};
     }
+    peer.m_mnauth_pq_verified = pq_verified;
 
     if (!peer.m_masternode_iqr_connection && connman.IsMasternodeQuorumRelayMember(peer.GetVerifiedProRegTxHash())) {
         // Tell our peer that we're interested in plain LLMQ recovered signatures.
@@ -211,6 +235,33 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
 
     LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- Valid MNAUTH for %s, peer=%d\n", __func__, mnauth.proRegTxHash.ToString(), peer.GetId());
     return {};
+}
+
+void CMNAuth::DropBlsOnlyPeers(CConnman& connman, const CDeterministicMNList& tip_mn_list)
+{
+    const Consensus::Params& consensus{Params().GetConsensus()};
+    if (!consensus.PqmnCanActivate()) return;
+    const int64_t now{GetTime<std::chrono::seconds>().count()};
+    const int64_t window{consensus.pqmn.mnauthGraceBlocks * consensus.nPowTargetSpacing};
+    connman.ForEachNode([&](CNode* pnode) {
+        const uint256 pro_tx_hash{pnode->GetVerifiedProRegTxHash()};
+        if (pro_tx_hash.IsNull() || pnode->m_mnauth_pq_verified.load() || pnode->fDisconnect) return;
+        const auto dmn{tip_mn_list.GetMN(pro_tx_hash)};
+        if (!dmn || !dmn->pdmnState->pq.HasOperatorKey()) {
+            pnode->m_mnauth_bls_only_deadline = 0;
+            return;
+        }
+        const int64_t deadline{pnode->m_mnauth_bls_only_deadline.load()};
+        if (deadline == 0) {
+            pnode->m_mnauth_bls_only_deadline = now + (window > 0 ? GetRand<int64_t>(window) : 0) + 1;
+        } else if (now >= deadline) {
+            LogPrint(BCLog::NET_NETCONN,
+                     "CMNAuth::%s -- Disconnecting MN %s that authenticated without the lattice key its entry names, "
+                     "peer=%d\n",
+                     __func__, pro_tx_hash.ToString(), pnode->GetId());
+            pnode->fDisconnect = true;
+        }
+    });
 }
 
 void CMNAuth::NotifyMasternodeListChanged(bool undo, const CDeterministicMNList& oldMNList, const CDeterministicMNListDiff& diff, CConnman& connman)

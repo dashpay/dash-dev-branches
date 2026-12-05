@@ -50,17 +50,26 @@ bool UsesVotingKey(const CGovernanceVote& vote)
                                                        vote.GetSignatureSize() == CGovernanceVote::LATTICE_VOTING_SIG_SIZE);
 }
 
-// A vote with lattice signatures is up to 35 times the size of one without. The cache is
-// bounded by its number of entries, which was chosen for the small ones: the large ones are
-// kept only while it holds fewer entries than this, 56 MB of their signatures at most.
+// A vote with lattice signatures is up to 35 times the size of one without, and the cache of
+// orphan votes is bounded by a number of entries that was chosen for the small ones. The
+// large ones have a cache of their own, 56 MB of their signatures at most, so that no number
+// of small votes takes their room. An orphan vote is signed by its masternode (it is verified
+// before it is kept), and each masternode has a share of that cache which it cannot exceed,
+// so that one masternode, or a few, cannot fill it and have the votes of the others dropped.
 constexpr size_t MAX_ORPHAN_VOTES_FOR_LATTICE_SIG{16384};
+constexpr size_t MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE{64};
+
+bool IsLatticeSigned(const CGovernanceVote& vote) { return vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE; }
 
 bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, const CDeterministicMNList& tip_mn_list,
                       const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
 {
-    if (orphan_vote.vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE &&
-        static_cast<size_t>(cache.GetSize()) >= MAX_ORPHAN_VOTES_FOR_LATTICE_SIG) {
-        return false;
+    if (IsLatticeSigned(orphan_vote.vote)) {
+        size_t of_masternode{0};
+        for (const auto& item : cache.GetItemList()) {
+            if (item.value.vote.GetMasternodeOutpoint() == orphan_vote.vote.GetMasternodeOutpoint()) ++of_masternode;
+        }
+        if (of_masternode >= MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE) return false;
     }
     const auto& parent = orphan_vote.vote.GetParentHash();
     if (const auto cached{cache.Find(parent, orphan_vote)}) {
@@ -110,6 +119,7 @@ GovernanceStore::GovernanceStore() :
     mapObjects(),
     mapErasedGovernanceObjects(),
     cmmapOrphanVotes(MAX_CACHE_SIZE),
+    cmmapOrphanVotesLattice(MAX_ORPHAN_VOTES_FOR_LATTICE_SIG),
     mapLastMasternodeObject(),
     lastMNListForVotingKeys(std::make_shared<CDeterministicMNList>())
 {
@@ -340,6 +350,12 @@ void CGovernanceManager::CheckOrphanVotes(const std::shared_ptr<CGovernanceObjec
     uint256 nHash = Assert(govobj)->GetHash();
     std::vector<governance::OrphanVote> orphan_votes;
     cmmapOrphanVotes.GetAll(nHash, orphan_votes);
+    {
+        std::vector<governance::OrphanVote> lattice_signed;
+        cmmapOrphanVotesLattice.GetAll(nHash, lattice_signed);
+        for (const auto& orphan_vote : lattice_signed)
+            orphan_votes.push_back(orphan_vote);
+    }
 
     ScopedLockBool guard(cs_store, fRateChecksEnabled, false);
 
@@ -358,7 +374,7 @@ void CGovernanceManager::CheckOrphanVotes(const std::shared_ptr<CGovernanceObjec
             fRemove = true;
         }
         if (fRemove) {
-            cmmapOrphanVotes.Erase(nHash, orphan_vote);
+            (IsLatticeSigned(vote) ? cmmapOrphanVotesLattice : cmmapOrphanVotes).Erase(nHash, orphan_vote);
         }
     }
 }
@@ -904,8 +920,9 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         // No penalty: the vote is signed by a masternode, it just arrived before its parent object,
         // which routinely happens during governance sync. Misbehaviour scores never decay.
         exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING);
-        if (InsertOrphanVote(cmmapOrphanVotes, tip_mn_list,
-                             governance::OrphanVote{vote, Now<NodeSeconds>() + GOVERNANCE_ORPHAN_EXPIRATION_TIME}, &m_dmnman)) {
+        if (InsertOrphanVote(IsLatticeSigned(vote) ? cmmapOrphanVotesLattice : cmmapOrphanVotes, tip_mn_list,
+                             governance::OrphanVote{vote, Now<NodeSeconds>() + GOVERNANCE_ORPHAN_EXPIRATION_TIME},
+                             &m_dmnman)) {
             hashToRequest = nHashGovobj; // Caller should request this object
         }
         LogPrint(BCLog::GOBJECT, "%s\n", msg);
@@ -1083,6 +1100,7 @@ void GovernanceStore::Clear()
     mapObjects.clear();
     mapErasedGovernanceObjects.clear();
     cmmapOrphanVotes.Clear();
+    cmmapOrphanVotesLattice.Clear();
     mapLastMasternodeObject.clear();
     lastMNListForVotingKeys = std::make_shared<CDeterministicMNList>();
 }
@@ -1202,12 +1220,14 @@ std::vector<uint256> CGovernanceManager::GetOrphanVoteObjectHashes()
     const auto now{Now<NodeSeconds>()};
 
     // Clean up expired orphan votes
-    const vote_cmm_t::list_t& items = cmmapOrphanVotes.GetItemList();
-    for (auto it = items.begin(); it != items.end();) {
-        auto prevIt = it;
-        ++it;
-        if (prevIt->value.expiration < now) {
-            cmmapOrphanVotes.Erase(prevIt->key, prevIt->value);
+    for (vote_cmm_t* cache : {&cmmapOrphanVotes, &cmmapOrphanVotesLattice}) {
+        const vote_cmm_t::list_t& items = cache->GetItemList();
+        for (auto it = items.begin(); it != items.end();) {
+            auto prevIt = it;
+            ++it;
+            if (prevIt->value.expiration < now) {
+                cache->Erase(prevIt->key, prevIt->value);
+            }
         }
     }
 
@@ -1215,6 +1235,15 @@ std::vector<uint256> CGovernanceManager::GetOrphanVoteObjectHashes()
     std::vector<uint256> vecHashesFiltered;
     std::vector<uint256> vecHashes;
     cmmapOrphanVotes.GetKeys(vecHashes);
+    {
+        std::vector<uint256> lattice_parents;
+        cmmapOrphanVotesLattice.GetKeys(lattice_parents);
+        if (!lattice_parents.empty()) {
+            vecHashes.insert(vecHashes.end(), lattice_parents.begin(), lattice_parents.end());
+            std::sort(vecHashes.begin(), vecHashes.end());
+            vecHashes.erase(std::unique(vecHashes.begin(), vecHashes.end()), vecHashes.end());
+        }
+    }
     for (const uint256& nHash : vecHashes) {
         if (mapObjects.find(nHash) == mapObjects.end()) {
             vecHashesFiltered.push_back(nHash);

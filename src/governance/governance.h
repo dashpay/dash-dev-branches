@@ -192,6 +192,9 @@ protected:
     //   value - expiration time for deleted objects
     std::map<uint256, int64_t> mapErasedGovernanceObjects GUARDED_BY(cs_store);
     vote_cmm_t cmmapOrphanVotes GUARDED_BY(cs_store);
+    //! Orphan votes with lattice signatures, which are many times larger: bounded apart from
+    //! the others, and not written to disk
+    vote_cmm_t cmmapOrphanVotesLattice GUARDED_BY(cs_store);
     txout_m_t mapLastMasternodeObject GUARDED_BY(cs_store);
     // used to check for changed voting keys
     std::shared_ptr<CDeterministicMNList> lastMNListForVotingKeys GUARDED_BY(cs_store);
