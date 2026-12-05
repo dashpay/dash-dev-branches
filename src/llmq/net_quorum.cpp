@@ -716,6 +716,19 @@ size_t NetQuorum::GetQuorumRecoveryStartOffset(const CQuorum& quorum,
     return nIndex % quorum.qc->validMembers.size();
 }
 
+int QuorumDataCleanupOffset(const std::vector<Consensus::LLMQParams>& llmqs)
+{
+    const auto clear_of_phases = [&](int offset) {
+        return std::ranges::all_of(llmqs, [&](const auto& params) {
+            return offset % params.dkgInterval >= params.dkgMiningWindowStart;
+        });
+    };
+    for (int offset{58}; offset < 576; ++offset) {
+        if (clear_of_phases(offset)) return offset;
+    }
+    return 58;
+}
+
 void NetQuorum::StartCleanupOldQuorumDataThread(gsl::not_null<const CBlockIndex*> pIndex) const
 {
     // Note: this function is CPU heavy and we don't want it to be running during DKGs.
@@ -725,7 +738,10 @@ void NetQuorum::StartCleanupOldQuorumDataThread(gsl::not_null<const CBlockIndex*
     // window and it's better to have more room so we pick next cycle.
     // dkgMiningWindowStart for small quorums is 10 i.e. a safe block to start
     // these calculations is at height 576 + 24 * 2 + 10 = 576 + 58.
-    if (pIndex->nHeight % 576 != 58) {
+    //
+    // Where the quorums on BLS24-509 are active that block is inside their DKGs (QuorumDataCleanupOffset).
+    const int offset{GetBls24State(m_chainman, pIndex).enabled ? QuorumDataCleanupOffset(Params().GetConsensus().llmqs) : 58};
+    if (pIndex->nHeight % 576 != offset) {
         return;
     }
 

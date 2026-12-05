@@ -27,6 +27,7 @@
 #include <llmq/commitment.h>
 #include <llmq/dkgmessages.h>
 #include <llmq/dkgsession.h>
+#include <llmq/net_quorum.h>
 #include <llmq/params.h>
 #include <llmq/signhash.h>
 #include <llmq/signing.h>
@@ -215,6 +216,25 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
     }
     BOOST_CHECK_EQUAL(count, 12U);
     BOOST_CHECK(!Consensus::IsBls24LLMQ(Consensus::LLMQType::LLMQ_NONE));
+
+    // The data of old quorums is cleaned up at a block at which no type of the chain is in a phase of a DKG. With
+    // mainnet's types, which are on BLS12-381, that is block 58 of every 576, as develop has it. With the six
+    // shapes on BLS24-509 beside them it is 135: at 58 the last indices of the rotating type are in their
+    // commitment phase.
+    const auto main_params{CreateChainParams(ArgsManager{}, ChainType::MAIN)};
+    std::vector<Consensus::LLMQParams> llmqs{main_params->GetConsensus().llmqs};
+    BOOST_CHECK(std::ranges::none_of(llmqs, [](const auto& params) { return params.bls24; }));
+    BOOST_CHECK_EQUAL(llmq::QuorumDataCleanupOffset(llmqs), 58);
+    for (const auto& params : Consensus::available_llmqs) {
+        if (params.bls24 && params.size >= 25) llmqs.push_back(params);
+    }
+    BOOST_CHECK_EQUAL(llmqs.size(), main_params->GetConsensus().llmqs.size() + 6);
+    const int offset{llmq::QuorumDataCleanupOffset(llmqs)};
+    BOOST_CHECK_EQUAL(offset, 135);
+    for (const auto& params : llmqs) {
+        BOOST_CHECK(offset % params.dkgInterval >= params.dkgMiningWindowStart);
+        if (params.type == Consensus::LLMQType::LLMQ_60_75_BLS24) BOOST_CHECK(58 < params.dkgMiningWindowStart);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
