@@ -721,9 +721,7 @@ bool CNode::ReceiveMsgBytes(Span<const uint8_t> msg_bytes, bool& complete)
 }
 
 V1Transport::V1Transport(const NodeId node_id) noexcept
-    : m_magic_bytes{Params().MessageStart()},
-      m_max_message_length{MaxProtocolMessageLength(Params().GetConsensus().MaxBlockSizeCeiling())},
-      m_node_id{node_id}
+    : m_magic_bytes{Params().MessageStart()}, m_node_id{node_id}
 {
     LOCK(m_recv_mutex);
     Reset();
@@ -1113,8 +1111,6 @@ void V2Transport::StartSendingHandshake() noexcept
 V2Transport::V2Transport(NodeId nodeid, bool initiating, const CKey& key, Span<const std::byte> ent32, std::vector<uint8_t> garbage) noexcept
     : m_cipher{key, ent32}, m_initiating{initiating}, m_nodeid{nodeid},
       m_v1_fallback{nodeid},
-      m_max_contents_len{1 + CMessageHeader::COMMAND_SIZE +
-                         std::min<size_t>(MAX_SIZE, MaxProtocolMessageLength(Params().GetConsensus().MaxBlockSizeCeiling()))},
       m_recv_state{initiating ? RecvState::KEY : RecvState::KEY_MAYBE_V1},
       m_send_garbage{std::move(garbage)},
       m_send_state{initiating ? SendState::AWAITING_KEY : SendState::MAYBE_V1}

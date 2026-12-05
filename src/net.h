@@ -82,10 +82,11 @@ static const unsigned int MAX_INV_SZ = 50000;
 static constexpr auto EXTRA_BLOCK_RELAY_ONLY_PEER_INTERVAL = 5min;
 /** Maximum length of incoming protocol messages (no message over 3 MiB is currently acceptable). */
 static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 3 * 1024 * 1024;
-/** Maximum length of incoming protocol messages on a chain whose blocks can be as large as
- *  max_block_size: MAX_PROTOCOL_MESSAGE_LENGTH unless a block of that size needs more room. It
- *  follows the largest size any rule of the chain allows and not the limit of the moment: a node
- *  whose message limit trails a valid block cannot receive the block that would raise it. */
+/** Maximum length of incoming protocol messages from a peer the handshake is complete with, on a
+ *  chain whose blocks can be as large as max_block_size: MAX_PROTOCOL_MESSAGE_LENGTH unless a
+ *  block of that size needs more room. It follows the largest size any rule of the chain allows
+ *  and not the limit of the moment: a node whose message limit trails a valid block cannot
+ *  receive the block that would raise it. */
 constexpr unsigned int MaxProtocolMessageLength(uint64_t max_block_size)
 {
     return std::max<uint64_t>(MAX_PROTOCOL_MESSAGE_LENGTH, std::min<uint64_t>(MAX_SIZE, max_block_size + max_block_size / 2));
@@ -321,6 +322,10 @@ public:
     /** Retrieve information about this transport. */
     virtual Info GetInfo() const noexcept = 0;
 
+    /** Set the largest message this transport accepts. It is MAX_PROTOCOL_MESSAGE_LENGTH until
+     *  this is called, which the peer manager does when the handshake with the peer is complete. */
+    virtual void SetMaxMessageLength(unsigned int length) noexcept = 0;
+
     // 1. Receiver side functions, for decoding bytes received on the wire into transport protocol
     // agnostic CNetMessage (message type & payload) objects.
 
@@ -432,7 +437,7 @@ class V1Transport final : public Transport
 {
 private:
     const MessageStartChars m_magic_bytes;
-    const unsigned int m_max_message_length;
+    std::atomic<unsigned int> m_max_message_length{MAX_PROTOCOL_MESSAGE_LENGTH};
     const NodeId m_node_id; // Only for logging
     mutable Mutex m_recv_mutex; //!< Lock for receive state
     mutable CHash256 hasher GUARDED_BY(m_recv_mutex);
@@ -488,6 +493,7 @@ public:
     }
 
     Info GetInfo() const noexcept override;
+    void SetMaxMessageLength(unsigned int length) noexcept override { m_max_message_length = length; }
 
     bool ReceivedBytes(Span<const uint8_t>& msg_bytes) override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex)
     {
@@ -649,7 +655,11 @@ private:
      *  - 0x00 byte: indicating long message type encoding
      *  - 12 bytes of message type
      *  - payload */
-    const size_t m_max_contents_len;
+    std::atomic<size_t> m_max_contents_len{MaxContentsLen(MAX_PROTOCOL_MESSAGE_LENGTH)};
+    static constexpr size_t MaxContentsLen(unsigned int message_length)
+    {
+        return 1 + CMessageHeader::COMMAND_SIZE + std::min<size_t>(MAX_SIZE, message_length);
+    }
 
     /** Lock for receiver-side fields. */
     mutable Mutex m_recv_mutex ACQUIRED_BEFORE(m_send_mutex);
@@ -730,6 +740,11 @@ public:
     // Miscellaneous functions.
     bool ShouldReconnectV1() const noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex, !m_send_mutex);
     Info GetInfo() const noexcept override EXCLUSIVE_LOCKS_REQUIRED(!m_recv_mutex);
+    void SetMaxMessageLength(unsigned int length) noexcept override
+    {
+        m_max_contents_len = MaxContentsLen(length);
+        m_v1_fallback.SetMaxMessageLength(length);
+    }
 };
 
 struct CNodeOptions
