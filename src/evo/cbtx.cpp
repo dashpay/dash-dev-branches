@@ -17,10 +17,14 @@
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <node/blockstorage.h>
+#include <streams.h>
 #include <util/time.h>
 
+#include <algorithm>
 
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state)
+
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state,
+               bool is_bls24_active)
 {
     if (cbTx.nVersion == CCbTx::Version::INVALID || cbTx.nVersion >= CCbTx::Version::UNKNOWN) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
@@ -41,12 +45,24 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
         }
 
-        // The asset unlock commitment extends the version 3 fields, so it is only required once
-        // both forks are active (tests may activate v24 on a chain where v20 never activates).
-        const bool requires_unlock_root{is_v24_active && isV20};
-        if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
-            (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS)) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+        // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock,
+        // so that it can carry one of BLS24-509 once those are signed. The version that does has the
+        // asset unlock commitment too, whether or not v24 is active: without v24 no block has an
+        // unlock the commitment is over, and it is null.
+        const bool requires_scheme{is_bls24_active && isV20};
+        if (requires_scheme) {
+            if (cbTx.nVersion != CCbTx::Version::CLSIG_SCHEME) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+            }
+        } else {
+            // The asset unlock commitment extends the version 3 fields, so it is only required once
+            // both forks are active (tests may activate v24 on a chain where v20 never activates).
+            const bool requires_unlock_root{is_v24_active && isV20};
+            if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
+                (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
+                cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+            }
         }
     }
 
@@ -54,9 +70,14 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
     // the bytes are not a basic point, which is what the eager parser did with bytes encoded
     // in the opposite scheme; bytes that decode in neither scheme made it throw, so they
     // are rejected here.
-    if (cbTx.nVersion >= CCbTx::Version::CLSIG_AND_BALANCE) {
+    if (cbTx.bestCLSignature.NativeScheme() == BLSScheme::Bls24) {
+        // A proof of BLS24-509 is the encoding of a point of the group or the payload is invalid
+        if (!cbTx.bestCLSignature.Get().IsValid()) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-payload");
+        }
+    } else if (cbTx.nVersion >= CCbTx::Version::CLSIG_AND_BALANCE) {
         DataStream ss{};
-        ss << cbTx.bestCLSignature;
+        ss << BLSEncoded(cbTx.bestCLSignature, BLSScheme::Basic);
         if (!cbTx.bestCLSignature.Get().IsValid()) {
             try {
                 CBLSSignature sig;

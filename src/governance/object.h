@@ -15,6 +15,7 @@
 
 #include <span.h>
 
+#include <atomic>
 #include <exception>
 #include <iosfwd>
 #include <string>
@@ -150,6 +151,9 @@ private:
     /// time this object was marked for deletion
     int64_t nDeletionTime GUARDED_BY(cs){0};
 
+    /// CheckSignature verified the signature and it is not the masternode's (not copied with the object)
+    mutable std::atomic<bool> m_signature_refused{false};
+
     /// is valid by blockchain
     bool fCachedLocalValidity{false};
     std::string strLocalValidityError;
@@ -228,6 +232,9 @@ public:
 
     // Signature related functions
     bool CheckSignature(const CBLSPublicKey& pubKey) const;
+    //! Whether a call of CheckSignature on this instance found the signature wrong: what a caller that only
+    //! learns "not valid" needs to tell a verification that was paid for from a check that needed none
+    bool SignatureRefused() const { return m_signature_refused; }
     uint256 GetSignatureHash() const;
 
     // CORE OBJECT FUNCTIONS

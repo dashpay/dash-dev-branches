@@ -20,6 +20,7 @@ add_executable(fuzz
   block_index.cpp
   blockfilter.cpp
   bloom_filter.cpp
+  bls24.cpp
   buffered_file.cpp
   chain.cpp
   checkqueue.cpp

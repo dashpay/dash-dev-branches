@@ -28,6 +28,7 @@ EXCLUDED_DIRS = ["depends/patches/",
                  "src/pqsig/slhdsa-c/",
                  "src/pqattest/slhdsa-c/",
                  "src/pqattest/xmss-reference/",
+                 "src/relic/",
                  "src/immer/",
                  "doc/release-notes/",
                  "src/qt/locale"]

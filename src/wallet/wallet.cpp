@@ -12,6 +12,7 @@
 #endif
 #include <blockfilter.h>
 #include <bls/bls.h>
+#include <bls24/enabled.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <coins.h>
@@ -5110,7 +5111,9 @@ bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
     }
     if (wtx.fIsChainlocked) {
         wtx.fIsInstantSendLocked = false;
-    } else if (!wtx.fIsInstantSendLocked) {
+    } else if (!wtx.fIsInstantSendLocked || bls24::Enabled()) {
+        // On a network with quorums on BLS24-509 a lock of BLS12-381 stops binding at the switch:
+        // what was locked is asked again, not remembered
         wtx.fIsInstantSendLocked = chain().isInstantSendLockedTx(wtx.GetHash());
     }
     return wtx.fIsInstantSendLocked;

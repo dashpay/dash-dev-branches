@@ -179,6 +179,95 @@ void CChainParams::AddLLMQ(Consensus::LLMQType llmqType)
     assert(false);
 }
 
+void CChainParams::SetBls24Dormant(int window)
+{
+    auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
+    deployment.bit = 15;
+    deployment.nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+    deployment.nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+    deployment.min_activation_height = 0;
+    deployment.nWindowSize = window;
+    deployment.nThresholdStart = window / 5 * 4; // 80% of window size
+    deployment.nThresholdMin = window / 5 * 3;   // 60% of window size
+    deployment.nFalloffCoeff = 5;                // this corresponds to 10 periods
+    // Not through a signal of the masternodes: that signal is a BLS12-381 quorum signature
+    deployment.useEHF = false;
+}
+
+void CChainParams::ApplyBls24Options(const Bls24Options& opts)
+{
+    if (opts.activation_height) {
+        if (*opts.activation_height < 0) throw std::runtime_error("Invalid height for -bls24activationheight.");
+        auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
+        // By height and not by signalling: a devnet considers no signalling in its first 2018 blocks
+        deployment.nStartTime = 0;
+        deployment.nFixedActivationHeight = *opts.activation_height;
+        LogPrintf("Setting the bls24 deployment to activate at height %d\n", *opts.activation_height);
+    } else if (opts.signalled) {
+        // From the first block, unless -vbparams gave it a start time
+        auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
+        if (deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) deployment.nStartTime = 0;
+        LogPrintf("Setting the bls24 deployment to be signalled by miners\n");
+    }
+    if (opts.switch_delay) {
+        if (*opts.switch_delay < Consensus::Params::MIN_BLS24_SWITCH_DELAY) {
+            throw std::runtime_error(strprintf("Invalid number of blocks for -bls24switchdelay: at least %d.",
+                                               Consensus::Params::MIN_BLS24_SWITCH_DELAY));
+        }
+        consensus.nBls24SwitchDelay = *opts.switch_delay;
+        LogPrintf("Setting the bls24 switch delay to %d blocks\n", *opts.switch_delay);
+    }
+    if (opts.min_key_percent) {
+        if (*opts.min_key_percent < 1 || *opts.min_key_percent > 100) {
+            throw std::runtime_error("Invalid percentage for -bls24minkeypercent: 1 to 100.");
+        }
+        consensus.nBls24MinKeyPercent = *opts.min_key_percent;
+        LogPrintf("Setting the bls24 key share to %d percent\n", *opts.min_key_percent);
+    }
+    const auto resolve = [&](const std::optional<std::string>& name, Consensus::LLMQType& type, const char* arg) {
+        if (!name) return;
+        if (*name == "none") {
+            type = Consensus::LLMQType::LLMQ_NONE;
+        } else {
+            const auto it{std::ranges::find_if(consensus.llmqs, [&](const auto& llmq) { return llmq.name == *name; })};
+            if (it == consensus.llmqs.end() || !it->bls24) {
+                throw std::runtime_error(strprintf("Invalid LLMQ type specified for %s: it must be a quorum on BLS24-509 or \"none\".", arg));
+            }
+            type = it->type;
+        }
+        LogPrintf("Setting %s to %s\n", arg, *name);
+    };
+    resolve(opts.llmq_chainlocks, consensus.llmqTypeChainLocksBls24, "-llmqchainlocksbls24");
+    resolve(opts.llmq_dip0024_instantsend, consensus.llmqTypeDIP0024InstantSendBls24, "-llmqinstantsenddip0024bls24");
+    resolve(opts.llmq_platform, consensus.llmqTypePlatformBls24, "-llmqplatformbls24");
+    resolve(opts.llmq_mnhf, consensus.llmqTypeMnhfBls24, "-llmqmnhfbls24");
+    for (const std::string& entry : opts.dkg_pose) {
+        const size_t colon{entry.rfind(':')};
+        int32_t height{0};
+        const auto it{std::ranges::find_if(consensus.llmqs, [&](const auto& llmq) { return llmq.name == entry.substr(0, colon); })};
+        //! "+<blocks>": counted from the switch
+        const bool after_switch{colon != std::string::npos && entry.size() > colon + 1 && entry[colon + 1] == '+'};
+        if (colon == std::string::npos || !ParseInt32(entry.substr(colon + 1), &height) || it == consensus.llmqs.end() ||
+            !it->bls24 || (after_switch && height < 0)) {
+            throw std::runtime_error("Invalid -bls24dkgpose: <name of a quorum on BLS24-509>:<height>, a negative height for never, or +<blocks> after the switch.");
+        }
+        consensus.bls24DkgPoSeHeights.erase(it->type);
+        consensus.bls24DkgPoSeAfterSwitch.erase(it->type);
+        (after_switch ? consensus.bls24DkgPoSeAfterSwitch : consensus.bls24DkgPoSeHeights)[it->type] = height;
+    }
+    // What this node will apply, given or not: nodes of one network must agree on it
+    for (const auto& llmq : consensus.llmqs) {
+        if (!llmq.bls24) continue;
+        const int height{consensus.Bls24DkgPoSeHeight(llmq)};
+        const auto after_switch{consensus.bls24DkgPoSeAfterSwitch.find(llmq.type)};
+        LogPrintf("DKG penalty of %s: %s\n", llmq.name,
+                  after_switch != consensus.bls24DkgPoSeAfterSwitch.end()
+                      ? strprintf("from %d blocks after the switch to BLS24-509", after_switch->second)
+                  : height < 0 ? "never"
+                               : strprintf("from height %d, and not below the switch to BLS24-509", height));
+    }
+}
+
 std::optional<Consensus::LLMQParams> CChainParams::GetLLMQ(Consensus::LLMQType llmqType) const
 {
     for (const auto& llmq_param : consensus.llmqs) {
@@ -383,6 +472,10 @@ public:
         consensus.pqcl.registrationSchemes = 0x01; // ML-DSA-65 alone
         consensus.pqcl.chainlocks = Consensus::PQ_100_75;
         consensus.pqcl.platform = Consensus::PQ_100_67_EVO;
+
+        SetBls24Dormant(4032);
+        consensus.nBls24SwitchDelay = 2304; // 4 days before the first block that may decide the switch
+        consensus.nBls24SwitchWindow = 288; // half a day between the decision and the switch
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -628,6 +721,10 @@ public:
         consensus.pqcl.chainlocks = Consensus::PQ_50_38;
         consensus.pqcl.platform = Consensus::PQ_25_17_EVO;
 
+        SetBls24Dormant(100);
+        consensus.nBls24SwitchDelay = 2304;
+        consensus.nBls24SwitchWindow = 288;
+
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
 
@@ -848,6 +945,8 @@ public:
         consensus.pqcl.minXmssHeight = 10; // keys that take a second to generate
         consensus.pqcl.freezeRegistrationLead = 24; // a cycle of the devnet quorum
 
+        SetBls24Dormant(120);
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -904,6 +1003,25 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET);
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM);
+        // The quorum types on BLS24-509 are types of this network only if it is given the height
+        // at which their deployment activates: without it no node knows them, runs a thread for
+        // them or reads a message of theirs
+        if (opts.bls24.activation_height) {
+            AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_50_60_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_60_75_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_25_67_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_400_60_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_400_85_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_100_67_BLS24);
+            consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
+            consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24;
+            consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24;
+            consensus.llmqTypeMnhfBls24 = Consensus::LLMQType::LLMQ_DEVNET_BLS24;
+        }
+        consensus.nBls24SwitchDelay = 144;
         consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_DEVNET;
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_DEVNET_DIP0024;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_DEVNET_PLATFORM;
@@ -918,6 +1036,7 @@ public:
         ApplyPQOptions(opts.pq);
         ApplyVersionBitsParameters(consensus, opts.version_bits_parameters);
         ApplyPQCLOptions(consensus, opts.pqcl);
+        ApplyBls24Options(opts.bls24);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1061,12 +1180,18 @@ private:
     {
         if (!opts.llmq_devnet_parameters) return;
 
-        auto params = std::ranges::find_if(consensus.llmqs, [](const auto& llmq){ return llmq.type == Consensus::LLMQType::LLMQ_DEVNET;});
-        assert(params != consensus.llmqs.end());
-        params->size = opts.llmq_devnet_parameters->size;
-        params->minSize = opts.llmq_devnet_parameters->threshold;
-        params->threshold = opts.llmq_devnet_parameters->threshold;
-        params->dkgBadVotesThreshold = opts.llmq_devnet_parameters->threshold;
+        // The quorum on BLS24-509 keeps the shape of the one it takes over from
+        for (const auto type : {Consensus::LLMQType::LLMQ_DEVNET, Consensus::LLMQType::LLMQ_DEVNET_BLS24}) {
+            auto params = std::ranges::find_if(consensus.llmqs, [type](const auto& llmq) { return llmq.type == type; });
+            if (params == consensus.llmqs.end()) {
+                assert(type == Consensus::LLMQType::LLMQ_DEVNET_BLS24);
+                continue;
+            }
+            params->size = opts.llmq_devnet_parameters->size;
+            params->minSize = opts.llmq_devnet_parameters->threshold;
+            params->threshold = opts.llmq_devnet_parameters->threshold;
+            params->dkgBadVotesThreshold = opts.llmq_devnet_parameters->threshold;
+        }
     }
 };
 
@@ -1183,6 +1308,8 @@ public:
         consensus.pqcl.minXmssHeight = 10; // keys that take a second to generate
         consensus.pqcl.freezeRegistrationLead = 8;
 
+        SetBls24Dormant(24);
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -1275,6 +1402,17 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_V17);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM);
+        // As on a devnet: types of this network only with the height of their deployment
+        if (opts.bls24.activation_height || opts.bls24.signalled) {
+            AddLLMQ(Consensus::LLMQType::LLMQ_TEST_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24);
+            AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24);
+            consensus.llmqTypeChainLocksBls24 = Consensus::LLMQType::LLMQ_TEST_BLS24;
+            consensus.llmqTypeDIP0024InstantSendBls24 = Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24;
+            consensus.llmqTypePlatformBls24 = Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24;
+            consensus.llmqTypeMnhfBls24 = Consensus::LLMQType::LLMQ_TEST_BLS24;
+        }
+        consensus.nBls24SwitchDelay = 120;
         consensus.llmqTypeChainLocks = Consensus::LLMQType::LLMQ_TEST;
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_TEST_DIP0024;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_TEST_PLATFORM;
@@ -1284,6 +1422,8 @@ public:
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
         UpdateLLMQInstantSendDIP0024(opts);
+        ApplyBls24Options(opts.bls24);
+        if (opts.checkpoint) checkpointData.mapCheckpoints.emplace(opts.checkpoint->first, opts.checkpoint->second);
         // V20 features for CbTx (credit pool, CL) have no meaning without masternodes
         assert(consensus.V20Height >= consensus.DIP0003Height);
         // MN_RR reallocate part of reward to CreditPool which exits since V20
@@ -1356,6 +1496,12 @@ private:
             } // no default case, so the compiler can warn about missing cases
         }
 
+        for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
+            if (deployment_pos == Consensus::DEPLOYMENT_BLS24 && (!opts.bls24.signalled || opts.bls24.activation_height)) {
+                throw std::runtime_error("The bls24 deployment takes no -vbparams: it is set with -bls24activationheight, "
+                                         "which gives the network its quorum types on BLS24-509.");
+            }
+        }
         ApplyVersionBitsParameters(consensus, opts.version_bits_parameters);
         ApplyPQCLOptions(consensus, opts.pqcl);
     }
@@ -1393,12 +1539,27 @@ private:
         const auto it = opts.llmq_test_parameters.find(llmqType);
         if (it == opts.llmq_test_parameters.end()) return;
 
-        auto params = std::ranges::find_if(consensus.llmqs, [llmqType](const auto& llmq){ return llmq.type == llmqType;});
-        assert(params != consensus.llmqs.end());
-        params->size = it->second.size;
-        params->minSize = it->second.threshold;
-        params->threshold = it->second.threshold;
-        params->dkgBadVotesThreshold = it->second.threshold;
+        // The quorum on BLS24-509 keeps the shape of the one it takes over from
+        for (const auto type : {llmqType, Bls24Counterpart(llmqType)}) {
+            auto params = std::ranges::find_if(consensus.llmqs, [type](const auto& llmq) { return llmq.type == type; });
+            if (params == consensus.llmqs.end()) continue;
+            params->size = it->second.size;
+            params->minSize = it->second.threshold;
+            params->threshold = it->second.threshold;
+            params->dkgBadVotesThreshold = it->second.threshold;
+        }
+    }
+
+    static Consensus::LLMQType Bls24Counterpart(const Consensus::LLMQType llmqType)
+    {
+        switch (llmqType) {
+        case Consensus::LLMQType::LLMQ_TEST:
+            return Consensus::LLMQType::LLMQ_TEST_BLS24;
+        case Consensus::LLMQType::LLMQ_TEST_PLATFORM:
+            return Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24;
+        default:
+            return Consensus::LLMQType::LLMQ_NONE;
+        }
     }
 
     /**
@@ -1422,22 +1583,36 @@ private:
     }
 };
 
+//! A network has the bls24 deployment and quorum types on BLS24-509 together or has neither: what is read as of the
+//! curve follows the types, and what the rules ask for follows the deployment.
+static std::unique_ptr<const CChainParams> WithBls24Checked(std::unique_ptr<const CChainParams> params)
+{
+    const auto& consensus{params->GetConsensus()};
+    const bool deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime !=
+                          Consensus::BIP9Deployment::NEVER_ACTIVE};
+    if (deployment != consensus.HasBls24Quorums()) {
+        throw std::runtime_error("The bls24 deployment and the quorum types on BLS24-509 are set together, with "
+                                 "-bls24activationheight.");
+    }
+    return params;
+}
+
 std::unique_ptr<const CChainParams> CChainParams::RegTest(const RegTestOptions& options)
 {
-    return std::make_unique<const CRegTestParams>(options);
+    return WithBls24Checked(std::make_unique<const CRegTestParams>(options));
 }
 
 std::unique_ptr<const CChainParams> CChainParams::DevNet(const DevNetOptions& options)
 {
-    return std::make_unique<const CDevNetParams>(options);
+    return WithBls24Checked(std::make_unique<const CDevNetParams>(options));
 }
 
 std::unique_ptr<const CChainParams> CChainParams::Main()
 {
-    return std::make_unique<const CMainParams>();
+    return WithBls24Checked(std::make_unique<const CMainParams>());
 }
 
 std::unique_ptr<const CChainParams> CChainParams::TestNet()
 {
-    return std::make_unique<const CTestNetParams>();
+    return WithBls24Checked(std::make_unique<const CTestNetParams>());
 }

@@ -105,6 +105,13 @@ public:
      *  announcement, so a second call without a re-announcement in between returns false.
      *  Requires ::cs_main (see the PeerManagerImpl override). */
     virtual bool PeerConsumeObjectRequest(NodeId nodeid, const CInv& inv) = 0;
+    /** An object of this peer failed a verification on BLS24-509, which costs fifteen times what
+     *  one on BLS12-381 costs: for BLS24_DISCREDIT_TIME nothing more of the peer is verified on
+     *  that curve. Its score is what the object's handler gives, as before. Not for the life of
+     *  the connection: an honest peer's object fails at a node that is behind, or that sees
+     *  other quorums for a block, and that node must take the peer's next one. */
+    virtual void PeerDiscreditBls24(NodeId nodeid) = 0;
+    virtual bool PeerDiscreditedBls24(NodeId nodeid) = 0;
     /** Consume this peer's in-flight GETDATA for the inv and report how the object was authorised.
      *  Stricter than PeerConsumeObjectRequest: a bare announcement does not qualify, only a request
      *  we actually sent. Use for object types that are only ever sent in reply to a GETDATA, so a
@@ -125,6 +132,22 @@ public:
     virtual void PeerRelayDSQ(const CCoinJoinQueue& queue) = 0;
     virtual void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
     virtual void PeerAskPeersForTransaction(const uint256& txid) = 0;
+    /** The peers that can be asked for InstantSend locks by their transactions: those that relay transactions
+     *  with this node. `chosen` is a connection this node made to an address it picked or was told (full relay
+     *  or manual): who is at the other end of an inbound connection is the choice of whoever opened it. */
+    struct LockSource {
+        NodeId id;
+        bool chosen;
+    };
+    virtual std::vector<LockSource> PeerLockSources() = 0;
+    /** Ask a peer for the InstantSend locks of BLS24-509 of these transactions: a getdata of MSG_ISDLOCK that
+     *  names the transaction where it otherwise names the lock. A peer that has such a lock answers with it;
+     *  one that has none, or that does not know the request, answers notfound. False if the peer has left. */
+    virtual bool PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint256>& txids) = 0;
+    /** Ask this peer for a transaction, as if it had announced it: the request is one of the node's requests for
+     *  transactions, with their turn and with the limits of what one peer announces (as many kept for a peer, and
+     *  the delay of a peer with many requests under way). False if the peer has left. */
+    virtual bool PeerAskPeerForTransaction(NodeId peer, const uint256& txid) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;
 };
@@ -159,6 +182,8 @@ public:
 
     // The objects a peer that has just synced should be told about, as the best ChainLock is
     virtual std::vector<CInv> BestObjects() { return {}; }
+    // A peer said that it has none of these
+    virtual void ProcessNotFound(NodeId from, const std::vector<CInv>& invs) {}
 protected:
     PeerManagerInternal* m_peer_manager;
 };

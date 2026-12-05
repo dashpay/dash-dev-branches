@@ -808,6 +808,8 @@ public:
      * after PROBE_WAIT_INTERVAL seconds since m_connected
      */
     std::atomic<bool> m_masternode_probe_connection{false};
+    //! An MNAUTH of this peer named a masternode whose key is on BLS24-509: the one such message of a connection
+    std::atomic<bool> m_mnauth_named_bls24_key{false};
     // If 'true', we identified it as an intra-quorum relay connection
     std::atomic<bool> m_masternode_iqr_connection{false};
     // Whether the peer asked for transaction relay in its VERSION message (fRelay)
@@ -2081,6 +2083,7 @@ inline bool IsQuorumPriorityMessage(const std::string& msg_type)
     // LLMQ signing/data messages
     if (msg_type == NetMsgType::QSIGSHARE ||
         msg_type == NetMsgType::QBSIGSHARES ||
+        msg_type == NetMsgType::QBSIGSHARESBLS24 ||
         msg_type == NetMsgType::QSIGSHARESINV ||
         msg_type == NetMsgType::QGETSIGSHARES ||
         msg_type == NetMsgType::QSIGSESANN ||
@@ -2089,6 +2092,7 @@ inline bool IsQuorumPriorityMessage(const std::string& msg_type)
     }
     // High-level lock messages (ChainLocks, InstantSend locks)
     if (msg_type == NetMsgType::CLSIG ||
+        msg_type == NetMsgType::CLSIGBLS24 ||
         msg_type == NetMsgType::ISDLOCK) {
         return true;
     }

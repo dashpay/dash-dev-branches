@@ -45,6 +45,12 @@ void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternode
 
     // all clients uses basic BLS
     mnauth.sig = mn_activeman.Sign(signHash);
+    if (mn_activeman.HasBls24OperatorKey()) {
+        const CBLSPublicKey pubkey{mn_activeman.GetPubKey(/*bls24=*/true)};
+        mnauth.sigBls24 = mn_activeman.Sign(::SerializeHash(std::make_tuple(BLSEncoded(pubkey, BLSScheme::Bls24), receivedMNAuthChallenge,
+                                                                            peer.IsInboundConn(), nOurNodeVersion)),
+                                            /*bls24=*/true);
+    }
 
     LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- Sending MNAUTH, peer=%d\n", __func__, peer.GetId());
     connman.PushMessage(&peer, NetMsg::Make(NetMsgType::MNAUTH, mnauth));
@@ -59,6 +65,13 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
     if (msg_type != NetMsgType::MNAUTH || !mn_sync.IsBlockchainSynced()) {
         // we can't verify MNAUTH messages when we don't have the latest MN list
         return {};
+    }
+
+    // A connection has one MNAUTH. One that names a masternode whose key is on BLS24-509 has a signature that
+    // costs fifteen times one of BLS12-381 to verify, and a verification that fails scores a tenth of what ends
+    // the connection: after such a message, whatever came of it, the next one is not read.
+    if (peer.m_mnauth_named_bls24_key) {
+        return MisbehavingError{100, "duplicate mnauth"};
     }
 
     CMNAuth mnauth;
@@ -92,12 +105,21 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         return MisbehavingError{10, "missing mnauth masternode"};
     }
 
-    const CBLSPublicKey pubKey(dmn->pdmnState->pubKeyOperator.Get());
+    // The key the masternode is known by: its key on BLS24-509 if it has registered one, and
+    // then no signature of its key of BLS12-381 says anything
+    const bool bls24{dmn->pdmnState->HasBls24OperatorKey()};
+    if (bls24) peer.m_mnauth_named_bls24_key = true;
+    if (bls24 && !mnauth.sigBls24.IsValid()) {
+        return MisbehavingError{10, "mnauth without a signature of the registered key on BLS24-509"};
+    }
+    const CBLSPublicKey pubKey(dmn->pdmnState->OperatorAuthKey());
     // See comment in PushMNAUTH (fInbound is negated here as we're on the other side of the connection)
-    const uint256 signHash{::SerializeHash(std::make_tuple(pubKey, peer.GetSentMNAuthChallenge(), !peer.IsInboundConn(), peer.nVersion.load()))};
+    const uint256 signHash{bls24 ? ::SerializeHash(std::make_tuple(BLSEncoded(pubKey, BLSScheme::Bls24), peer.GetSentMNAuthChallenge(),
+                                                                   !peer.IsInboundConn(), peer.nVersion.load()))
+                                 : ::SerializeHash(std::make_tuple(pubKey, peer.GetSentMNAuthChallenge(), !peer.IsInboundConn(), peer.nVersion.load()))};
     LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- constructed signHash for nVersion %d, peer=%d\n", __func__, peer.nVersion, peer.GetId());
 
-    if (!mnauth.sig.VerifyInsecure(dmn->pdmnState->pubKeyOperator.Get(), signHash)) {
+    if (!(bls24 ? mnauth.sigBls24 : mnauth.sig).VerifyInsecure(pubKey, signHash)) {
         // Same as above, MN seems to not know its fate yet, so give it a chance to update. If this is a
         // malicious node (DoSing us), it'll get banned soon.
         return MisbehavingError{10, "mnauth signature verification failed"};
@@ -157,7 +179,9 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         return {};
     }
 
-    if (!connman.TryMarkVerified(peer.GetId(), mnauth.proRegTxHash, dmn->pdmnState->OperatorKey().GetHash())) {
+    if (!connman.TryMarkVerified(peer.GetId(), mnauth.proRegTxHash,
+                                 bls24 ? dmn->pdmnState->Bls24OperatorKey().GetHash()
+                                       : dmn->pdmnState->OperatorKey().GetHash())) {
         // At the verified-inbound cap for this identity. Not a misbehavior: a legitimate
         // reconnect racing not-yet-reaped stale legs must not be banned.
         peer.fDisconnect = true;
@@ -199,6 +223,11 @@ void CMNAuth::NotifyMasternodeListChanged(bool undo, const CDeterministicMNList&
         } else if (const auto it = diff.updatedMNs.find(verifiedDmn->GetInternalId()); it != diff.updatedMNs.end()) {
             if ((it->second.fields & CDeterministicMNStateDiff::Field_pubKeyOperator) &&
                 it->second.state.OperatorKey().GetHash() != pnode->GetVerifiedPubKeyHash()) {
+                doRemove = true;
+            }
+            // The key the masternode is known by was set, replaced or cleared
+            if ((it->second.fields & CDeterministicMNStateDiff::Field_pubKeyOperatorBls24) &&
+                it->second.state.Bls24OperatorKey().GetHash() != pnode->GetVerifiedPubKeyHash()) {
                 doRemove = true;
             }
         }

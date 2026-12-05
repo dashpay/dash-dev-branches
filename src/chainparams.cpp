@@ -6,6 +6,8 @@
 
 #include <chainparams.h>
 
+#include <bls24/bls24.h>
+
 #include <llmq/params.h>
 #include <util/std23.h>
 
@@ -360,6 +362,33 @@ static void ReadRegTestLLMQInstantSendDIP0024Args(const ArgsManager& args, CChai
     options.llmq_dip0024_instantsend = args.GetArg("-llmqtestinstantsenddip0024", "");
 }
 
+static void ReadBls24Args(const ArgsManager& args, CChainParams::Bls24Options& options)
+{
+    if (args.IsArgSet("-bls24activationheight")) {
+        options.activation_height = args.GetIntArg("-bls24activationheight", 0);
+    }
+    if (args.IsArgSet("-bls24switchdelay")) {
+        options.switch_delay = args.GetIntArg("-bls24switchdelay", 0);
+    }
+    if (args.IsArgSet("-bls24minkeypercent")) {
+        options.min_key_percent = args.GetIntArg("-bls24minkeypercent", 0);
+    }
+    if (args.IsArgSet("-llmqchainlocksbls24")) {
+        options.llmq_chainlocks = args.GetArg("-llmqchainlocksbls24", "");
+    }
+    if (args.IsArgSet("-llmqinstantsenddip0024bls24")) {
+        options.llmq_dip0024_instantsend = args.GetArg("-llmqinstantsenddip0024bls24", "");
+    }
+    if (args.IsArgSet("-llmqplatformbls24")) {
+        options.llmq_platform = args.GetArg("-llmqplatformbls24", "");
+    }
+    if (args.IsArgSet("-llmqmnhfbls24")) {
+        options.llmq_mnhf = args.GetArg("-llmqmnhfbls24", "");
+    }
+    options.dkg_pose = args.GetArgs("-bls24dkgpose");
+    options.signalled = args.GetBoolArg("-bls24signalled", false);
+}
+
 void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
 {
     if (auto value = args.GetBoolArg("-fastprune")) options.fastprune = *value;
@@ -373,6 +402,15 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
     ReadRegTestLLMQInstantSendDIP0024Args(args, options);
     ReadPQCLArgs(args, options.pqcl);
+    ReadBls24Args(args, options.bls24);
+    if (const auto arg{args.GetArg("-testcheckpoint")}) {
+        const auto parts{SplitString(*arg, ':')};
+        const auto height{parts.size() == 2 ? ToIntegral<int>(parts[0]) : std::nullopt};
+        if (!height || *height < 1 || !IsHex(parts[1]) || parts[1].size() != 64) {
+            throw std::runtime_error(strprintf("Invalid format (%s) for -testcheckpoint=<height>:<hash>.", *arg));
+        }
+        options.checkpoint = {*height, uint256S(parts[1])};
+    }
 }
 
 static void ReadDevNetSubsidyAndDiffArgs(const ArgsManager& args, CChainParams::DevNetOptions& options)
@@ -466,6 +504,7 @@ void ReadDevNetArgs(const ArgsManager& args, CChainParams::DevNetOptions& option
     // deployment it is not read there, as it never was.
     ReadVersionBitsArgs(args, options.version_bits_parameters, "pqcl");
     ReadPQCLArgs(args, options.pqcl);
+    ReadBls24Args(args, options.bls24);
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;
@@ -501,12 +540,22 @@ void SelectParams(const ChainType chain)
     SelectBaseParams(chain);
     globalChainParams = CreateChainParams(gArgs, chain);
     SetPQOutputsKnown(globalChainParams->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE);
+    bls24::SetEnabled(globalChainParams->GetConsensus().HasBls24Quorums());
 }
 
 void SetupChainParamsOptions(ArgsManager& argsman)
 {
     SetupChainParamsBaseOptions(argsman);
 
+    argsman.AddArg("-bls24activationheight=<n>", "Activate the bls24 deployment, with which quorums on BLS24-509 start to form, at this height, without signalling. Without it the deployment never starts. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24signalled", "Have miners signal for the bls24 deployment instead of activating it at a height: the states of a deployment that is defined, started and locked in, with the start time, timeout, least activation height, window and threshold of -vbparams=bls24:... (regtest only, for tests)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24switchdelay=<n>", "Least number of blocks between the activation of the bls24 deployment and the first block that may decide the switch of ChainLocks, InstantSend, EHF signals and asset unlocks to the quorums on BLS24-509. The switch is decided at the first multiple of 24 blocks from there at which enough masternodes hold a key on BLS24-509 and every role has its quorums, and takes place 24 blocks later. (default: 144 on devnet, 120 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24minkeypercent=<n>", "Share of the valid masternodes, in percent, that must have registered an operator key on BLS24-509 before a quorum on that curve forms and before the switch is decided (default: 80; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-bls24dkgpose=<quorum name>:<height|+blocks>", "The height from which a mined commitment of this quorum type on BLS24-509 PoSe-penalises the members it leaves out, a negative height for never, or +<blocks> for that many blocks after the switch that the chain decides. Whatever the height, such a commitment penalises no one before the quorums on BLS24-509 sign. May be given for several types. (default: from the start for the devnet and regtest types, never for the others; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqchainlocksbls24=<quorum name>", "The quorum on BLS24-509 that takes over ChainLocks, or \"none\" to keep them on BLS12-381. (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqinstantsenddip0024bls24=<quorum name>", "The quorum on BLS24-509 that takes over InstantSend, or \"none\". (default: llmq_devnet_dip0024_bls24 on devnet, llmq_test_dip0024_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqmnhfbls24=<quorum name>", "The quorum on BLS24-509 that takes over EHF signals, or \"none\". (default: llmq_devnet_bls24 on devnet, llmq_test_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-llmqplatformbls24=<quorum name>", "The quorum on BLS24-509 that takes over Platform, or \"none\". (default: llmq_devnet_platform_bls24 on devnet, llmq_test_platform_bls24 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-budgetparams=<masternode>:<budget>:<superblock>", "Override masternode, budget and superblock start heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-dip3params=<activation>:<enforcement>", "Override DIP3 activation and enforcement heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-highsubsidyblocks=<n>", "The number of blocks with a higher than normal subsidy to mine at the start of a chain. Block after that height will have fixed subsidy base. (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
@@ -532,6 +581,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-pqclactivationheight=<n>", "Activate the pqcl deployment at this block height instead of by its version bit. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqclplatformparams=<size>:<threshold>:<cycle>", "Set the attestation quorum of the Platform type. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-powtargetspacing=<n>", "Override the default PowTargetSpacing value in seconds (default: 2.5 minutes, devnet-only)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-testcheckpoint=<height>:<hash>", "A checkpoint of the chain at this block, as a release has for the blocks before it. (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-testactivationheight=name@height.", "Set the activation height of 'name' (bip147, bip34, dersig, cltv, csv, brr, dip0001, dip0008, dip0024, v19, v20, mn_rr, ipv4_optional, ehf_active_quorum). (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-vbparams=<deployment>:<start>:<end>(:min_activation_height(:<window>:<threshold/thresholdstart>(:<thresholdmin>:<falloffcoeff>:<mnactivation>)))",
                  "Use given start/end times and min_activation_height for specified version bits deployment (devnet and regtest only). "

@@ -7,6 +7,8 @@ src/bench/net_processing.cpp
 src/bench/pqattest.cpp
 src/bls/*.cpp
 src/bls/*.h
+src/bls24/*.cpp
+src/bls24/*.h
 src/cachemap.h
 src/cachemultimap.h
 src/chainlock/*.cpp
@@ -118,11 +120,14 @@ src/stats/*.cpp
 src/stats/*.h
 src/test/block_reward_reallocation_tests.cpp
 src/test/bls_*.cpp
+src/test/bls24_llmq_tests.cpp
+src/test/bls24_tests.cpp
 src/test/coinjoin_*.cpp
 src/test/dip0020opcodes_tests.cpp
 src/test/dip14_tests.cpp
 src/test/dynamic_activation*.cpp
 src/test/evo*.cpp
+src/test/fuzz/bls24.cpp
 src/test/fuzz/dkg_message_framing.cpp
 src/test/fuzz/pqattest.cpp
 src/test/llmq*.cpp

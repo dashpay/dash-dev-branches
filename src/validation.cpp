@@ -12,6 +12,7 @@
 
 #include <arith_uint256.h>
 #include <bls/bls.h>
+#include <bls24/enabled.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <checkqueue.h>
@@ -307,8 +308,9 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 }
 
 /** `attestation_updates`: whether DEPLOYMENT_PQCL is active for the block after pindexPrev. Until
- *  it is, special transaction type 13 is an unknown type with every other type's payload limit. */
-static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool attestation_updates)
+ *  it is, special transaction type 13 is an unknown type with every other type's payload limit.
+ *  `bls24_active`: the same for DEPLOYMENT_BLS24 and special transaction type 17. */
+static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, const bool attestation_updates, const bool bls24_active)
 {
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
@@ -336,7 +338,9 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
-                !(attestation_updates && tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION)) {
+                !(attestation_updates && tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION) &&
+                // A type like any other that is not known until its deployment is active
+                !(tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY && bls24_active)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -496,6 +500,75 @@ void Chainstate::RemoveStaleAttestationUpdates(CTxMemPool& pool, gsl::not_null<c
     });
 }
 
+void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_mempool->cs);
+    static const std::set<uint16_t> SIGNED_BY_QUORUMS{TRANSACTION_MNHF_SIGNAL, TRANSACTION_ASSET_UNLOCK};
+    static const std::set<uint16_t> ALL{TRANSACTION_MNHF_SIGNAL,
+                                        TRANSACTION_ASSET_UNLOCK,
+                                        TRANSACTION_PROVIDER_UPDATE_SERVICE,
+                                        TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
+                                        TRANSACTION_PROVIDER_UPDATE_REVOKE,
+                                        TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR,
+                                        TRANSACTION_PROVIDER_UPDATE_BLS24_KEY};
+    const auto& consensus{m_chainman.GetConsensus()};
+    const SpecialTxRules rules{GetSpecialTxRules(&tip, m_chainman)};
+    m_mempool->removeStaleSpecialTxs(operator_txs ? ALL : SIGNED_BY_QUORUMS, [&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        TxValidationState state;
+        // A signal or an unlock is of the curve of the quorums that sign for its role. Whatever
+        // else may keep one waiting is not a matter of this deployment.
+        if (tx.nType == TRANSACTION_MNHF_SIGNAL) {
+            const auto payload{GetTxPayload<MNHFTxPayload>(tx)};
+            if (!payload || (payload->GetBLSScheme() == BLSScheme::Bls24) == consensus.MnhfOnBls24(rules.bls24_signing)) {
+                return false;
+            }
+            state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-mnhf-version");
+        } else if (tx.nType == TRANSACTION_ASSET_UNLOCK) {
+            const auto payload{GetTxPayload<CAssetUnlockPayload>(tx)};
+            if (!payload || payload->IsBls24() == consensus.PlatformOnBls24(rules.bls24_signing)) return false;
+            state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-assetunlock-scheme");
+        } else {
+            // Without signatures: the rules changed and no key did. A change of a key takes the
+            // transactions it concerns with it when it is mined (CTxMemPool::removeProTxConflicts)
+            try {
+                if (m_special_tx.CheckSpecialTx(tx, &tip, rules, CoinsTip(), /*check_sigs=*/false, state)) return false;
+            } catch (const evo::LocalStateError& e) {
+                // What this node cannot judge stays where it is
+                LogPrintf("%s: %s\n", __func__, e.what());
+                return false;
+            }
+        }
+        LogPrint(BCLog::MEMPOOL, "removing %s from the mempool: no longer valid after block %d (%s)\n",
+                 tx.GetHash().ToString(), tip.nHeight, state.ToString());
+        return true;
+    });
+}
+
+void Chainstate::RemoveTxsConflictingWithLocks(const CBlockIndex& tip)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_mempool->cs);
+    if (m_isman == nullptr || !DeploymentActiveAfter(&tip, m_chainman, Consensus::DEPLOYMENT_BLS24)) return;
+    // Which locks bind the next block changes with its height. A transaction that was taken where a
+    // lock on another spend of its inputs did not bind must not wait where the lock does: a block
+    // with it is invalid there.
+    const int switch_height{m_chainman.InstantSendSwitchHeight(&tip)};
+    std::vector<CTransactionRef> to_remove;
+    for (const auto& entry : m_mempool->mapTx) {
+        if (instantsend::HasLockInputs(entry.GetTx()) &&
+            m_isman->ConflictingISLockIfAny(entry.GetTx(), switch_height, tip.nHeight + 1)) {
+            to_remove.push_back(entry.GetSharedTx());
+        }
+    }
+    for (const CTransactionRef& tx : to_remove) {
+        if (!m_mempool->exists(tx->GetHash())) continue;
+        LogPrint(BCLog::MEMPOOL, "removing %s from the mempool: it conflicts with a lock that binds block %d\n",
+                 tx->GetHash().ToString(), tip.nHeight + 1);
+        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+    }
+}
+
 void Chainstate::MaybeUpdateMempoolForReorg(
     DisconnectedBlockTransactions& disconnectpool,
     bool fAddToMempool,
@@ -615,6 +688,11 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     // The transactions of the disconnected blocks are back in the mempool or gone, so every
     // input of a mempool transaction can be found again.
     if (m_pq_rules_changed) UpdateMempoolForPQRules();
+    // The filter above has checked the provider transactions, with their signatures
+    if (bls24::Enabled() && m_chain.Tip()) {
+        RemoveStaleBls24Txs(*m_chain.Tip(), /*operator_txs=*/false);
+        RemoveTxsConflictingWithLocks(*m_chain.Tip());
+    }
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -814,6 +892,13 @@ private:
          * transactions (which may include its ancestors and/or descendants). */
         CFeeRate m_package_feerate{0};
 
+        /** Whether a conflict with the mempool may be noted of this transaction (AcceptSingleTransaction). */
+        bool m_may_contest{false};
+        /** The mempool transactions that this one spends an input of and of which no other spend is noted yet,
+         * where such spends are noted: PreChecks() lets the transaction go on then, and it is refused for the
+         * conflict at the end of the checks (RefuseConflicting). */
+        std::set<uint256> m_contests;
+
         const CTransactionRef& m_ptx;
         /** Txid. */
         const Txid& m_hash;
@@ -869,6 +954,11 @@ private:
     // PolicyScriptChecks(). This requires that all inputs either be in our
     // utxo set or in the mempool.
     bool ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
+
+    // The end of a transaction that went through the checks although it spends inputs of the pool's
+    // (Workspace::m_contests): those transactions are contested from now if it passed them all, and it is
+    // refused for the conflict, or for what makes it invalid.
+    MempoolAcceptResult RefuseConflicting(Workspace& ws, bool passed) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Try to add the transaction to the mempool, removing any conflicts first.
     // Returns true if the transaction is in the mempool after any size
@@ -939,6 +1029,20 @@ bool MemPoolAccept::CheckSpecialTxForMempool(const CTransaction& tx, SpecialTxRu
     return check_at(chain[last_height], state);
 }
 
+//! The same transaction but for what unlocks its inputs: it moves the same coins to the same outputs, and whoever
+//! made the other can have made this one without a key
+static bool DiffersOnlyInScriptSigs(const CTransaction& a, const CTransaction& b)
+{
+    if (a.nVersion != b.nVersion || a.nType != b.nType || a.nLockTime != b.nLockTime || a.vout != b.vout ||
+        a.vExtraPayload != b.vExtraPayload || a.vin.size() != b.vin.size()) {
+        return false;
+    }
+    for (size_t i{0}; i < a.vin.size(); i++) {
+        if (a.vin[i].prevout != b.vin[i].prevout || a.vin[i].nSequence != b.vin[i].nSequence) return false;
+    }
+    return true;
+}
+
 bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 {
     AssertLockHeld(cs_main);
@@ -967,7 +1071,10 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false; // state filled in by CheckTransaction
     }
 
-    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(), attestation_updates)) {
+    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(), attestation_updates,
+                                    /*bls24_active=*/DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                                        DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman,
+                                                              Consensus::DEPLOYMENT_BLS24))) {
         LogError("%s: ContextualCheckTransaction: %s, %s\n", __func__, hash.ToString(), state.ToString());
         return false;
     }
@@ -1062,7 +1169,12 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         }
         return is_void;
     }};
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
+    // A lock binds by the height of the block the transaction would be mined in, the next one
+    const CBlockIndex* const lock_tip{m_active_chainstate.m_chain.Tip()};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, m_active_chainstate.m_chainman.InstantSendSwitchHeight(lock_tip),
+                                                                         lock_tip ? lock_tip->nHeight + 1 : 0, disregard_lock)
+                                       : std::nullopt;
+        conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -1092,14 +1204,26 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         m_pool.removeAssetUnlockConflicts(tx);
     } else {
         // Check for conflicts with in-memory transactions
-        for (const CTxIn &txin : tx.vin)
-        {
+        const bool notes_contested{ws.m_may_contest && !args.m_test_accept &&
+                                   m_active_chainstate.m_chainman.ContestedSpendsNoted(m_active_chainstate.m_chain.Tip())};
+        bool conflicts{false};
+        for (const CTxIn& txin : tx.vin) {
             const CTransaction* ptxConflicting = m_pool.GetConflictTx(txin.prevout);
-            if (ptxConflicting)
-            {
-                // Transaction conflicts with mempool and RBF doesn't exist in Dash
+            if (ptxConflicting == nullptr) continue;
+            // Transaction conflicts with mempool and RBF doesn't exist in Dash.
+            if (!notes_contested || DiffersOnlyInScriptSigs(tx, *ptxConflicting)) {
                 return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
             }
+            conflicts = true;
+            if (!m_pool.IsContested(ptxConflicting->GetHash())) ws.m_contests.insert(ptxConflicting->GetHash());
+        }
+        // While members lock waiting transactions again, or will (ChainstateManager::ContestedSpendsNoted), the pool
+        // notes of its own transactions that another spend was offered (CTxMemPool::MarkContested), and the node
+        // tells its peers of that spend. Both only of a spend the node would have taken were its inputs free, so
+        // it goes through every check a transaction goes through and is refused at their end, at the cost of any
+        // transaction that is refused there; once per transaction of the pool, as the next one is refused here.
+        if (conflicts && ws.m_contests.empty()) {
+            return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
         }
     }
     m_view.SetBackend(m_viewmempool);
@@ -1699,6 +1823,32 @@ std::optional<MempoolAcceptResult> MemPoolAccept::TryAssetUnlockRefresh(const CT
     return MempoolAcceptResult::Success(vsize, fee, effective_feerate, single_txid);
 }
 
+MempoolAcceptResult MemPoolAccept::RefuseConflicting(Workspace& ws, bool passed)
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(m_pool.cs);
+    // What is invalid in any chain costs its sender what it costs in any transaction, and what this node could
+    // not check is no conflict
+    if (!passed && (ws.m_state.IsError() || ws.m_state.GetResult() == TxValidationResult::TX_CONSENSUS)) {
+        return MempoolAcceptResult::Failure(ws.m_state);
+    }
+
+    // One that also spends what the pool's transaction makes can be in no chain
+    const bool spends_them{std::any_of(ws.m_ancestors.begin(), ws.m_ancestors.end(), [&ws](const auto& ancestor) {
+        return ws.m_contests.count(ancestor->GetTx().GetHash()) != 0;
+    })};
+    if (passed && !spends_them) {
+        for (const uint256& txid : ws.m_contests) {
+            LogPrint(BCLog::MEMPOOL, "%s spends an input of %s, which is in the mempool and is contested from now\n",
+                     ws.m_hash.ToString(), txid.ToString());
+            m_pool.MarkContested(txid);
+        }
+    }
+    TxValidationState state;
+    state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict", passed ? "" : ws.m_state.ToString());
+    return MempoolAcceptResult::Failure(state);
+}
+
 MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs& args)
 {
     auto start = Now<SteadyMilliseconds>();
@@ -1708,14 +1858,13 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef
     if (auto refresh_result = TryAssetUnlockRefresh(ptx, args)) return *refresh_result;
 
     Workspace ws(ptx);
-
-    if (!PreChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
+    ws.m_may_contest = true;
 
     // Perform the inexpensive checks first and avoid hashing and signature verification unless
     // those checks pass, to mitigate CPU exhaustion denial-of-service attacks.
-    if (!PolicyScriptChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
-
-    if (!ConsensusScriptChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
+    const bool passed{PreChecks(args, ws) && PolicyScriptChecks(args, ws) && ConsensusScriptChecks(args, ws)};
+    if (!ws.m_contests.empty()) return RefuseConflicting(ws, passed);
+    if (!passed) return MempoolAcceptResult::Failure(ws.m_state);
 
     const CFeeRate effective_feerate{ws.m_modified_fees, static_cast<uint32_t>(ws.m_vsize)};
     const std::vector<uint256> single_txid{ws.m_ptx->GetHash()};
@@ -3620,9 +3769,12 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         const auto disregard_lock{[&](const COutPoint&, const instantsend::InstantSendLock& islock) {
             return ecdsa_retired && m_isman->IsVoidAtEcdsaRetirement(islock, chain_output_before);
         }};
+        // Which locks bind this block is a rule of its height and of the switch its chain decided,
+        // the same on every node, whenever a lock reached it (instantsend::InstantSendLock::Binds)
+        const int lock_switch_height{m_chainman.InstantSendSwitchHeight(pindex->pprev)};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, disregard_lock)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, lock_switch_height, pindex->nHeight, disregard_lock)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
@@ -4433,6 +4585,15 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
                  Ticks<MillisecondsDouble>(time_3 - time_2),
                  Ticks<SecondsDouble>(m_chainman.time_connect_total),
                  Ticks<MillisecondsDouble>(m_chainman.time_connect_total) / m_chainman.num_blocks_total);
+        // Before anything of the block is committed: a node that cannot keep the record of the
+        // switch stops here, with the block not connected
+        if (!m_chainman.RecordBls24Decision(*pindexNew, blockConnecting)) {
+            dbTx->Rollback();
+            m_special_tx.DiscardDeterministicMNBlock(pindexNew->GetBlockHash());
+            return FatalError(m_chainman.GetNotifications(), state,
+                              "Failed to write the record of the switch to BLS24-509 to the block index database",
+                              _("Failed to write the record of the switch to BLS24-509. Check the disk and its free space."));
+        }
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
@@ -4464,6 +4625,17 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         // about the tip the node ends on, and ActivateBestChainStep judges there.
         if (!reorganising) RemoveStaleAttestationUpdates(*m_mempool, pindexNew, /*after_reorg=*/false);
         disconnectpool.removeForBlock(blockConnecting.vtx);
+        // The quorums on BLS24-509 sign from the next block: what its rules refuse does not wait for it.
+        // Once they sign, a masternode's key also binds its operator, and a change of the operator
+        // that waited while it had none is refused from then on
+        if (const int switch_height{bls24::Enabled() ? m_chainman.Bls24SwitchHeight(pindexNew) : 0};
+            switch_height == pindexNew->nHeight + 1 ||
+            (switch_height != 0 && switch_height <= pindexNew->nHeight &&
+             std::ranges::any_of(blockConnecting.vtx, [](const CTransactionRef& tx) {
+                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+             }))) {
+            RemoveStaleBls24Txs(*pindexNew, /*operator_txs=*/true);
+        }
     }
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
@@ -5626,12 +5798,14 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Also count sigops
     unsigned int nSigOps = 0;
     const bool attestation_updates{pqattest::GetStages(pindexPrev, chainman).Active(nHeight)};
+    const bool bls24_active{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                            DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_BLS24)};
     for (const auto& tx : block.vtx) {
         if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
         }
         TxValidationState tx_state;
-        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev, attestation_updates)) {
+        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev, attestation_updates, bls24_active)) {
             // ContextCheckTransaction() does validation checks than only should
             // fails as consensus failures.
             assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
@@ -6406,6 +6580,7 @@ bool ChainstateManager::LoadBlockIndex()
         if (!ret) return false;
 
         m_blockman.ScanAndUnlinkAlreadyPrunedFiles();
+        if (!LoadBls24Decisions()) return false;
 
         // Candidate admission below Asserts the snapshot base for the
         // background chainstate, so a base missing from the on-disk block
@@ -7438,6 +7613,14 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
 
     const AssumeutxoData& au_data = *maybe_au_data;
 
+    // A snapshot carries neither the decision of the switch to BLS24-509 nor what the blocks around it are judged by
+    if (DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+        WITH_LOCK(::cs_main, return DeploymentActiveAfter(snapshot_start_block, *this, Consensus::DEPLOYMENT_BLS24))) {
+        LogPrintf("[snapshot] the bls24 deployment is active at the base of the snapshot (%d) - refusing to load snapshot\n",
+                  base_height);
+        return false;
+    }
+
     COutPoint outpoint;
     Coin coin;
     const uint64_t coins_count = metadata.m_coins_count;
@@ -7865,6 +8048,21 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
         DeploymentActiveAfter(pindexPrev, GetConsensus(), Consensus::DEPLOYMENT_DIP0024))};
     const bool fHaveDIP0024Quorums{
         optHaveDIP0024Quorums.value_or(pindexPrev->nHeight >= GetConsensus().DIP0024QuorumsHeight)};
+
+    const bool bls24_enabled{DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                             DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_BLS24)};
+    if (Consensus::IsBls24LLMQ(llmqType)) {
+        // The quorums on BLS24-509 that take over a role run their DKGs from the activation of the
+        // deployment on, a rotating type under the condition of the rotating types of BLS12-381.
+        // A type without a role runs none: its DKG would cost what one of the curve costs and
+        // serve nothing.
+        if (!bls24_enabled || !GetConsensus().HasBls24Role(llmqType)) return false;
+        const auto params{GetParams().GetLLMQ(llmqType)};
+        return params && (!params->useRotation || fDIP0024IsActive);
+    }
+    // A type whose roles have all passed to quorums on BLS24-509 runs no further DKG
+    if (bls24_enabled && GetConsensus().IsRetiredByBls24(llmqType) && IsBls24SigningActive(pindexPrev)) return false;
+
     switch (llmqType) {
     case Consensus::LLMQType::LLMQ_DEVNET:
         return true;
@@ -7902,6 +8100,129 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
 
     // Something wrong with conditions above, they are not consistent
     assert(false);
+}
+
+bool ChainstateManager::IsBls24SigningActive(const CBlockIndex* pindexPrev) const
+{
+    return pindexPrev != nullptr && IsBls24SigningActiveAtHeight(pindexPrev, pindexPrev->nHeight + 1);
+}
+
+bool ChainstateManager::IsBls24SigningActiveAtHeight(const CBlockIndex* known, int height) const
+{
+    if (known == nullptr || height <= 0) return false;
+    const int switch_height{Bls24SwitchHeight(known)};
+    return switch_height != 0 && height >= switch_height;
+}
+
+int ChainstateManager::Bls24SwitchHeight(const CBlockIndex* known) const
+{
+    if (known == nullptr || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return 0;
+    return m_bls24_decisions.SwitchHeight(*known);
+}
+
+int ChainstateManager::InstantSendSwitchHeight(const CBlockIndex* known) const
+{
+    if (GetConsensus().llmqTypeDIP0024InstantSendBls24 == Consensus::LLMQType::LLMQ_NONE) return 0;
+    return Bls24SwitchHeight(known);
+}
+
+bool ChainstateManager::ContestedSpendsNoted(const CBlockIndex* tip) const
+{
+    const Consensus::Params& consensus{GetConsensus()};
+    if (tip == nullptr || !Consensus::IsBls24LLMQ(consensus.InstantSendType(/*bls24_signing=*/true)) ||
+        !DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) ||
+        !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_BLS24)) {
+        return false;
+    }
+    const int switch_height{InstantSendSwitchHeight(tip)};
+    return switch_height == 0 || tip->nHeight + 1 < switch_height + consensus.nBls24SwitchWindow;
+}
+
+static const std::string DB_BLS24_DECISION{"bls24_decision"};
+
+bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, int switch_height) const
+{
+    const int decided_at{switch_height - GetConsensus().nBls24SwitchWindow};
+    if (switch_height <= 0 || decided_at <= 0 || index.nHeight < decided_at) return true;
+    const CBlockIndex* decision{index.GetAncestor(decided_at)};
+    if (decision == nullptr || m_bls24_decisions.Has(decision)) return true;
+    {
+        // On disk before it is an answer in memory: what cannot be kept is not acted on
+        LOCK(::cs_main);
+        if (m_blockman.m_block_tree_db != nullptr) {
+            bool written{false};
+            try {
+                written = m_options.bls24_test_fault != "write" &&
+                          m_blockman.m_block_tree_db->Write(std::make_pair(DB_BLS24_DECISION, decision->GetBlockHash()),
+                                                            switch_height, /*fSync=*/true);
+            } catch (const dbwrapper_error& e) {
+                LogError("%s: %s\n", __func__, e.what());
+            }
+            if (!written) return false;
+        }
+    }
+    if (m_bls24_decisions.Add(decision, switch_height)) {
+        LogPrintf("Block %s at height %d decided the switch to the quorums on BLS24-509 at height %d\n",
+                  decision->GetBlockHash().ToString(), decision->nHeight, switch_height);
+    }
+    return true;
+}
+
+bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlock& block) const
+{
+    const auto& consensus{GetConsensus()};
+    // Only the block that decides is looked at: it is at a decision height
+    if (!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) || index.nHeight % consensus.nBls24SwitchWindow != 0 ||
+        block.vtx.empty() || block.vtx[0]->nType != TRANSACTION_COINBASE) {
+        return true;
+    }
+    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    if (!cbtx || cbtx->nVersion < CCbTx::Version::CLSIG_SCHEME) return true;
+    if (cbtx->bls24SwitchHeight == static_cast<uint32_t>(index.nHeight + consensus.nBls24SwitchWindow)) {
+        return RecordBls24Decision(index, static_cast<int>(cbtx->bls24SwitchHeight));
+    }
+    return true;
+}
+
+bool ChainstateManager::LoadBls24Decisions()
+{
+    AssertLockHeld(::cs_main);
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || m_blockman.m_block_tree_db == nullptr) return true;
+    const std::unique_ptr<CDBIterator> it{m_blockman.m_block_tree_db->NewIterator()};
+    for (it->Seek(std::make_pair(DB_BLS24_DECISION, uint256{})); it->Valid(); it->Next()) {
+        std::pair<std::string, uint256> key;
+        int switch_height{0};
+        if (!it->GetKey(key) || key.first != DB_BLS24_DECISION) break;
+        if (m_options.bls24_test_fault == "lost") continue;
+        // A block that is not in the index is on no chain this node follows
+        const CBlockIndex* decision{m_blockman.LookupBlockIndex(key.second)};
+        if (decision == nullptr) continue;
+        if (m_options.bls24_test_fault == "unreadable" || !it->GetValue(switch_height) ||
+            switch_height != decision->nHeight + GetConsensus().nBls24SwitchWindow) {
+            LogError("The record of the switch to BLS24-509 that block %s decided cannot be read\n", key.second.ToString());
+            return false;
+        }
+        m_bls24_decisions.Add(decision, switch_height);
+    }
+    return true;
+}
+
+bool ChainstateManager::CheckBls24Decisions(const Chainstate& chainstate, bilingual_str& error) const
+{
+    AssertLockHeld(::cs_main);
+    const CBlockIndex* tip{chainstate.m_chain.Tip()};
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || tip == nullptr) return true;
+    CBlock block;
+    // Without the block of the tip there is nothing to compare with
+    if (!(tip->nStatus & BLOCK_HAVE_DATA) || !m_blockman.ReadBlockFromDisk(block, *tip) || block.vtx.empty()) return true;
+    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    const int named{cbtx && cbtx->nVersion >= CCbTx::Version::CLSIG_SCHEME ? static_cast<int>(cbtx->bls24SwitchHeight) : 0};
+    const int recorded{Bls24SwitchHeight(tip)};
+    if (named == recorded) return true;
+    LogError("The coinbase of the tip %s at height %d names the switch to BLS24-509 at height %d, the records of this node %d\n",
+             tip->GetBlockHash().ToString(), tip->nHeight, named, recorded);
+    error = _("The record of the switch to BLS24-509 does not match the block chain. You need to rebuild the database using -reindex.");
+    return false;
 }
 
 void ChainstateManager::MaybeRebalanceCaches()
@@ -7979,6 +8300,8 @@ ChainstateManager::ChainstateManager(const util::SignalInterrupt& interrupt, Opt
       m_blockman{interrupt, std::move(blockman_options)}
 {
     AbstractEHFManager::SetInstance(&m_ehf_router);
+    // The chain this process validates decides how what it reads is read, whoever made its parameters
+    bls24::SetEnabled(GetConsensus().HasBls24Quorums());
 }
 
 ChainstateManager::~ChainstateManager()
@@ -8014,6 +8337,8 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
     const pqsig::RetirementState pq_state{WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, chainman))};
     const pqattest::Stages pqcl_stages{pqattest::GetStages(pindexPrev, chainman)};
     const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
+    const bool bls24_enabled{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                             DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_BLS24)};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
@@ -8023,6 +8348,8 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .ecdsa_retired = pq_state.ecdsa_retired,
         .pqcl = pqcl_stages.Active(height),
         .pqcl_frozen = pqcl_stages.Frozen(height),
+        .bls24 = bls24_enabled,
+        .bls24_signing = bls24_enabled && chainman.IsBls24SigningActive(pindexPrev),
     };
 }
 

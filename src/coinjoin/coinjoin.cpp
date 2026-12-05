@@ -49,7 +49,9 @@ uint256 CCoinJoinQueue::GetHash() const { return SerializeHash(*this); }
 
 bool CCoinJoinQueue::CheckSignature(const CBLSPublicKey& blsPubKey) const
 {
-    if (!CBLSSignature(Span{vchSig}).VerifyInsecure(blsPubKey, GetSignatureHash())) {
+    CBLSSignature sig;
+    sig.SetBytes(vchSig, blsPubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
+    if (!sig.VerifyInsecure(blsPubKey, GetSignatureHash())) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinQueue::CheckSignature -- VerifyInsecure() failed\n");
         return false;
     }
@@ -82,7 +84,9 @@ uint256 CCoinJoinBroadcastTx::GetSignatureHash() const
 
 bool CCoinJoinBroadcastTx::CheckSignature(const CBLSPublicKey& blsPubKey) const
 {
-    if (!CBLSSignature(Span{vchSig}).VerifyInsecure(blsPubKey, GetSignatureHash())) {
+    CBLSSignature sig;
+    sig.SetBytes(vchSig, blsPubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
+    if (!sig.VerifyInsecure(blsPubKey, GetSignatureHash())) {
         LogPrint(BCLog::COINJOIN, "CCoinJoinBroadcastTx::CheckSignature -- VerifyInsecure() failed\n");
         return false;
     }
@@ -802,8 +806,12 @@ CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const
         dsq.m_protxHash = dmn->proTxHash;
     }
 
-    if (!dsq.CheckSignature(dmn->pdmnState->pubKeyOperator.Get())) {
-        return {.misbehavior = 10};
+    if (!dsq.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
+        // A signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse: one for a connection. One of
+        // BLS12-381 for a masternode that has since registered a key on BLS24-509 was refused by its size,
+        // and its sender may be a block behind
+        const bool verified_on_bls24{dmn->pdmnState->OperatorAuthKey().IsBls24() && dsq.vchSig.size() == BLS24_SIG_SIZE};
+        return {.misbehavior = verified_on_bls24 ? 100 : 10};
     }
 
     return {.dmn = std::move(dmn)};

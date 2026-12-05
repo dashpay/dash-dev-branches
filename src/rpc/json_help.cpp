@@ -5,6 +5,7 @@
 #include <rpc/json_help.h>
 
 #include <evo/assetlocktx.h>
+#include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
 #include <evo/deterministicmns.h>
 #include <evo/dmnstate.h>
@@ -103,6 +104,7 @@ const std::map<std::string, RPCResult> RPCRESULT_MAP{{
                      "Height masternode recovered from Proof of Service violations"),
     RESULT_MAP_ENTRY("proTxHash", RPCResult::Type::STR_HEX, "Hash of the masternode's initial ProRegTx"),
     RESULT_MAP_ENTRY("pubKeyOperator", RPCResult::Type::STR, "BLS public key used for operator signing"),
+    RESULT_MAP_ENTRY("pubKeyOperatorBls24", RPCResult::Type::STR_HEX, "The operator's public key on BLS24-509, which it acts with in quorums on that curve"),
     RESULT_MAP_ENTRY("quorumIndex", RPCResult::Type::NUM,
                      "Quorum index. Relevant for rotation quorums only, 0 for non-rotating quorums"),
     RESULT_MAP_ENTRY("quorumHash", RPCResult::Type::STR_HEX, "Hash of the quorum"),
@@ -176,6 +178,7 @@ RPCResult CAssetUnlockPayload::GetJsonHelp(const std::string& key, bool optional
         {RPCResult::Type::NUM, "requestedHeight", "Payment chain block height known by Platform when signing the withdrawal"},
         GetRpcResult("quorumHash"),
         GetRpcResult("quorumSig"),
+        {RPCResult::Type::NUM, "scheme", /*optional=*/true, "From version 3: what signed the withdrawal, 1 for a quorum on BLS24-509 (quorumSig is then 64 bytes long)"},
     }};
 }
 
@@ -188,7 +191,10 @@ RPCResult CCbTx::GetJsonHelp(const std::string& key, bool optional)
         GetRpcResult("merkleRootMNList"),
         GetRpcResult("merkleRootQuorums", /*optional=*/true),
         {RPCResult::Type::NUM, "bestCLHeightDiff", /*optional=*/true, "Blocks between the current block and the last known block with a ChainLock"},
-        {RPCResult::Type::STR_HEX, "bestCLSignature", /*optional=*/true, "Best ChainLock signature known by the miner"},
+        {RPCResult::Type::STR_HEX, "bestCLSignature", /*optional=*/true, "Best ChainLock signature known by the miner, if it is one of BLS12-381. Zeros when the best ChainLock is of another scheme, which bestCLProof then holds"},
+        {RPCResult::Type::NUM, "bestCLScheme", /*optional=*/true, "The scheme of the best ChainLock: 0 for BLS12-381 (bestCLSignature), 1 for BLS24-509 (bestCLProof)"},
+        {RPCResult::Type::STR_HEX, "bestCLProof", /*optional=*/true, "The best ChainLock's signature when it is of a scheme other than BLS12-381, empty otherwise"},
+        {RPCResult::Type::NUM, "bls24SwitchHeight", /*optional=*/true, "The height from which the quorums on BLS24-509 sign, 0 while the chain has not decided it"},
         {RPCResult::Type::NUM, "creditPoolBalance", /*optional=*/true, "Balance in the Platform credit pool"},
         {RPCResult::Type::STR_HEX, "merkleRootAssetUnlocks", /*optional=*/true, "Merkle root of the instance hashes of the block's version 2 asset unlock transactions"},
     }};
@@ -236,6 +242,7 @@ RPCResult CDeterministicMNState::GetJsonHelp(const std::string& key, bool option
         GetRpcResult("earlyPeriodBlocks", /*optional=*/true),
         GetRpcResult("earlyPenalty", /*optional=*/true),
         GetRpcResult("pubKeyOperator"),
+        GetRpcResult("pubKeyOperatorBls24", /*optional=*/true),
         GetRpcResult("operatorPayoutAddress", /*optional=*/true),
         GetRpcResult("pqOperatorPayoutAddress", /*optional=*/true),
         GetRpcResult("attestationKeys", /*optional=*/true),
@@ -269,6 +276,7 @@ RPCResult CDeterministicMNStateDiff::GetJsonHelp(const std::string& key, bool op
         GetRpcResult("operatorPayoutAddress", /*optional=*/true),
         GetRpcResult("pqOperatorPayoutAddress", /*optional=*/true),
         GetRpcResult("pubKeyOperator", /*optional=*/true),
+        GetRpcResult("pubKeyOperatorBls24", /*optional=*/true),
         GetRpcResult("platformNodeID", /*optional=*/true),
         GetRpcResult("platformP2PPort", /*optional=*/true),
         GetRpcResult("platformHTTPPort", /*optional=*/true),
@@ -326,6 +334,18 @@ RPCResult CProUpRevTx::GetJsonHelp(const std::string& key, bool optional)
         GetRpcResult("version"),
         GetRpcResult("proTxHash"),
         {RPCResult::Type::NUM, "reason", "Reason for masternode service revocation"},
+        GetRpcResult("inputsHash", /*optional=*/true),
+    }};
+}
+
+RPCResult CProUpBls24Tx::GetJsonHelp(const std::string& key, bool optional)
+{
+    return {RPCResult::Type::OBJ, key, optional, key.empty() ? "" : "The special transaction that sets a masternode's operator key on BLS24-509",
+    {
+        GetRpcResult("version"),
+        GetRpcResult("proTxHash"),
+        {RPCResult::Type::STR, "authorizedBy", "Whose signature authorises the key: \"operator\" (the operator key on BLS12-381), \"operator_bls24\" (the key being replaced) or \"owner\""},
+        GetRpcResult("pubKeyOperatorBls24"),
         GetRpcResult("inputsHash", /*optional=*/true),
     }};
 }
@@ -490,7 +510,7 @@ RPCResult MNHFTx::GetJsonHelp(const std::string& key, bool optional)
     {
         {RPCResult::Type::NUM, "versionBit", "Version bit associated with the hard fork"},
         GetRpcResult("quorumHash"),
-        {RPCResult::Type::STR_HEX, "sig", "BLS signature by a quorum public key"},
+        {RPCResult::Type::STR_HEX, "sig", "BLS signature by a quorum public key: 96 bytes of BLS12-381 in a signal of version 1, 64 bytes of BLS24-509 in one of version 2"},
     }};
 }
 

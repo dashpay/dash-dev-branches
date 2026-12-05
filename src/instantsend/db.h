@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 
 class CBlock;
@@ -44,6 +45,9 @@ private:
     mutable Uint256LruHashMap<uint256, 10000> txidCache GUARDED_BY(cs_db);
 
     mutable unordered_lru_cache<COutPoint, uint256, SaltedOutpointHasher, 10000> outpointCache GUARDED_BY(cs_db);
+    //! A lock of BLS12-381 may be kept beside the lock of BLS24-509 that took its place: one was kept since the
+    //! start, or was found at the start. Where none is, the second index is never read.
+    bool m_has_kept GUARDED_BY(cs_db){false};
     void WriteInstantSendLockMined(CDBBatch& batch, const uint256& hash, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(cs_db);
 
     void RemoveInstantSendLockMined(CDBBatch& batch, const uint256& hash, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(cs_db);
@@ -53,10 +57,20 @@ private:
      * @param batch Object used to batch many calls together
      * @param hash The hash of the InstantSend Lock
      * @param islock The InstantSend Lock object itself
+     * @param nHeight The height at which the locks kept beside this one, which go with it, are archived
      * @param keep_cache Should we still keep corresponding entries in the cache or not
      */
-    void RemoveInstantSendLock(CDBBatch& batch, const uint256& hash, const InstantSendLock& islock,
+    void RemoveInstantSendLock(CDBBatch& batch, const uint256& hash, const InstantSendLock& islock, int nHeight,
                                bool keep_cache = true) EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    //! Erases the entries of both indexes that name this lock: another lock may have taken an entry over
+    void EraseIndexEntries(CDBBatch& batch, const uint256& hash, const InstantSendLock& islock)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    void WriteKeptIndexEntries(CDBBatch& batch, const uint256& hash, const InstantSendLock& islock)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    //! The locks of BLS12-381 kept on the transaction or on an input of this lock, other than the lock itself
+    std::vector<uint256> GetKeptLocksBeside(const uint256& hash, const InstantSendLock& islock) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    bool IsKeptLock(const uint256& hash, const InstantSendLock& islock) const EXCLUSIVE_LOCKS_REQUIRED(cs_db);
     void EraseInstantSendLockCache(const uint256& hash, const InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(cs_db);
     /**
      * Marks an InstantSend Lock as archived.
@@ -71,6 +85,8 @@ private:
      * @return Returns a vector of IS Lock hashes
      */
     std::vector<uint256> GetInstantSendLocksByParent(const uint256& parent) const EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    void AppendLocksByParent(std::string_view index, const uint256& parent, std::vector<uint256>& result) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_db);
 
     /**
      * See GetInstantSendLockByHash
@@ -90,16 +106,26 @@ public:
     ~CInstantSendDb();
 
     /**
-     * This method is called when an InstantSend Lock is processed and adds the lock to the database
+     * This method is called when an InstantSend Lock is processed and adds the lock to the database.
+     *
+     * A lock of BLS24-509 takes the place of the locks of BLS12-381 on its transaction and on its inputs. Those
+     * are kept beside it, under a second index: a chain that has not decided the switch is bound by them and
+     * not by their successor, and a reorganisation can make such a chain the active one.
      * @param hash The hash of the InstantSend Lock
      * @param islock The InstantSend Lock object itself
      * @param mined_height The height of the block that holds its transaction, if one does. Written
-     *                     with the lock, so that nobody sees the lock of a mined transaction without it
+     *                     with the lock, so that nobody sees the lock of a mined transaction without it.
+     *                     Not written for a kept lock, which goes when the lock it is kept beside goes
      * @param holds_at_ecdsa_retirement The record below, written with the lock for the same reason
+     * @param kept The lock is one of BLS12-381 that arrived after its successor: it is written as a kept one
+     * @return The hashes of the locks of BLS12-381 this one took the place of
      */
-    void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
-                                 std::optional<int> mined_height = std::nullopt,
-                                 bool holds_at_ecdsa_retirement = false) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    std::vector<uint256> WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
+                                                 std::optional<int> mined_height = std::nullopt,
+                                                 bool holds_at_ecdsa_retirement = false, bool kept = false)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    //! (a bool in the place of the height would be taken for one)
+    void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock, bool) = delete;
     /**
      * Records for a lock that is stored that no input of its transaction rests on ECDSA alone,
      * which a node knows from the scripts of the transaction: it has run them. A lock without
@@ -162,6 +188,20 @@ public:
      * @return IS Lock Pointer associated with that input.
      */
     InstantSendLockPtr GetInstantSendLockByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /**
+     * The locks of BLS12-381 that no lock of BLS24-509 has taken the place of, in the order of their hashes
+     * @param after The hash of the lock that was read last; null to begin
+     * @param max_read At most this many locks are read, whatever their version
+     * @param last_read The hash of the last lock that was read; null if the end was reached
+     */
+    std::vector<InstantSendLockPtr> GetBls12LocksAfter(const uint256& after, size_t max_read, uint256& last_read) const
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    //! The lock of BLS12-381 kept beside the lock of BLS24-509 that took its place (WriteNewInstantSendLock)
+    //! Whether the database, not its caches, has a lock of BLS24-509 on the transaction of this lock or on one of
+    //! its inputs: what a lock of BLS12-381 is kept beside
+    bool HasBls24LockBeside(const InstantSendLock& islock) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    InstantSendLockPtr GetKeptLockByTxid(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    InstantSendLockPtr GetKeptLockByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Called when a ChainLock invalidated a IS Lock, removes any chained/children IS Locks and the invalidated IS Lock
      * @param islockHash IS Lock hash which has been invalidated

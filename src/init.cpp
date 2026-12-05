@@ -133,6 +133,7 @@
 #include <llmq/context.h>
 #include <llmq/dkgsessionmgr.h>
 #include <llmq/signing.h>
+#include <llmq/utils.h>
 #include <llmq/net_dkg.h>
 #include <llmq/net_quorum.h>
 #include <llmq/net_signing.h>
@@ -827,6 +828,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 #endif
 
     argsman.AddArg("-checkblockindex", strprintf("Do a consistency check for the block tree, chainstate, and other validation data structures every <n> operations. Use 0 to disable. (default: %u, regtest: %u)", defaultChainParams->DefaultConsistencyChecks(), regtestChainParams->DefaultConsistencyChecks()), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
+    argsman.AddArg("-bls24testfault=<write|lost|unreadable>", "Make the record of the block that decided the switch to BLS24-509 fail to be written, be lost or be unreadable when the node starts (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checkblocks=<n>", strprintf("How many blocks to check at startup (default: %u, 0 = all)", DEFAULT_CHECKBLOCKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checklevel=<n>", strprintf("How thorough the block verification of -checkblocks is: %s (0-4, default: %u)", Join(CHECKLEVEL_DOC, ", "), DEFAULT_CHECKLEVEL), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
     argsman.AddArg("-checkaddrman=<n>", strprintf("Run addrman consistency checks every <n> operations. Use 0 to disable. (default: %u)", DEFAULT_ADDRMAN_CONSISTENCY_CHECKS), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
@@ -861,6 +863,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-pqclkeepcerts=<n>", strprintf("Number of ChainLock certificates kept on disk below the best one; 0 keeps all (default: %d)", pqattest::DEFAULT_KEEP_CERTIFICATES), ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
     argsman.AddArg("-llmq-data-recovery=<n>", strprintf("Enable automated quorum data recovery (default: %u)", llmq::DEFAULT_ENABLE_QUORUM_DATA_RECOVERY), ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
     argsman.AddArg("-llmq-qvvec-sync=<quorum_name>:<mode>", strprintf("Defines from which LLMQ type the masternode should sync quorum verification vectors. Can be used multiple times with different LLMQ types. <mode>: %d (sync always from all quorums of the type defined by <quorum_name>), %d (sync from all quorums of the type defined by <quorum_name> if a member of any of the quorums)", (int32_t)llmq::QvvecSyncMode::Always, (int32_t)llmq::QvvecSyncMode::OnlyIfTypeMember), ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
+    argsman.AddArg("-masternodebls24privkey=<hex>", "Set the masternode's operator private key on BLS24-509, registered with \"protx update_bls24_key\". Without it the masternode takes no part in the quorums on BLS24-509. Needs -masternodeblsprivkey.", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
     argsman.AddArg("-masternodeblsprivkey=<hex>", "Set the masternode BLS private key and enable the client to act as a masternode", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
     argsman.AddArg("-deprecated-platform-user=<user>", "Set the username for the \"platform user\", a restricted user intended to be used by Dash Platform, to the specified username.", ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
 
@@ -2321,10 +2324,21 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             chainman, *node.active_ctx->nodeman, *node.pqcl_manager, *node.pqcl_keystore,
             static_cast<int>(args.GetIntArg("-pqclfloorpeers", chainparams.IsMockableChain() ? 1 : pqattest::DEFAULT_FLOOR_PEERS)));
         node.active_ctx->SetAttestationSigner(node.pqcl_signer.get());
+        if (const auto bls24_sk_str = args.GetArg("-masternodebls24privkey", ""); !bls24_sk_str.empty()) {
+            CBLSSecretKey bls24_sk;
+            if (!bls24_sk.SetHexStr(bls24_sk_str, BLSCurve::Bls24_509)) {
+                return InitError(Untranslated("Invalid masternodebls24privkey: not a secret key of BLS24-509."));
+            }
+            node.active_ctx->nodeman->SetBls24OperatorKey(bls24_sk);
+        }
     } else if (quorums_watch) {
         node.observer_ctx = std::make_unique<llmq::ObserverContext>(*chainman.ActiveEvo().dmnman, *chainman.ActiveEvo().qman, *chainman.ActiveEvo().qsnapman,
                                                                     chainman, *node.sporkman, dash_db_params);
         RegisterValidationInterface(node.observer_ctx.get());
+    }
+
+    if (!node.active_ctx && args.IsArgSet("-masternodebls24privkey")) {
+        return InitError(Untranslated("-masternodebls24privkey needs -masternodeblsprivkey."));
     }
 
     assert(!node.cj_walletman);
@@ -2709,7 +2723,15 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // Seed InstantSend tip-height cache; NetInstantSend receives future
         // updates via CValidationInterface but misses InitializeCurrentBlockTip.
         // TODO: move cache updates from NetInstantSend to g_ds_notification due to specific of Tip's processing
-        node.isman->CacheTipHeight(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()));
+        {
+            const CBlockIndex* const is_tip{WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip())};
+            node.isman->CacheTipHeight(is_tip);
+            const int switch_height{llmq::GetInstantSendSwitchHeight(chainman, is_tip)};
+            const auto& consensus{chainman.GetConsensus()};
+            node.isman->UpdateView(is_tip, switch_height,
+                                   NetInstantSend::ChainLockedBelowSwitch(chainman, *node.chainlocks, is_tip, switch_height),
+                                   consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
+        }
 
         if (skip_evodb_repair_on_reindex) {
             LogPrintf("Skipping evodb repair during reindex\n");

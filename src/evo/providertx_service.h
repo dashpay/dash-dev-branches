@@ -59,6 +59,9 @@ interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> SubmitAttestation
     node::NodeContext& node, interfaces::Wallet& wallet, CMutableTransaction tx,
     const std::vector<uint8_t>& authorization, bool submit);
 
+interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateBls24Key(
+    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderUpdateBls24KeyRequest& request);
+
 interfaces::ProviderTxResult<interfaces::PreparedSharedRegistration> PrepareSharedRegistration(
     node::NodeContext& node, const interfaces::SharedRegistrationRequest& request);
 

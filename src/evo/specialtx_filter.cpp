@@ -5,6 +5,7 @@
 #include <evo/specialtx_filter.h>
 
 #include <evo/assetlocktx.h>
+#include <evo/bls24keytx.h>
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
 #include <pqattest/protx.h>
@@ -114,6 +115,13 @@ void ExtractSpecialTxFilterElements(const CTransaction& tx, const std::function<
     }
     case TRANSACTION_PROVIDER_UPDATE_REVOKE: {
         if (const auto opt_proTx = GetTxPayload<CProUpRevTx>(tx)) {
+            // Add ProTx hash
+            AddHashElement(opt_proTx->proTxHash, addElement);
+        }
+        break;
+    }
+    case TRANSACTION_PROVIDER_UPDATE_BLS24_KEY: {
+        if (const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx)) {
             // Add ProTx hash
             AddHashElement(opt_proTx->proTxHash, addElement);
         }

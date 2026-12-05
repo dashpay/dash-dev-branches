@@ -9,7 +9,9 @@
 #include <chainparams.h>
 #include <consensus/params.h>
 #include <cxxtimer.hpp>
+#include <evo/deterministicmns.h>
 #include <evo/cbtx.h>
+#include <evo/evochainstate.h>
 #include <evo/snapshot_types.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
@@ -19,6 +21,7 @@
 #include <llmq/quorumsman.h>
 #include <llmq/signhash.h>
 #include <llmq/signing.h>
+#include <llmq/utils.h>
 #include <masternode/sync.h>
 #include <node/interface_ui.h>
 #include <util/thread.h>
@@ -72,6 +75,8 @@ struct NetInstantSend::BatchVerificationData {
     //! Locks whose own signature was checked, by the batch verifier or against a stored recovered signature.
     //! Any other lock of the batch is dropped.
     Uint256HashSet checked;
+    //! Locks of BLS24-509 whose signature is no point of the group
+    Uint256HashSet undecodable;
     size_t verifyCount{0};
     size_t alreadyVerified{0};
 };
@@ -182,6 +187,15 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
         CBLSSignature sig = islock->sig.Get();
         if (!sig.IsValid()) {
             data->batchVerifier.badSources.emplace(nodeId);
+            if (llmq_params.bls24 && !ban && nodeId != -1) {
+                // No quorum made a signature that is no point of the curve, and no honest peer relays one: it is
+                // scored as a lock that is malformed in any other way. Here, where the lock's turn has come, and not
+                // where it was received: decoding a point of this curve is not work for the thread that serves
+                // peers. It says of its source what a signature that is refused says (ApplyVerificationResults):
+                // the source's other locks are not decoded for it.
+                m_peer_manager->PeerMisbehaving(nodeId, INVALID_ISLOCK_MISBEHAVIOR_SCORE);
+                data->undecodable.emplace(hash);
+            }
             continue;
         }
 
@@ -202,6 +216,13 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
             const int next_cycle_height = *cycleHeightOpt + dkgInterval;
             const int sign_height = next_cycle_height < active_chain.Height() ? next_cycle_height - 1 : -1;
             pindex_start = llmq::SelectQuorumForSigningStartBlock(active_chain, sign_height, signOffset);
+            // A type the switch to BLS24-509 retired has quorums up to the block below the switch
+            // and none from there: a lock it signed just before is checked against those
+            if (const int switch_height{m_chainman.Bls24SwitchHeight(active_chain.Tip())};
+                switch_height >= 2 && !llmq_params.bls24 && pindex_start != nullptr &&
+                pindex_start->nHeight > switch_height - 2 && Params().GetConsensus().IsRetiredByBls24(llmq_params.type)) {
+                pindex_start = active_chain[switch_height - 2];
+            }
         }
         // For RegTest non-rotating quorum cycleHash has directly quorum hash
         llmq::CQuorumCPtr quorum;
@@ -271,6 +292,8 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
 {
     Uint256HashSet badISLocks;
     std::set<NodeId> penalized;
+    //! Refused on its own signature against the quorum of its own cycle
+    std::vector<const instantsend::PendingISLockEntry*> refused;
 
     for (const auto& pending : pend) {
         const auto& hash = pending.islock_hash;
@@ -284,6 +307,21 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
         if (message_bad || !data.checked.count(hash)) {
             LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: verification failed, peer=%d\n",
                      __func__, islock->txid.ToString(), hash.ToString(), nodeId);
+            if (data.undecodable.count(hash) != 0) {
+                refused.push_back(&pending);
+                continue;
+            }
+            if (!ban && llmq_params.bls24 && llmq_params.useRotation && message_bad && data.checked.count(hash) &&
+                nodeId != -1) {
+                // The quorum of the lock's own cycle was found and the signature is not that quorum's. The
+                // quorums of the cycle before, which the second pass asks, are of another cycle: nothing is
+                // left to learn there, and a verification on this curve is fifteen of the other.
+                refused.push_back(&pending);
+                if (penalized.emplace(nodeId).second) {
+                    m_peer_manager->PeerMisbehaving(nodeId, OLD_ACTIVE_SET_FAILURE_MISBEHAVIOR_SCORE);
+                }
+                continue;
+            }
             if (ban && source_bad && penalized.emplace(nodeId).second) {
                 // Let's not be too harsh, as the peer might simply be unlucky and might have sent us
                 // an old lock which does not validate anymore due to changed quorums
@@ -313,6 +351,14 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
                 m_sigman.PushReconstructedRecoveredSig(recSig);
             }
         }
+    }
+
+    for (const auto* pending : refused) {
+        // No honest peer relays a lock that the quorum of its cycle did not sign: that says something about
+        // the source, where a lock that this node has no quorum for says something about this node. What the
+        // source has waiting is not verified for it. The source may have relayed locks it did not make: of those
+        // on transactions that this node has, it asks its peers.
+        ListAgain(m_is_manager.DiscreditSource(*pending));
     }
 
     return badISLocks;
@@ -354,16 +400,48 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     uint256 hash = ::SerializeHash(*islock);
 
     WITH_LOCK(::cs_main, m_peer_manager->PeerEraseObjectRequest(from, CInv{MSG_ISDLOCK, hash}));
+    FetchAnswered(from, islock->txid);
 
-    if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION) {
-        // Not scored: peers that predate this check accept and relay such locks.
+    // On a network with BLS24-509 the version of a lock names the curve of the quorum that signed
+    // it. A version this network has no quorums for is dropped here, without a score, as a version
+    // that is not known is: peers that predate this check accept and relay such locks.
+    const auto& consensus{Params().GetConsensus()};
+    const CBlockIndex* tip{bls24::Enabled() ? WITH_LOCK(::cs_main, return m_chainman.ActiveTip()) : nullptr};
+    // Until the deployment is active a lock of version 2 is the unknown version it is without the deployment
+    const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && tip != nullptr &&
+                          llmq::GetBls24State(m_chainman, tip).enabled};
+    if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock) {
+        if (bls24::Enabled() && islock->GetBLSScheme() == BLSScheme::Bls24 &&
+            vRecv.size() < BLS_CURVE_SIG_SIZE - BLS24_SIG_SIZE) {
+            // Read with the signature of BLS24-509 where a node without the curve reads one of
+            // BLS12-381 and finds the message too short: it ends here as it ends there
+            throw std::ios_base::failure("DataStream::read(): end of data");
+        }
+        return;
+    }
+    // Members and masternodes relay over connections that proved the key of a valid masternode; of any other
+    // peer few locks of BLS24-509 are verified together (CInstantSendManager::MAX_BLS24_LOCKS_OF_OUTSIDER_IN_BATCH).
+    // A masternode that is banned is such a peer: its key costs nothing to keep.
+    uint256 masternode;
+    if (bls24_lock && !pfrom.GetVerifiedProRegTxHash().IsNull() &&
+        m_chainman.ActiveEvo().dmnman->GetListAtChainTip().GetValidMN(pfrom.GetVerifiedProRegTxHash()) != nullptr) {
+        masternode = pfrom.GetVerifiedProRegTxHash();
+    }
+    const bool limited{bls24_lock && masternode.IsNull()};
+    if (!bls24_lock && bls24::Enabled() && !m_is_manager.TakesBls12Locks()) {
+        return;
+    }
+    const Consensus::LLMQType llmqType{bls24::Enabled() ? consensus.InstantSendType(bls24_lock)
+                                                        : consensus.llmqTypeDIP0024InstantSend};
+    const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
+    assert(llmq_params_opt);
+    if (bls24::Enabled() && bls24_lock != llmq_params_opt->bls24) {
         return;
     }
 
     if (!ValidateIncomingISLock(*islock, from)) {
         return;
     }
-
     auto cycle_height = ResolveCycleHeight(islock->cycleHash);
     if (!cycle_height) {
         // Maybe we don't have the block yet or maybe some peer spams invalid values for cycleHash
@@ -371,10 +449,33 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         return;
     }
 
-    auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
-    const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
-    assert(llmq_params_opt);
     if (!ValidateDeterministicCycleHeight(*cycle_height, *llmq_params_opt, from)) {
+        return;
+    }
+
+    if (bls24_lock && m_is_manager.IsDiscredited(from, masternode)) {
+        // A lock of this source was just refused on its own signature. Nothing of it is verified for a while,
+        // and nothing is remembered of what it names. A lock that it relays is announced by the peers that
+        // have it, and they are asked for it.
+        return;
+    }
+
+    if (bls24_lock && llmq::GetInstantSendSwitchHeight(m_chainman, tip) == 0) {
+        // The quorums on BLS24-509 sign from the block that decides the switch, and this node may be
+        // a block behind them. What a lock binds is a rule of block heights, never of the tip at
+        // which it arrived, so the lock is not dropped: it is kept and judged again when the tip
+        // changes. A lock of BLS12-381 is taken at any tip, for the blocks it binds.
+        //
+        // Only for a transaction that this node has, with the inputs that the lock names: nothing is kept
+        // under a transaction that only a peer has named. The lock of a transaction that comes later is one
+        // that the node asks for when its chain decides, as it does for every lock that found no room here.
+        if (!m_is_manager.AlreadyHave(CInv{MSG_ISDLOCK, hash})) {
+            const CTransactionRef tx{m_mempool.get(islock->txid)};
+            if (tx != nullptr && islock->inputs == instantsend::GetLockInputs(*tx) &&
+                m_is_manager.HoldLock(from, hash, std::move(islock), limited, masternode)) {
+                WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
+            }
+        }
         return;
     }
 
@@ -382,10 +483,59 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend -- ISDLOCK txid=%s, islock=%s: received islock, peer=%d\n",
                  islock->txid.ToString(), hash.ToString(), from);
 
-        m_is_manager.EnqueueInstantSendLock(from, hash, std::move(islock));
-        // Enqueued locks count as AlreadyHave, no need to request them from anyone anymore.
-        WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
+        if (m_is_manager.EnqueueInstantSendLock(from, hash, std::move(islock), limited, masternode)) {
+            // Enqueued locks count as AlreadyHave, no need to request them from anyone anymore.
+            WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_ISDLOCK, hash}));
+        }
+        // If the queue is full, or this source's share of it, the lock is not known: the peers that announce
+        // it are still asked for it
     }
+}
+
+void NetInstantSend::ProcessNotFound(NodeId from, const std::vector<CInv>& invs)
+{
+    if (WITH_LOCK(cs_relock, return m_fetch_asks.count(from) == 0)) return;
+    for (const CInv& inv : invs) {
+        if (inv.type == MSG_ISDLOCK) FetchAnswered(from, inv.hash);
+    }
+}
+
+bool NetInstantSend::WaitsForBls24Lock(const uint256& txid) const
+{
+    if (!m_mempool.exists(txid)) return false;
+    const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
+    return islock == nullptr || islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION;
+}
+
+void NetInstantSend::ListAgain(const std::vector<uint256>& txids)
+{
+    bool added{false};
+    for (const uint256& txid : txids) {
+        if (!WaitsForBls24Lock(txid)) continue;
+        // One that is listed already keeps its count
+        added |= WITH_LOCK(cs_relock, return m_list_again.insert(txid).second);
+    }
+    // The work thread makes the list anew at its next step
+    if (added) m_listed_waiting_at = -RELIST_SECONDS;
+}
+
+void NetInstantSend::FetchAnswered(NodeId from, const uint256& txid)
+{
+    LOCK(cs_relock);
+    const auto ask{m_fetch_asks.find(from)};
+    if (ask == m_fetch_asks.end()) return;
+    auto& txids{ask->second.txids};
+    const auto named{std::lower_bound(txids.begin(), txids.end(), txid)};
+    if (named == txids.end() || *named != txid) return;
+    // Answered for this transaction and for no other of the request: the peer owes the rest until it has named
+    // each, or the time for an answer is over
+    txids.erase(named);
+    // Whatever the answer was, it was this peer's for the transaction. If the lock came of it, the transaction
+    // waits no longer; if not, another peer is asked, and this one not again before every other was.
+    if (auto& answered{m_fetch_answered[txid]}; std::find(answered.begin(), answered.end(), from) == answered.end()) {
+        answered.push_back(from);
+    }
+    if (txids.empty()) m_fetch_asks.erase(ask);
 }
 
 void NetInstantSend::Start()
@@ -430,8 +580,28 @@ Uint256HashSet NetInstantSend::ProcessPendingInstantSendLocks(
 
 void NetInstantSend::ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
 {
+    // Around the switch to BLS24-509 locks of both versions can be pending. Each is checked against
+    // the quorum type of its version.
+    const auto& consensus{Params().GetConsensus()};
+    if (consensus.llmqTypeDIP0024InstantSendBls24 != Consensus::LLMQType::LLMQ_NONE) {
+        std::vector<instantsend::PendingISLockEntry> bls24_locks;
+        std::erase_if(locks_to_process, [&](instantsend::PendingISLockEntry& pending) {
+            if (pending.islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) return false;
+            bls24_locks.emplace_back(std::move(pending));
+            return true;
+        });
+        if (!bls24_locks.empty()) {
+            ProcessPendingISLocks(consensus.llmqTypeDIP0024InstantSendBls24, std::move(bls24_locks));
+        }
+        if (locks_to_process.empty()) return;
+    }
+    ProcessPendingISLocks(consensus.llmqTypeDIP0024InstantSend, std::move(locks_to_process));
+}
+
+void NetInstantSend::ProcessPendingISLocks(Consensus::LLMQType llmqType,
+                                           std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
+{
     // TODO Investigate if leaving this is ok
-    auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
     const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
     assert(llmq_params_opt);
     const auto& llmq_params = llmq_params_opt.value();
@@ -466,7 +636,8 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     if (m_signer) {
         m_signer->ClearLockFromQueue(islock);
     }
-    if (!m_is_manager.PreVerifyIsLock(hash, islock, from)) return;
+    bool kept{false};
+    if (!m_is_manager.PreVerifyIsLock(hash, islock, from, kept)) return;
 
     uint256 hashBlock{};
     auto tx = GetTransaction(nullptr, &m_mempool, islock->txid, hashBlock, m_chainman.m_blockman);
@@ -517,7 +688,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             return;
         }
         // The record of what the transaction rests on is written with the lock, in one write
-        m_is_manager.WriteNewISLock(hash, islock, minedHeight, outputs_active ? RestsOnEcdsaAlone(*tx, in_mempool) : std::nullopt);
+        m_is_manager.WriteNewISLock(hash, islock, minedHeight, outputs_active ? RestsOnEcdsaAlone(*tx, in_mempool) : std::nullopt, kept);
         if (ecdsa_retired && !in_mempool && !in_chain &&
             m_is_manager.IsVoidAtEcdsaRetirement(*islock, [&](const COutPoint& outpoint) { return ChainOutputAtTip(outpoint, islock.get()); })) {
             // Its transaction is in no mempool and in no block of the chain, and by the rule
@@ -527,12 +698,26 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             m_is_manager.RemoveConflictingLock(hash, *islock);
             return;
         }
+        if (islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) {
+            WITH_LOCK(cs_relock, m_relock.Locked(islock->txid));
+        }
     } else {
         m_is_manager.AddPendingISLock(hash, islock, from);
     }
 
-    // This will also add children TXs to pendingRetryTxs
-    m_is_manager.RemoveNonLockedTx(islock->txid, true);
+    // A lock that does not bind the next block (one of BLS12-381 from the block below the switch)
+    // is kept for the blocks it does bind and changes nothing else. One of BLS12-381 that binds
+    // while the switch is decided keeps conflicts out, and its transaction is not yet final: it
+    // waits for the lock of BLS24-509 (CInstantSendManager::IsLocked).
+    // One of BLS12-381 that is kept beside the lock of BLS24-509 that has its transaction or an input of it binds
+    // where that one does not: on a chain that has not decided.
+    const bool binds_next_block{kept ? m_is_manager.KeptLocksBindNextBlock()
+                                     : m_is_manager.BindsNextBlock(islock->nVersion)};
+    const bool is_final{binds_next_block && m_is_manager.IsFinalVersion(islock->nVersion)};
+    if (is_final) {
+        // This will also add children TXs to pendingRetryTxs
+        m_is_manager.RemoveNonLockedTx(islock->txid, true);
+    }
     // We don't need the recovered sigs for the inputs anymore. This prevents unnecessary propagation of these sigs.
     // We only need the ISLOCK from now on to detect conflicts
     TruncateRecoveredSigsForInputs(*islock);
@@ -541,8 +726,10 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     // record, or not, when the transaction is in the mempool, and acts from then.
     if (!ecdsa_retired || found_transaction) ResolveBlockConflicts(hash, *islock);
 
-    if (found_transaction) {
+    if (found_transaction && binds_next_block) {
         RemoveMempoolConflictsForLock(hash, *islock);
+    }
+    if (found_transaction && is_final) {
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- notify about lock %s for tx %s\n", __func__,
                  hash.ToString(), tx->GetHash().ToString());
         GetMainSignals().NotifyTransactionLock(tx, islock);
@@ -572,6 +759,15 @@ void NetInstantSend::WorkThreadMain()
             if (m_signer) {
                 m_signer->ProcessPendingRetryLockTxs(m_is_manager.PrepareTxToRetry());
             }
+            if (m_mn_sync.IsBlockchainSynced() && RelockSeconds() - m_listed_waiting_at >= RELIST_SECONDS) {
+                // Not only at a block: a node that has just started, or whose mempool was filled since, does not
+                // wait for the next one
+                if (const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())})
+                    ListWaitingForBls24(tip);
+            }
+            RelockStep();
+            FetchStep();
+            AskForLockedTxs();
             return more_work;
         }();
 
@@ -650,13 +846,15 @@ void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_
     }
 
     instantsend::InstantSendLockPtr islock = m_is_manager.AttachISLockToTx(tx);
-    if (islock == nullptr) {
+    const bool binds_next_block{islock != nullptr && m_is_manager.BindsNextBlock(islock->nVersion)};
+    if (!binds_next_block || !m_is_manager.IsFinalVersion(islock->nVersion)) {
         if (m_signer) {
             m_signer->ProcessTx(*tx, false, Params().GetConsensus());
         }
         // TX is not locked, so make sure it is tracked
         m_is_manager.AddNonLockedTx(tx, nullptr);
-    } else {
+    }
+    if (binds_next_block) {
         // The mempool has let what conflicted give way when it took the transaction
         // (MemPoolAccept::Finalize). The lock is stored, with its record, when it is processed.
         RemoveMempoolConflictsForLock(::SerializeHash(*islock), *islock);
@@ -712,6 +910,38 @@ void NetInstantSend::SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, co
                                                 bool fInitialDownload)
 {
     m_is_manager.CacheTipHeight(pindexNew);
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindexNew)};
+    const auto& consensus{Params().GetConsensus()};
+    // A ChainLock binds a block for good: once one binds the block below the switch, that holds while the block is
+    // in the chain, and nothing is looked up, and no block read, at the tips that follow
+    const CBlockIndex* const below_switch{switch_height > 0 ? pindexNew->GetAncestor(switch_height - 1) : nullptr};
+    const bool chainlocked{below_switch != nullptr &&
+                           (below_switch == m_chainlocked_below_switch.load() ||
+                            ChainLockedBelowSwitch(m_chainman, m_chainlocks, pindexNew, switch_height))};
+    m_chainlocked_below_switch = chainlocked ? below_switch : nullptr;
+    m_is_manager.UpdateView(pindexNew, switch_height, chainlocked,
+                            consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
+}
+
+bool NetInstantSend::ChainLockedBelowSwitch(const ChainstateManager& chainman, const chainlock::Chainlocks& chainlocks,
+                                            const CBlockIndex* tip, int switch_height)
+{
+    // The highest block of this node's chain that a ChainLock binds, and whether that is the block below the
+    // switch or one above it. A ChainLock that peers have sent binds what its chain has in common with this
+    // node's; while its block is not connected that is no more than the tip. The ChainLock that the tip's
+    // coinbase carries binds a block of this chain, and a node has it after a restart, before any peer has sent
+    // one. (The same floor as the one that says which quorums are retired.)
+    if (switch_height == 0 || tip == nullptr || tip->nHeight < switch_height - 1) return false;
+    LOCK(::cs_main);
+    if (const auto clsig{chainlocks.GetBestChainLock()}; !clsig.IsNull()) {
+        const CBlockIndex* const locked{chainman.m_blockman.LookupBlockIndex(clsig.getBlockHash())};
+        const CBlockIndex* const shared{locked != nullptr ? chainman.ActiveChain().FindFork(locked) : nullptr};
+        if (shared != nullptr && shared->nHeight >= switch_height - 1) return true;
+    }
+    if (const auto in_coinbase{GetNonNullCoinbaseChainlock(chainman.m_blockman, tip)}) {
+        return tip->nHeight - static_cast<int>(in_coinbase->second) - 1 >= switch_height - 1;
+    }
+    return false;
 }
 
 void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload)
@@ -747,6 +977,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
 
     if (m_mn_sync.IsBlockchainSynced()) {
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex->pprev)};
         for (const auto& tx : pblock->vtx) {
             if (!instantsend::HasLockInputs(*tx)) {
                 continue;
@@ -756,7 +987,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
             // would not be in the chain. It is of no further use.
             if (pqsig::IsEcdsaRetiredAtTip()) m_is_manager.RemoveConflictingISLocksByTx(*tx);
 
-            if (!m_is_manager.IsLocked(tx->GetHash()) && !has_chainlock) {
+            if (!m_is_manager.IsLocked(tx->GetHash(), switch_height, pindex->nHeight) && !has_chainlock) {
                 // A mined asset unlock is not locked retroactively: its lock exists to make
                 // pending withdrawals spendable, and ChainLocks do not wait for it. It is still
                 // tracked so a lock binding its withdrawal index to another txid is detected.
@@ -773,6 +1004,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         // The new tip may have moved a pending withdrawal into its height window or freed
         // enough of the credit pool limit for every pending withdrawal to fit
         m_is_manager.RetryUnminedAssetUnlocks();
+        ListWaitingForBls24(pindex);
     }
     m_is_manager.WriteBlockISLocks(pblock, pindex);
     // What binds nothing is not kept, with a record or without: a lock that is reported is one
@@ -788,6 +1020,351 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
     }
 }
 
+void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
+{
+    // One rule for what is listed: a transaction of this node's mempool that has inputs to lock and no lock of
+    // BLS24-509, from the block that decides the switch until one window after the switch.
+    //
+    // Every node asks its peers for the locks of what it lists (FetchStep): a lock that it could not hold, that it
+    // held and lost at a restart, that came before its transaction or never reached it, is one that its peers
+    // have. At any height it also lists the transactions whose unverified lock it dropped with its source
+    // (ListAgain).
+    //
+    // Until the switch the quorum members sign for what they list (RelockStep): for a transaction that waits
+    // with a lock of BLS12-381 alone, so that the lock that still binds at the switch exists long before it, and
+    // behind those for one that has no lock, whose signing began on the other curve and ended with it.
+    //
+    // The order in which the members sign comes from a block that all of them have, some blocks below the tip,
+    // and not from the tip, which they have at different times (instantsend::RelockWalk).
+    m_listed_waiting_at = RelockSeconds();
+    std::vector<uint256> relock_locked, relock_unlocked, relock_contested;
+    std::vector<uint256> fetch;
+    const int basis_height{instantsend::RelockWalk::BasisHeight(pindex->nHeight)};
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
+    if (switch_height != 0 && pindex->nHeight + 1 < switch_height + Params().GetConsensus().nBls24SwitchWindow) {
+        const bool signs{m_signer != nullptr && pindex->nHeight + 1 < switch_height};
+        //! The transactions of the mempool, and whether another spend of one of their inputs was seen
+        std::vector<std::pair<CTransactionRef, bool>> entries;
+        {
+            LOCK(m_mempool.cs);
+            entries.reserve(m_mempool.mapTx.size());
+            for (const CTxMemPoolEntry& entry : m_mempool.mapTx)
+                entries.emplace_back(entry.GetSharedTx(), m_mempool.IsContested(entry.GetTx().GetHash()));
+        }
+        for (const auto& [tx, contested] : entries) {
+            const uint256& txid{tx->GetHash()};
+            const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
+            if (islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) continue;
+            if (islock == nullptr && !instantsend::HasLockInputs(*tx)) continue;
+            fetch.push_back(txid);
+            if (!signs) continue;
+            if (islock != nullptr) {
+                relock_locked.push_back(txid);
+            } else if (contested) {
+                relock_contested.push_back(txid);
+            } else {
+                relock_unlocked.push_back(txid);
+            }
+        }
+    }
+    LOCK(cs_relock);
+    for (auto it = m_list_again.begin(); it != m_list_again.end();) {
+        if (WaitsForBls24Lock(*it)) {
+            fetch.push_back(*it);
+            ++it;
+        } else {
+            it = m_list_again.erase(it);
+        }
+    }
+    std::sort(fetch.begin(), fetch.end());
+    fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
+    std::erase_if(m_fetch_answered,
+                  [&](const auto& entry) { return !std::binary_search(fetch.begin(), fetch.end(), entry.first); });
+    if (!relock_locked.empty() || !relock_unlocked.empty() || !relock_contested.empty()) {
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- to lock again: %d with a lock of BLS12-381, %d without a lock, %d of those contested\n",
+                 __func__, relock_locked.size(), relock_unlocked.size() + relock_contested.size(), relock_contested.size());
+    }
+    m_relock.SetList(Assert(pindex->GetAncestor(basis_height))->GetBlockHash(), relock_locked, relock_unlocked,
+                     relock_contested);
+    m_fetch_queue = std::move(fetch);
+    // On from where the last list was left: a list that is made anew every minute is longer than a minute's requests
+    m_fetch_next = std::upper_bound(m_fetch_queue.begin(), m_fetch_queue.end(), m_fetch_cursor) - m_fetch_queue.begin();
+}
+
+void NetInstantSend::FetchStep()
+{
+    const int64_t now{GetTime<std::chrono::seconds>().count()};
+    {
+        LOCK(cs_relock);
+        // A peer that has not answered is left alone for a while, and what it was asked for is asked for first
+        for (auto it = m_fetch_asks.begin(); it != m_fetch_asks.end();) {
+            if (now - it->second.asked_at < FETCH_ANSWER_SECONDS) {
+                ++it;
+                continue;
+            }
+            LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- no answer of peer=%d to a request for locks\n",
+                     __func__, it->first);
+            m_fetch_silent_until[it->first] = now + FETCH_SILENT_SECONDS;
+            m_fetch_unanswered.insert(m_fetch_unanswered.end(), it->second.txids.begin(), it->second.txids.end());
+            it = m_fetch_asks.erase(it);
+        }
+        std::erase_if(m_fetch_silent_until, [&](const auto& entry) { return entry.second <= now; });
+        if (m_fetch_queue.empty() && m_fetch_unanswered.empty()) return;
+        if (now - m_fetch_asked < FETCH_INTERVAL_SECONDS) return;
+    }
+    const auto sources{m_peer_manager->PeerLockSources()};
+
+    NodeId peer{-1};
+    std::vector<uint256> txids;
+    {
+        LOCK(cs_relock);
+        // Whom a transaction is asked of. The peers this node chose to connect to, one after the other. Those
+        // that connected to it, for a transaction that every chosen peer that answers has answered for without
+        // its lock coming of it: a peer that says it has no lock has had its turn and has settled nothing. Who
+        // is on an inbound connection, and how many of them, is for anyone to decide: they are not asked ahead
+        // of the chosen, they share the requests with them one for one, and each is asked once in a round
+        // through those that were connected when the round began. A node that has no chosen peer asks the others
+        // as it would those.
+        std::vector<NodeId> chosen, chosen_free, inbound_free;
+        size_t answering{0};
+        for (const auto& source : sources) {
+            if (m_fetch_silent_until.count(source.id) != 0) continue;
+            ++answering;
+            const bool is_free{m_fetch_asks.count(source.id) == 0};
+            if (source.chosen) {
+                chosen.push_back(source.id);
+                if (is_free) chosen_free.push_back(source.id);
+            } else if (is_free) {
+                inbound_free.push_back(source.id);
+            }
+        }
+        std::sort(chosen_free.begin(), chosen_free.end());
+        std::sort(inbound_free.begin(), inbound_free.end());
+        const auto among = [](const std::vector<NodeId>& ids, NodeId id) {
+            return std::find(ids.begin(), ids.end(), id) != ids.end();
+        };
+
+        const auto ask_in_turn = [&](const std::vector<NodeId>& free) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
+            if (free.empty()) return;
+            const size_t first{
+                static_cast<size_t>(std::upper_bound(free.begin(), free.end(), m_fetch_last_peer) - free.begin())};
+            // Every peer in turn is offered the same stretch of the list: one that has answered for all of it
+            // passes its turn to the next, and does not keep it
+            const size_t from{m_fetch_next};
+            const uint256 cursor{m_fetch_cursor};
+            for (size_t turn{0}; turn < free.size(); ++turn) {
+                const NodeId id{free[(first + turn) % free.size()]};
+                const auto asks = [&](const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
+                    const auto it{m_fetch_answered.find(txid)};
+                    if (it == m_fetch_answered.end() || !among(it->second, id)) return WaitsForBls24Lock(txid);
+                    // It has answered for this one. Again when every peer has, as the lock may have been made since
+                    if (it->second.size() < std::min(answering, MAX_FETCH_ANSWERED)) return false;
+                    if (it->second.size() < MAX_FETCH_ANSWERED &&
+                        std::any_of(sources.begin(), sources.end(),
+                                    [&](const auto& source) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
+                                        return m_fetch_silent_until.count(source.id) == 0 && !among(it->second, source.id);
+                                    })) {
+                        return false;
+                    }
+                    if (!WaitsForBls24Lock(txid)) return false;
+                    // One that is listed only because its lock was dropped with its source has been asked of everyone
+                    m_list_again.erase(txid);
+                    m_fetch_answered.erase(it);
+                    return true;
+                };
+                // What a peer left unanswered first, then through the list from where the last request ended: a
+                // stretch of it in a step, so that a long list of which the peers have answered for most is not
+                // gone through whole every two seconds
+                for (auto it = m_fetch_unanswered.rbegin();
+                     it != m_fetch_unanswered.rend() && txids.size() < FETCH_BATCH; ++it) {
+                    if (asks(*it)) txids.push_back(*it);
+                }
+                m_fetch_next = from;
+                m_fetch_cursor = cursor;
+                const size_t look{std::min(m_fetch_queue.size(), FETCH_LOOK)};
+                for (size_t looked{0}; looked < look && txids.size() < FETCH_BATCH; ++looked) {
+                    if (m_fetch_next >= m_fetch_queue.size()) m_fetch_next = 0;
+                    const uint256& txid{m_fetch_queue[m_fetch_next++]};
+                    m_fetch_cursor = txid;
+                    if (asks(txid)) txids.push_back(txid);
+                }
+                if (txids.empty()) continue;
+                peer = id;
+                m_fetch_last_peer = id;
+                return;
+            }
+            // Nobody is to be asked for anything of this stretch: the next step looks at the next
+        };
+        const auto ask_inbound_of_what_is_left = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
+            if (chosen.empty() || inbound_free.empty()) return;
+            std::vector<const std::pair<const uint256, std::vector<NodeId>>*> left;
+            for (const auto& entry : m_fetch_answered) {
+                if (std::all_of(chosen.begin(), chosen.end(), [&](NodeId id) { return among(entry.second, id); })) {
+                    left.push_back(&entry);
+                }
+            }
+            if (left.empty()) return;
+            for (int round{0}; round < 2; ++round) {
+                while (!m_fetch_inbound_round.empty()) {
+                    const NodeId id{m_fetch_inbound_round.back()};
+                    m_fetch_inbound_round.pop_back();
+                    if (!std::binary_search(inbound_free.begin(), inbound_free.end(), id)) continue;
+                    for (const auto* entry : left) {
+                        if (txids.size() >= FETCH_BATCH) break;
+                        if (!among(entry->second, id) && WaitsForBls24Lock(entry->first)) txids.push_back(entry->first);
+                    }
+                    if (txids.empty()) continue;
+                    peer = id;
+                    return;
+                }
+                // The next round, through the peers that are connected now
+                if (round == 0) m_fetch_inbound_round.assign(inbound_free.rbegin(), inbound_free.rend());
+            }
+        };
+
+        if (chosen.empty()) {
+            ask_in_turn(inbound_free);
+        } else if (m_fetch_inbound_turn) {
+            ask_inbound_of_what_is_left();
+            if (peer == -1) ask_in_turn(chosen_free);
+        } else {
+            ask_in_turn(chosen_free);
+            if (peer == -1) ask_inbound_of_what_is_left();
+        }
+        m_fetch_asked = now;
+        if (peer == -1) {
+            // Nobody to ask now, or nothing that somebody has not answered for
+            if (std::none_of(m_fetch_queue.begin(), m_fetch_queue.end(),
+                             [&](const uint256& txid) { return WaitsForBls24Lock(txid); })) {
+                m_fetch_queue.clear();
+            }
+            std::erase_if(m_fetch_unanswered, [&](const uint256& txid) { return !WaitsForBls24Lock(txid); });
+            return;
+        }
+        std::sort(txids.begin(), txids.end());
+        txids.erase(std::unique(txids.begin(), txids.end()), txids.end());
+        std::erase_if(m_fetch_unanswered, [&](const uint256& txid) {
+            return !WaitsForBls24Lock(txid) || std::binary_search(txids.begin(), txids.end(), txid);
+        });
+        m_fetch_inbound_turn = among(chosen, peer);
+        m_fetch_asks[peer] = {.txids = txids, .asked_at = now};
+    }
+    LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- asking peer=%d for the locks of BLS24-509 of %d transactions\n",
+             __func__, peer, txids.size());
+    if (!m_peer_manager->PeerAskForLocksOfTxs(peer, txids)) {
+        // It left since it was listed
+        LOCK(cs_relock);
+        m_fetch_asks.erase(peer);
+        m_fetch_unanswered.insert(m_fetch_unanswered.end(), txids.begin(), txids.end());
+    }
+}
+
+void NetInstantSend::AskForLockedTxs()
+{
+    // A member signs again for what is in its mempool. A transaction that was shown as final and that too many of
+    // the members do not have (a mempool that was not kept over a restart, a lock that came without its
+    // transaction) would never be locked again, whatever the order of the others. So from the block that decides
+    // the switch until the switch a masternode goes through the locks of BLS12-381 that it has, a part at a time,
+    // and asks a peer for the transaction of each that is neither in its mempool nor in its chain: MISSING_ASK
+    // transactions every MISSING_SECONDS at most, each request one of the node's requests for transactions.
+    // Every masternode, and not only the members of the quorums that sign now: the quorums change inside the
+    // window, and a masternode that is no member at the deciding block may be one of the next cycle's.
+    if (m_signer == nullptr || !m_mn_sync.IsBlockchainSynced()) return;
+    const int64_t now{RelockSeconds()};
+    uint256 cursor;
+    {
+        LOCK(cs_relock);
+        if (now - m_missing_asked_at < MISSING_SECONDS) return;
+        m_missing_asked_at = now;
+        cursor = m_missing_cursor;
+    }
+    const CBlockIndex* const tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+    if (tip == nullptr) return;
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, tip)};
+    if (switch_height == 0 || tip->nHeight + 1 >= switch_height) return;
+
+    uint256 last_read;
+    const auto locks{m_is_manager.GetBls12LocksAfter(cursor, MISSING_READ, last_read)};
+    std::vector<uint256> missing;
+    {
+        LOCK2(::cs_main, m_mempool.cs);
+        const CCoinsViewMemPool coins{&m_chainman.ActiveChainstate().CoinsTip(), m_mempool};
+        for (size_t i{0}; i < locks.size(); i++) {
+            const auto& islock{locks[i]};
+            if (missing.size() == MISSING_ASK) {
+                // On from the last that was looked at, the next time
+                last_read = ::SerializeHash(*locks[i - 1]);
+                break;
+            }
+            if (islock->inputs.empty() || m_mempool.exists(islock->txid)) continue;
+            // Its first input is there to be spent: by a block, or by a transaction of the mempool that this one
+            // then follows. Where it is not, the transaction is mined, or a block has spent the input otherwise.
+            Coin coin;
+            if (!coins.GetCoin(islock->inputs.front(), coin)) continue;
+            missing.push_back(islock->txid);
+        }
+    }
+    std::vector<NodeId> peers;
+    if (!missing.empty()) {
+        const auto sources{m_peer_manager->PeerLockSources()};
+        for (const bool chosen : {true, false}) {
+            for (const auto& source : sources) {
+                if (source.chosen == chosen) peers.push_back(source.id);
+            }
+            // The peers that this node chose, where it has any
+            if (!peers.empty()) break;
+        }
+    }
+    size_t turn;
+    {
+        LOCK(cs_relock);
+        m_missing_cursor = last_read;
+        if (peers.empty()) return;
+        turn = m_missing_turn;
+        m_missing_turn += missing.size();
+    }
+    for (const uint256& txid : missing) {
+        const NodeId peer{peers[turn++ % peers.size()]};
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- asking peer=%d for %s, which has a lock of BLS12-381 and is not here\n",
+                 __func__, peer, txid.ToString());
+        m_peer_manager->PeerAskPeerForTransaction(peer, txid);
+    }
+}
+
+int64_t NetInstantSend::RelockSeconds()
+{
+    // Lengths of time alone are taken from it: of a clock that does not go back when the time of day is set. A
+    // test's mocked time, where there is one, so that a test can let that time pass.
+    if (const auto mocked{GetMockTime()}; mocked.count() != 0) return mocked.count();
+    return std::chrono::duration_cast<std::chrono::seconds>(SteadyClock::now().time_since_epoch()).count();
+}
+
+void NetInstantSend::RelockStep()
+{
+    if (m_signer == nullptr) return;
+    LOCK(cs_relock);
+    if (m_relock.Idle()) return;
+
+    m_relock.Step(
+        RelockSeconds(), [&](const uint256& txid) { return WaitsForBls24Lock(txid); },
+        [&](const uint256& txid, uint256& parent) -> size_t {
+            const CTransactionRef tx{m_mempool.get(txid)};
+            if (tx == nullptr) return 0;
+            if (!m_signer->Relock(*tx)) {
+                // Not while a parent in the mempool has no lock that is final: when that lock comes
+                for (const CTxIn& in : tx->vin) {
+                    if (WaitsForBls24Lock(in.prevout.hash)) {
+                        parent = in.prevout.hash;
+                        break;
+                    }
+                }
+                return 0;
+            }
+            // An input lock for each input and the lock itself
+            return instantsend::GetLockInputs(*tx).size() + 1;
+        });
+}
+
 void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected)
 {
     m_is_manager.CacheDisconnectBlock(pindexDisconnected);
@@ -797,12 +1374,22 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
 
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)
 {
+    if (const CBlockIndex* const tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+        ChainLockedBelowSwitch(m_chainman, m_chainlocks, tip, llmq::GetInstantSendSwitchHeight(m_chainman, tip))) {
+        m_is_manager.SetBls12LocksFinal();
+    }
     HandleFullyConfirmedBlock(pindex);
 }
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
+    // Only the blocks that the lock binds: a rule of each block's height, as in ConnectBlock
+    std::erase_if(conflicts, [&](const auto& conflict) {
+        const CBlockIndex* pindex{conflict.first};
+        return !m_is_manager.Binds(islock.nVersion, llmq::GetInstantSendSwitchHeight(m_chainman, pindex->pprev),
+                                   pindex->nHeight);
+    });
     if (conflicts.empty()) return;
     // With ECDSA retired a block is held against a lock only if the lock binds by the rule
     // that the block was judged by when it was connected. A node that holds no block against
@@ -877,8 +1464,10 @@ void NetInstantSend::TruncateRecoveredSigsForInputs(const instantsend::InstantSe
     if (m_signer) {
         m_signer->ClearInputsFromQueue(ids);
     }
+    const auto& consensus{Params().GetConsensus()};
     for (const auto& id : ids) {
-        m_sigman.TruncateRecoveredSig(Params().GetConsensus().llmqTypeDIP0024InstantSend, id);
+        // The votes on the inputs of a lock are of the quorum type that signed the lock
+        m_sigman.TruncateRecoveredSig(consensus.InstantSendType(islock.nVersion == instantsend::InstantSendLock::BLS24_VERSION), id);
     }
 }
 
@@ -895,7 +1484,9 @@ void NetInstantSend::HandleFullyConfirmedBlock(const CBlockIndex* pindex)
 
         // And we don't need the recovered sig for the ISLOCK anymore, as the block in which it got mined is considered
         // fully confirmed now
-        m_sigman.TruncateRecoveredSig(Params().GetConsensus().llmqTypeDIP0024InstantSend, islock->GetRequestId());
+        m_sigman.TruncateRecoveredSig(Params().GetConsensus().InstantSendType(
+                                          islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION),
+                                      islock->GetRequestId());
 
         // No need to keep recovered sigs for fully confirmed IS locks, as there is no chance for conflicts
         // from now on. All inputs are spent now and can't be spend in any other TX.

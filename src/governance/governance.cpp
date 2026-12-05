@@ -998,6 +998,13 @@ CBloomFilter CGovernanceManager::GetVoteBloomFilter(const uint256& nHash) const
 
 CDeterministicMNManager& CGovernanceManager::GetMNManager() { return m_dmnman; }
 
+bool CGovernanceManager::IsBls24Active() const
+{
+    if (!DeploymentEnabled(m_chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return false;
+    const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+    return tip != nullptr && DeploymentActiveAfter(tip, m_chainman, Consensus::DEPLOYMENT_BLS24);
+}
+
 std::pair<std::vector<uint256>, std::vector<uint256>> CGovernanceManager::FetchGovernanceObjectVotes(
     size_t nPeersPerHashMax, int64_t nNow, std::map<uint256, std::map<CService, int64_t>>& mapAskedRecently) const
 {
@@ -1233,6 +1240,10 @@ void CGovernanceManager::RemoveInvalidVotes()
         if ((pdmnState.fields & CDeterministicMNStateDiff::Field_keyIDVoting) && pdmnState.state.keyIDVoting != oldDmn->pdmnState->keyIDVoting) {
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperator) && pdmnState.state.pubKeyOperator != oldDmn->pdmnState->pubKeyOperator) {
+            changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
+        } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperatorBls24) &&
+                   pdmnState.state.pubKeyOperatorBls24 != oldDmn->pdmnState->pubKeyOperatorBls24) {
+            // What the operator signs is checked with its key on BLS24-509 once it has one
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         }
     }

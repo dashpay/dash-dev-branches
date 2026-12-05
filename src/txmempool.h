@@ -404,6 +404,9 @@ private:
     std::map<NetInfoEntry, uint256> mapProTxAddresses;
     std::map<CKeyID, uint256> mapProTxPubKeyIDs;
     std::map<uint256, uint256> mapProTxBlsPubKeyHashes;
+    //! The key on BLS24-509 a ProUpBls24Tx gives its masternode (CProUpBls24Tx::KeyHash()) -> that
+    //! transaction: no two masternodes have the same key, in the list or on the way to it
+    std::map<uint256, uint256> mapProTxBls24PubKeyHashes;
     std::map<uint160, uint256> mapProTxPlatformNodeIDs;
     std::map<COutPoint, uint256> mapProTxCollaterals;
     std::map<uint256, int /* expiry height */> mapAssetUnlockExpiry; // tx hash -> height (version 1 only)
@@ -433,6 +436,10 @@ private:
      * Track locally submitted transactions to periodically retry initial broadcast.
      */
     std::set<uint256> m_unbroadcast_txids GUARDED_BY(cs);
+
+    /** The transactions of the pool of which another spend of an input was seen (MarkContested) */
+    std::set<uint256> m_contested GUARDED_BY(cs);
+    std::atomic<uint64_t> m_contested_marks{0};
 
 
     /**
@@ -527,6 +534,11 @@ public:
      *  (collateral spent, or collateral reused by a replacement ProRegTx), since such TXs can never
      *  be mined afterwards and would abort block assembly with "bad-protx-hash". */
     void removeProTxReferences(const uint256& proTxHash) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Removes, with what spends them, the special transactions of these types that `stale` says
+     *  are no longer valid: for a change of rules that the chain makes at a height, which no
+     *  conflict between transactions shows. */
+    void removeStaleSpecialTxs(const std::set<uint16_t>& types, const std::function<bool(const CTransaction&)>& stale)
+        EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeProTxSpentCollateralConflicts(const CTransaction &tx, const CDeterministicMNList& mnList) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeProTxKeyChangedConflicts(const CTransaction &tx, const uint256& proTxHash, const uint256& newKeyHash) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** Remove pending TXs of refType for proTxHash that pair the P2PKH destination of keyIDVoting with a
@@ -591,6 +603,26 @@ public:
 
     /** Get the transaction in the pool that spends the same prevout */
     const CTransaction* GetConflictTx(const COutPoint& prevout) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** A transaction of the pool of which another spend of one of its inputs, signed for that input, was offered
+     *  to this node and refused for it, while such spends are noted (ChainstateManager::ContestedSpendsNoted).
+     *  The pool keeps that for as long as it keeps the transaction, and decides nothing by it: the quorum
+     *  members that lock waiting transactions again on BLS24-509 sign for these after the others
+     *  (instantsend::RelockWalk). Returns whether that is new of the transaction. */
+    bool MarkContested(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs)
+    {
+        const bool is_new{m_contested.insert(txid).second};
+        if (is_new) ++m_contested_marks;
+        return is_new;
+    }
+    bool IsContested(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs) { return m_contested.count(txid) != 0; }
+    //! How often a transaction of the pool became contested
+    uint64_t ContestedMarks() const { return m_contested_marks; }
+    std::set<uint256> GetContested() const
+    {
+        LOCK(cs);
+        return m_contested;
+    }
 
     /** Returns an iterator to the given hash, if found */
     std::optional<txiter> GetIter(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);

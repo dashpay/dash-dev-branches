@@ -49,9 +49,20 @@ public:
     uint256 proRegTxHash;
     CBLSSignature sig;
 
+    //! The signature of the node's operator key on BLS24-509 over the same challenge, if it was
+    //! given one. A masternode that has registered such a key is known by it alone; which of the
+    //! two signatures counts is for the receiver to say, by the masternode list at its own tip,
+    //! so that the two ends need not agree on whether the registration is mined yet.
+    CBLSSignature sigBls24;
+
     SERIALIZE_METHODS(CMNAuth, obj)
     {
         READWRITE(obj.proRegTxHash, obj.sig);
+        bool has_bls24{obj.sigBls24.IsValid()};
+        SER_READ(obj, has_bls24 = BLSTailIsBls24(s));
+        if (has_bls24) {
+            READWRITE(BLSEncoded(const_cast<CBLSSignature&>(obj.sigBls24), BLSScheme::Bls24));
+        }
     }
 
     static void PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternodeManager& mn_activeman);

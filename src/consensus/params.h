@@ -10,8 +10,12 @@
 #include <llmq/params.h>
 #include <pqattest/params.h>
 
+#include <algorithm>
 #include <chrono>
+#include <initializer_list>
 #include <limits>
+#include <map>
+#include <utility>
 #include <vector>
 
 namespace Consensus {
@@ -49,6 +53,7 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_PQ,          // Deployment of post-quantum outputs and the ECDSA tripwire
     DEPLOYMENT_PQ_LOCKDOWN, // Miner signalling that starts the retirement of ECDSA-only spending
     DEPLOYMENT_PQCL,        // Deployment of masternode attestation keys and ChainLock certificates
+    DEPLOYMENT_BLS24,       // Deployment of quorums on the BLS24-509 curve
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -69,6 +74,11 @@ struct BIP9Deployment {
      *  boundary.
      */
     int min_activation_height{0};
+    /** Test chains only: a height from which the deployment is active without any signalling,
+     *  in place of everything else in this structure. -1 for a deployment that is signalled for.
+     *  A devnet considers no signalling below MinBIP9WarningHeight, which is days of blocks, so
+     *  a deployment that a devnet is to rehearse needs a way to be activated by its parameters. */
+    int nFixedActivationHeight{-1};
     /** The number of past blocks (including the block under consideration) to be taken into account for locking in a fork. */
     int64_t nWindowSize{0};
     /** A starting number of blocks, in the range of 1..nWindowSize, which must signal for a fork in order to lock it in. */
@@ -235,6 +245,143 @@ struct Params {
 
     /** Attestation keys and ChainLock certificates (DEPLOYMENT_PQCL) */
     PQCLParams pqcl;
+    /** The quorum types on BLS24-509 that take over the four roles above at the switch height the
+     *  chain decides once DEPLOYMENT_BLS24 is active. LLMQ_NONE leaves a role with its BLS12-381
+     *  type. */
+    LLMQType llmqTypeChainLocksBls24{LLMQType::LLMQ_NONE};
+    LLMQType llmqTypeDIP0024InstantSendBls24{LLMQType::LLMQ_NONE};
+    LLMQType llmqTypePlatformBls24{LLMQType::LLMQ_NONE};
+    LLMQType llmqTypeMnhfBls24{LLMQType::LLMQ_NONE};
+    /** The least number of blocks between the activation of DEPLOYMENT_BLS24, when masternodes
+     *  may register keys on BLS24-509, and the first block that may decide the switch. The switch
+     *  itself waits for the keys and the quorums: see Bls24SwitchDecisionHeight. */
+    int nBls24SwitchDelay{0};
+    static constexpr int MIN_BLS24_SWITCH_DELAY{24};
+    /** A block decides the switch only at a height that is a multiple of this, and the switch it
+     *  decides is this many blocks above it. The quorum that signs for a height is selected a few
+     *  blocks below it, and whether the BLS24-509 quorums sign for a height has to be the same
+     *  seen from there as from the height itself: the distance between the decision and the
+     *  switch covers that. */
+    int nBls24SwitchWindow{24};
+    /** The share of the valid masternodes, in percent, that must have registered an operator key
+     *  on BLS24-509 for the switch to be decided and, until it is, for a quorum on BLS24-509 to
+     *  take members at all. Members are drawn from the registered masternodes only, so with a
+     *  share q registered an adversary that holds a share a of all masternodes holds up to a/q of
+     *  those a quorum is drawn from. */
+    int nBls24MinKeyPercent{80};
+    //! Whether a block at this height may decide the switch, the deployment being active since
+    //! active_since
+    [[nodiscard]] bool IsBls24DecisionHeight(int height, int active_since) const
+    {
+        return nBls24SwitchWindow > 0 && height % nBls24SwitchWindow == 0 && height >= active_since + nBls24SwitchDelay;
+    }
+    //! Whether `registered` of `valid` masternodes are enough for the quorums on BLS24-509
+    [[nodiscard]] bool HasBls24KeyShare(size_t registered, size_t valid) const
+    {
+        return valid > 0 && registered * 100 >= valid * static_cast<size_t>(nBls24MinKeyPercent);
+    }
+
+    //! The heights from which a mined commitment of a quorum type on BLS24-509 penalises the members it
+    //! leaves out, for the types where that is not the default of the type (LLMQParams::dkgPoSePenalty). A
+    //! negative height turns the penalty off for the type. A release that has measured a shape names its type
+    //! and a height here, and nothing else about the type changes. Whatever is named here, no such commitment
+    //! penalises below the switch that its block's chain decided (llmq::CommitmentPenalisesMembers).
+    std::map<LLMQType, int> bls24DkgPoSeHeights;
+    //! The same counted from the switch that the block's chain decided, in blocks: for a network whose
+    //! deployment is signalled, which knows no height of its switch when its release is made, and whose first
+    //! cycles on BLS24-509 are to be counted before a member is penalised for them. A type is named in one of
+    //! the two.
+    std::map<LLMQType, int> bls24DkgPoSeAfterSwitch;
+    //! `switch_height`: the height from which the quorums on BLS24-509 sign on the block's chain, 0 if it has
+    //! decided none
+    [[nodiscard]] bool Bls24CommitmentPenalises(const LLMQParams& params, int height, int switch_height) const
+    {
+        if (const auto it{bls24DkgPoSeAfterSwitch.find(params.type)}; it != bls24DkgPoSeAfterSwitch.end()) {
+            return switch_height != 0 && height >= switch_height + it->second;
+        }
+        if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
+            return it->second >= 0 && height >= it->second;
+        }
+        return params.dkgPoSePenalty;
+    }
+    //! The height from which that is so by the parameters this node was started with, -1 for never; the switch
+    //! of the block's chain comes on top of it (llmq::CommitmentPenalisesMembers). Nodes of one network must
+    //! agree on it, as on any chain parameter, and nothing in the protocol tells
+    //! them when they do not: it is logged at the start and shown by getdeploymentinfo, for an operator or a
+    //! harness to compare.
+    [[nodiscard]] int Bls24DkgPoSeHeight(const LLMQParams& params) const
+    {
+        // Counted from the switch, there is no height before a chain has decided one
+        if (bls24DkgPoSeAfterSwitch.count(params.type) != 0) return -1;
+        if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
+            return it->second >= 0 ? it->second : -1;
+        }
+        return params.dkgPoSePenalty ? 0 : -1;
+    }
+    //! The quorum type of a role: its type on BLS24-509 once those quorums sign, if it has one
+    [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypeChainLocksBls24 != LLMQType::LLMQ_NONE ? llmqTypeChainLocksBls24 : llmqTypeChainLocks;
+    }
+    [[nodiscard]] LLMQType InstantSendType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypeDIP0024InstantSendBls24 != LLMQType::LLMQ_NONE ? llmqTypeDIP0024InstantSendBls24
+                                                                                      : llmqTypeDIP0024InstantSend;
+    }
+    [[nodiscard]] LLMQType PlatformType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypePlatformBls24 != LLMQType::LLMQ_NONE ? llmqTypePlatformBls24 : llmqTypePlatform;
+    }
+    [[nodiscard]] LLMQType MnhfType(bool bls24_signing) const
+    {
+        return bls24_signing && llmqTypeMnhfBls24 != LLMQType::LLMQ_NONE ? llmqTypeMnhfBls24 : llmqTypeMnhf;
+    }
+    //! Whether the EHF signals, or the asset unlocks, of a block are those of BLS24-509: by the
+    //! curve of the type that signs them, which is the one on BLS12-381 for as long as the
+    //! quorums on BLS24-509 do not sign and for good where the role was left with it.
+    [[nodiscard]] bool MnhfOnBls24(bool bls24_signing) const { return IsBls24LLMQ(MnhfType(bls24_signing)); }
+    [[nodiscard]] bool PlatformOnBls24(bool bls24_signing) const { return IsBls24LLMQ(PlatformType(bls24_signing)); }
+    //! Whether a type has a role on either curve
+    [[nodiscard]] bool IsPlatformType(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE && (type == llmqTypePlatform || type == llmqTypePlatformBls24);
+    }
+    [[nodiscard]] bool IsInstantSendType(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE && (type == llmqTypeDIP0024InstantSend || type == llmqTypeDIP0024InstantSendBls24);
+    }
+    //! Whether this network has quorum types on BLS24-509. It has them together with the bls24
+    //! deployment: a network with one and not the other is refused when its parameters are made.
+    [[nodiscard]] bool HasBls24Quorums() const
+    {
+        return std::ranges::any_of(llmqs, [](const LLMQParams& params) { return params.bls24; });
+    }
+    //! Whether a quorum type on BLS24-509 takes over a role on this network. One that does not runs no DKG.
+    [[nodiscard]] bool HasBls24Role(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE &&
+               (type == llmqTypeChainLocksBls24 || type == llmqTypeDIP0024InstantSendBls24 ||
+                type == llmqTypePlatformBls24 || type == llmqTypeMnhfBls24);
+    }
+    [[nodiscard]] bool IsChainLocksType(LLMQType type) const
+    {
+        return type != LLMQType::LLMQ_NONE && (type == llmqTypeChainLocks || type == llmqTypeChainLocksBls24);
+    }
+    //! Whether a BLS12-381 type runs no further DKG once the quorums on BLS24-509 have taken
+    //! over: every one does, with or without a role, unless it keeps a role because that role
+    //! was given no type on BLS24-509. A quorum of BLS12-381 is then one an adversary of that
+    //! curve can forge: it is left to sign for the roles this network chose to leave with it and
+    //! is consulted for nothing else.
+    [[nodiscard]] bool IsRetiredByBls24(LLMQType type) const
+    {
+        for (const auto& [role, counterpart] : {std::pair{llmqTypeChainLocks, llmqTypeChainLocksBls24},
+                                                std::pair{llmqTypeDIP0024InstantSend, llmqTypeDIP0024InstantSendBls24},
+                                                std::pair{llmqTypePlatform, llmqTypePlatformBls24},
+                                                std::pair{llmqTypeMnhf, llmqTypeMnhfBls24}}) {
+            if (role == type && counterpart == LLMQType::LLMQ_NONE) return false;
+        }
+        return true;
+    }
 
     int DeploymentHeight(BuriedDeployment dep) const
     {

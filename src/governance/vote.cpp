@@ -36,8 +36,12 @@ uint256 SignatureCacheKey(const CBLSPublicKey& key, const uint256& sigHash,
                           const std::vector<unsigned char>& vchSig)
 {
     HashWriter ss{};
-    const auto key_bytes = key.ToBytes();
-    ss.write(MakeByteSpan(key_bytes));
+    if (key.IsBls24()) {
+        ss << BLSEncoded(key, BLSScheme::Bls24);
+    } else {
+        const auto key_bytes = key.ToBytes();
+        ss.write(MakeByteSpan(key_bytes));
+    }
     ss << sigHash << vchSig;
     return ss.GetHash();
 }
@@ -196,7 +200,7 @@ bool CGovernanceVote::CheckSignature(const CBLSPublicKey& pubKey) const
     }
 
     CBLSSignature sig;
-    sig.SetBytes(vchSig);
+    sig.SetBytes(vchSig, pubKey.IsBls24() ? BLSScheme::Bls24 : BLSScheme::Basic);
     const bool valid{sig.VerifyInsecure(pubKey, sigHash)};
     if (!valid) {
         LogPrint(BCLog::GOBJECT, "CGovernanceVote::CheckSignature -- VerifyInsecure() failed\n");
@@ -235,7 +239,7 @@ bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useV
     if (useVotingKey) {
         return CheckSignature(dmn->pdmnState->keyIDVoting);
     } else {
-        return CheckSignature(dmn->pdmnState->pubKeyOperator.Get());
+        return CheckSignature(dmn->pdmnState->OperatorAuthKey());
     }
 }
 

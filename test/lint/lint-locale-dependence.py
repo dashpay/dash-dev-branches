@@ -62,6 +62,7 @@ REGEXP_EXTERNAL_DEPENDENCIES_EXCLUSIONS = [
     "src/blst/",
     "src/pqattest/mldsa-native/",
     "src/pqsig/slhdsa-c/",
+    "src/relic/",
     "src/immer/"
 ]
 

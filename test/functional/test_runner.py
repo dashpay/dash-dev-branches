@@ -127,6 +127,17 @@ BASE_SCRIPTS = [
     'rpc_pq_bech32_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_quorums.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_overlap.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_dkgerrors.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_checkpoint.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_delivery.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_roles.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_authority.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_dormant.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_dormant.py --configured', # NOTE: needs dash_hash to pass
+    'feature_bls24_switch.py', # NOTE: needs dash_hash to pass
+    'feature_bls24_switch.py --seats', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
     'feature_llmq_is_retroactive.py', # NOTE: needs dash_hash to pass
     'feature_llmq_chainlocks.py', # NOTE: needs dash_hash to pass
@@ -210,6 +221,8 @@ BASE_SCRIPTS = [
     'wallet_dash_rpcs.py --legacy-wallet',
     'wallet_dash_rpcs.py --descriptors',
     'p2p_tx_download.py',
+    'p2p_conflicting_spend.py',
+    'p2p_bls24_commitment_budget.py',
     'wallet_avoidreuse.py --legacy-wallet',
     'wallet_avoidreuse.py --descriptors',
     'feature_abortnode.py',

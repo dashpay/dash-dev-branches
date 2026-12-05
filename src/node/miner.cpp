@@ -109,7 +109,8 @@ void BlockAssembler::resetBlock()
 
 // Helper to calculate best chainlock
 static bool CalcCbTxBestChainlock(const chainlock::Chainlocks& chainlocks, const CSpecialTxProcessor& special_tx,
-                                  const CBlockIndex* pindexPrev, uint32_t& bestCLHeightDiff, CBLSSignature& bestCLSignature)
+                                  const CBlockIndex* pindexPrev, uint32_t& bestCLHeightDiff, CBLSSignature& bestCLSignature,
+                                  bool can_carry_bls24)
 {
     if (special_tx.ChainLocksAreCertificates(pindexPrev)) {
         // ChainLocks are certificates relayed outside blocks: the coinbase carries none
@@ -120,6 +121,11 @@ static bool CalcCbTxBestChainlock(const chainlock::Chainlocks& chainlocks, const
     auto [best_clsig, pindexCL] = chainlocks.GetBestChainlockWithPindex();
     if (best_clsig.getHeight() < Params().GetConsensus().DeploymentHeight(Consensus::DEPLOYMENT_V19) ||
         pindexPrev->GetAncestor(best_clsig.getHeight()) != pindexCL) {
+        best_clsig = chainlock::ChainLockSig{};
+    }
+    // Only version 5 of the coinbase payload has a place for a ChainLock of BLS24-509. A coinbase
+    // of an earlier version keeps the ChainLock it carried before.
+    if (best_clsig.getSig().IsBls24() && !can_carry_bls24) {
         best_clsig = chainlock::ChainLockSig{};
     }
     if (best_clsig.getHeight() == pindexPrev->nHeight) {
@@ -258,6 +264,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     const bool fDIP0008Active_context{DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_DIP0008)};
     const bool fV20Active_context{DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_V20)};
     const bool fV24Active_context{DeploymentActiveAfter(pindexPrev, m_chainstate.m_chainman, Consensus::DEPLOYMENT_V24)};
+    const bool fBls24Active_context{DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                                    DeploymentActiveAfter(pindexPrev, m_chainstate.m_chainman, Consensus::DEPLOYMENT_BLS24)};
 
     // Limit size to between 1K and MaxBlockSize()-1K for sanity:
     m_options.nBlockMaxSize = std::max<unsigned int>(1000, std::min<unsigned int>(MaxBlockSize(fDIP0001Active_context) - 1000, m_options.nBlockMaxSize));
@@ -349,7 +357,9 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
         CCbTx cbTx;
 
-        if (fV24Active_context && fV20Active_context) {
+        if (fV20Active_context && fBls24Active_context) {
+            cbTx.nVersion = CCbTx::Version::CLSIG_SCHEME;
+        } else if (fV24Active_context && fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS;
         } else if (fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::CLSIG_AND_BALANCE;
@@ -376,7 +386,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
             if (fV20Active_context) {
                 CBLSSignature best_cl_sig;
                 const bool has_best_cl{CalcCbTxBestChainlock(m_chainlocks, m_chainstate.m_special_tx, pindexPrev,
-                                                             cbTx.bestCLHeightDiff, best_cl_sig)};
+                                                             cbTx.bestCLHeightDiff, best_cl_sig,
+                                                             cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME)};
                 cbTx.bestCLSignature.Set(best_cl_sig);
                 if (has_best_cl) {
                     LogPrintf("CreateNewBlock() h[%d] CbTx bestCLHeightDiff[%d] CLSig[%s]\n", nHeight, cbTx.bestCLHeightDiff, cbTx.bestCLSignature.ToString());
@@ -394,6 +405,9 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
                 if (cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     cbTx.merkleRootAssetUnlocks = CalcCbTxMerkleRootAssetUnlocks(*pblock);
+                }
+                if (cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                    cbTx.bls24SwitchHeight = m_chainstate.m_special_tx.ExpectedBls24SwitchHeight(pindexPrev);
                 }
             }
         }
@@ -506,7 +520,9 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         }
 
         const auto& txid = it->GetTx().GetHash();
-        if (auto* isman{m_chainstate.m_isman}; isman == nullptr || !isman->IsInstantSendEnabled() || isman->IsLocked(txid)) {
+        if (auto* isman{m_chainstate.m_isman};
+            isman == nullptr || !isman->IsInstantSendEnabled() ||
+            isman->IsLocked(txid, llmq::GetInstantSendSwitchHeight(m_chainstate.m_chainman, m_chainstate.m_chain.Tip()), nHeight)) {
             continue;
         }
 

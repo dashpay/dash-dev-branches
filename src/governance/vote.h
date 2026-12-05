@@ -5,6 +5,7 @@
 #ifndef BITCOIN_GOVERNANCE_VOTE_H
 #define BITCOIN_GOVERNANCE_VOTE_H
 
+#include <bls24/enabled.h>
 #include <hash.h>
 #include <primitives/transaction.h>
 #include <serialize.h>
@@ -78,6 +79,8 @@ public:
     // against CPubKey::COMPACT_SIGNATURE_SIZE / CBLSSignature::SerSize in vote.cpp.
     static constexpr size_t COMPACT_SIG_SIZE = 65;
     static constexpr size_t BLS_SIG_SIZE = 96;
+    //! Of an operator that signs with its key on BLS24-509, on a network that has the curve
+    static constexpr size_t BLS24_SIG_SIZE = 64;
 
 private:
     COutPoint masternodeOutpoint;
@@ -214,7 +217,8 @@ public:
         const GovernanceSerParams& params = s.template GetParams<GovernanceSerParams>();
         if (params.fmt == GovernanceSerParams::Format::Network) {
             s >> LIMITED_VECTOR(vchSig, BLS_SIG_SIZE);
-            if (vchSig.size() != COMPACT_SIG_SIZE && vchSig.size() != BLS_SIG_SIZE) {
+            if (vchSig.size() != COMPACT_SIG_SIZE && vchSig.size() != BLS_SIG_SIZE &&
+                !(bls24::Enabled() && vchSig.size() == BLS24_SIG_SIZE)) {
                 throw std::ios_base::failure("bad governance vote signature size");
             }
         } else {

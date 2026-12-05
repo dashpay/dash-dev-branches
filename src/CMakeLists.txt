@@ -89,6 +89,7 @@ set(consensus_sources
   arith_uint256.cpp
   bls/bls.cpp
   bls/legacy.cpp
+  bls24/bls24.cpp
   consensus/merkle.cpp
   consensus/tx_check.cpp
   hash.cpp
@@ -112,6 +113,7 @@ target_link_libraries(bitcoin_consensus
     core_interface
     bitcoin_crypto
     blst
+    relic_bls24
     secp256k1
     slhdsa_c
     dash_mldsa44
@@ -141,6 +143,7 @@ if(BUILD_CONSENSUS_LIB)
     PRIVATE
       core_interface
       blst
+      relic_bls24
       secp256k1
       slhdsa_c
       dash_mldsa44
@@ -329,6 +332,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   evo/cbtx.cpp
   evo/creditpool.cpp
   evo/deterministicmns.cpp
+  evo/bls24keytx.cpp
   evo/dmnstate.cpp
   evo/evochainstate.cpp
   evo/evodb.cpp

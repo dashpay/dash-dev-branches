@@ -237,6 +237,31 @@ public:
     };
 
     /**
+     * Startup parameters of the quorums on BLS24-509, for the chains that can turn them on.
+     */
+    struct Bls24Options {
+        //! Start signalling for the bls24 deployment from the first block, and activate it no
+        //! earlier than this height
+        std::optional<int> activation_height{};
+        //! Least number of blocks between activation and the first block that may decide the switch
+        std::optional<int> switch_delay{};
+        //! Share of the valid masternodes, in percent, that must hold a key on BLS24-509
+        std::optional<int> min_key_percent{};
+        //! Names of the BLS24-509 quorums that take over each role, or "none" to leave a role
+        //! with its BLS12-381 quorum
+        std::optional<std::string> llmq_chainlocks{};
+        std::optional<std::string> llmq_dip0024_instantsend{};
+        std::optional<std::string> llmq_platform{};
+        std::optional<std::string> llmq_mnhf{};
+        //! "<quorum name>:<height>" for each quorum type on BLS24-509 whose mined commitments penalise
+        //! the members they leave out from that height, or not at all if the height is negative
+        std::vector<std::string> dkg_pose{};
+        //! Regtest only: the deployment is signalled by miners, as on a network that has no fixed height for it,
+        //! with the times and thresholds of -vbparams. Gives the network its quorum types as the height does.
+        bool signalled{false};
+    };
+
+    /**
      * DevNetOptions holds configurations for creating a devnet CChainParams.
      */
     struct DevNetOptions {
@@ -257,6 +282,7 @@ public:
         PQOptions pq{};
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         PQCLOptions pqcl{};
+        Bls24Options bls24{};
     };
 
     /**
@@ -274,6 +300,9 @@ public:
         //! Name of the LLMQ to use for InstantSend (DIP0024)
         std::optional<std::string> llmq_dip0024_instantsend{};
         PQCLOptions pqcl{};
+        Bls24Options bls24{};
+        //! A checkpoint above the genesis block, for the rules that read the last checkpoint of a release
+        std::optional<std::pair<int, uint256>> checkpoint{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);
@@ -324,6 +353,10 @@ protected:
     int nCreditPoolPeriodBlocks;
 
     void AddLLMQ(Consensus::LLMQType llmqType);
+    //! Defines the bls24 deployment as one that never starts, with the given signalling window
+    void SetBls24Dormant(int window);
+    //! Applies the startup parameters of a devnet or of regtest
+    void ApplyBls24Options(const Bls24Options& opts);
 };
 
 #endif // BITCOIN_KERNEL_CHAINPARAMS_H

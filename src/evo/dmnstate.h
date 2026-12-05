@@ -66,6 +66,23 @@ public:
     {
         return {pubKeyOperator, OperatorKeyScheme()};
     }
+    //! The operator's key on BLS24-509, if it registered one. It is what makes the masternode
+    //! eligible for quorums on that curve and is the key it acts with in them.
+    CBLSLazyPublicKey pubKeyOperatorBls24;
+    [[nodiscard]] bool HasBls24OperatorKey() const { return pubKeyOperatorBls24 != CBLSLazyPublicKey(); }
+    [[nodiscard]] BLSEncoded<const CBLSLazyPublicKey> Bls24OperatorKey() const
+    {
+        return {pubKeyOperatorBls24, BLSScheme::Bls24};
+    }
+    //! The key the operator is known by wherever it signs as itself (a connection to a peer, a
+    //! governance object or vote, a CoinJoin queue): its key on BLS24-509 once it has registered
+    //! one, and then that key alone
+    [[nodiscard]] const CBLSPublicKey& OperatorAuthKey() const { return QuorumOperatorKey(HasBls24OperatorKey()); }
+    //! The operator key of a quorum's curve
+    [[nodiscard]] const CBLSPublicKey& QuorumOperatorKey(bool bls24) const
+    {
+        return bls24 ? pubKeyOperatorBls24.Get() : pubKeyOperator.Get();
+    }
     CKeyID keyIDVoting;
     std::shared_ptr<NetInfoInterface> netInfo{nullptr};
     CScript scriptPayout;
@@ -88,7 +105,11 @@ public:
 
     //! Set in the serialized nVersion when attestation keys follow the other fields. States
     //! without attestation keys keep the encoding they had before the keys existed.
-    static constexpr int SER_ATTESTATION_KEYS_FLAG{0x10000};
+    static constexpr int SER_ATTESTATION_KEYS_FLAG{1 << 17};
+    //! Bit 16 of the serialized nVersion meant "attestation keys follow" in one experimental build
+    //! and "a key on BLS24-509 follows" in another. A state that has it set is refused: it cannot
+    //! be told which of the two wrote it. The same holds for bit 0x800000 of a state diff's fields.
+    static constexpr int SER_AMBIGUOUS_FLAG{1 << 16};
 
 public:
     CDeterministicMNState() = default;
@@ -111,12 +132,21 @@ public:
     template <typename Stream>
     CDeterministicMNState(deserialize_type, Stream& s) { s >> *this; }
 
+    //! Set in the stored version of a state that has a key on BLS24-509, which then follows the
+    //! other fields (after the attestation keys, where SER_ATTESTATION_KEYS_FLAG is set too). A
+    //! state without one is stored as it always was.
+    static constexpr int BLS24_KEY_FLAG{1 << 19};
+
     SERIALIZE_METHODS(CDeterministicMNState, obj)
     {
         int ser_version{0};
-        SER_WRITE(obj, ser_version = obj.nVersion | (obj.HasAttestationData() ? SER_ATTESTATION_KEYS_FLAG : 0));
+        SER_WRITE(obj, ser_version = obj.nVersion | (obj.HasAttestationData() ? SER_ATTESTATION_KEYS_FLAG : 0) |
+                                     (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0));
         READWRITE(ser_version);
-        SER_READ(obj, obj.nVersion = ser_version & ~SER_ATTESTATION_KEYS_FLAG);
+        if (ser_version & SER_AMBIGUOUS_FLAG) {
+            throw std::ios_base::failure("masternode state written by a single-feature experimental build");
+        }
+        SER_READ(obj, obj.nVersion = ser_version & ~(SER_ATTESTATION_KEYS_FLAG | BLS24_KEY_FLAG));
         READWRITE(
             obj.nRegisteredHeight,
             obj.nLastPaidHeight,
@@ -155,6 +185,11 @@ public:
             SER_READ(obj, obj.attKeys.Clear());
             SER_READ(obj, obj.attKeysFrozen = false);
         }
+        if (ser_version & BLS24_KEY_FLAG) {
+            READWRITE(BLSEncoded(const_cast<CBLSLazyPublicKey&>(obj.pubKeyOperatorBls24), BLSScheme::Bls24));
+        } else {
+            SER_READ(obj, obj.pubKeyOperatorBls24 = CBLSLazyPublicKey());
+        }
     }
 
     //! Whether the serialized state carries the attestation fields
@@ -168,6 +203,7 @@ public:
     {
         nVersion = ProTxVersion::LegacyBLS;
         pubKeyOperator = CBLSLazyPublicKey();
+        pubKeyOperatorBls24 = CBLSLazyPublicKey();
         netInfo = NetInfoInterface::MakeNetInfo(nVersion);
         scriptOperatorPayout = CScript();
         nRevocationReason = CProUpRevTx::REASON_NOT_SPECIFIED;
@@ -241,8 +277,10 @@ public:
         Field_shares = 0x100000,
         Field_nEarlyPeriodBlocks = 0x200000,
         Field_nEarlyPenalty = 0x400000,
-        Field_attKeys = 0x800000,
+        Field_ambiguous = 0x800000, // refused: see CDeterministicMNState::SER_AMBIGUOUS_FLAG
         Field_attKeysFrozen = 0x1000000,
+        Field_attKeys = 0x2000000,
+        Field_pubKeyOperatorBls24 = 0x8000000,
     };
 
 private:
@@ -264,7 +302,8 @@ private:
         DMN_STATE_MEMBER(payouts), DMN_STATE_MEMBER(shares), DMN_STATE_MEMBER(nEarlyPeriodBlocks),
         DMN_STATE_MEMBER(nEarlyPenalty), DMN_STATE_MEMBER(scriptOperatorPayout), DMN_STATE_MEMBER(nConsecutivePayments),
         DMN_STATE_MEMBER(platformNodeID), DMN_STATE_MEMBER(platformP2PPort), DMN_STATE_MEMBER(platformHTTPPort),
-        DMN_STATE_MEMBER(attKeys), DMN_STATE_MEMBER(attKeysFrozen));
+        DMN_STATE_MEMBER(attKeys), DMN_STATE_MEMBER(attKeysFrozen),
+        DMN_STATE_MEMBER(pubKeyOperatorBls24));
 #undef DMN_STATE_MEMBER
 
 public:
@@ -314,6 +353,9 @@ public:
     SERIALIZE_METHODS(CDeterministicMNStateDiff, obj)
     {
         READWRITE(VARINT(obj.fields));
+        if (obj.fields & Field_ambiguous) {
+            throw std::ios_base::failure("masternode state diff written by a single-feature experimental build");
+        }
 
         if (((obj.fields & Field_pubKeyOperator) || (obj.fields & Field_netInfo)) && !(obj.fields & Field_nVersion)) {
             // pubKeyOperator and netInfo need nVersion
@@ -331,6 +373,10 @@ public:
                 if (obj.fields & member.mask) {
                     READWRITE(NetInfoSerWrapper(const_cast<std::shared_ptr<NetInfoInterface>&>(obj.state.netInfo),
                                                 obj.state.nVersion >= ProTxVersion::ExtAddr));
+                }
+            } else if constexpr (BaseType::mask == Field_pubKeyOperatorBls24) {
+                if (obj.fields & member.mask) {
+                    READWRITE(BLSEncoded(const_cast<CBLSLazyPublicKey&>(obj.state.pubKeyOperatorBls24), BLSScheme::Bls24));
                 }
             } else {
                 if (obj.fields & member.mask) {

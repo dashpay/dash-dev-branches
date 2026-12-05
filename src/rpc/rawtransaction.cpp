@@ -50,6 +50,7 @@
 
 #include <chainlock/chainlock.h>
 #include <evo/assetlocktx.h>
+#include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
 #include <evo/creditpool.h>
 #include <evo/evochainstate.h>
@@ -228,6 +229,7 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
         CProUpServTx::GetJsonHelp(/*key=*/"proUpServTx", /*optional=*/true),
         CProUpRegTx::GetJsonHelp(/*key=*/"proUpRegTx", /*optional=*/true),
         CProUpRevTx::GetJsonHelp(/*key=*/"proUpRevTx", /*optional=*/true),
+        CProUpBls24Tx::GetJsonHelp(/*key=*/"proUpBls24Tx", /*optional=*/true),
         CCbTx::GetJsonHelp(/*key=*/"cbTx", /*optional=*/true),
         llmq::CFinalCommitmentTxPayload::GetJsonHelp(/*key=*/"qcTx", /*optional=*/true),
         MNHFTxPayload::GetJsonHelp(/*key=*/"mnhfTx", /*optional=*/true),

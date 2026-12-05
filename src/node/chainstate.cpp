@@ -236,6 +236,9 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
                 !chainstate->Evo().evodb->VerifyBestBlock(tip.GetBlockHash())) {
                 return {ChainstateLoadStatus::FAILURE, _("Snapshot chainstate Evo state does not match its coins. Reindex is required.")};
             }
+            if (bilingual_str error; !chainman.CheckBls24Decisions(*chainstate, error)) {
+                return {ChainstateLoadStatus::FAILURE, error};
+            }
         }
     }
 

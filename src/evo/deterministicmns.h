@@ -610,6 +610,15 @@ public:
      * Pass uint256() as `self` to exclude nothing. An invalid pubkey is never considered held:
      * it is rejected up front rather than relying on the map never containing a null entry.
      */
+    //! The masternode whose operator key on BLS24-509 this is, if any: no two have the same
+    [[nodiscard]] CDeterministicMNCPtr GetMNByBls24OperatorKey(const CBLSPublicKey& pubkey) const
+    {
+        if (!pubkey.IsValid() || !pubkey.IsBls24()) return nullptr;
+        CBLSLazyPublicKey wrapped;
+        wrapped.Set(pubkey);
+        return GetUniquePropertyMN(OperatorKeySlot{wrapped, BLSScheme::Bls24});
+    }
+
     [[nodiscard]] bool HasOperatorKeyUnderAnyScheme(const CBLSPublicKey& pubkey, const uint256& self) const
     {
         if (!pubkey.IsValid()) return false;
@@ -997,6 +1006,9 @@ public:
 
     /** Apply local metadata updates only after successful active-chain connection. */
     void ResetPlatformBans(const CBlock& block, const CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! Lifts every Platform ban older than the height: at the switch to the quorums on BLS24-509,
+    //! those that a quorum of BLS12-381 signed
+    void ResetAllPlatformBans(int height);
     /** Drop candidate state whose EvoDB transaction was rolled back. */
     void DiscardBlock(const uint256& block_hash) EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
