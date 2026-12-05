@@ -412,6 +412,64 @@ FUZZ_TARGET(bls24_recover, .init = initialize_bls24)
     }
 }
 
+FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
+{
+    // A polynomial, ids, factors and one error from the input. The one equation that the shares of a DKG
+    // justification are checked by holds for the shares of the polynomial whatever the factors, and for a set
+    // with one wrong share exactly when that share's factor is zero.
+    FuzzedDataProvider provider{buffer.data(), buffer.size()};
+    const size_t threshold{provider.ConsumeIntegralInRange<size_t>(1, 4)};
+    const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 5)};
+    const ScalarBytes zero{};
+    std::vector<ScalarBytes> coefficients(threshold);
+    std::vector<const uint8_t*> coefficient_pointers;
+    std::vector<bls24::G2> points;
+    for (ScalarBytes& coefficient : coefficients) {
+        const ScalarBytes any{ConsumeScalarBytes(provider)};
+        bls24::ScalarAdd(coefficient.data(), any.data(), zero.data());
+        if (!bls24::IsSecretScalar(coefficient.data())) return;
+        coefficient_pointers.push_back(coefficient.data());
+        points.push_back(bls24::PublicKeyOf(coefficient.data()));
+    }
+    points.push_back(bls24::GeneratorOfG2());
+    std::vector<const bls24::G2*> point_pointers;
+    for (const bls24::G2& point : points) {
+        point_pointers.push_back(&point);
+    }
+
+    std::vector<uint256> ids;
+    std::vector<ScalarBytes> shares, factors_of_shares;
+    for (size_t i{0}; i < count; i++) {
+        ids.push_back(ConsumeUInt256(provider));
+        if (ids.back().IsNull()) return;
+        const bool shared{bls24::SecretKeyShare(shares.emplace_back().data(), coefficient_pointers, ids.back())};
+        assert(shared);
+        if (!bls24::IsSecretScalar(shares.back().data())) return;
+        // 128 bits, as a node draws them
+        const std::vector<uint8_t> drawn{provider.ConsumeBytes<uint8_t>(16)};
+        ScalarBytes& factor{factors_of_shares.emplace_back()};
+        factor.fill(0);
+        std::copy(drawn.begin(), drawn.end(), factor.end() - 16);
+    }
+    const auto holds = [&](const std::vector<ScalarBytes>& revealed) {
+        std::vector<bls24::Scalar> factors;
+        const bool made{bls24::RevealedSharesFactors(factors, threshold, ids, revealed, factors_of_shares)};
+        assert(made);
+        assert(factors.size() == points.size());
+        return bls24::WeightedSum(point_pointers, factors).IsInfinity();
+    };
+    assert(holds(shares));
+
+    const size_t wrong{provider.ConsumeIntegralInRange<size_t>(0, count - 1)};
+    ScalarBytes by;
+    bls24::ScalarAdd(by.data(), ConsumeScalarBytes(provider).data(), zero.data());
+    if (by == zero) return;
+    std::vector<ScalarBytes> altered{shares};
+    bls24::ScalarAdd(altered[wrong].data(), shares[wrong].data(), by.data());
+    if (!bls24::IsSecretScalar(altered[wrong].data())) return;
+    assert(holds(altered) == (factors_of_shares[wrong] == zero));
+}
+
 FUZZ_TARGET(bls24_verify, .init = initialize_bls24)
 {
     // A public key, a signature and a message, all from the input: verification of whatever
