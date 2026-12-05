@@ -95,8 +95,9 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("The first lattice owner key: the one thing the ECDSA owner key does about lattice keys")
         assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", mn.pq_register, {"voting": voting_key.seed})
-        assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", mn.pq_register, {"voting": voting_key.seed}, wallet.getnewaddress(),
-                                fee_address=fees[3], consent=mn.consent("00" * 32))
+        unowned_address = wallet.getnewaddress()
+        assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", mn.pq_register, {"voting": voting_key.seed}, unowned_address,
+                                fee_address=fees[3], consent=mn.consent(unowned_address))
         bootstrap = mn.pq_register({"owner": owner_key.seed, "voting": voting_key.seed})
         self.bury(bootstrap)
         state = mn.state(node)
@@ -121,7 +122,8 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         assert_rejected(node, stale_bootstrap, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "its seed is needed to sign", wallet.protx, "update_registrar", mn.pro_tx_hash, "",
                                 new_voting_address, "", fees[3])
-        assert_raises_rpc_error(-8, "its seed is needed to sign", mn.pq_register, {"owner": other_owner_key.seed})
+        assert_raises_rpc_error(-8, f"has the lattice owner key {owner_key.key_id_hex}, and its seed was not given", mn.pq_register,
+                                {"owner": other_owner_key.seed})
 
         self.log.info("The lattice owner key signs what the owner signs")
         signed = wallet.protx("update_registrar", mn.pro_tx_hash, "", new_voting_address, "", fees[3], False, owner_key.seed)

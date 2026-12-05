@@ -6,6 +6,7 @@
 that has a lattice owner key, and to one that has a predefined withdrawal address as well:
 replace it, spend its collateral, eject it."""
 
+from base64 import b64decode
 from decimal import Decimal
 
 from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
@@ -14,7 +15,6 @@ from test_framework.pqmn import (
     ANCHOR_REGISTRATION,
     AUTH_PQ_OWNER,
     CProUpPqTx,
-    LOCK_CLEAR,
     LOCK_SET,
     PqKey,
     PqMasternode,
@@ -107,7 +107,7 @@ class PqmnAttackerTest(NoClockJumpInFlight, DashTestFramework):
         lock_address = wallet.getnewaddress()
         self.bury_tx(node, owned.pq_register({"owner": owned_key.seed}))
         self.bury_tx(node, owned_too.pq_register({"owner": owned_key.seed}))
-        self.bury_tx(node, locked.pq_register({"owner": locked_key.seed}, lock_address))
+        self.bury_tx(node, locked.pq_register({"owner": locked_key.seed}, lock_address, consent=locked.sign_consent(lock_address)))
         assert "pq" not in plain.state(node)
         assert_equal(owned.state(node)["pq"]["ownerKeyId"], owned_key.key_id_hex)
         assert_equal(owned.state(node)["pq"]["withdrawalAddressSet"], False)
@@ -161,21 +161,25 @@ class PqmnAttackerTest(NoClockJumpInFlight, DashTestFramework):
         assert locked.listed(node)
 
         self.log.info("Keys and withdrawal address of the masternode are not the attacker's to change: with a lattice key of its own ...")
-        for lock_op, script in ((LOCK_SET, address_to_scriptpubkey(attacker_address)), (LOCK_CLEAR, b"")):
-            payload = CProUpPqTx(locked.pro_tx_hash, AUTH_PQ_OWNER, lock_op=lock_op, script_lock=script)
+        # The attacker has the collateral's key, so it signs the consent to an address of its own:
+        # a consent is used by the masternode's lattice owner key and by nobody else
+        payload = CProUpPqTx(locked.pro_tx_hash, AUTH_PQ_OWNER, lock_op=LOCK_SET, script_lock=address_to_scriptpubkey(attacker_address))
+        payload.collateralSig = b64decode(locked.sign_consent(attacker_address))
 
-            def signed_payload(tx, payload=payload):
-                payload.inputsHash = inputs_hash(tx)
-                payload.sign_pq(node, attacker_key)
-                return payload.serialize()
+        def signed_payload(tx):
+            payload.inputsHash = inputs_hash(tx)
+            payload.sign_pq(node, attacker_key)
+            return payload.serialize()
 
-            raw = make_special_tx(bank, TX_TYPE_PROUPPQ, signed_payload)
-            assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, raw)
-            assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
+        raw = make_special_tx(bank, TX_TYPE_PROUPPQ, signed_payload)
+        assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, raw)
+        assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
         self.log.info("... or, having the owner's wallet with the ECDSA owner key as well, without the lattice key")
-        assert_raises_rpc_error(-8, "its seed is needed to sign", locked.pq_register, {"owner": attacker_key.seed}, attacker_address)
-        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_set_withdrawal_address, attacker_key.seed, attacker_address)
-        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_clear_withdrawal_address, attacker_key.seed)
+        attacker_consent = locked.sign_consent(attacker_address)
+        assert_raises_rpc_error(-8, f"has the lattice owner key {locked_key.key_id_hex}, and its seed was not given", locked.pq_register,
+                                {"owner": attacker_key.seed}, attacker_address, consent=attacker_consent)
+        assert_raises_rpc_error(-8, "does not belong to the registered key id", locked.pq_set_withdrawal_address, attacker_key.seed,
+                                attacker_address, attacker_consent)
         assert_equal(locked.state(node)["pq"]["withdrawalAddress"], lock_address)
 
         self.log.info("What is left to the attacker: the coins of a masternode without a predefined withdrawal address, as it always was ...")

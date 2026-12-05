@@ -9,6 +9,7 @@ against it, so that a test checks the node against the specification and not aga
 
 from base64 import b64decode
 from decimal import Decimal
+from hashlib import sha256
 
 from .address import address_to_scriptpubkey
 from .blocktools import create_block, create_coinbase
@@ -32,7 +33,7 @@ AUTH_OPERATOR = 3
 
 LOCK_NONE = 0
 LOCK_SET = 1
-LOCK_CLEAR = 2
+LOCK_UNKNOWN = 2  # there is no operation that removes an address
 
 TX_TYPE_PROREG = 1
 TX_TYPE_PROUPSERV = 2
@@ -82,11 +83,10 @@ def registration_anchor(key_id_owner, bls_operator_key, key_id_voting):
     return hash256(key_id_owner + bls_operator_key + key_id_voting)
 
 
-def consent_message(pro_tx_hash, collateral_txid, collateral_vout, owner_key_id_hex, chain_id=None):
-    """The text the key of a collateral signs to let a lattice owner key decide its withdrawal address"""
-    chain = (chain_id or REGTEST_CHAIN_ID)[::-1].hex()
-    return (f"DashPQMN withdrawal address delegation v1|chain={chain}|masternode={pro_tx_hash}"
-            f"|collateral={collateral_txid}:{collateral_vout}|ownerkey={owner_key_id_hex}")
+def consent_message(address, pro_tx_hash, collateral_txid, collateral_vout, chain="regtest"):
+    """The text the key of a collateral signs to consent to `address` as its masternode's withdrawal address"""
+    return (f"{address} is the withdrawal address of Dash masternode {pro_tx_hash} "
+            f"(collateral {collateral_txid}:{collateral_vout}, chain {chain})")
 
 
 class NoClockJumpInFlight:
@@ -197,7 +197,7 @@ class CProUpPqTx:
         self.keys = keys or []
         self.lockOp = lock_op
         self.scriptLock = script_lock
-        self.collateralSig = b""  # with LOCK_SET for a masternode that has no address
+        self.collateralSig = b""  # with LOCK_SET: the consent of the collateral's key to the address
         self.inputsHash = b"\x00" * 32
         self.vchSig = b""
         self.pqAuthPubKey = b""
@@ -296,26 +296,25 @@ class PqMasternode:
     # With `fee_address` the transaction is not sent and is paid for from there, so that it
     # stays valid while the masternode's other transactions spend its fee coin
 
-    def consent(self, owner_key_id_hex):
-        """The consent of the collateral's key, which is not in the wallet, to a withdrawal
-        address that the lattice owner key `owner_key_id_hex` chooses: as a hardware wallet gives it"""
-        consent = self.wallet.protx("pq_withdrawal_consent", self.pro_tx_hash, owner_key_id_hex)
-        assert consent["collateralAddress"] == self.collateral_address
-        assert consent["signMessage"] == consent_message(self.pro_tx_hash, self.collateral_txid, self.collateral_vout, owner_key_id_hex)
-        return self.wallet.signmessagewithprivkey(self.collateral_wif, consent["signMessage"])
+    def sign_consent(self, address):
+        """The holder of the collateral's key, which is not in the wallet, consents to `address`
+        as this masternode's withdrawal address: it signs the text that begins with the address"""
+        return self.wallet.signmessagewithprivkey(
+            self.collateral_wif, consent_message(address, self.pro_tx_hash, self.collateral_txid, self.collateral_vout))
 
-    def consent_for(self, owner_seed):
-        """... for the first address of this masternode, by the owner key of this seed; "" if it has an address"""
-        if self.wallet.protx("info", self.pro_tx_hash)["state"].get("pq", {}).get("withdrawalAddressSet", False):
-            return ""
-        return self.consent(self.wallet.protx("pq_keygen", "owner", owner_seed)["keyId"])
+    def consent(self, address, owner_seed=""):
+        """The same by the documented way: the node says what to sign, for a masternode whose
+        lattice owner key, if it has one, the caller shows the seed of"""
+        consent = self.wallet.protx("pq_withdrawal_consent", self.pro_tx_hash, address, owner_seed)
+        message = consent_message(address, self.pro_tx_hash, self.collateral_txid, self.collateral_vout)
+        assert consent == {"collateralAddress": self.collateral_address, "signMessage": message,
+                           "signMessageSha256": sha256(message.encode()).hexdigest()}, consent
+        return self.sign_consent(address)
 
-    def pq_register(self, keys, lock_address="", owner_seed="", fee_address=None, consent=None):
+    def pq_register(self, keys, lock_address="", owner_seed="", fee_address=None, consent=""):
         """Set lattice keys, signed by the ECDSA owner key in the wallet or by the lattice owner key.
-        With a withdrawal address the collateral's key consents, unless `consent` says otherwise."""
-        if consent is None:
-            new_owner = keys.get("owner") if isinstance(keys.get("owner"), str) else owner_seed
-            consent = self.consent_for(new_owner) if lock_address and new_owner else ""
+        A withdrawal address comes with the `consent` of the collateral's key to it, which the
+        caller signs (sign_consent): nothing here consents for it."""
         result = self.wallet.protx("pq_register", self.pro_tx_hash, keys, lock_address, owner_seed,
                                    fee_address or self.fee_address, fee_address is None, consent)
         self.warnings = result["warnings"]
@@ -325,14 +324,9 @@ class PqMasternode:
         return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed,
                                  fee_address or self.fee_address, fee_address is None)
 
-    def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, fee_address=None, consent=None):
-        if consent is None:
-            consent = self.consent_for(owner_seed)
+    def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, consent, fee_address=None):
         return self.wallet.protx("pq_set_withdrawal_address", self.pro_tx_hash, owner_seed, withdrawal_address,
                                  fee_address or self.fee_address, fee_address is None, consent)
-
-    def pq_clear_withdrawal_address(self, owner_seed, fee_address=None):
-        return self.wallet.protx("pq_clear_withdrawal_address", self.pro_tx_hash, owner_seed, fee_address or self.fee_address, fee_address is None)
 
     def state(self, node):
         return node.protx("info", self.pro_tx_hash)["state"]
@@ -441,18 +435,15 @@ def spend_collaterals(wallet, masternodes, outputs, fee_input=True):
     return raw
 
 
-def owner_update_raw(node, wallet, mn, owner_key, keys=None, lock_address=None, clear_lock=False, fee=0, consent=None):
+def owner_update_raw(node, wallet, mn, owner_key, keys=None, lock_address=None, fee=0, consent="", lock_op=None):
     """A ProUpPqTx of a masternode's lattice owner key, made here and paid for by a coin of
-    `wallet`. Without a fee it can be put into a block built on a template as it is."""
+    `wallet`. Without a fee it can be put into a block built on a template as it is.
+    `consent`: of the collateral's key to `lock_address` (PqMasternode.sign_consent)."""
     if lock_address is not None:
         payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_SET, address_to_scriptpubkey(lock_address))
-        if consent is None and not mn.state(node).get("pq", {}).get("withdrawalAddressSet", False):
-            # the key the masternode has after this transaction decides
-            new_owner = next((k for k in keys or [] if k.role == ROLE_OWNER), None)
-            consent = mn.consent(key_id(ROLE_OWNER, new_owner.pubkey)[::-1].hex() if new_owner else owner_key.key_id_hex)
-        payload.collateralSig = b64decode(consent) if consent else b""
+        payload.collateralSig = b64decode(consent)
     else:
-        payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_CLEAR if clear_lock else LOCK_NONE)
+        payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_NONE if lock_op is None else lock_op)
 
     def signed_payload(tx):
         payload.inputsHash = inputs_hash(tx)

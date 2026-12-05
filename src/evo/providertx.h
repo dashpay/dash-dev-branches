@@ -641,10 +641,8 @@ public:
     std::vector<pqmn::CKeyEntry> keys;
     uint8_t lockOp{0};
     CScript scriptLock; //!< only with lockOp == pqmn::LockOp::SET
-    //! Only with lockOp == pqmn::LockOp::SET, and there only for a masternode that has no
-    //! withdrawal address: the message signature of the collateral's key that lets the
-    //! masternode's lattice owner key decide where the collateral may be paid
-    //! (pqmn::WithdrawalConsentMessage)
+    //! With lockOp == pqmn::LockOp::SET, and only then: the message signature of the collateral's
+    //! key over a text that names scriptLock as an address (pqmn::WithdrawalConsentMessage)
     std::vector<unsigned char> vchCollateralSig;
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig; //!< compact ECDSA (AUTH_ECDSA_OWNER) or BLS (AUTH_OPERATOR)

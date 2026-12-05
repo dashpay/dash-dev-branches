@@ -59,6 +59,8 @@ struct ProviderTxSubmission {
 struct WithdrawalConsent {
     CTxDestination collateral_address;
     std::string sign_message;
+    //! SHA-256 of sign_message, for a device that shows a hash of the text it signs
+    std::string sign_message_sha256;
 };
 
 struct PreparedProviderRegistration {
@@ -178,11 +180,13 @@ struct ProviderPqUpdateRequest {
     std::vector<pqmn::CKeyEntry> keys;
     //! Commit this destination for the collateral
     std::optional<CTxDestination> lock_destination;
-    //! Remove the commitment
-    bool clear_lock{false};
-    //! The consent of the collateral's key to a first withdrawal address (a message signature
-    //! over WithdrawalConsent::sign_message). Without it the wallet signs, if it has the key.
+    //! The consent of the collateral's key to the withdrawal address (a message signature over
+    //! WithdrawalConsent::sign_message).
     std::vector<unsigned char> collateral_sig;
+    //! Without collateral_sig, may the wallet sign the consent with the collateral's key if it
+    //! has it? Only where whoever asks has shown the seed of the lattice owner key that will
+    //! be able to use the address: not for a key that came as a public key from somebody else.
+    bool wallet_may_consent{false};
     //! The masternode's lattice owner key. Without it, and without an operator key, the wallet
     //! signs with the ECDSA owner key, which can give the masternode its first lattice owner key.
     std::optional<pqmn::CSecretKey> owner_key;

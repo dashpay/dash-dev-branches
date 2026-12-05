@@ -313,12 +313,13 @@ static std::atomic<bool> g_shows_lattice_payloads{false};
 bool ShowsLatticePayloads() { return g_shows_lattice_payloads.load(std::memory_order_relaxed); }
 void SetShowsLatticePayloads(bool shows) { g_shows_lattice_payloads.store(shows, std::memory_order_relaxed); }
 
-std::string WithdrawalConsentMessage(const uint256& chain_id, const uint256& pro_tx_hash, const COutPoint& collateral,
-                                     const uint256& owner_key_id)
+std::string WithdrawalConsentMessage(const std::string& chain_name, const uint256& pro_tx_hash, const COutPoint& collateral,
+                                     const CScript& withdrawal_script)
 {
-    return strprintf("DashPQMN withdrawal address delegation v1|chain=%s|masternode=%s|collateral=%s:%u|ownerkey=%s",
-                     chain_id.ToString(), pro_tx_hash.ToString(), collateral.hash.ToString(), collateral.n,
-                     owner_key_id.ToString());
+    CTxDestination dest;
+    const std::string address{ExtractDestination(withdrawal_script, dest) ? EncodeDestination(dest) : HexStr(withdrawal_script)};
+    return strprintf("%s is the withdrawal address of Dash masternode %s (collateral %s:%u, chain %s)", address,
+                     pro_tx_hash.ToString(), collateral.hash.ToString(), collateral.n, chain_name);
 }
 
 bool IsLockDestination(const CScript& script)

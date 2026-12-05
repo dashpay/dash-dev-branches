@@ -16,6 +16,7 @@
 #include <governance/vote.h>
 #include <hash.h>
 #include <key.h>
+#include <key_io.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <streams.h>
@@ -281,22 +282,25 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     BOOST_CHECK(!decoded_state.IsBanned() && !decoded_state.IsQuorumSelectable());
 }
 
-BOOST_AUTO_TEST_CASE(the_consent_of_a_collateral_names_network_masternode_coins_and_key)
+BOOST_AUTO_TEST_CASE(the_consent_of_a_collateral_names_the_address_and_the_masternode_it_is_for)
 {
-    const std::string message{
-        pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("0c"), 3}, uint256S("0d"))};
-    BOOST_CHECK_EQUAL(message, "DashPQMN withdrawal address delegation v1"
-                               "|chain=000000000000000000000000000000000000000000000000000000000000000a"
-                               "|masternode=000000000000000000000000000000000000000000000000000000000000000b"
-                               "|collateral=000000000000000000000000000000000000000000000000000000000000000c:3"
-                               "|ownerkey=000000000000000000000000000000000000000000000000000000000000000d");
-    for (const auto& other :
-         {pqmn::WithdrawalConsentMessage(uint256S("1a"), uint256S("0b"), COutPoint{uint256S("0c"), 3}, uint256S("0d")),
-          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("1b"), COutPoint{uint256S("0c"), 3}, uint256S("0d")),
-          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("1c"), 3}, uint256S("0d")),
-          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("0c"), 4}, uint256S("0d")),
-          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("0c"), 3}, uint256S("1d"))}) {
-        BOOST_CHECK(other != message);
+    const auto message = [](const std::string& chain, const char* pro_tx_hash, const char* txid, uint32_t n, const CScript& script) {
+        return pqmn::WithdrawalConsentMessage(chain, uint256S(pro_tx_hash), COutPoint{uint256S(txid), n}, script);
+    };
+    // The address comes first: it is what the holder of the collateral's key checks on the
+    // device that signs, and a device that shows a long text in pages shows it on the first
+    const std::string text{message("main", "0b", "0c", 3, P2PKH(1))};
+    BOOST_CHECK_EQUAL(text, EncodeDestination(PKHash{uint160{std::vector<uint8_t>(20, 1)}}) +
+                                " is the withdrawal address of Dash masternode "
+                                "000000000000000000000000000000000000000000000000000000000000000b"
+                                " (collateral 000000000000000000000000000000000000000000000000000000000000000c:3,"
+                                " chain main)");
+    BOOST_CHECK_LE(text.size(), 255U);
+    for (const auto& other : {message("test", "0b", "0c", 3, P2PKH(1)), message("main", "1b", "0c", 3, P2PKH(1)),
+                              message("main", "0b", "1c", 3, P2PKH(1)), message("main", "0b", "0c", 4, P2PKH(1)),
+                              message("main", "0b", "0c", 3, P2PKH(2)),
+                              message("main", "0b", "0c", 3, GetScriptForDestination(ScriptHash{uint160{std::vector<uint8_t>(20, 1)}}))}) {
+        BOOST_CHECK(other != text);
     }
 }
 
@@ -343,56 +347,50 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     by_owner.lockOp = static_cast<uint8_t>(pqmn::LockOp::SET);
     by_owner.scriptLock = P2PKH(1);
     by_owner.pqAuth = owner_auth;
+    // An address is set with the consent of the collateral's key to it: this is the largest payload there is
+    by_owner.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 1);
     BOOST_CHECK_EQUAL(TrivialReason(by_owner), "");
-    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23555U);
-    // The largest payload there is: with the consent of the collateral's key to a first address
-    {
-        CProUpPqTx with_consent{by_owner};
-        with_consent.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 1);
-        BOOST_CHECK_EQUAL(TrivialReason(with_consent), "");
-        BOOST_CHECK_EQUAL(Bytes(with_consent).size(), 23620U);
-        BOOST_CHECK_LE(Bytes(with_consent).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
-        CProUpPqTx decoded_consent;
-        BOOST_CHECK(Decodes(Bytes(with_consent), decoded_consent));
-        BOOST_CHECK(decoded_consent.vchCollateralSig == with_consent.vchCollateralSig);
-        // the consent is part of what the owner's key signs
-        BOOST_CHECK(::SerializeSigHash(with_consent) != ::SerializeSigHash(by_owner));
-    }
+    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23620U);
+    BOOST_CHECK_LE(Bytes(by_owner).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
     CProUpPqTx decoded;
     BOOST_CHECK(Decodes(Bytes(by_owner), decoded));
     BOOST_CHECK(decoded.keys == by_owner.keys && decoded.scriptLock == by_owner.scriptLock && decoded.pqAuth == by_owner.pqAuth);
+    BOOST_CHECK(decoded.vchCollateralSig == by_owner.vchCollateralSig);
+    {
+        // the consent is part of what the owner's key signs
+        CProUpPqTx other_consent{by_owner};
+        other_consent.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 2);
+        BOOST_CHECK(::SerializeSigHash(other_consent) != ::SerializeSigHash(by_owner));
+    }
+    const auto without_address = [](CProUpPqTx& ptx, uint8_t lock_op) {
+        ptx.lockOp = lock_op;
+        ptx.scriptLock.clear();
+        ptx.vchCollateralSig.clear();
+    };
 
     const auto with = [](CProUpPqTx ptx, const auto& change) {
         change(ptx);
         return TrivialReason(ptx);
     };
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.nVersion = 2; }), "bad-protx-version");
-    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.keys.clear(); p.lockOp = 0; p.scriptLock.clear(); }), "bad-protx-pq-empty");
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.keys.clear(); without_address(p, 0); }), "bad-protx-pq-empty");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { std::swap(p.keys[0], p.keys[1]); }), "bad-protx-pq-key");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.keys[2].role = 4; }), "bad-protx-pq-key");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.lockOp = 3; }), "bad-protx-pq-withdrawal");
-    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.lockOp = 2; p.scriptLock.clear(); }), "");
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { without_address(p, 0); }), "");
+    // there is no operation that removes an address
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { without_address(p, 2); }), "bad-protx-pq-withdrawal");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.scriptLock = CScript{} << OP_RETURN; }), "bad-protx-pq-withdrawal-address");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.scriptLock.clear(); }), "bad-protx-pq-withdrawal-address");
-    // a consent is a compact signature, and comes with an address that is set
-    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchCollateralSig.assign(64, 1); }),
-                      "bad-protx-pq-withdrawal-consent");
-    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchCollateralSig.assign(66, 1); }),
-                      "bad-protx-pq-withdrawal-consent");
-    BOOST_CHECK_EQUAL(with(by_owner,
-                           [](auto& p) {
-                               p.lockOp = 2;
-                               p.scriptLock.clear();
-                               p.vchCollateralSig.assign(65, 1);
-                           }),
-                      "bad-protx-pq-withdrawal-consent");
-    BOOST_CHECK_EQUAL(with(by_owner,
-                           [](auto& p) {
-                               p.lockOp = 0;
-                               p.scriptLock.clear();
-                               p.vchCollateralSig.assign(65, 1);
-                           }),
-                      "bad-protx-pq-withdrawal-consent");
+    // a consent is a compact signature; it comes with every address that is set, and with nothing else
+    for (const size_t size : {0U, 64U, 66U}) {
+        BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.vchCollateralSig.assign(size, 1); }),
+                          "bad-protx-pq-withdrawal-consent");
+    }
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) {
+        without_address(p, 0);
+        p.vchCollateralSig.assign(65, 1);
+    }), "bad-protx-pq-withdrawal-consent");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.pqAuth = {}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.pqAuth = operator_auth; }), "bad-protx-pq-auth");
@@ -407,7 +405,7 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     BOOST_CHECK_EQUAL(TrivialReason(bootstrap), "");
     BOOST_CHECK_EQUAL(with(bootstrap, [](auto& p) { p.vchSig.assign(64, 1); }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(bootstrap, [&](auto& p) { p.pqAuth = owner_auth; }), "bad-protx-pq-auth");
-    BOOST_CHECK_EQUAL(with(bootstrap, [](auto& p) { p.lockOp = 2; p.scriptLock.clear(); }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(bootstrap, [&](auto& p) { without_address(p, 0); }), "");
 
     // The operator sets its own key and nothing else
     CProUpPqTx by_operator;
@@ -421,7 +419,11 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = owner_auth; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING)}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR)}; }), "bad-protx-pq-auth");
-    BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) { p.lockOp = 1; p.scriptLock = P2PKH(1); }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) {
+        p.lockOp = 1;
+        p.scriptLock = P2PKH(1);
+        p.vchCollateralSig.assign(65, 1);
+    }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
 
     // More than three keys is not read at all

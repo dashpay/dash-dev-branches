@@ -103,6 +103,8 @@ class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
             payload = CProUpPqTx(pro_tx_hash, AUTH_ECDSA_OWNER, keys=[owner_key.entry(node, ANCHOR_PROTX, anchor)],
                                  lock_op=lock_op, script_lock=script)
             payload.vchSig = b"\x1f" + b"\x01" * 64
+            if lock_op == 1:
+                payload.collateralSig = payload.vchSig  # an address comes with a consent: of the right size here, so that who signs is what is judged
 
             def unsigned_payload(tx, payload=payload):
                 payload.inputsHash = inputs_hash(tx)

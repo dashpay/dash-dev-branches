@@ -67,13 +67,15 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("The owner's first lattice keys send it away, on every node, if they pay for it")
         owner_key = PqKey(node, ROLE_OWNER)
+        withdrawal = wallet.getnewaddress()
+        consent = mn.sign_consent(withdrawal)
         node.prioritisetransaction(pending, 100000000)
-        assert_raises_rpc_error(-26, "protx-replacement-fee", mn.pq_register, {"owner": owner_key.seed}, wallet.getnewaddress())
+        assert_raises_rpc_error(-26, "protx-replacement-fee", mn.pq_register, {"owner": owner_key.seed}, withdrawal, consent=consent)
         node.prioritisetransaction(pending, -100000000)
         # a wallet pays the least fee a transaction is relayed for: that pays for the transaction and for nothing it sends away
-        assert_raises_rpc_error(-26, "protx-replacement-fee", mn.pq_register, {"owner": owner_key.seed}, wallet.getnewaddress())
+        assert_raises_rpc_error(-26, "protx-replacement-fee", mn.pq_register, {"owner": owner_key.seed}, withdrawal, consent=consent)
         wallet.settxfee(0.00002)
-        bootstrap = mn.pq_register({"owner": owner_key.seed}, wallet.getnewaddress())
+        bootstrap = mn.pq_register({"owner": owner_key.seed}, withdrawal, consent=consent)
         self.waits_everywhere([bootstrap], absent=[pending])
 
         self.log.info("... and what the operator key signs does not enter while they wait, nor a second transaction of the owner")

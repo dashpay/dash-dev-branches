@@ -935,19 +935,8 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             if (!newState->pq.HasOwnerKey()) {
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-withdrawal");
             }
-            // CheckProUpPqTx verified the consent of the collateral's key where the list of
-            // the previous block has no address. A transaction earlier in this block may have
-            // removed one: a first address is never set without the consent.
-            if (!newState->pq.IsLocked() && proTx.vchCollateralSig.empty()) {
-                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-withdrawal-consent");
-            }
+            // (CheckProUpPqTx verified the consent of the collateral's key to this address)
             newState->pq.scriptLock = proTx.scriptLock;
-            break;
-        case pqmn::LockOp::CLEAR:
-            if (!newState->pq.IsLocked()) {
-                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-withdrawal");
-            }
-            newState->pq.scriptLock.clear();
             break;
         }
 
@@ -2241,6 +2230,7 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
     }
 
+    std::optional<CKeyID> consent_key;
     switch (static_cast<pqmn::LockOp>(ptx.lockOp)) {
     case pqmn::LockOp::NONE:
         break;
@@ -2261,38 +2251,21 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-address");
         }
         // Where a collateral may be paid is restricted with the consent of the key that
-        // controls the coins: a masternode's first withdrawal address comes with that key's
-        // signature, which names the lattice owner key that decides from then on. That key
-        // changes the address without it: the collateral's key is the one a break forges.
-        if (pq.IsLocked() != ptx.vchCollateralSig.empty()) {
-            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-consent");
+        // controls the coins, to this address: every transaction that sets one carries that
+        // key's signature over a text that begins with the address. The lattice owner key
+        // signs the transaction as well, so a forger of the collateral's key gains nothing by
+        // a consent. (The signature itself is verified below, behind the cheaper checks.)
+        CTxDestination collateral_dest;
+        const PKHash* collateral_key{ExtractDestination(coin.out.scriptPubKey, collateral_dest)
+                                         ? std::get_if<PKHash>(&collateral_dest)
+                                         : nullptr};
+        if (collateral_key == nullptr) {
+            // only one key that the coins name can consent
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-collateral");
         }
-        if (!pq.IsLocked()) {
-            CTxDestination collateral_dest;
-            const PKHash* collateral_key{ExtractDestination(coin.out.scriptPubKey, collateral_dest)
-                                             ? std::get_if<PKHash>(&collateral_dest)
-                                             : nullptr};
-            if (collateral_key == nullptr) {
-                // only one key that the coins name can consent
-                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-collateral");
-            }
-            const pqmn::CKeyEntry* new_owner{pqmn::FindKeyEntry(ptx.keys, pqmn::Role::OWNER)};
-            const std::string message{
-                pqmn::WithdrawalConsentMessage(pqmn::ChainId(consensus_params), ptx.proTxHash, dmn->collateralOutpoint,
-                                               new_owner != nullptr ? new_owner->GetKeyId() : pq.ownerKeyId)};
-            if (std::string error; check_sigs && !CMessageSigner::VerifyMessage(ToKeyID(*collateral_key),
-                                                                                ptx.vchCollateralSig, message, error)) {
-                // (which owner key the consent must name depends on the tip: not a reason to punish a peer)
-                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-consent");
-            }
-        }
+        consent_key = ToKeyID(*collateral_key);
         break;
     }
-    case pqmn::LockOp::CLEAR:
-        if (!pq.IsLocked()) {
-            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal");
-        }
-        break;
     }
 
     if (!CheckInputsHash(tx, ptx, state)) {
@@ -2304,6 +2277,18 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
     if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(ptx.keys, pqmn::Role::OPERATOR)};
         pq_operator != nullptr && IsOperatorPqKeyHeld(mnList, pq_operator->GetKeyId(), ptx.proTxHash)) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
+    }
+
+    // Signatures, the cheapest first, and none before every check that needs none has passed
+    if (std::string error; consent_key && check_sigs &&
+                           !CMessageSigner::VerifyMessage(*consent_key, ptx.vchCollateralSig,
+                                                          pqmn::WithdrawalConsentMessage(Params().GetChainTypeString(), ptx.proTxHash,
+                                                                                         dmn->collateralOutpoint, ptx.scriptLock),
+                                                          error)) {
+        // The text names the masternode, its collateral and the address, and the key is the
+        // collateral's: nothing here depends on the tip beyond the masternode being known. A
+        // consent that does not verify here verifies nowhere, and whoever relays it is scored.
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal-consent");
     }
 
     if (check_sigs) {

@@ -425,7 +425,6 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "protx pq_sign", 4, "fields" },
     { "protx pq_register_operator", 6, "submit" },
     { "protx pq_set_withdrawal_address", 5, "submit" },
-    { "protx pq_clear_withdrawal_address", 4, "submit" },
     { "protx pq_move", 4, "coreP2PAddrs", true },
     { "protx pq_move", 9, "payoutAddress", true },
     { "protx pq_move", 10, "pqKeys" },

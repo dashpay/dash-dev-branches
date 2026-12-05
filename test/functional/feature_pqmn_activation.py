@@ -98,8 +98,9 @@ class PqmnActivationTest(NoClockJumpInFlight, DashTestFramework):
         early = PqMasternode(self, bank, wallet, 21001)
         plain = PqMasternode(self, bank, wallet, 21002)
         assert node.getblockcount() < ACTIVATION_HEIGHT - 4
-        assert_rejected(node, owner_update_raw(node, bank, early, owner_key, lock_address=bank.getnewaddress(), fee=100000),
-                        "bad-txns-type")
+        early_address = bank.getnewaddress()
+        assert_rejected(node, owner_update_raw(node, bank, early, owner_key, lock_address=early_address, fee=100000,
+                                               consent=early.sign_consent(early_address)), "bad-txns-type")
         assert_rejected(node, self.registration_with_keys([voting_key]), "bad-protx-payload")
         assert_rejected(node, self.registration_with_keys([owner_key, voting_key, operator_key]), "bad-txns-payload-oversize")
         assert_raises_rpc_error(None, "bad-tx-type-check", early.pq_register, {"owner": owner_key.seed})

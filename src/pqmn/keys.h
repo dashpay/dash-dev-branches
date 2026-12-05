@@ -194,13 +194,14 @@ void SerTrailingSection(Stream& s, T& value, ActionUnserialize, IsNullFn is_null
     if (is_null(value)) throw std::ios_base::failure("empty trailing section");
 }
 
-/** The lock operations of a ProUpPqTx. */
+/** What a ProUpPqTx does to the collateral lock. There is no operation that removes one: a
+ *  collateral that has a withdrawal address has one until it is spent, so that whether a
+ *  collateral has an address never depends on which later block a node has seen. */
 enum class LockOp : uint8_t {
     NONE = 0,
-    SET = 1,   //!< commit a destination, or replace the committed one
-    CLEAR = 2, //!< remove the commitment
+    SET = 1, //!< commit a destination, or replace the committed one
 };
-[[nodiscard]] constexpr bool IsValidLockOp(uint8_t value) { return value <= 2; }
+[[nodiscard]] constexpr bool IsValidLockOp(uint8_t value) { return value <= 1; }
 
 /** What a masternode's state holds of its lattice keys and its collateral lock. */
 class CMnState
@@ -279,12 +280,14 @@ void SetShowsLatticePayloads(bool shows);
  *  are not: an address that is to outlast the collateral's key must not publish its own. */
 [[nodiscard]] bool IsLockDestination(const CScript& script);
 
-/** The text the key of a collateral signs, as a message, to let a lattice owner key decide
- *  where the collateral may be paid: the consent a first withdrawal address needs. It names
- *  the network, the masternode, the coins and the key, and not the address: the key it names
- *  may change the address without the collateral's key from then on. */
-[[nodiscard]] std::string WithdrawalConsentMessage(const uint256& chain_id, const uint256& pro_tx_hash,
-                                                   const COutPoint& collateral, const uint256& owner_key_id);
+/** The text the key of a collateral signs, as a message, to consent to one withdrawal address
+ *  for it: every transaction that sets an address carries such a signature for that address.
+ *  The address comes first, in the form a wallet shows a receiving address in, because it is
+ *  the one thing the holder of the key can check on a device that shows the text; the network
+ *  (by its name), the masternode and the coins follow. It names no lattice key: whoever
+ *  holds the masternode's lattice owner key can use it, and only for this address. */
+[[nodiscard]] std::string WithdrawalConsentMessage(const std::string& chain_name, const uint256& pro_tx_hash,
+                                                   const COutPoint& collateral, const CScript& withdrawal_script);
 
 } // namespace pqmn
 

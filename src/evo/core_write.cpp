@@ -401,7 +401,6 @@ UniValue CProUpPqTx::ToJson() const
         if (CTxDestination dest; ExtractDestination(scriptLock, dest)) {
             ret.pushKV("withdrawalAddress", EncodeDestination(dest));
         }
-        ret.pushKV("collateralConsent", !vchCollateralSig.empty());
     }
     ret.pushKV("inputsHash", inputsHash.ToString());
     return ret;

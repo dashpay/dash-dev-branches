@@ -13,6 +13,7 @@ from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
     NoClockJumpInFlight,
     ANCHOR_PROTX,
+    LOCK_UNKNOWN,
     PQ_AUTH_SIZE,
     PqKey,
     PqMasternode,
@@ -65,7 +66,8 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
         """A masternode with a lattice owner key"""
         mn = PqMasternode(self, self.bank, self.wallet, port)
         mn.owner_key = PqKey(self.nodes[0], ROLE_OWNER)
-        self.bury(mn.pq_register({"owner": mn.owner_key.seed}, lock_address))
+        self.bury(mn.pq_register({"owner": mn.owner_key.seed}, lock_address,
+                                 consent=mn.sign_consent(lock_address) if lock_address else ""))
         return mn
 
     def run_test(self):
@@ -77,22 +79,27 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
         anywhere = bank.getnewaddress()
         d1, d2, d3 = (wallet.getnewaddress() for _ in range(3))
 
-        self.log.info("The predefined withdrawal address is the lattice owner key's: it sets it, changes it and removes it")
+        self.log.info("The predefined withdrawal address is set and replaced by the lattice owner key, with the consent of the collateral's key")
         mn = self.new_masternode(21001)
-        assert_equal(mn.state(node)["pq"]["withdrawalAddressSet"], False)
-        assert_raises_rpc_error(None, "bad-protx-pq-withdrawal", mn.pq_clear_withdrawal_address, mn.owner_key.seed)
-        assert_raises_rpc_error(None, "bad-protx-pq-withdrawal-address", mn.pq_set_withdrawal_address, mn.owner_key.seed, mn.collateral_address)
-        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1))
+        assert_equal(without_heights(mn.state(node)["pq"]), {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
+        assert_equal(node.testmempoolaccept([spend_collaterals(bank, [mn], {anywhere: 1000})])[0].get("reject-reason", "allowed"), "allowed")
+        assert_raises_rpc_error(-8, "other than the collateral's own", mn.pq_set_withdrawal_address, mn.owner_key.seed,
+                                mn.collateral_address, mn.sign_consent(mn.collateral_address))
+        assert_rejected(node, owner_update_raw(node, bank, mn, mn.owner_key, lock_address=mn.collateral_address, fee=100000,
+                                               consent=mn.sign_consent(mn.collateral_address)), "bad-protx-pq-withdrawal-address")
+        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1, mn.sign_consent(d1)))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d1)
         assert_equal(mn.state(node)["pq"]["withdrawalScript"], wallet.getaddressinfo(d1)["scriptPubKey"])
         assert_equal(node.protx("pq_status")["withWithdrawalAddress"], 1)
-        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d2))
+        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d2, mn.sign_consent(d2)))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d2)
         assert_rejected(node, spend_collaterals(bank, [mn], {d1: 1000}), "bad-collateral-withdrawal-address")
-        self.bury(mn.pq_clear_withdrawal_address(mn.owner_key.seed))
-        assert_equal(without_heights(mn.state(node)["pq"]), {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
-        assert_equal(node.testmempoolaccept([spend_collaterals(bank, [mn], {anywhere: 1000})])[0].get("reject-reason", "allowed"), "allowed")
-        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1))
+        self.log.info("... and is not removed: a collateral that has an address has one until it is spent")
+        assert_raises_rpc_error(-1, None, wallet.protx, "pq_clear_withdrawal_address", mn.pro_tx_hash, mn.owner_key.seed)
+        assert_rejected(node, owner_update_raw(node, bank, mn, mn.owner_key, fee=100000, lock_op=LOCK_UNKNOWN), "bad-protx-pq-withdrawal")
+        assert_equal(node.submitblock(block_with(node, owner_update_raw(node, bank, mn, mn.owner_key, lock_op=LOCK_UNKNOWN))),
+                     "bad-protx-pq-withdrawal")
+        self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1, mn.sign_consent(d1)))
 
         self.log.info("A spend pays the withdrawal address the collateral's value: in one output or several, next to anything else")
         for outputs, fee_input, allowed in (
@@ -123,11 +130,11 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("A commitment counts from the block after the one it is in")
         to_d2 = spend_collaterals(bank, [mn], {d2: 1000})
-        change_to_d2 = owner_update_raw(node, bank, mn, mn.owner_key, lock_address=d2)
+        change_to_d2 = owner_update_raw(node, bank, mn, mn.owner_key, lock_address=d2, consent=mn.sign_consent(d2))
         assert_equal(node.submitblock(block_with(node, change_to_d2, to_d2)), "bad-collateral-withdrawal-address")
         self.log.info("... so a spend to the destination before it is valid next to the change, whichever comes first in the block")
         same_spend = node.sendrawtransaction(spend_collaterals(bank, [same], {d1: 1000}))
-        same_change = same.pq_set_withdrawal_address(same.owner_key.seed, d2, fee_address=fees[4])
+        same_change = same.pq_set_withdrawal_address(same.owner_key.seed, d2, same.sign_consent(d2), fee_address=fees[4])
         node.sendrawtransaction(same_change)
         self.bury(same_spend)
         assert_equal(node.getrawmempool(), [])
@@ -234,7 +241,7 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
         node.sendrawtransaction(first)
         assert_raises_rpc_error(None, "protx-dup", wallet.protx, "update_registrar", other.pro_tx_hash, "", wallet.getnewaddress(),
                                 "", fees[10], True, other.owner_key.seed)
-        assert_raises_rpc_error(None, "protx-dup", other.pq_set_withdrawal_address, other.owner_key.seed, d3)
+        assert_raises_rpc_error(None, "protx-dup", other.pq_set_withdrawal_address, other.owner_key.seed, d3, other.sign_consent(d3))
         self.bury(txid_of(first))
 
         self.log.info("A provider transaction that waits in the mempool leaves it when a block changes the keys it was signed for")

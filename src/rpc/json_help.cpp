@@ -318,13 +318,10 @@ RPCResult CProUpPqTx::GetJsonHelp(const std::string& key, bool optional)
                  "Who authorises: 1 the ECDSA owner key, 2 the lattice owner key, 3 the operator"},
                 PqKeyEntriesHelp(/*optional=*/false),
                 {RPCResult::Type::NUM, "withdrawalOp",
-                 "What becomes of the predefined withdrawal address: 0 nothing, 1 it is set, 2 it is removed"},
+                 "What becomes of the predefined withdrawal address: 0 nothing, 1 it is set or replaced"},
                 {RPCResult::Type::STR_HEX, "withdrawalScript", /*optional=*/true,
                  "The script a spend of the collateral must pay"},
                 {RPCResult::Type::STR, "withdrawalAddress", /*optional=*/true, "The same as a Dash address, if it has one"},
-                {RPCResult::Type::BOOL, "collateralConsent", /*optional=*/true,
-                 "Whether the transaction carries the consent of the collateral's key, which the first withdrawal "
-                 "address of a masternode needs"},
                 GetRpcResult("inputsHash"),
             }};
 }

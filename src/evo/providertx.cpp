@@ -562,8 +562,8 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
     if (lock_op == pqmn::LockOp::SET && !pqmn::IsLockDestination(scriptLock)) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-address");
     }
-    if (!vchCollateralSig.empty() &&
-        (lock_op != pqmn::LockOp::SET || vchCollateralSig.size() != CPubKey::COMPACT_SIGNATURE_SIZE)) {
+    // An address is set with the consent of the collateral's key to that address, every time
+    if (vchCollateralSig.size() != (lock_op == pqmn::LockOp::SET ? CPubKey::COMPACT_SIGNATURE_SIZE : 0)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal-consent");
     }
     // Each way to authorise has its signatures and nothing else, so that a transaction has one
@@ -574,7 +574,7 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
     switch (nAuth) {
     case AUTH_ECDSA_OWNER:
         // gives the masternode its first lattice owner key, and may commit a destination with it
-        if (vchSig.size() != CPubKey::COMPACT_SIGNATURE_SIZE || !pqAuth.IsNull() || lock_op == pqmn::LockOp::CLEAR) {
+        if (vchSig.size() != CPubKey::COMPACT_SIGNATURE_SIZE || !pqAuth.IsNull()) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
         }
         break;
@@ -604,9 +604,8 @@ std::string CProUpPqTx::ToString() const
         if (!roles.empty()) roles += ",";
         roles += pqmn::IsValidRole(key.role) ? std::string{pqmn::RoleName(key.GetRole())} : "?";
     }
-    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], withdrawalOp=%d, withdrawalScript=%s, "
-                     "collateralConsent=%d)",
-                     nVersion, proTxHash.ToString(), nAuth, roles, lockOp, HexStr(scriptLock), !vchCollateralSig.empty());
+    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], withdrawalOp=%d, withdrawalScript=%s)",
+                     nVersion, proTxHash.ToString(), nAuth, roles, lockOp, HexStr(scriptLock));
 }
 
 uint256 CProDisTx::MakeSignHash(const CTransaction& tx, uint8_t sig_count) const

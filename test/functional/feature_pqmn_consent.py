@@ -3,18 +3,24 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Where a collateral may be paid is restricted with the consent of the key that controls the
-coins, once: a masternode's first withdrawal address comes with a message signature of the
-collateral's key that names the lattice owner key which decides from then on.
+coins, to an address its holder has read: every transaction that sets a withdrawal address
+carries a message signature of the collateral's key over a text that begins with that address
+and names the masternode, its collateral and the chain.
 
 Somebody who holds only the masternode's ECDSA owner key (a hosting service, malware on the
-wallet that keeps it) forges nothing and gets nothing he did not have: he can give the
-masternode a lattice owner key of his, as he could change its payout address, and the holder of
-the collateral spends the coins or replaces the registration as it always could."""
+wallet that keeps it) can give the masternode a lattice owner key of his, as he could change
+its payout address. He gets no address of his with it: a consent the holder signs sends the
+coins nowhere but where the holder read that they would go, the node tells a holder who asks
+for the text that somebody else's key is on the masternode, and a wallet signs no consent by
+itself for a lattice owner key it was handed as a public key."""
 
 from base64 import b64decode
 from types import SimpleNamespace
 
+from test_framework.descriptors import descsum_create
 from test_framework.pqmn import (
+    ANCHOR_PROTX,
+    LOCK_UNKNOWN,
     NoClockJumpInFlight,
     PqKey,
     PqMasternode,
@@ -22,6 +28,7 @@ from test_framework.pqmn import (
     assert_rejected,
     block_with,
     consent_message,
+    hash_to_bytes,
     owner_update_raw,
     register_external,
     setup_wallets,
@@ -50,6 +57,7 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
     def mine(self, raw_tx):
         """A transaction that pays no fee, in a block of its own"""
         assert_equal(self.nodes[0].submitblock(block_with(self.nodes[0], raw_tx)), None)
+        self.sync_blocks()
 
     def replacement(self, mn):
         """A registration on the collateral of `mn`, signed with its key"""
@@ -66,33 +74,57 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         self.generate(node, PQMN_HEIGHT - node.getblockcount() + 1)
         assert node.getdeploymentinfo()["deployments"]["pqmn"]["active"]
 
+        def set_raw(mn, owner_key, address, consent, fee=100000, keys=None):
+            return owner_update_raw(node, bank, mn, owner_key, keys=keys, lock_address=address, fee=fee, consent=consent)
+
         self.log.info("The holder of the ECDSA owner key alone: the wallet has that key and not the collateral's")
-        hostage = PqMasternode(self, bank, wallet, 21001)
-        replaced = PqMasternode(self, bank, wallet, 21002)
+        hostage, replaced, consented = (PqMasternode(self, bank, wallet, 21001 + i) for i in range(3))
         taker_key = PqKey(node, ROLE_OWNER)
         taker_address = wallet.getnewaddress()
+        holder_address = bank.getnewaddress()
         self.log.info("... gets no withdrawal address of his into the bootstrap")
-        assert_raises_rpc_error(-8, "needs the consent of its collateral's key", hostage.pq_register,
-                                {"owner": taker_key.seed}, taker_address, consent="")
+        assert_raises_rpc_error(-8, "which this wallet does not have", hostage.pq_register, {"owner": taker_key.seed}, taker_address)
         own_signature = wallet.signmessage(hostage.owner_address, wallet.protx("pq_withdrawal_consent", hostage.pro_tx_hash,
-                                                                              taker_key.key_id_hex)["signMessage"])
+                                                                              taker_address)["signMessage"])
         assert_raises_rpc_error(-8, "collateralSig is not a signature of the key of", hostage.pq_register,
                                 {"owner": taker_key.seed}, taker_address, consent=own_signature)
         self.log.info("... can give the masternode a lattice owner key of his, as he could change its payout address")
-        for mn in (hostage, replaced):
+        for mn in (hostage, replaced, consented):
             self.bury(mn.pq_register({"owner": taker_key.seed}))
             assert_equal(mn.state(node)["pq"]["ownerKeyId"], taker_key.key_id_hex)
             assert "no predefined withdrawal address" in " ".join(mn.warnings)
         self.log.info("... and with that key gets no address either: not without a consent, not with one he signs himself")
-        assert_raises_rpc_error(-8, "needs the consent of its collateral's key", hostage.pq_set_withdrawal_address,
-                                taker_key.seed, taker_address, consent="")
-        for consent in ("", own_signature):
-            assert_rejected(node, owner_update_raw(node, bank, hostage, taker_key, lock_address=taker_address, fee=100000,
-                                                   consent=consent), NO_CONSENT)
-        assert_equal(hostage.state(node)["pq"]["withdrawalAddressSet"], False)
+        assert_raises_rpc_error(-8, "which this wallet does not have", hostage.pq_set_withdrawal_address, taker_key.seed, taker_address, "")
+        assert_rejected(node, owner_update_raw(node, bank, hostage, taker_key, lock_address=taker_address, fee=100000), NO_CONSENT)
+        assert_rejected(node, set_raw(hostage, taker_key, taker_address, own_signature), NO_CONSENT)
 
-        self.log.info("The holder of the collateral takes its coins back ...")
-        holder_address = bank.getnewaddress()
+        self.log.info("The holder of the collateral, who goes by the documented way, is told whose key the masternode has, and since when")
+        taken_at = hostage.state(node)["pq"]["classicalAuthHeight"]
+        for words in (f"has the lattice owner key {taker_key.key_id_hex}, and its seed was not given",
+                      f"block {taken_at} is the last in which an elliptic curve key decided",
+                      "do not consent to a withdrawal address for it",
+                      "Register the masternode anew on its collateral"):
+            assert_raises_rpc_error(-8, words, wallet.protx, "pq_withdrawal_consent", hostage.pro_tx_hash, holder_address)
+        own_key = PqKey(node, ROLE_OWNER)
+        assert_raises_rpc_error(-8, f"has the lattice owner key {taker_key.key_id_hex}, and the seed given is another key's",
+                                wallet.protx, "pq_withdrawal_consent", hostage.pro_tx_hash, holder_address, own_key.seed)
+        self.log.info("... and the same when it tries to register a key of its own, before it is asked for any consent")
+        assert_raises_rpc_error(-8, f"has the lattice owner key {taker_key.key_id_hex}, and its seed was not given", hostage.pq_register,
+                                {"owner": own_key.seed}, holder_address, consent=hostage.sign_consent(holder_address))
+
+        self.log.info("A consent the holder did sign sends the coins nowhere but to the address it read")
+        holder_consent = consented.sign_consent(holder_address)
+        assert_raises_rpc_error(-8, "collateralSig is not a signature of the key of", consented.pq_set_withdrawal_address,
+                                taker_key.seed, taker_address, holder_consent)
+        assert_rejected(node, set_raw(consented, taker_key, taker_address, holder_consent), NO_CONSENT)
+        self.bury(consented.pq_set_withdrawal_address(taker_key.seed, holder_address, holder_consent))
+        assert_equal(consented.state(node)["pq"]["withdrawalAddress"], holder_address)
+        assert_rejected(node, spend_collaterals(bank, [consented], {taker_address: 1000}), "bad-collateral-withdrawal-address")
+        txid = node.sendrawtransaction(spend_collaterals(bank, [consented], {holder_address: 1000}))
+        self.bury(txid)
+        assert not consented.listed(node)
+
+        self.log.info("Without a consent the holder takes its coins back ...")
         txid = node.sendrawtransaction(spend_collaterals(bank, [hostage], {holder_address: 1000}))
         self.bury(txid)
         assert not hostage.listed(node)
@@ -104,88 +136,98 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(node.protx("info", new_pro_tx_hash)["collateralHash"], replaced.collateral_txid)
         assert "pq" not in node.protx("info", new_pro_tx_hash)["state"]
 
-        self.log.info("A consent is the collateral key's, for this masternode, these coins and this owner key")
-        mn = PqMasternode(self, bank, wallet, 21003)
-        other = PqMasternode(self, bank, wallet, 21004)
+        self.log.info("A wallet with the owner key and the collateral's key signs a consent by itself only for a lattice owner key "
+                      "whose seed it is given")
+        both = PqMasternode(self, bank, wallet, 21004)
+        if self.options.descriptors:
+            wallet.importdescriptors([{"desc": descsum_create(f"pkh({both.collateral_wif})"), "timestamp": "now"}])
+        else:
+            wallet.importprivkey(both.collateral_wif, "", False)
+        a1, a2, a3 = (wallet.getnewaddress() for _ in range(3))
+        handed = node.protx("pq_pop", "owner", taker_key.seed, both.pro_tx_hash)
+        handed_key = {"owner": {"publicKey": handed["publicKey"], "pop": handed["pop"]}}
+        assert_raises_rpc_error(-8, "does not sign it by itself for a lattice owner key that was given as a public key",
+                                both.pq_register, handed_key, taker_address)
+        assert "pq" not in both.state(node)
+        both_key = PqKey(node, ROLE_OWNER)
+        self.bury(both.pq_register({"owner": both_key.seed}, a2))
+        assert_equal(both.state(node)["pq"]["withdrawalAddress"], a2)
+        self.log.info("... and for a key of somebody else's when its holder gives the consent, to the address in it")
+        other_hands = PqMasternode(self, bank, wallet, 21005)
+        self.bury(other_hands.pq_register({"owner": {"publicKey": handed["publicKey"], "pop": node.protx(
+            "pq_pop", "owner", taker_key.seed, other_hands.pro_tx_hash)["pop"]}}, a2, consent=other_hands.sign_consent(a2)))
+        assert_equal(other_hands.state(node)["pq"]["withdrawalAddress"], a2)
+
+        self.log.info("A consent is the collateral key's, for this masternode, these coins, this chain and this address")
+        mn = PqMasternode(self, bank, wallet, 21006)
+        other = PqMasternode(self, bank, wallet, 21007)
         owner_key = PqKey(node, ROLE_OWNER)
         self.bury(mn.pq_register({"owner": owner_key.seed}))
         self.bury(other.pq_register({"owner": owner_key.seed}))
-        a1, a2, a3 = (wallet.getnewaddress() for _ in range(3))
 
-        def sign(wif, pro_tx_hash=mn.pro_tx_hash, txid=mn.collateral_txid, vout=mn.collateral_vout, key_id=owner_key.key_id_hex):
-            return bank.signmessagewithprivkey(wif, consent_message(pro_tx_hash, txid, vout, key_id))
+        def sign(wif, address=a1, pro_tx_hash=mn.pro_tx_hash, txid=mn.collateral_txid, vout=mn.collateral_vout, chain="regtest"):
+            return bank.signmessagewithprivkey(wif, consent_message(address, pro_tx_hash, txid, vout, chain))
 
         consent = sign(mn.collateral_wif)
-        assert_equal(consent, mn.consent(owner_key.key_id_hex))
+        assert_equal(consent, mn.consent(a1, owner_key.seed))
+        assert_equal(len(b64decode(consent)), 65)
+        message = consent_message(a1, mn.pro_tx_hash, mn.collateral_txid, mn.collateral_vout)
+        assert message.startswith(a1 + " ") and len(message) <= 255
         for name, bad in (
-            ("none", ""),
             ("by the key of another collateral", sign(other.collateral_wif)),
+            ("for another address", sign(mn.collateral_wif, address=a2)),
             ("for another masternode", sign(mn.collateral_wif, pro_tx_hash=other.pro_tx_hash)),
             ("for other coins", sign(mn.collateral_wif, txid=other.collateral_txid, vout=other.collateral_vout)),
             ("for another output of the transaction", sign(mn.collateral_wif, vout=mn.collateral_vout ^ 1)),
-            ("for another owner key", sign(mn.collateral_wif, key_id=taker_key.key_id_hex)),
-            ("of another masternode, whole", other.consent(owner_key.key_id_hex)),
+            ("for another chain", sign(mn.collateral_wif, chain="main")),
+            ("of another masternode, whole", other.sign_consent(a1)),
         ):
             self.log.info(f"   {name}")
-            assert_rejected(node, owner_update_raw(node, bank, mn, owner_key, lock_address=a1, fee=100000, consent=bad), NO_CONSENT)
-        self.mine(owner_update_raw(node, bank, mn, owner_key, lock_address=a1, consent=consent))
+            assert_rejected(node, set_raw(mn, owner_key, a1, bad), NO_CONSENT)
+            assert_equal(node.submitblock(block_with(node, set_raw(mn, owner_key, a1, bad, fee=0))), NO_CONSENT)
+        self.log.info("   none")
+        assert_rejected(node, set_raw(mn, owner_key, a1, ""), NO_CONSENT)
+        self.mine(set_raw(mn, owner_key, a1, consent, fee=0))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a1)
-        self.sync_blocks()
         assert_equal(self.nodes[1].protx("info", mn.pro_tx_hash)["state"], mn.state(node))
 
-        self.log.info("From then on the collateral's key decides nothing: replacement and spends elsewhere are refused")
+        self.log.info("From then on the collateral's key alone decides nothing: replacement and spends elsewhere are refused")
         assert_raises_rpc_error(None, "bad-protx-pq-owned", register_external, *self.replacement(mn))
         assert_rejected(node, spend_collaterals(bank, [mn], {holder_address: 1000}), "bad-collateral-withdrawal-address")
 
-        self.log.info("... and the owner key it named changes the address alone; a consent that is not needed is not accepted")
-        assert_rejected(node, owner_update_raw(node, bank, mn, owner_key, lock_address=a2, fee=100000, consent=consent), NO_CONSENT)
-        self.mine(owner_update_raw(node, bank, mn, owner_key, lock_address=a2))
+        self.log.info("... and neither does the lattice owner key: another address needs the collateral key's consent to it")
+        assert_raises_rpc_error(-8, "which this wallet does not have", mn.pq_set_withdrawal_address, owner_key.seed, a2, "")
+        for bad in ("", consent):
+            assert_rejected(node, set_raw(mn, owner_key, a2, bad), NO_CONSENT)
+            assert_equal(node.submitblock(block_with(node, set_raw(mn, owner_key, a2, bad, fee=0))), NO_CONSENT)
+        self.mine(set_raw(mn, owner_key, a2, mn.consent(a2, owner_key.seed), fee=0))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a2)
+        self.log.info("... and nothing removes an address")
+        assert_rejected(node, owner_update_raw(node, bank, mn, owner_key, fee=100000, lock_op=LOCK_UNKNOWN), "bad-protx-pq-withdrawal")
+        assert_equal(node.submitblock(block_with(node, owner_update_raw(node, bank, mn, owner_key, lock_op=LOCK_UNKNOWN))),
+                     "bad-protx-pq-withdrawal")
 
-        self.log.info("A block that removes the address and sets one again needs the consent for the second")
-        clear = owner_update_raw(node, bank, mn, owner_key, clear_lock=True)
-        set_without = owner_update_raw(node, bank, mn, owner_key, lock_address=a3, consent="")
-        assert_equal(node.submitblock(block_with(node, clear, set_without)), NO_CONSENT)
-        self.mine(clear)
-        assert_equal(mn.state(node)["pq"]["withdrawalAddressSet"], False)
-        self.log.info("... which the key the consent names can use again: the coins' key said that this key decides")
-        assert_rejected(node, owner_update_raw(node, bank, mn, owner_key, lock_address=a3, fee=100000, consent=""), NO_CONSENT)
-        self.mine(owner_update_raw(node, bank, mn, owner_key, lock_address=a3, consent=consent))
-        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a3)
-
-        self.log.info("A new owner key keeps the address it finds, and sets a first one only with a consent that names it")
+        self.log.info("A consent names no owner key: the next owner key keeps the address it finds, and sets one the holder consented to")
         new_owner_key = PqKey(node, ROLE_OWNER)
         self.bury(mn.pq_register({"owner": new_owner_key.seed}, "", owner_key.seed))
-        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a3)
-        self.mine(owner_update_raw(node, bank, mn, new_owner_key, lock_address=a1))
-        self.mine(owner_update_raw(node, bank, mn, new_owner_key, clear_lock=True))
-        assert_rejected(node, owner_update_raw(node, bank, mn, new_owner_key, lock_address=a2, fee=100000, consent=consent), NO_CONSENT)
-        self.mine(owner_update_raw(node, bank, mn, new_owner_key, lock_address=a2, consent=mn.consent(new_owner_key.key_id_hex)))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a2)
-        self.log.info("... and one transaction that brings the next owner key and a first address names that next key")
-        self.mine(owner_update_raw(node, bank, mn, new_owner_key, clear_lock=True))
+        assert_rejected(node, set_raw(mn, new_owner_key, a3, consent), NO_CONSENT)
+        assert_rejected(node, set_raw(mn, owner_key, a1, consent), "bad-protx-pq-auth")
+        self.mine(set_raw(mn, new_owner_key, a1, consent, fee=0))
+        assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a1)
+        self.log.info("... and one transaction brings the next owner key and an address")
         third_key = PqKey(node, ROLE_OWNER)
-        entry = third_key.entry(node, 1, bytes.fromhex(mn.pro_tx_hash)[::-1])
-        assert_rejected(node, owner_update_raw(node, bank, mn, new_owner_key, keys=[entry], lock_address=a1, fee=100000,
-                                               consent=mn.consent(new_owner_key.key_id_hex)), NO_CONSENT)
-        self.mine(owner_update_raw(node, bank, mn, new_owner_key, keys=[entry], lock_address=a1))
+        entry = third_key.entry(node, ANCHOR_PROTX, hash_to_bytes(mn.pro_tx_hash))
+        assert_rejected(node, set_raw(mn, new_owner_key, a3, consent, keys=[entry]), NO_CONSENT)
+        self.mine(set_raw(mn, new_owner_key, a3, mn.sign_consent(a3), fee=0, keys=[entry]))
         pq = mn.state(node)["pq"]
-        assert_equal((pq["ownerKeyId"], pq["withdrawalAddress"]), (third_key.key_id_hex, a1))
-
-        self.log.info("The bootstrap with an address: the owner's ECDSA key and the collateral's consent, in one transaction")
-        both = PqMasternode(self, bank, wallet, 21005)
-        both_key = PqKey(node, ROLE_OWNER)
-        assert_raises_rpc_error(-8, "collateralSig is not a signature of the key of", both.pq_register, {"owner": both_key.seed}, a2,
-                                consent=both.consent(taker_key.key_id_hex))
-        self.bury(both.pq_register({"owner": both_key.seed}, a2))
-        assert_equal(both.state(node)["pq"]["withdrawalAddress"], a2)
-        assert_equal(len(b64decode(both.consent(both_key.key_id_hex))), 65)
+        assert_equal((pq["ownerKeyId"], pq["withdrawalAddress"]), (third_key.key_id_hex, a3))
 
         self.log.info("A collateral that is not at the address of one key gets no withdrawal address")
         multisig = bank.createmultisig(1, [bank.getaddressinfo(bank.getnewaddress())["pubkey"]])["address"]
         fee_address = bank.getnewaddress()
         self.bury(bank.sendtoaddress(fee_address, 1001))
-        p2sh_mn = bank.protx("register_fund", multisig, ["127.0.0.1:21006"], bank.getnewaddress(), bank.bls("generate")["public"],
+        p2sh_mn = bank.protx("register_fund", multisig, ["127.0.0.1:21008"], bank.getnewaddress(), bank.bls("generate")["public"],
                              bank.getnewaddress(), 0, bank.getnewaddress(), fee_address)
         self.bury(p2sh_mn)
         p2sh_key = PqKey(node, ROLE_OWNER)
@@ -193,10 +235,9 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         self.bury(bank.sendtoaddress(fee_address, 1))
         self.bury(bank.protx("pq_register", p2sh_mn, {"owner": p2sh_key.seed}, "", "", fee_address)["txid"])
         assert_raises_rpc_error(-8, "not at the address of one key", bank.protx, "pq_set_withdrawal_address", p2sh_mn, p2sh_key.seed, a1)
-        assert_raises_rpc_error(-8, "not at the address of one key", bank.protx, "pq_withdrawal_consent", p2sh_mn, p2sh_key.key_id_hex)
+        assert_raises_rpc_error(-8, "not at the address of one key", bank.protx, "pq_withdrawal_consent", p2sh_mn, a1, p2sh_key.seed)
         p2sh = SimpleNamespace(pro_tx_hash=p2sh_mn, state=lambda n: n.protx("info", p2sh_mn)["state"])
-        assert_rejected(node, owner_update_raw(node, bank, p2sh, p2sh_key, lock_address=a1, fee=100000, consent=consent),
-                        "bad-protx-pq-withdrawal-collateral")
+        assert_rejected(node, set_raw(p2sh, p2sh_key, a1, consent), "bad-protx-pq-withdrawal-collateral")
 
         self.sync_blocks()
         assert_equal(self.nodes[1].getbestblockhash(), node.getbestblockhash())

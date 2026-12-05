@@ -2804,11 +2804,10 @@ static RPCHelpMan protx_pq_status()
 static RPCArg PqCollateralSigArg()
 {
     return {"collateralSig", RPCArg::Type::STR, RPCArg::Default{""},
-            "For the first withdrawal address of a masternode: the signature of the collateral's key over the message "
-            "of\n"
-            "\"protx pq_withdrawal_consent\", as \"signmessage\" or a hardware wallet returns it. Not needed if the "
-            "wallet\n"
-            "has that key."};
+            "The consent to the withdrawal address: the signature of the collateral's key over the message of\n"
+            "\"protx pq_withdrawal_consent\" for that address, as \"signmessage\" or a hardware wallet returns it.\n"
+            "Without it the wallet signs, if it has the key and the seed of the masternode's lattice owner key\n"
+            "was given in this call."};
 }
 
 static std::vector<unsigned char> ParsePqCollateralSig(const UniValue& value)
@@ -2825,14 +2824,17 @@ static RPCHelpMan protx_pq_withdrawal_consent()
 {
     return RPCHelpMan{
         "protx pq_withdrawal_consent",
-        "\nReturns the message that the key of a masternode's collateral signs to let a lattice owner key set the\n"
-        "masternode's predefined withdrawal address, and the address whose key signs it. A masternode's first\n"
-        "withdrawal address needs this consent: from then on that owner key decides where the collateral may be\n"
-        "sent, and changes or removes the address without the collateral's key.\n",
+        "\nReturns the message that the key of a masternode's collateral signs to consent to a predefined withdrawal\n"
+        "address, and the address whose key signs it. The message begins with the withdrawal address: whoever signs\n"
+        "checks, on the device that signs, that it is the address they chose. Every transaction that sets an address\n"
+        "carries the consent to that address; removing an address needs the lattice owner key only.\n"
+        "Refused for a masternode that has a lattice owner key whose seed is not given: that key would be the one\n"
+        "to use the consent.\n",
         {
             GetRpcArg("proTxHash"),
-            {"ownerKeyId", RPCArg::Type::STR_HEX, RPCArg::Optional::NO,
-             "The identifier of the lattice owner key that is to decide (\"keyId\" of \"protx pq_keygen owner\")"},
+            {"withdrawalAddress", RPCArg::Type::STR, RPCArg::Optional::NO, "The withdrawal address to consent to"},
+            {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Default{""},
+             "The seed of the masternode's lattice owner key, if it has one"},
         },
         RPCResult{RPCResult::Type::OBJ,
                   "",
@@ -2840,16 +2842,23 @@ static RPCHelpMan protx_pq_withdrawal_consent()
                   {
                       {RPCResult::Type::STR, "collateralAddress", "The address whose key signs"},
                       {RPCResult::Type::STR, "signMessage", "The message to sign"},
+                      {RPCResult::Type::STR_HEX, "signMessageSha256",
+                       "SHA-256 of the message, which some devices show instead of a long text"},
                   }},
-        RPCExamples{HelpExampleCli("protx", "pq_withdrawal_consent \"proTxHash\" \"ownerKeyId\"")},
+        RPCExamples{HelpExampleCli("protx", "pq_withdrawal_consent \"proTxHash\" \"withdrawalAddress\"")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             NodeContext& node{EnsureAnyNodeContext(request.context)};
-            const auto consent{
-                UnwrapOrThrow(evo::provider::GetWithdrawalConsent(node, ParseHashV(request.params[0], "proTxHash"),
-                                                                  ParseHashV(request.params[1], "ownerKeyId")))};
+            const CTxDestination withdrawal_destination{DecodeDestination(request.params[1].get_str())};
+            if (!IsValidDestination(withdrawal_destination)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid withdrawal address");
+            }
+            const auto consent{UnwrapOrThrow(evo::provider::GetWithdrawalConsent(
+                node, ParseHashV(request.params[0], "proTxHash"), withdrawal_destination,
+                ParseOptionalPqSeed(request.params[2], pqmn::Role::OWNER, "ownerSeed")))};
             UniValue result(UniValue::VOBJ);
             result.pushKV("collateralAddress", EncodeDestination(consent.collateral_address));
             result.pushKV("signMessage", consent.sign_message);
+            result.pushKV("signMessageSha256", consent.sign_message_sha256);
             return result;
         },
     };
@@ -2919,6 +2928,9 @@ static RPCHelpMan protx_pq_register()
                                            : ParseFeeSource(request.params[4]);
             if (!request.params[5].isNull()) typed_request.submit = ParseBoolV(request.params[5], "submit");
             typed_request.collateral_sig = ParsePqCollateralSig(request.params[6]);
+            // The owner key the masternode will have: named here by its seed, or by somebody else's public key?
+            const UniValue& new_owner{request.params[1].isObject() ? request.params[1].find_value("owner") : NullUniValue};
+            typed_request.wallet_may_consent = new_owner.isNull() ? typed_request.owner_key.has_value() : new_owner.isStr();
 
             auto wallet_interface{MakeWalletInterface(node, wallet)};
             const auto submission{UnwrapOrThrow(evo::provider::UpdatePq(node, *wallet_interface, typed_request))};
@@ -2975,32 +2987,27 @@ static RPCHelpMan protx_pq_register_operator()
     };
 }
 
-static RPCHelpMan protx_pq_withdrawal_address_wrapper(const bool lock)
+static RPCHelpMan protx_pq_set_withdrawal_address()
 {
-    std::vector<RPCArg> args{
-        GetRpcArg("proTxHash"),
-        {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The seed of the masternode's lattice owner key"},
-    };
-    if (lock) {
-        args.push_back({"withdrawalAddress", RPCArg::Type::STR, RPCArg::Optional::NO,
-                        "The one address the collateral can be sent to from then on: a spend of it must pay its full\n"
-                        "value there. Use an address whose key has never been published."});
-    }
-    args.push_back(GetRpcArg("feeSourceAddress"));
-    args.push_back(GetRpcArg("submit"));
-    if (lock) args.push_back(PqCollateralSigArg());
     return RPCHelpMan{
-        lock ? "protx pq_set_withdrawal_address" : "protx pq_clear_withdrawal_address",
-        std::string{lock ? "\nCreates and sends a ProUpPqTx that sets the predefined withdrawal address of the masternode specified by\n"
-                           "\"proTxHash\", or replaces the one it has.\n"
-                         : "\nCreates and sends a ProUpPqTx that removes the predefined withdrawal address of the masternode\n"
-                           "specified by \"proTxHash\": its collateral can then be sent anywhere again.\n"} +
+        "protx pq_set_withdrawal_address",
+        "\nCreates and sends a ProUpPqTx that sets the predefined withdrawal address of the masternode specified by\n"
+        "\"proTxHash\", or replaces the one it has. A collateral that has an address has one until it is spent: an\n"
+        "address can be replaced, and cannot be removed.\n" +
             HELP_REQUIRING_PASSPHRASE,
-        args,
+        {
+            GetRpcArg("proTxHash"),
+            {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The seed of the masternode's lattice owner key"},
+            {"withdrawalAddress", RPCArg::Type::STR, RPCArg::Optional::NO,
+             "The one address the collateral can be sent to from then on: a spend of it must pay its full\n"
+             "value there. Use an address whose key has never been published."},
+            GetRpcArg("feeSourceAddress"),
+            GetRpcArg("submit"),
+            PqCollateralSigArg(),
+        },
         PqSubmitResult(),
-        RPCExamples{HelpExampleCli("protx", lock ? "pq_set_withdrawal_address \"proTxHash\" \"ownerSeed\" \"withdrawalAddress\""
-                                                 : "pq_clear_withdrawal_address \"proTxHash\" \"ownerSeed\"")},
-        [lock](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+        RPCExamples{HelpExampleCli("protx", "pq_set_withdrawal_address \"proTxHash\" \"ownerSeed\" \"withdrawalAddress\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             NodeContext& node{EnsureAnyNodeContext(request.context)};
             std::shared_ptr<CWallet> const wallet{GetWalletForJSONRPCRequest(request)};
             if (!wallet) return UniValue::VNULL;
@@ -3009,30 +3016,22 @@ static RPCHelpMan protx_pq_withdrawal_address_wrapper(const bool lock)
             interfaces::ProviderPqUpdateRequest typed_request;
             typed_request.pro_tx_hash = ParseHashV(request.params[0], "proTxHash");
             typed_request.owner_key = ParsePqSeed(request.params[1], pqmn::Role::OWNER, "ownerSeed");
-            size_t idx{2};
-            if (lock) {
-                typed_request.lock_destination = DecodeDestination(request.params[idx].get_str());
-                if (!IsValidDestination(*typed_request.lock_destination)) {
-                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid withdrawal address");
-                }
-                ++idx;
-            } else {
-                typed_request.clear_lock = true;
+            typed_request.lock_destination = DecodeDestination(request.params[2].get_str());
+            if (!IsValidDestination(*typed_request.lock_destination)) {
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid withdrawal address");
             }
-            typed_request.fee_source = request.params[idx].isNull() || request.params[idx].get_str().empty()
+            typed_request.fee_source = request.params[3].isNull() || request.params[3].get_str().empty()
                                            ? std::nullopt
-                                           : ParseFeeSource(request.params[idx]);
-            if (!request.params[idx + 1].isNull()) typed_request.submit = ParseBoolV(request.params[idx + 1], "submit");
-            if (lock) typed_request.collateral_sig = ParsePqCollateralSig(request.params[idx + 2]);
+                                           : ParseFeeSource(request.params[3]);
+            if (!request.params[4].isNull()) typed_request.submit = ParseBoolV(request.params[4], "submit");
+            typed_request.collateral_sig = ParsePqCollateralSig(request.params[5]);
+            typed_request.wallet_may_consent = true;
 
             auto wallet_interface{MakeWalletInterface(node, wallet)};
             return SubmissionToString(UnwrapOrThrow(evo::provider::UpdatePq(node, *wallet_interface, typed_request)));
         },
     };
 }
-
-static RPCHelpMan protx_pq_set_withdrawal_address() { return protx_pq_withdrawal_address_wrapper(true); }
-static RPCHelpMan protx_pq_clear_withdrawal_address() { return protx_pq_withdrawal_address_wrapper(false); }
 
 static RPCHelpMan protx_pq_move()
 {
@@ -3167,8 +3166,7 @@ static RPCHelpMan protx_help()
 #ifdef ENABLE_WALLET
         "  pq_register              - Create and send a ProUpPqTx: set lattice keys and the predefined withdrawal address\n"
         "  pq_register_operator     - Create and send a ProUpPqTx with which an operator sets its lattice key\n"
-        "  pq_set_withdrawal_address   - Create and send a ProUpPqTx that sets the predefined withdrawal address\n"
-        "  pq_clear_withdrawal_address - Create and send a ProUpPqTx that removes the predefined withdrawal address\n"
+        "  pq_set_withdrawal_address - Create and send a ProUpPqTx that sets or replaces the predefined withdrawal address\n"
         "  pq_move                  - Create a ProTx that moves a collateral into a new registration\n"
 #endif
         ,
@@ -3449,7 +3447,6 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_pq_register},
         {"evo", &protx_pq_register_operator},
         {"evo", &protx_pq_set_withdrawal_address},
-        {"evo", &protx_pq_clear_withdrawal_address},
         {"evo", &protx_pq_move},
         {"wallet", &getnewoperatorkey},
         {"wallet", &getoperatorkey},
