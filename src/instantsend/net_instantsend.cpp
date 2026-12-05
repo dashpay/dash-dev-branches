@@ -10,6 +10,7 @@
 #include <consensus/params.h>
 #include <cxxtimer.hpp>
 #include <evo/deterministicmns.h>
+#include <evo/cbtx.h>
 #include <evo/evochainstate.h>
 #include <evo/snapshot_types.h>
 #include <instantsend/instantsend.h>
@@ -746,8 +747,29 @@ void NetInstantSend::SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, co
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindexNew)};
     const auto& consensus{Params().GetConsensus()};
     m_is_manager.UpdateView(pindexNew, switch_height,
-                            switch_height != 0 && m_chainlocks.GetBestChainLockHeight() >= switch_height - 1,
+                            ChainLockedBelowSwitch(m_chainman, m_chainlocks, pindexNew, switch_height),
                             consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
+}
+
+bool NetInstantSend::ChainLockedBelowSwitch(const ChainstateManager& chainman, const chainlock::Chainlocks& chainlocks,
+                                            const CBlockIndex* tip, int switch_height)
+{
+    // The highest block of this node's chain that a ChainLock binds, and whether that is the block below the
+    // switch or one above it. A ChainLock that peers have sent binds what its chain has in common with this
+    // node's; while its block is not connected that is no more than the tip. The ChainLock that the tip's
+    // coinbase carries binds a block of this chain, and a node has it after a restart, before any peer has sent
+    // one. (The same floor as the one that says which quorums are retired.)
+    if (switch_height == 0 || tip == nullptr || tip->nHeight < switch_height - 1) return false;
+    LOCK(::cs_main);
+    if (const auto clsig{chainlocks.GetBestChainLock()}; !clsig.IsNull()) {
+        const CBlockIndex* const locked{chainman.m_blockman.LookupBlockIndex(clsig.getBlockHash())};
+        const CBlockIndex* const shared{locked != nullptr ? chainman.ActiveChain().FindFork(locked) : nullptr};
+        if (shared != nullptr && shared->nHeight >= switch_height - 1) return true;
+    }
+    if (const auto in_coinbase{GetNonNullCoinbaseChainlock(chainman.m_blockman, tip)}) {
+        return tip->nHeight - static_cast<int>(in_coinbase->second) - 1 >= switch_height - 1;
+    }
+    return false;
 }
 
 void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload)
@@ -1089,8 +1111,8 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
 
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)
 {
-    if (const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
-        switch_height != 0 && pindex->nHeight >= switch_height - 1) {
+    if (const CBlockIndex* const tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+        ChainLockedBelowSwitch(m_chainman, m_chainlocks, tip, llmq::GetInstantSendSwitchHeight(m_chainman, tip))) {
         m_is_manager.SetBls12LocksFinal();
     }
     HandleFullyConfirmedBlock(pindex);

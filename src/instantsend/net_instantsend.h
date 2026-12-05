@@ -72,6 +72,12 @@ public:
 
     void WorkThreadMain() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
 
+    //! Whether a ChainLock binds the block below the switch, or one above it, on this node's chain: from then
+    //! on a lock of BLS12-381 binds no block that is not final for the node, and none is taken
+    [[nodiscard]] static bool ChainLockedBelowSwitch(const ChainstateManager& chainman,
+                                                     const chainlock::Chainlocks& chainlocks, const CBlockIndex* tip,
+                                                     int switch_height);
+
 protected:
     // -- CValidationInterface
     void SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,

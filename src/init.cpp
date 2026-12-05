@@ -2590,7 +2590,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
             const int switch_height{llmq::GetInstantSendSwitchHeight(chainman, is_tip)};
             const auto& consensus{chainman.GetConsensus()};
             node.isman->UpdateView(is_tip, switch_height,
-                                   switch_height != 0 && node.chainlocks->GetBestChainLockHeight() >= switch_height - 1,
+                                   NetInstantSend::ChainLockedBelowSwitch(chainman, *node.chainlocks, is_tip, switch_height),
                                    consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
         }
 

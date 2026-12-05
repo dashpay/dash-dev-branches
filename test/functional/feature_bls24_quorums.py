@@ -945,6 +945,14 @@ class Bls24QuorumsTest(DashTestFramework):
         # A lock of BLS12-381 that was not offered to the node before is none now
         with ahead.assert_debug_log([], unexpected_msgs=["ISDLOCK txid="]):
             self.offer_locks(ahead, [held])
+        # Nor after a restart, before any peer has sent the node a ChainLock: the coinbase of its tip carries one
+        # of a block above the switch
+        self.restart_node(ahead.index)
+        assert_raises_rpc_error(-32603, "Unable to find any ChainLock", ahead.getbestchainlock)
+        assert_greater_than(ahead.getblockcount() - self.coinbase_payload(ahead)["bestCLHeightDiff"] - 1, S - 2)
+        with ahead.assert_debug_log([], unexpected_msgs=["ISDLOCK txid="]):
+            self.offer_locks(ahead, [held])
+        self.connect_nodes(ahead.index, 0)
 
         self.log.info("A node thirty blocks behind is given every lock of BLS24-509 before the block that decides the switch, and has them all when it has caught up")
         lagging = self.lagging
