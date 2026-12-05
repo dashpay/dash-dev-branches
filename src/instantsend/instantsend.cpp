@@ -135,10 +135,10 @@ void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsen
     pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock, /*verified=*/false, tip_height});
 }
 
-size_t CInstantSendManager::RemoveLocksThatWaitedSince(int height, int tip_height)
+size_t CInstantSendManager::SetAsideLocksThatWaitedSince(int height, int tip_height)
 {
     LOCK(cs_pendingLocks);
-    size_t removed{0};
+    size_t set_aside{0};
     for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
         // (GetTipHeight() says 0 while it has no tip)
         if (it->second.parked_height <= 0) it->second.parked_height = tip_height;
@@ -146,26 +146,38 @@ size_t CInstantSendManager::RemoveLocksThatWaitedSince(int height, int tip_heigh
             ++it;
             continue;
         }
-        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s: waited for its transaction since block %d with ECDSA retired: dropped\n",
+        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s: waited for its transaction since block %d with ECDSA retired: set aside\n",
                  __func__, it->second.islock->txid.ToString(), it->first.ToString(), it->second.parked_height);
-        if (m_waited_out.insert(it->first).second) {
-            m_waited_out_order.push_back(it->first);
-            if (m_waited_out_order.size() > MAX_WAITED_OUT) {
-                m_waited_out.erase(m_waited_out_order.front());
-                m_waited_out_order.pop_front();
-            }
+        if (m_set_aside.emplace(it->first, it->second.islock).second) {
+            m_set_aside_by_txid.emplace(it->second.islock->txid, it->first);
+            m_set_aside_order.push_back(it->first);
         }
         it = pendingNoTxInstantSendLocks.erase(it);
-        ++removed;
+        ++set_aside;
     }
-    return removed;
+    // The order also holds the hashes of locks that were joined to their transactions since
+    while (!m_set_aside_order.empty() && (m_set_aside.size() > MAX_SET_ASIDE || m_set_aside.count(m_set_aside_order.front()) == 0)) {
+        ForgetSetAside(m_set_aside_order.front());
+        m_set_aside_order.pop_front();
+    }
+    if (m_set_aside_order.size() > 2 * MAX_SET_ASIDE) {
+        std::erase_if(m_set_aside_order, [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks) { return m_set_aside.count(hash) == 0; });
+    }
+    return set_aside;
 }
 
-void CInstantSendManager::ForgetLocksThatWaitedOut()
+void CInstantSendManager::ForgetSetAside(const uint256& hash)
 {
-    LOCK(cs_pendingLocks);
-    m_waited_out.clear();
-    m_waited_out_order.clear();
+    const auto it{m_set_aside.find(hash)};
+    if (it == m_set_aside.end()) return;
+    const auto [first, last]{m_set_aside_by_txid.equal_range(it->second->txid)};
+    for (auto by_txid{first}; by_txid != last; ++by_txid) {
+        if (by_txid->second == hash) {
+            m_set_aside_by_txid.erase(by_txid);
+            break;
+        }
+    }
+    m_set_aside.erase(it);
 }
 
 void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
@@ -210,6 +222,16 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         // A copy that a peer sent meanwhile may already be queued.
         pendingInstantSendLocks.try_emplace(it->first, it->second).first->second.verified = true;
         pendingNoTxInstantSendLocks.erase(it);
+        return islock;
+    }
+    // One that waited longer than the queue lets a lock wait with ECDSA retired
+    if (const auto by_txid{m_set_aside_by_txid.find(tx->GetHash())}; by_txid != m_set_aside_by_txid.end()) {
+        const uint256 hash{by_txid->second};
+        const auto islock{m_set_aside.at(hash)};
+        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s, which was set aside\n", __func__,
+                 tx->GetHash().ToString(), hash.ToString());
+        pendingInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{/*node_id=*/-1, islock}).first->second.verified = true;
+        ForgetSetAside(hash);
         return islock;
     }
     return nullptr;
@@ -410,7 +432,7 @@ bool CInstantSendManager::AlreadyHave(const CInv& inv) const
 
     return WITH_LOCK(cs_pendingLocks, return pendingInstantSendLocks.count(inv.hash) != 0 ||
                                              pendingNoTxInstantSendLocks.count(inv.hash) != 0 ||
-                                             m_waited_out.count(inv.hash) != 0) ||
+                                             m_set_aside.count(inv.hash) != 0) ||
            db.KnownInstantSendLock(inv.hash);
 }
 
@@ -474,7 +496,9 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
         }
         ++it;
     }
-    return false;
+    // A lock that was set aside waits for its transaction as one in the queue does: whether
+    // a lock waits for a transaction does not depend on how long it has waited
+    return m_set_aside_by_txid.count(txHash) != 0;
 }
 
 instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard) const

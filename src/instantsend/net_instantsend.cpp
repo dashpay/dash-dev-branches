@@ -40,8 +40,9 @@ constexpr int INVALID_ISLOCK_MISBEHAVIOR_SCORE{100};
 constexpr int UNKNOWN_CYCLE_HASH_MISBEHAVIOR_SCORE{1};
 constexpr int OLD_ACTIVE_SET_FAILURE_MISBEHAVIOR_SCORE{20};
 constexpr auto WORK_THREAD_SLEEP_INTERVAL{std::chrono::milliseconds{100}};
-//! With ECDSA retired, how many blocks a lock waits for its transaction before it is dropped
-//! (CInstantSendManager::RemoveLocksThatWaitedSince). A transaction follows its lock within
+//! With ECDSA retired, how many blocks a lock waits for its transaction in the queue of such
+//! locks, from which peers are served, before it is set aside and waits on there
+//! (CInstantSendManager::SetAsideLocksThatWaitedSince). A transaction follows its lock within
 //! seconds; this is an hour on mainnet.
 constexpr int MAX_BLOCKS_A_LOCK_WAITS_AT_ECDSA_RETIREMENT{24};
 } // namespace
@@ -722,9 +723,9 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
     if (pqsig::IsEcdsaRetiredAtTip() && is_tip()) {
         m_is_manager.RemoveLocksVoidAtEcdsaRetirement([&](const uint256& txid) { return m_mempool.exists(txid); },
                                                       [&](const COutPoint& outpoint) { return ChainOutputAtTip(outpoint); }, is_tip);
-        // A lock that waits for its transaction has no answer to that question, and gets no
-        // more than these blocks to wait for one
-        m_is_manager.RemoveLocksThatWaitedSince(pindex->nHeight - MAX_BLOCKS_A_LOCK_WAITS_AT_ECDSA_RETIREMENT, pindex->nHeight);
+        // A lock that waits for its transaction has no answer to that question. After these
+        // blocks it leaves the queue that peers are served from, and waits on.
+        m_is_manager.SetAsideLocksThatWaitedSince(pindex->nHeight - MAX_BLOCKS_A_LOCK_WAITS_AT_ECDSA_RETIREMENT, pindex->nHeight);
     }
 }
 
@@ -733,8 +734,6 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
     m_is_manager.CacheDisconnectBlock(pindexDisconnected);
     m_is_manager.CacheTipHeight(pindexDisconnected->pprev);
     m_is_manager.RemoveBlockISLocks(pblock, pindexDisconnected);
-    // (a retirement is only ever taken back by a block that is disconnected)
-    if (!pqsig::IsEcdsaRetiredAtTip()) m_is_manager.ForgetLocksThatWaitedOut();
 }
 
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)

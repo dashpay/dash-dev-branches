@@ -75,11 +75,14 @@ private:
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingInstantSendLocks GUARDED_BY(cs_pendingLocks);
     // Tried to verify but there is no tx yet
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingNoTxInstantSendLocks GUARDED_BY(cs_pendingLocks);
-    // The locks that RemoveLocksThatWaitedSince dropped, the newest of them: with ECDSA
-    // retired they are not looked at again
-    Uint256HashSet m_waited_out GUARDED_BY(cs_pendingLocks);
-    std::deque<uint256> m_waited_out_order GUARDED_BY(cs_pendingLocks);
-    static constexpr size_t MAX_WAITED_OUT{4 * MAX_PENDING_INSTANTSEND_LOCKS};
+    // The locks that SetAsideLocksThatWaitedSince took out of pendingNoTxInstantSendLocks, the
+    // newest of them, by their hash and by the transaction they are for. They wait on for
+    // their transaction as the ones in the queue do, and are not given to peers.
+    Uint256HashMap<instantsend::InstantSendLockPtr> m_set_aside GUARDED_BY(cs_pendingLocks);
+    std::unordered_multimap<uint256, uint256, StaticSaltedHasher> m_set_aside_by_txid GUARDED_BY(cs_pendingLocks);
+    std::deque<uint256> m_set_aside_order GUARDED_BY(cs_pendingLocks);
+    static constexpr size_t MAX_SET_ASIDE{4 * MAX_PENDING_INSTANTSEND_LOCKS};
+    void ForgetSetAside(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
     // Regtest-only: when false, FetchPendingLocks() hands out nothing so tests can queue a deterministic batch
     bool m_fetch_pending_active GUARDED_BY(cs_pendingLocks){true};
 
@@ -234,15 +237,20 @@ public:
     /**
      * With ECDSA retired, a lock that came without its transaction cannot be asked what every
      * lock is asked then (IsVoidAtEcdsaRetirement): what its transaction rests on is not known.
-     * It acts on nothing while it waits. One that is for a transaction no block can hold
-     * would wait for good, in a queue that takes no new lock when it is full. So such a lock
-     * waits for a bounded number of blocks: this drops the ones that began to wait at height
-     * or before, and they count as known (AlreadyHave) until ForgetLocksThatWaitedOut(). A
-     * lock that came when the height of the tip was not known begins to wait at tip_height.
+     * One that is for a transaction no block can hold would wait for good, in a queue that
+     * takes no new lock when it is full, and be given to every peer that asks for it. So the
+     * locks that began to wait at height or before are taken out of the queue and set aside.
+     *
+     * What a node decides about a lock must not depend on when it learned of the lock or of
+     * its transaction, so a lock that is set aside is still held. It counts as known, the
+     * mempool is told that a lock waits for its transaction (IsWaitingForTx), and it is joined
+     * to the transaction when that comes (AttachISLockToTx), exactly as one in the queue. What
+     * differs is what peers get: it is not served to them. The newest MAX_SET_ASIDE are kept;
+     * one that is pushed out, and every one at a restart, is forgotten, and the node is then
+     * as one that never received it: it takes the lock when a peer announces it again.
+     * A lock that came when the height of the tip was not known begins to wait at tip_height.
      */
-    size_t RemoveLocksThatWaitedSince(int height, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    /** On a chain where ECDSA is not retired, a lock that was dropped for waiting may bind: it is looked at when it comes again. */
-    void ForgetLocksThatWaitedOut() EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    size_t SetAsideLocksThatWaitedSince(int height, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
 

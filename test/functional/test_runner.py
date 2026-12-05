@@ -119,6 +119,7 @@ BASE_SCRIPTS = [
     'feature_pq_retired_locks.py --descriptors --replay',
     'feature_pq_retired_locks.py --descriptors --latelock',
     'feature_pq_retired_locks.py --descriptors --package',
+    'feature_pq_retired_locks.py --descriptors --waited',
     'feature_pq_downgrade.py --descriptors',
     'wallet_pq_stateful.py --descriptors',
     'rpc_pq_addresses.py --descriptors',
