@@ -655,6 +655,9 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-prune=<n>", strprintf("Reduce storage requirements by enabling pruning (deleting) of old blocks. This allows the pruneblockchain RPC to be called to delete specific blocks, and enables automatic pruning of old blocks if a target size in MiB is provided. This mode is incompatible with -txindex, -addressindex and -spentindex. "
             "Warning: Reverting this setting requires re-downloading the entire blockchain. "
             "(default: 0 = disable pruning blocks, 1 = allow manual pruning via RPC, >%u = automatically prune block files to stay under the specified target size in MiB)", MIN_DISK_SPACE_FOR_BLOCK_FILES / 1024 / 1024), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
+    argsman.AddArg("-prunewitness=<n>", "Keep the witnesses (the signatures of post-quantum spends) of the last <n> blocks only, and delete those of older blocks once they are connected. "
+            "Blocks stay complete in everything that a transaction id or a block hash covers. A node with this setting does not serve old blocks with their witnesses and cannot verify them again without downloading them. "
+            "Not allowed for a masternode. (default: 0 = keep all witnesses; otherwise at least the number of blocks that block pruning keeps)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-settings=<file>", strprintf("Specify path to dynamic settings data file. Can be disabled with -nosettings. File is written at runtime and not meant to be edited by users (use %s instead for custom settings). Relative paths will be prefixed by datadir location. (default: %s)", BITCOIN_CONF_FILENAME, BITCOIN_SETTINGS_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-syncmempool", strprintf("Sync mempool from other nodes on start (default: %u)", DEFAULT_SYNC_MEMPOOL), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #if HAVE_SYSTEM
@@ -888,6 +891,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-rpcexternalworkqueue=<n>", strprintf("Set the depth of the work queue to service external RPC calls (default: %d)", DEFAULT_HTTP_WORKQUEUE), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::RPC);
     argsman.AddArg("-rpcpassword=<pw>", "Password for JSON-RPC connections", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::RPC);
     argsman.AddArg("-rpcport=<port>", strprintf("Listen for JSON-RPC connections on <port> (default: %u, testnet: %u, devnet: %u, regtest: %u)", defaultBaseParams->RPCPort(), testnetBaseParams->RPCPort(), devnetBaseParams->RPCPort(), regtestBaseParams->RPCPort()), ArgsManager::ALLOW_ANY | ArgsManager::NETWORK_ONLY, OptionsCategory::RPC);
+    argsman.AddArg("-rpcserialversion", strprintf("Sets the serialization of the raw transaction or block hex that RPC and REST calls return for transactions and blocks of the chain and the mempool: without witnesses (0), as every parser written before witnesses reads it, or with witnesses (1) (default: %d)", DEFAULT_RPC_SERIALIZE_VERSION), ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
     argsman.AddArg("-rpcservertimeout=<n>", strprintf("Timeout during HTTP requests (default: %d)", DEFAULT_HTTP_SERVER_TIMEOUT), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::RPC);
     argsman.AddArg("-rpcthreads=<n>", strprintf("Set the number of threads to service RPC calls (default: %d)", DEFAULT_HTTP_THREADS), ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
     argsman.AddArg("-rpcuser=<user>", "Username for JSON-RPC connections", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::RPC);
@@ -1288,6 +1292,13 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         nLocalServices = ServiceFlags(nLocalServices | NODE_COMPACT_FILTERS);
     }
 
+    if (const int64_t depth{args.GetIntArg("-prunewitness", 0)}; depth > 0) {
+        const int min_depth{args.GetBoolArg("-fastprune", false) ? 1 : chainparams.MinBlocksToKeep()};
+        if (depth < min_depth) {
+            return InitError(strprintf(Untranslated("-prunewitness configured below the minimum of %d blocks."), min_depth));
+        }
+    }
+
     if (args.GetIntArg("-prune", 0)) {
         if (args.GetBoolArg("-txindex", DEFAULT_TXINDEX))
             return InitError(_("Prune mode is incompatible with -txindex."));
@@ -1375,6 +1386,10 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         nConnectTimeout = DEFAULT_CONNECT_TIMEOUT;
     }
 
+    if (const int64_t version{args.GetIntArg("-rpcserialversion", DEFAULT_RPC_SERIALIZE_VERSION)}; version < 0 || version > 1) {
+        return InitError(Untranslated("Unknown rpcserialversion requested: it is 0 (without witnesses) or 1 (with witnesses)."));
+    }
+
     peer_connect_timeout = args.GetIntArg("-peertimeout", DEFAULT_PEER_CONNECT_TIMEOUT);
     if (peer_connect_timeout <= 0) {
         return InitError(Untranslated("peertimeout must be a positive integer."));
@@ -1419,6 +1434,9 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         }
         if (args.GetIntArg("-prune", 0) > 0) {
             return InitError(Untranslated("Masternode must have no pruning enabled, set -prune=0"));
+        }
+        if (args.GetIntArg("-prunewitness", 0) > 0) {
+            return InitError(Untranslated("Masternode must keep the witnesses of all blocks, set -prunewitness=0"));
         }
         if (args.GetIntArg("-maxconnections", DEFAULT_MAX_PEER_CONNECTIONS) < DEFAULT_MAX_PEER_CONNECTIONS) {
             return InitError(strprintf(Untranslated("Masternode must be able to handle at least %d connections, set -maxconnections=%d"), DEFAULT_MAX_PEER_CONNECTIONS, DEFAULT_MAX_PEER_CONNECTIONS));
@@ -2448,6 +2466,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     } else {
         LogPrintf("Setting NODE_NETWORK on non-prune mode\n");
         nLocalServices = ServiceFlags(nLocalServices | NODE_NETWORK);
+        if (IsTxWitnessKnown() && chainman.m_blockman.GetWitnessPruneDepth() == 0) {
+            // Said by a node that has every block and drops no witnesses
+            nLocalServices = ServiceFlags(nLocalServices | NODE_WITNESS);
+        }
     }
 
     // As PruneAndFlush can take several minutes, it's possible the user

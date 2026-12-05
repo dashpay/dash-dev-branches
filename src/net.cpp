@@ -20,6 +20,7 @@
 #include <common/system.h>
 #include <compat/compat.h>
 #include <consensus/consensus.h>
+#include <primitives/transaction.h>
 #include <crypto/sha256.h>
 #include <i2p.h>
 #include <key.h>
@@ -135,6 +136,13 @@ bool fListen = true;
 GlobalMutex g_maplocalhost_mutex;
 std::map<CNetAddr, LocalServiceInfo> mapLocalHost GUARDED_BY(g_maplocalhost_mutex);
 std::string strSubVersion;
+
+unsigned int MaxProtocolMessageLength()
+{
+    if (!IsTxWitnessKnown()) return MAX_PROTOCOL_MESSAGE_LENGTH;
+    // The largest block, and a mebibyte for what a message puts around it
+    return std::max<unsigned int>(MAX_PROTOCOL_MESSAGE_LENGTH, MaxBlockTotalSize(MaxBlockSize()) + 1024 * 1024);
+}
 
 size_t CSerializedNetMsg::GetMemoryUsage() const noexcept
 {
@@ -762,7 +770,7 @@ int V1Transport::readHeader(Span<const uint8_t> msg_bytes)
     }
 
     // reject messages larger than MAX_SIZE or MAX_PROTOCOL_MESSAGE_LENGTH
-    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MAX_PROTOCOL_MESSAGE_LENGTH) {
+    if (hdr.nMessageSize > MAX_SIZE || hdr.nMessageSize > MaxProtocolMessageLength()) {
         LogPrint(BCLog::NET, "Header error: Size too large (%s, %u bytes), peer=%d\n", SanitizeString(hdr.GetCommand()), hdr.nMessageSize, m_node_id);
         return -1;
     }
@@ -1321,9 +1329,9 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
     // - 0x00 byte: indicating long message type encoding
     // - 12 bytes of message type
     // - payload
-    static constexpr size_t MAX_CONTENTS_LEN =
+    const size_t MAX_CONTENTS_LEN =
         1 + CMessageHeader::COMMAND_SIZE +
-        std::min<size_t>(MAX_SIZE, MAX_PROTOCOL_MESSAGE_LENGTH);
+        std::min<size_t>(MAX_SIZE, MaxProtocolMessageLength());
 
     if (m_recv_buffer.size() == BIP324Cipher::LENGTH_LEN) {
         // Length descriptor received.

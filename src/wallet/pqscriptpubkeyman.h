@@ -413,8 +413,11 @@ public:
      * by another signer, which ends stateful signing here for good. The key is marked as
      * reused if it used a state for which another signature is known, and so is every key this
      * wallet signed statefully with: the other signer may have used the same states.
+     * A spend that comes without its witness (the node has dropped the witnesses of its
+     * block) is a signature this wallet cannot read: the key signs without a state from then
+     * on, and a file that holds the permission takes it for another signer's.
      */
-    void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CScript& script_sig);
+    void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CTxIn& txin);
     /**
      * The same for a signature that the node verified under the key in a transaction it then
      * refused, which is what the transaction of a second signer is when ours came first. The
@@ -574,6 +577,9 @@ private:
     void MarkSignedKeysReused(WalletBatch& batch);
     /** A stateful signature of one of our keys that is known to be valid, at the state it names. signature_id is pqsig::SignatureId(signature). */
     void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature, const uint256& signature_id);
+    /** A spend of one of our keys whose signature is not at hand: any state of the key may be used up. */
+    void NoteUnseenSignature(WalletBatch& batch, const KeyId& id);
+    std::map<KeyId, bool> m_unseen_signature_logged;
     /** The sum the permit is bound to. */
     uint64_t StatesTaken() const;
     void VerifyPermit();

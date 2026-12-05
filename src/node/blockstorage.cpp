@@ -7,6 +7,7 @@
 #include <arith_uint256.h>
 #include <chain.h>
 #include <consensus/consensus.h>
+#include <consensus/tx_check.h>
 #include <consensus/validation.h>
 #include <dbwrapper.h>
 #include <flatfile.h>
@@ -47,6 +48,8 @@ static constexpr uint8_t DB_FLAG{'F'};
 static constexpr uint8_t DB_REINDEX_FLAG{'R'};
 static constexpr uint8_t DB_LAST_BLOCK{'l'};
 static constexpr uint8_t DB_BEST_BLOCK{'B'};
+static constexpr uint8_t DB_WITNESS_FILES{'w'};
+static constexpr uint8_t DB_LAST_WITNESS_FILE{'W'};
 // Keys used in previous version that might still be found in the DB:
 // BlockTreeDB::DB_TXINDEX_BLOCK{'T'};
 // BlockTreeDB::DB_TXINDEX{'t'}
@@ -80,6 +83,26 @@ void BlockTreeDB::ReadReindexing(bool& fReindexing)
 bool BlockTreeDB::ReadLastBlockFile(int& nFile)
 {
     return Read(DB_LAST_BLOCK, nFile);
+}
+
+bool BlockTreeDB::WriteWitnessFileInfo(const std::vector<std::pair<int, const CBlockFileInfo*>>& file_info, int last_file)
+{
+    CDBBatch batch(*this);
+    for (const auto& [file, info] : file_info) {
+        batch.Write(std::make_pair(DB_WITNESS_FILES, file), *info);
+    }
+    batch.Write(DB_LAST_WITNESS_FILE, last_file);
+    return WriteBatch(batch, true);
+}
+
+bool BlockTreeDB::ReadWitnessFileInfo(int file, CBlockFileInfo& info)
+{
+    return Read(std::make_pair(DB_WITNESS_FILES, file), info);
+}
+
+bool BlockTreeDB::ReadLastWitnessFile(int& file)
+{
+    return Read(DB_LAST_WITNESS_FILE, file);
 }
 
 bool BlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo)
@@ -130,6 +153,8 @@ bool BlockTreeDB::LoadBlockIndexGuts(const Consensus::Params& consensusParams, s
                 pindexNew->nFile          = diskindex.nFile;
                 pindexNew->nDataPos       = diskindex.nDataPos;
                 pindexNew->nUndoPos       = diskindex.nUndoPos;
+                pindexNew->nWitnessFile   = diskindex.nWitnessFile;
+                pindexNew->nWitnessPos    = diskindex.nWitnessPos;
                 pindexNew->nVersion       = diskindex.nVersion;
                 pindexNew->hashMerkleRoot = diskindex.hashMerkleRoot;
                 pindexNew->nTime          = diskindex.nTime;
@@ -819,6 +844,19 @@ bool BlockManager::WriteBlockIndexDB()
     if (m_have_compressed_records && !m_block_tree_db->WriteFlag("compressedrecords", true)) {
         return false;
     }
+    if (!m_dirty_witfile_info.empty()) {
+        // Before the index entries that point into the files
+        LOCK(cs_LastBlockFile);
+        std::vector<std::pair<int, const CBlockFileInfo*>> witness_files;
+        witness_files.reserve(m_dirty_witfile_info.size());
+        for (const int file : m_dirty_witfile_info) {
+            witness_files.emplace_back(file, &m_witfile_info[file]);
+        }
+        if (!m_block_tree_db->WriteWitnessFileInfo(witness_files, m_last_witfile)) {
+            return false;
+        }
+        m_dirty_witfile_info.clear();
+    }
     if (!m_block_tree_db->WriteBatchSync(vFiles, m_last_blockfile, vBlocks)) {
         return false;
     }
@@ -862,6 +900,30 @@ bool BlockManager::LoadBlockIndexDB()
             return false;
         }
     }
+
+    // Load witness file info, and check that the files the index points into are there
+    {
+        LOCK(cs_LastBlockFile);
+        if (m_block_tree_db->ReadLastWitnessFile(m_last_witfile)) {
+            m_witfile_info.resize(m_last_witfile + 1);
+            for (int file = 0; file <= m_last_witfile; ++file) {
+                m_block_tree_db->ReadWitnessFileInfo(file, m_witfile_info[file]);
+            }
+            LogPrintf("%s: last witness file = %i, info: %s\n", __func__, m_last_witfile, m_witfile_info[m_last_witfile].ToString());
+        }
+    }
+    std::set<int> witness_files;
+    for (const auto& [_, block_index] : m_block_index) {
+        if (block_index.nStatus & BLOCK_HAVE_WITNESS) {
+            witness_files.insert(block_index.nWitnessFile);
+        }
+    }
+    for (const int file : witness_files) {
+        if (OpenWitnessFile(FlatFilePos(file, 0), true).IsNull()) {
+            return false;
+        }
+    }
+    m_block_tree_db->ReadFlag("prunedwitnessfiles", m_have_pruned_witnesses);
 
     // Check whether we have ever pruned block & undo files
     m_block_tree_db->ReadFlag("prunedblockfiles", m_have_pruned);
@@ -1106,6 +1168,13 @@ bool BlockManager::FlushBlockFile(bool fFinalize, bool finalize_undo)
             success = false;
         }
     }
+    if (!m_witfile_info.empty()) {
+        const FlatFilePos witness_pos_old(m_last_witfile, m_witfile_info[m_last_witfile].nSize);
+        if (!WitnessFileSeq().Flush(witness_pos_old)) {
+            m_opts.notifications.flushError("Flushing witness file to disk failed. This is likely the result of an I/O error.");
+            success = false;
+        }
+    }
     return success;
 }
 
@@ -1116,6 +1185,9 @@ uint64_t BlockManager::CalculateCurrentUsage()
     uint64_t retval = 0;
     for (const CBlockFileInfo& file : m_blockfile_info) {
         retval += file.nSize + file.nUndoSize;
+    }
+    for (const CBlockFileInfo& file : m_witfile_info) {
+        retval += file.nSize;
     }
     return retval;
 }
@@ -1143,6 +1215,16 @@ FlatFileSeq BlockManager::BlockFileSeq() const
 FlatFileSeq BlockManager::UndoFileSeq() const
 {
     return FlatFileSeq(m_opts.blocks_dir, "rev", m_opts.tiny_blk ? 0x10000 /* 64kb */ : UNDOFILE_CHUNK_SIZE);
+}
+
+FlatFileSeq BlockManager::WitnessFileSeq() const
+{
+    return FlatFileSeq(m_opts.blocks_dir, "wit", m_opts.fast_prune ? 0x4000 /* 16kb */ : (m_opts.tiny_blk ? 0x10000 /* 64kb */ : BLOCKFILE_CHUNK_SIZE));
+}
+
+AutoFile BlockManager::OpenWitnessFile(const FlatFilePos& pos, bool fReadOnly) const
+{
+    return AutoFile{WitnessFileSeq().Open(pos, fReadOnly)};
 }
 
 AutoFile BlockManager::OpenBlockFile(const FlatFilePos& pos, bool fReadOnly) const
@@ -1415,7 +1497,13 @@ std::optional<uint256> BlockManager::ReadBlockFromDisk(CBlock& block, const Flat
 
 bool BlockManager::ReadBlockFromDisk(CBlock& block, const CBlockIndex& index) const
 {
-    const FlatFilePos block_pos{WITH_LOCK(cs_main, return index.GetBlockPos())};
+    FlatFilePos block_pos;
+    bool has_witnesses;
+    {
+        LOCK(cs_main);
+        block_pos = index.GetBlockPos();
+        has_witnesses = (index.nStatus & BLOCK_HAVE_WITNESS) != 0;
+    }
 
     const auto hash{ReadBlockFromDisk(block, block_pos)};
     if (!hash) {
@@ -1426,7 +1514,301 @@ bool BlockManager::ReadBlockFromDisk(CBlock& block, const CBlockIndex& index) co
                      index.ToString(), block_pos.ToString());
         return false;
     }
+    if (has_witnesses && !AttachBlockWitnesses(block, index)) {
+        // The block is what its hash says without them. Whoever needs the witnesses finds
+        // from its inputs that they are not there, as for a block whose witnesses were dropped.
+        LogError("ReadBlockFromDisk(CBlock&, CBlockIndex*): the witnesses of %s could not be read; the block is given without them\n", index.ToString());
+    }
     return true;
+}
+
+BlockWitnesses::BlockWitnesses(const CBlock& block, const uint256& hash) : block_hash{hash}
+{
+    for (size_t i = 0; i < block.vtx.size(); ++i) {
+        const CTransaction& tx{*block.vtx[i]};
+        if (!tx.HasWitness()) continue;
+        std::vector<Stack> stacks;
+        stacks.reserve(tx.vin.size());
+        for (const CTxIn& txin : tx.vin) {
+            stacks.push_back(txin.scriptWitness.stack);
+        }
+        txs.emplace_back(static_cast<uint32_t>(i), std::move(stacks));
+    }
+}
+
+bool BlockWitnesses::AttachTo(CBlock& block) const
+{
+    for (const auto& [index, stacks] : txs) {
+        if (index >= block.vtx.size() || stacks.size() != block.vtx[index]->vin.size()) return false;
+    }
+    for (const auto& [index, stacks] : txs) {
+        CMutableTransaction mtx{*block.vtx[index]};
+        for (size_t i = 0; i < stacks.size(); ++i) {
+            mtx.vin[i].scriptWitness.stack = stacks[i];
+        }
+        block.vtx[index] = MakeTransactionRef(std::move(mtx));
+    }
+    return true;
+}
+
+bool BlockManager::FindWitnessPos(FlatFilePos& pos, unsigned int nAddSize, unsigned int nHeight, uint64_t nTime)
+{
+    LOCK(cs_LastBlockFile);
+
+    unsigned int max_file_size{MAX_BLOCKFILE_SIZE};
+    if (m_opts.fast_prune) {
+        max_file_size = std::max<unsigned int>(0x10000, nAddSize + 1);
+    }
+    unsigned int file = m_last_witfile;
+    if (m_witfile_info.size() <= file) m_witfile_info.resize(file + 1);
+    while (m_witfile_info[file].nSize + nAddSize >= max_file_size) {
+        ++file;
+        if (m_witfile_info.size() <= file) m_witfile_info.resize(file + 1);
+    }
+    pos.nFile = file;
+    pos.nPos = m_witfile_info[file].nSize;
+
+    if (static_cast<int>(file) != m_last_witfile) {
+        const FlatFilePos old_pos(m_last_witfile, m_witfile_info[m_last_witfile].nSize);
+        if (!WitnessFileSeq().Flush(old_pos, /*finalize=*/true)) {
+            LogPrintLevel(BCLog::BLOCKSTORAGE, BCLog::Level::Warning, "Failed to flush previous witness file %05i before opening witness file %05i\n", m_last_witfile, file);
+        }
+        m_dirty_witfile_info.insert(m_last_witfile);
+        m_last_witfile = file;
+    }
+
+    m_witfile_info[file].AddBlock(nHeight, nTime);
+    m_witfile_info[file].nSize += nAddSize;
+
+    bool out_of_space;
+    WitnessFileSeq().Allocate(pos, nAddSize, out_of_space);
+    if (out_of_space) {
+        m_opts.notifications.fatalError("Disk space is too low!", _("Disk space is too low!"));
+        return false;
+    }
+    m_dirty_witfile_info.insert(file);
+    return true;
+}
+
+bool BlockManager::SaveBlockWitnesses(const CBlock& block, CBlockIndex& index, bool from_files)
+{
+    AssertLockHeld(::cs_main);
+    if (from_files) {
+        const auto found{m_reindex_witness_pos.find(index.GetBlockHash())};
+        if (found == m_reindex_witness_pos.end()) return true;
+        index.nWitnessFile = found->second.nFile;
+        index.nWitnessPos = found->second.nPos;
+        index.nStatus |= BLOCK_HAVE_WITNESS;
+        m_dirty_blockindex.insert(&index);
+        LOCK(cs_LastBlockFile);
+        CBlockFileInfo& info{m_witfile_info.at(index.nWitnessFile)};
+        // The scan counted the record and its size
+        const unsigned int blocks{info.nBlocks};
+        if (info.nHeightFirst == 0 && info.nHeightLast == 0 && info.nTimeFirst == 0) info.nBlocks = 0;
+        info.AddBlock(index.nHeight, index.GetBlockTime());
+        info.nBlocks = blocks;
+        m_dirty_witfile_info.insert(index.nWitnessFile);
+        return true;
+    }
+    if (index.nStatus & BLOCK_HAVE_WITNESS) return true;
+    const BlockWitnesses witnesses{block, index.GetBlockHash()};
+    if (witnesses.txs.empty()) return true;
+
+    DataStream payload;
+    payload << witnesses;
+    const uint32_t size_field{static_cast<uint32_t>(payload.size())};
+    FlatFilePos pos;
+    if (!FindWitnessPos(pos, payload.size() + BLOCK_SERIALIZATION_HEADER_SIZE, index.nHeight, index.GetBlockTime())) {
+        LogError("%s: FindWitnessPos failed\n", __func__);
+        return false;
+    }
+    AutoFile fileout{OpenWitnessFile(pos)};
+    if (fileout.IsNull()) {
+        m_opts.notifications.fatalError("Failed to write block witnesses");
+        return false;
+    }
+    fileout << GetParams().MessageStart() << size_field;
+    const int64_t payload_pos{FileTell64(fileout.Get())};
+    if (payload_pos < 0) {
+        m_opts.notifications.fatalError("Failed to write block witnesses");
+        return false;
+    }
+    fileout.write(MakeByteSpan(payload));
+
+    index.nWitnessFile = pos.nFile;
+    index.nWitnessPos = payload_pos;
+    index.nStatus |= BLOCK_HAVE_WITNESS;
+    m_dirty_blockindex.insert(&index);
+    return true;
+}
+
+bool BlockManager::AttachBlockWitnesses(CBlock& block, const CBlockIndex& index) const
+{
+    if (!WITH_LOCK(::cs_main, return (index.nStatus & BLOCK_HAVE_WITNESS) != 0)) return true;
+    BlockWitnesses witnesses;
+    if (!ReadBlockWitnesses(witnesses, index)) return false;
+    if (!witnesses.AttachTo(block)) {
+        LogError("%s: the witness record of block %s does not fit it\n", __func__, index.GetBlockHash().ToString());
+        return false;
+    }
+    return true;
+}
+
+CTransactionRef BlockManager::AttachTxWitnesses(const CTransactionRef& tx, const CBlockIndex& index) const
+{
+    if (!CommitsToWitness(*tx) || tx->HasWitness()) return tx;
+    if (!WITH_LOCK(::cs_main, return (index.nStatus & BLOCK_HAVE_WITNESS) != 0)) return tx;
+    BlockWitnesses witnesses;
+    if (!ReadBlockWitnesses(witnesses, index)) return tx;
+    // The record names transactions by their place in the block. The one that is meant is
+    // the one whose witnesses the inputs commit to.
+    for (const auto& [_, stacks] : witnesses.txs) {
+        if (stacks.size() != tx->vin.size()) continue;
+        CMutableTransaction mtx{*tx};
+        for (size_t i = 0; i < stacks.size(); ++i) {
+            mtx.vin[i].scriptWitness.stack = stacks[i];
+        }
+        CTransactionRef with_witnesses{MakeTransactionRef(std::move(mtx))};
+        if (GetWitnessForm(*with_witnesses) == WitnessForm::COMPLETE) return with_witnesses;
+    }
+    return tx;
+}
+
+bool BlockManager::ReadBlockWitnesses(BlockWitnesses& witnesses, const CBlockIndex& index) const
+{
+    const FlatFilePos pos{WITH_LOCK(::cs_main, return (index.nStatus & BLOCK_HAVE_WITNESS) ? FlatFilePos(index.nWitnessFile, index.nWitnessPos) : FlatFilePos())};
+    if (pos.IsNull()) return false;
+
+    AutoFile filein{OpenWitnessFile(RecordHeaderPos(pos), true)};
+    if (filein.IsNull()) {
+        LogError("%s: OpenWitnessFile failed for %s\n", __func__, pos.ToString());
+        return false;
+    }
+    try {
+        MessageStartChars magic;
+        uint32_t size_field;
+        filein >> magic >> size_field;
+        if (magic != GetParams().MessageStart() || size_field > MaxBlockTotalSize(MaxBlockSize())) {
+            LogError("%s: no witness record at %s\n", __func__, pos.ToString());
+            return false;
+        }
+        filein >> witnesses;
+    } catch (const std::exception& e) {
+        LogError("%s: Deserialize or I/O error - %s at %s\n", __func__, e.what(), pos.ToString());
+        return false;
+    }
+    if (witnesses.block_hash != index.GetBlockHash()) {
+        LogError("%s: the witness record at %s is not of block %s\n", __func__, pos.ToString(), index.GetBlockHash().ToString());
+        return false;
+    }
+    return true;
+}
+
+void BlockManager::ScanWitnessFiles()
+{
+    AssertLockHeld(::cs_main);
+    LOCK(cs_LastBlockFile);
+    m_reindex_witness_pos.clear();
+    m_witfile_info.clear();
+    m_last_witfile = 0;
+    for (int file = 0; true; ++file) {
+        if (!fs::exists(WitnessFileSeq().FileName(FlatFilePos(file, 0)))) break;
+        AutoFile filein{OpenWitnessFile(FlatFilePos(file, 0), true)};
+        if (filein.IsNull()) break;
+        m_witfile_info.resize(file + 1);
+        CBlockFileInfo& info{m_witfile_info[file]};
+        const int64_t file_size{static_cast<int64_t>(fs::file_size(WitnessFileSeq().FileName(FlatFilePos(file, 0))))};
+        int64_t offset{0};
+        try {
+            while (offset + static_cast<int64_t>(BLOCK_SERIALIZATION_HEADER_SIZE + uint256::size()) <= file_size) {
+                MessageStartChars magic;
+                uint32_t size_field;
+                uint256 block_hash;
+                filein >> magic >> size_field;
+                // Space that was allocated and not written is zeroes
+                if (magic != GetParams().MessageStart() || size_field < uint256::size() ||
+                    offset + static_cast<int64_t>(BLOCK_SERIALIZATION_HEADER_SIZE) + size_field > file_size) break;
+                filein >> block_hash;
+                filein.ignore(size_field - uint256::size());
+                m_reindex_witness_pos.emplace(block_hash, FlatFilePos(file, offset + BLOCK_SERIALIZATION_HEADER_SIZE));
+                offset += BLOCK_SERIALIZATION_HEADER_SIZE + size_field;
+                ++info.nBlocks;
+            }
+        } catch (const std::exception& e) {
+            LogPrintf("%s: stopped reading wit%05u.dat at %d: %s\n", __func__, file, offset, e.what());
+        }
+        info.nSize = offset;
+        m_last_witfile = file;
+        m_dirty_witfile_info.insert(file);
+    }
+    LogPrintf("%s: %u witness records in %u files\n", __func__, m_reindex_witness_pos.size(), m_witfile_info.size());
+}
+
+void BlockManager::ReindexFinished()
+{
+    AssertLockHeld(::cs_main);
+    m_reindex_witness_pos.clear();
+}
+
+int BlockManager::PruneWitnessFiles(int below_height)
+{
+    AssertLockHeld(::cs_main);
+    LOCK(cs_LastBlockFile);
+    std::set<int> files;
+    for (int file = 0; file < static_cast<int>(m_witfile_info.size()); ++file) {
+        const CBlockFileInfo& info{m_witfile_info[file]};
+        if (file == m_last_witfile || info.nSize == 0) continue;
+        if (static_cast<int>(info.nHeightLast) >= below_height) continue;
+        files.insert(file);
+    }
+    if (files.empty()) return 0;
+
+    for (auto& [_, index] : m_block_index) {
+        if ((index.nStatus & BLOCK_HAVE_WITNESS) && files.count(index.nWitnessFile)) {
+            index.nStatus &= ~BLOCK_HAVE_WITNESS;
+            index.nWitnessFile = 0;
+            index.nWitnessPos = 0;
+            m_dirty_blockindex.insert(&index);
+        }
+    }
+    for (const int file : files) {
+        m_witfile_info[file] = CBlockFileInfo{};
+        m_dirty_witfile_info.insert(file);
+    }
+    NoteWitnessesDropped();
+    // The index is written before the files go, as for block files
+    if (!WriteBlockIndexDB()) {
+        m_opts.notifications.fatalError("Failed to write to block index database");
+        return 0;
+    }
+    std::error_code ec;
+    for (const int file : files) {
+        if (fs::remove(WitnessFileSeq().FileName(FlatFilePos(file, 0)), ec)) {
+            LogPrint(BCLog::BLOCKSTORAGE, "Prune: %s deleted wit%05u.dat\n", __func__, file);
+        }
+    }
+    return files.size();
+}
+
+void BlockManager::NoteWitnessesDropped()
+{
+    if (m_have_pruned_witnesses) return;
+    m_block_tree_db->WriteFlag("prunedwitnessfiles", true);
+    m_have_pruned_witnesses = true;
+}
+
+void BlockManager::ForgetBlockData(CBlockIndex& index)
+{
+    AssertLockHeld(::cs_main);
+    // From here on the index has a block that was received and has no data, as after pruning
+    NoteWitnessesDropped();
+    index.nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO | BLOCK_HAVE_WITNESS);
+    index.nFile = 0;
+    index.nDataPos = 0;
+    index.nUndoPos = 0;
+    index.nWitnessFile = 0;
+    index.nWitnessPos = 0;
+    m_dirty_blockindex.insert(&index);
 }
 
 std::optional<uint32_t> BlockManager::StoredBlockSizeField(const FlatFilePos& pos) const
@@ -1502,6 +1884,7 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
 
         // -reindex
         if (fReindex) {
+            WITH_LOCK(::cs_main, chainman.m_blockman.ScanWitnessFiles());
             int nFile = 0;
             // Map of disk positions for blocks with unknown parent (only used for reindex);
             // parent hash -> child disk position, multiple children can have the same parent.
@@ -1524,6 +1907,7 @@ void ImportBlocks(ChainstateManager& chainman, std::vector<fs::path> vImportFile
                 nFile++;
             }
             WITH_LOCK(::cs_main, chainman.m_blockman.m_block_tree_db->WriteReindexing(false));
+            WITH_LOCK(::cs_main, chainman.m_blockman.ReindexFinished());
             fReindex = false;
             LogPrintf("Reindexing finished\n");
             // To avoid ending up in a situation without genesis block, re-try initializing (no-op if reindexing worked):

@@ -4,6 +4,8 @@
 
 #include <pqsig/pqscript.h>
 
+#include <algorithm>
+
 #include <primitives/transaction.h>
 
 #include <script/interpreter.h>
@@ -112,29 +114,19 @@ std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scrip
 
 bool HasPQSpendShape(const CTxIn& txin)
 {
-    CScript::const_iterator pc{txin.scriptSig.begin()};
-    opcodetype opcode;
-    std::vector<unsigned char> element, last;
-    while (pc < txin.scriptSig.end()) {
-        if (!txin.scriptSig.GetOp(pc, opcode, element) || opcode > OP_PUSHDATA4) return false;
-        last.swap(element);
-    }
+    if (!txin.scriptSig.IsWitnessCommitment() || txin.scriptWitness.stack.size() < 2) return false;
+    const std::vector<unsigned char>& last{txin.scriptWitness.stack.back()};
     if (last.size() < PQ_CONTROL_BASE_SIZE) return false;
     if ((last.size() - PQ_CONTROL_BASE_SIZE) % PQ_CONTROL_NODE_SIZE != 0) return false;
     if ((last.size() - PQ_CONTROL_BASE_SIZE) / PQ_CONTROL_NODE_SIZE > PQ_CONTROL_MAX_NODE_COUNT) return false;
     return (last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1;
 }
 
-bool MayCarryStatefulSignature(const CScript& script_sig)
+bool MayCarryStatefulSignature(const CScriptWitness& witness)
 {
-    CScript::const_iterator pc{script_sig.begin()};
-    opcodetype opcode;
-    std::vector<unsigned char> element;
-    while (pc < script_sig.end()) {
-        if (!script_sig.GetOp(pc, opcode, element)) return false;
-        if (element.size() > shrincs::STATEFUL_SIG_SIZE_MIN && element.size() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1) return true;
-    }
-    return false;
+    return std::any_of(witness.stack.begin(), witness.stack.end(), [](const std::vector<unsigned char>& item) {
+        return item.size() > shrincs::STATEFUL_SIG_SIZE_MIN && item.size() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1;
+    });
 }
 
 CScript ScriptForMerkleRoot(const uint256& root)

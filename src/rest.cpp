@@ -347,7 +347,7 @@ static bool rest_block(const CoreContext& context,
     switch (rf) {
     case RESTResponseFormat::BINARY: {
         DataStream ssBlock;
-        ssBlock << TX_NO_WITNESS(block);
+        ssBlock << (RPCSerializationWithoutWitness() ? TX_NO_WITNESS : TX_WITH_WITNESS)(block);
         std::string binaryBlock = ssBlock.str();
         req->WriteHeader("Content-Type", "application/octet-stream");
         req->WriteReply(HTTP_OK, binaryBlock);
@@ -356,7 +356,7 @@ static bool rest_block(const CoreContext& context,
 
     case RESTResponseFormat::HEX: {
         DataStream ssBlock;
-        ssBlock << TX_NO_WITNESS(block);
+        ssBlock << (RPCSerializationWithoutWitness() ? TX_NO_WITNESS : TX_WITH_WITNESS)(block);
         std::string strHex = HexStr(ssBlock) + "\n";
         req->WriteHeader("Content-Type", "text/plain");
         req->WriteReply(HTTP_OK, strHex);
@@ -768,7 +768,7 @@ static bool rest_tx(const CoreContext& context, HTTPRequest* req, const std::str
     switch (rf) {
     case RESTResponseFormat::BINARY: {
         DataStream ssTx;
-        ssTx << TX_NO_WITNESS(tx);
+        ssTx << (RPCSerializationWithoutWitness() ? TX_NO_WITNESS : TX_WITH_WITNESS)(tx);
 
         std::string binaryTx = ssTx.str();
         req->WriteHeader("Content-Type", "application/octet-stream");
@@ -778,7 +778,7 @@ static bool rest_tx(const CoreContext& context, HTTPRequest* req, const std::str
 
     case RESTResponseFormat::HEX: {
         DataStream ssTx;
-        ssTx << TX_NO_WITNESS(tx);
+        ssTx << (RPCSerializationWithoutWitness() ? TX_NO_WITNESS : TX_WITH_WITNESS)(tx);
 
         std::string strHex = HexStr(ssTx) + "\n";
         req->WriteHeader("Content-Type", "text/plain");
@@ -788,7 +788,7 @@ static bool rest_tx(const CoreContext& context, HTTPRequest* req, const std::str
 
     case RESTResponseFormat::JSON: {
         UniValue objTx(UniValue::VOBJ);
-        TxToUniv(*tx, /*block_hash=*/hashBlock, /*entry=*/objTx);
+        TxToUniv(*tx, /*block_hash=*/hashBlock, /*entry=*/objTx, /*include_hex=*/true, /*hex_without_witness=*/RPCSerializationWithoutWitness());
         std::string strJSON = objTx.write() + "\n";
         req->WriteHeader("Content-Type", "application/json");
         req->WriteReply(HTTP_OK, strJSON);

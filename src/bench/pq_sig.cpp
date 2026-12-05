@@ -107,7 +107,8 @@ struct BenchSpend {
             assert(hashed);
             std::vector<unsigned char> sig{sign(sighash, i)};
             sig.push_back(SIGHASH_ALL);
-            tx.vin[i].scriptSig = CScript{} << sig << std::vector<unsigned char>{m_leaf.script.begin(), m_leaf.script.end()} << m_leaf.control;
+            tx.vin[i].scriptWitness.stack = {sig, std::vector<unsigned char>{m_leaf.script.begin(), m_leaf.script.end()}, m_leaf.control};
+            tx.vin[i].scriptSig = WitnessCommitmentScript(tx.vin[i].scriptWitness);
         }
     }
 
@@ -125,7 +126,7 @@ struct BenchSpend {
     bool Verify(size_t in) const
     {
         const MutableTransactionSignatureChecker checker{&tx, static_cast<unsigned int>(in), spent[in].nValue, txdata, MissingDataBehavior::ASSERT_FAIL};
-        return VerifyScript(tx.vin[in].scriptSig, spent[in].scriptPubKey, PQ_BENCH_FLAGS, checker);
+        return VerifyScript(tx.vin[in].scriptSig, spent[in].scriptPubKey, &tx.vin[in].scriptWitness, PQ_BENCH_FLAGS, checker);
     }
 
     size_t InputSize(size_t in) const { return ::GetSerializeSize(tx.vin[in]); }
@@ -302,7 +303,7 @@ void PQVerifyBlockOfShrincsSpends(benchmark::Bench& bench)
             txdata.Init(spend.tx, std::vector<CTxOut>{spend.spent}, /*force=*/false);
             for (size_t in = 0; in < spend.tx.vin.size(); ++in) {
                 const MutableTransactionSignatureChecker checker{&spend.tx, static_cast<unsigned int>(in), spend.spent[in].nValue, txdata, MissingDataBehavior::ASSERT_FAIL};
-                const bool ok{VerifyScript(spend.tx.vin[in].scriptSig, spend.spent[in].scriptPubKey, PQ_BENCH_FLAGS, checker)};
+                const bool ok{VerifyScript(spend.tx.vin[in].scriptSig, spend.spent[in].scriptPubKey, &spend.tx.vin[in].scriptWitness, PQ_BENCH_FLAGS, checker)};
                 assert(ok);
             }
         }

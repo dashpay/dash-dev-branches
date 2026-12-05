@@ -89,7 +89,7 @@ bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Co
  * change to what these rules accept in a block, so that a node connects again the blocks that
  * a version with other rules connected.
  */
-inline constexpr int32_t PQ_RULES_REVISION{5}; // a change here needs a new row in the table of pq_script_tests.cpp
+inline constexpr int32_t PQ_RULES_REVISION{6}; // a change here needs a new row in the table of pq_script_tests.cpp
 
 /**
  * Identifies everything besides the chain that the post-quantum rules read when a block is

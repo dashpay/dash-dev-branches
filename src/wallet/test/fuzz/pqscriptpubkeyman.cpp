@@ -81,7 +81,15 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     if (provider.ConsumeBool()) (void)man.CommitLoad();
     if (provider.ConsumeBool()) man.SetSeedGeneratedHere(ConsumeUInt256(provider));
 
-    const CScript script_sig{ConsumeScript(provider)};
+    // An input as a wallet is shown it: with a witness and the scriptSig that commits to it,
+    // or without the witness, as a node that has dropped it has the transaction
+    CTxIn spending_input;
+    LIMITED_WHILE(provider.ConsumeBool(), 6)
+    {
+        spending_input.scriptWitness.stack.push_back(provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 700)));
+    }
+    spending_input.scriptSig = WitnessCommitmentScript(spending_input.scriptWitness);
+    if (provider.ConsumeBool()) spending_input.scriptWitness.SetNull();
     for (const auto& info : man.ListAddresses()) {
         assert(man.IsMine(info.script) == ISMINE_SPENDABLE);
         const auto solving{man.GetSolvingProvider(info.script)};
@@ -97,7 +105,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
             }
         }
         WalletBatch batch{wallet.GetDatabase()};
-        man.ObserveSpend(batch, info.script, script_sig);
+        man.ObserveSpend(batch, info.script, spending_input);
         (void)man.MarkUnusedAddresses(batch, info.script, std::nullopt);
         man.NotePaymentInBlock(info.script, provider.ConsumeIntegralInRange<int>(0, 1000));
     }

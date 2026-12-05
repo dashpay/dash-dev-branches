@@ -212,21 +212,27 @@ FUZZ_TARGET(pq_script_spend, .init = initialize_pq)
     const size_t outputs{provider.ConsumeIntegralInRange<size_t>(0, 2)};
     for (size_t i = 0; i < outputs; ++i) tx.vout.emplace_back(ConsumeMoney(provider), CScript{} << OP_TRUE);
 
-    CScript script_sig;
+    CScriptWitness witness;
     LIMITED_WHILE(provider.ConsumeBool(), 8)
     {
         CallOneOf(
             provider,
-            [&] { script_sig << provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 80)); },
+            [&] { witness.stack.push_back(provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 80))); },
             [&] {
                 std::vector<uint8_t> sig{provider.ConsumeBool() ? valid.shrincs_stateful : valid.slhdsa};
                 sig.push_back(provider.ConsumeIntegral<uint8_t>());
-                script_sig << sig;
-            },
-            [&] { script_sig << static_cast<opcodetype>(provider.ConsumeIntegral<uint8_t>()); });
+                witness.stack.push_back(std::move(sig));
+            });
     }
-    if (provider.ConsumeBool()) script_sig << std::vector<unsigned char>{leaf.begin(), leaf.end()} << control;
+    if (provider.ConsumeBool()) {
+        witness.stack.emplace_back(leaf.begin(), leaf.end());
+        witness.stack.push_back(control);
+    }
+    // The scriptSig that commits to the witness, or something else
+    const CScript script_sig{provider.ConsumeBool() ? WitnessCommitmentScript(witness) : ConsumeScript(provider)};
+    if (provider.ConsumeBool()) witness.stack.push_back(provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 80)));
     tx.vin[in].scriptSig = script_sig;
+    tx.vin[in].scriptWitness = witness;
 
     unsigned int flags{provider.ConsumeIntegral<unsigned int>() | SCRIPT_VERIFY_PQ};
     // Callers never ask for a clean stack without P2SH, and the interpreter relies on it
@@ -236,19 +242,21 @@ FUZZ_TARGET(pq_script_spend, .init = initialize_pq)
     txdata.Init(tx, with_spent ? std::vector<CTxOut>{spent} : std::vector<CTxOut>{}, /*force=*/provider.ConsumeBool());
     const MutableTransactionSignatureChecker checker{&tx, static_cast<unsigned int>(in), spent[in].nValue, txdata, MissingDataBehavior::FAIL};
     ScriptError err;
-    const bool ok{VerifyScript(script_sig, spent[in].scriptPubKey, flags, checker, &err)};
+    const bool ok{VerifyScript(script_sig, spent[in].scriptPubKey, &witness, flags, checker, &err)};
     assert(ok == (err == SCRIPT_ERR_OK));
+    // Nothing is spent but through the scriptSig that commits to the witness it is spent with
+    if (ok) assert(script_sig == WitnessCommitmentScript(witness));
     ScriptError err_again;
-    assert(VerifyScript(script_sig, spent[in].scriptPubKey, flags, checker, &err_again) == ok);
+    assert(VerifyScript(script_sig, spent[in].scriptPubKey, &witness, flags, checker, &err_again) == ok);
     assert(err == err_again);
     // Whatever passes with more rules passes with fewer of the rules that only restrict
     if (ok) {
         const unsigned int relaxed{flags & ~(SCRIPT_VERIFY_ECDSA_RETIRED | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ)};
-        assert(VerifyScript(script_sig, spent[in].scriptPubKey, relaxed, checker));
+        assert(VerifyScript(script_sig, spent[in].scriptPubKey, &witness, relaxed, checker));
     }
     // Without the post-quantum rules the output is what it was before them: no witness-like
     // program, so its spend does not run the leaf at all.
-    (void)VerifyScript(script_sig, spent[in].scriptPubKey, flags & ~SCRIPT_VERIFY_PQ, checker);
+    (void)VerifyScript(script_sig, spent[in].scriptPubKey, &witness, flags & ~SCRIPT_VERIFY_PQ, checker);
 
     // The policy and standardness helpers take the same untrusted scripts
     std::vector<std::vector<unsigned char>> solutions;

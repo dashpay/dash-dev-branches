@@ -340,10 +340,47 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
     }
 
     // Size limits
-    if (fDIP0001Active_context && ::GetSerializeSize(tx) > MAX_STANDARD_TX_SIZE)
+    if (fDIP0001Active_context && ::GetSerializeSize(TX_NO_WITNESS(tx)) > MAX_TX_BASE_SIZE)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-oversize");
 
     return true;
+}
+
+/**
+ * The rules about the witnesses of a transaction that need to know whether witnesses are
+ * active for the block it would be in, and nothing of the coins it spends. A transaction
+ * that fails for its witnesses alone may be valid under the same txid with other bytes
+ * around it: the result says so, and the caller must not remember the txid as invalid.
+ */
+static bool CheckTransactionWitness(const CTransaction& tx, TxValidationState& state, bool witness_active, bool allow_stripped)
+{
+    if (!witness_active) {
+        if (tx.HasWitness()) return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-premature", "witness before witnesses are active");
+        return true;
+    }
+    switch (GetWitnessForm(tx)) {
+    case WitnessForm::COMPLETE:
+        break;
+    case WitnessForm::STRIPPED:
+        if (!allow_stripped) return state.Invalid(TxValidationResult::TX_WITNESS_STRIPPED, "bad-witness-missing", "an input commits to a witness that is not there");
+        break;
+    case WitnessForm::MALFORMED:
+        return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-commitment", "a witness does not match the commitment of its input");
+    }
+    if (GetTransactionWeight(tx) > static_cast<int32_t>(MAX_TX_WEIGHT)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-overweight");
+    }
+    return true;
+}
+
+bool HasAllWitnesses(const CBlock& block)
+{
+    return std::all_of(block.vtx.begin(), block.vtx.end(), [](const CTransactionRef& tx) { return GetWitnessForm(*tx) == WitnessForm::COMPLETE; });
+}
+
+BlockCostLimits GetBlockCostLimits(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    return BlockCostLimitsForSize(MaxBlockSize(DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0001)));
 }
 
 // Returns the script flags which should be checked for a given block
@@ -853,6 +890,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false;
     }
 
+    // Before anything is looked up or remembered under the txid: a copy without its
+    // witnesses, or with other ones, has the txid of the transaction it is a copy of.
+    const bool pq_active{GetPQRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman).pq_active};
+    if (!pq_active && tx.HasWitness()) {
+        // A peer whose tip is a block ahead may send it. It is looked at again when the tip moves.
+        return state.Invalid(TxValidationResult::TX_RECENT_CONSENSUS_CHANGE, "bad-witness-premature", "witness before witnesses are active");
+    }
+    if (!CheckTransactionWitness(tx, state, /*witness_active=*/pq_active, /*allow_stripped=*/false)) {
+        return false;
+    }
+
     if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_QUORUM_COMMITMENT) {
         // quorum commitment is not allowed outside of blocks
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "qc-not-allowed");
@@ -864,7 +912,6 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
-    const bool pq_active{GetPQRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman).pq_active};
     if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, pq_active)) {
         return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
@@ -1859,7 +1906,7 @@ std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const C
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         const CTxOut& txout{txdata.m_spent_outputs[i]};
         bool rests_on_ecdsa_alone{false};
-        if (!VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
+        if (!VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, &tx.vin[i].scriptWitness, flags,
                           TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL), nullptr, &rests_on_ecdsa_alone)) {
             return std::nullopt;
         }
@@ -2055,12 +2102,12 @@ static std::optional<TxValidationState> CheckRefusedPQSpend(Chainstate& active_c
     static constexpr size_t MAX_INPUTS{MAX_STANDARD_TX_SIZE / 148};
     static constexpr unsigned int MAX_SIGNATURE_CHECKS{4};
 
-    if (!pqsig::AreOutputsActiveAtTip() || tx.IsCoinBase() || tx.GetTotalSize() > MAX_STANDARD_TX_SIZE || tx.vin.size() > MAX_INPUTS) return std::nullopt;
+    if (!pqsig::AreOutputsActiveAtTip() || tx.IsCoinBase() || GetTransactionWeight(tx) >= MAX_STANDARD_TX_WEIGHT || tx.vin.size() > MAX_INPUTS) return std::nullopt;
     const bool judged_by_its_scripts{refused.GetResult() == TxValidationResult::TX_CONSENSUS || refused.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE};
     const bool node_has_it{refused.GetResult() == TxValidationResult::TX_CONFLICT &&
                            (refused.GetRejectReason() == "txn-already-in-mempool" || refused.GetRejectReason() == "txn-already-known")};
     if (!refused.IsInvalid() || judged_by_its_scripts || node_has_it) return std::nullopt;
-    const auto may_carry{[](const CTxIn& txin) { return pqsig::HasPQSpendShape(txin) && pqsig::MayCarryStatefulSignature(txin.scriptSig); }};
+    const auto may_carry{[](const CTxIn& txin) { return pqsig::HasPQSpendShape(txin) && pqsig::MayCarryStatefulSignature(txin.scriptWitness); }};
     if (std::none_of(tx.vin.begin(), tx.vin.end(), may_carry)) return std::nullopt;
 
     std::vector<CTxOut> spent_outputs;
@@ -2100,7 +2147,7 @@ static std::optional<TxValidationState> CheckRefusedPQSpend(Chainstate& active_c
         if (!spent.scriptPubKey.IsPayToMerkleRoot() || !may_carry(tx.vin[i])) continue;
         ScriptError error{SCRIPT_ERR_UNKNOWN_ERROR};
         ++scripts_run;
-        if (VerifyScript(tx.vin[i].scriptSig, spent.scriptPubKey, flags, RefusedSpendSignatureChecker{&tx, i, spent.nValue, txdata, shared}, &error)) continue;
+        if (VerifyScript(tx.vin[i].scriptSig, spent.scriptPubKey, &tx.vin[i].scriptWitness, flags, RefusedSpendSignatureChecker{&tx, i, spent.nValue, txdata, shared}, &error)) continue;
         if (!shared.out_of_checks) {
             // As CheckInputScripts has it for these flags, none of which is a matter of policy
             failed.emplace();
@@ -2542,7 +2589,8 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
 
 bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
-    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, *txdata, cacheStore), &error, &m_rests_on_ecdsa_alone);
+    const CScriptWitness *witness = &ptxTo->vin[nIn].scriptWitness;
+    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, witness, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, *txdata, cacheStore), &error, &m_rests_on_ecdsa_alone);
 }
 
 static CuckooCache::cache<uint256, SignatureCacheHasher> g_scriptExecutionCache;
@@ -3303,6 +3351,17 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     const bool fV24Active_context{DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_V24)};
     const bool pq_active{(flags & SCRIPT_VERIFY_PQ) != 0};
+    if (pq_active && fScriptChecks) {
+        // The scripts cannot be run on a block that was stored without its witnesses, and they
+        // must not be taken from the cache of scripts that ran: its entries are found by txid,
+        // which is the same without the witnesses. The block is not invalid; its data is.
+        for (const auto& tx : block.vtx) {
+            if (GetWitnessForm(*tx) != WitnessForm::COMPLETE) {
+                return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-witness-missing",
+                                     strprintf("witnesses of %s are needed to connect the block and are not stored", tx->GetHash().ToString()));
+            }
+        }
+    }
     const CPubKey pq_tripwire_key{pqsig::TripwirePubKeyFor(params.GetConsensus())};
     bool pq_tripwire_spent{false};
     for (unsigned int i = 0; i < block.vtx.size(); i++)
@@ -3678,6 +3737,17 @@ bool Chainstate::FlushStateToDisk(
                     m_blockman.m_block_tree_db->WriteFlag("prunedblockfiles", true);
                     m_blockman.m_have_pruned = true;
                 }
+            }
+        }
+        if (const int depth{m_blockman.GetWitnessPruneDepth()}; depth > 0 && !fReindex && !node::fImporting) {
+            // Witnesses are dropped below every chain that this node still connects blocks
+            // to: a block that is connected with its scripts needs them.
+            int lowest_tip{m_chain.Height()};
+            for (const Chainstate* chainstate : m_chainman.GetAll()) {
+                lowest_tip = std::min(lowest_tip, chainstate->m_chain.Height());
+            }
+            if (lowest_tip > depth && m_blockman.PruneWitnessFiles(lowest_tip - depth + 1) > 0) {
+                LogPrint(BCLog::PRUNE, "Dropped the witnesses of blocks below height %d\n", lowest_tip - depth + 1);
             }
         }
         const auto nNow{SteadyClock::now()};
@@ -4183,7 +4253,9 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     // Read block from disk.
     const auto time_1{SteadyClock::now()};
     std::shared_ptr<const CBlock> pthisBlock;
-    if (!pblock) {
+    // A block that was read from a block file is at hand without its witnesses, which are
+    // stored apart: it is read again with them.
+    if (!pblock || (IsTxWitnessKnown() && !HasAllWitnesses(*pblock))) {
         std::shared_ptr<CBlock> pblockNew = std::make_shared<CBlock>();
         if (!m_blockman.ReadBlockFromDisk(*pblockNew, *pindexNew)) {
             return FatalError(m_chainman.GetNotifications(), state, "Failed to read block");
@@ -4222,6 +4294,10 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
             m_special_tx.DiscardDeterministicMNBlock(pindexNew->GetBlockHash());
             if (state.IsInvalid())
                 InvalidBlockFound(pindexNew, state);
+            if (state.IsInvalid() && state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
+                // What is stored is not enough to connect the block. Have it fetched again.
+                m_blockman.ForgetBlockData(*pindexNew);
+            }
             LogError("%s: ConnectBlock %s failed, %s\n", __func__, pindexNew->GetBlockHash().ToString(), state.ToString());
             return false;
         }
@@ -5251,11 +5327,20 @@ bool IsBlockMutated(const CBlock& block)
         // Note: This is not a consensus change as this only applies to blocks that
         // don't have a coinbase transaction and would therefore already be invalid.
         return std::any_of(block.vtx.begin(), block.vtx.end(),
-                           [](auto& tx) { return ::GetSerializeSize(*tx) == 64; });
+                           [](auto& tx) { return ::GetSerializeSize(TX_NO_WITNESS(*tx)) == 64; });
     } else {
         // Theoretically it is still possible for a block with a 64 byte
         // coinbase transaction to be mutated but we neglect that possibility
         // here as it requires at least 224 bits of work.
+    }
+
+    // The Merkle root commits to the witnesses through the inputs that have one. A block that
+    // came without them, or with others, is not what the header is of. This needs no context:
+    // no input of a transaction in a block has the scriptSig that says "witness" for any
+    // other reason, because that scriptSig fails when it is executed.
+    if (IsTxWitnessKnown() && !HasAllWitnesses(block)) {
+        LogPrint(BCLog::VALIDATION, "Block mutated: witnesses missing or not the block's\n");
+        return true;
     }
 
     return false;
@@ -5331,7 +5416,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const ChainstateManager& chainman, const CBlockIndex* pindexPrev) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const ChainstateManager& chainman, const CBlockIndex* pindexPrev, bool allow_stripped = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     // TODO: validate - why do we need this cs_main ?
     AssertLockHeld(::cs_main);
@@ -5351,10 +5436,30 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
 
+    const bool witness_active{GetPQRetirementState(pindexPrev, chainman).pq_active};
+
+    // The witnesses first: whether they are the block's is a question about the bytes that
+    // came, not about the block, and a block that fails here is not marked invalid.
+    for (const auto& tx : block.vtx) {
+        TxValidationState tx_state;
+        if (!CheckTransactionWitness(*tx, tx_state, witness_active, allow_stripped)) {
+            const bool mutated{tx_state.GetResult() == TxValidationResult::TX_WITNESS_MUTATED || tx_state.GetResult() == TxValidationResult::TX_WITNESS_STRIPPED};
+            return state.Invalid(mutated ? BlockValidationResult::BLOCK_MUTATED : BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
+                                 strprintf("Witness check failed (tx hash %s) %s", tx->GetHash().ToString(), tx_state.GetDebugMessage()));
+        }
+    }
+
     // Size limits
     unsigned int nMaxBlockSize = MaxBlockSize(fDIP0001Active_context);
-    if (block.vtx.empty() || block.vtx.size() > nMaxBlockSize || ::GetSerializeSize(block) > nMaxBlockSize)
+    if (witness_active) {
+        const BlockCostLimits limits{GetBlockCostLimits(pindexPrev, chainman)};
+        if (block.vtx.empty() || block.vtx.size() > nMaxBlockSize || GetBlockWeight(block) > limits.max_weight)
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", "weight limit failed");
+        if (GetBlockWitnessSize(block) > limits.max_witness_size)
+            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-witness-length", "witness size limit failed");
+    } else if (block.vtx.empty() || block.vtx.size() > nMaxBlockSize || ::GetSerializeSize(block) > nMaxBlockSize) {
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length", "size limits failed");
+    }
 
     // Check that all transactions are finalized and not over-sized
     // Also count sigops
@@ -5621,8 +5726,10 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     const CChainParams& params{GetParams()};
 
+    // A block read from this node's own files may lack witnesses that the node has dropped.
+    // Whether it can be connected without them is found out when it is connected.
     if (!CheckBlock(block, state, params.GetConsensus(), true, true, &hash) ||
-        !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
+        !ContextualCheckBlock(block, state, *this, pindex->pprev, /*allow_stripped=*/dbp != nullptr)) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
             m_blockman.m_dirty_blockindex.insert(pindex);
@@ -5642,6 +5749,10 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         FlatFilePos blockPos{m_blockman.SaveBlockToDisk(block, pindex->nHeight, dbp)};
         if (blockPos.IsNull()) {
             state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
+            return false;
+        }
+        if (!m_blockman.SaveBlockWitnesses(block, *pindex, /*from_files=*/dbp != nullptr)) {
+            state.Error(strprintf("%s: Failed to write the witnesses of the new block to disk", __func__));
             return false;
         }
         ReceivedBlockTransactions(block, pindex, blockPos);
@@ -6537,7 +6648,7 @@ void ChainstateManager::CheckBlockIndex()
         // HAVE_DATA is only equivalent to nTx > 0 (or VALID_TRANSACTIONS) if no pruning has occurred.
         // Unless these indexes are assumed valid and pending block download on a
         // background chainstate.
-        if (!m_blockman.m_have_pruned && !pindex->IsAssumedValid()) {
+        if (!m_blockman.MayLackReceivedBlockData() && !pindex->IsAssumedValid()) {
             // If we've never pruned, then HAVE_DATA should be equivalent to nTx > 0
             assert(!(pindex->nStatus & BLOCK_HAVE_DATA) == (pindex->nTx == 0));
             if (pindexFirstAssumeValid == nullptr) {
@@ -6626,7 +6737,7 @@ void ChainstateManager::CheckBlockIndex()
         if (pindexFirstMissing == nullptr) assert(!foundInUnlinked); // We aren't missing data for any parent -- cannot be in m_blocks_unlinked.
         if (pindex->pprev && (pindex->nStatus & BLOCK_HAVE_DATA) && pindexFirstNeverProcessed == nullptr && pindexFirstMissing != nullptr) {
             // We HAVE_DATA for this block, have received data for all parents at some point, but we're currently missing data for some parent.
-            assert(m_blockman.m_have_pruned || pindexFirstAssumeValid != nullptr); // We must have pruned, or else we're using a snapshot (causing us to have faked the received data for some parent(s)).
+            assert(m_blockman.MayLackReceivedBlockData() || pindexFirstAssumeValid != nullptr); // We must have pruned, or else we're using a snapshot (causing us to have faked the received data for some parent(s)).
             // This block may have entered m_blocks_unlinked if:
             //  - it has a descendant that at some point had more work than the
             //    tip, and

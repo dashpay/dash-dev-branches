@@ -9,6 +9,11 @@
 #include <consensus/amount.h>
 #include <primitives/transaction.h>
 #include <consensus/validation.h>
+#include <script/interpreter.h>
+#include <span.h>
+#include <uint256.h>
+
+#include <algorithm>
 
 bool CheckTransaction(const CTransaction& tx, TxValidationState& state)
 {
@@ -71,4 +76,30 @@ bool CheckTransaction(const CTransaction& tx, TxValidationState& state)
     }
 
     return true;
+}
+
+WitnessForm GetWitnessForm(const CTransaction& tx)
+{
+    if (tx.IsCoinBase()) return tx.HasWitness() ? WitnessForm::MALFORMED : WitnessForm::COMPLETE;
+    bool stripped{false};
+    for (const CTxIn& txin : tx.vin) {
+        const bool has_witness{!txin.scriptWitness.IsNull()};
+        if (!txin.scriptSig.IsWitnessCommitment()) {
+            if (has_witness) return WitnessForm::MALFORMED;
+            continue;
+        }
+        if (!has_witness) {
+            stripped = true;
+            continue;
+        }
+        const uint256 committed{Span{txin.scriptSig}.subspan(WITNESS_COMMITMENT_SIZE - WITNESS_HASH_SIZE)};
+        if (ComputeWitnessHash(txin.scriptWitness) != committed) return WitnessForm::MALFORMED;
+    }
+    return stripped ? WitnessForm::STRIPPED : WitnessForm::COMPLETE;
+}
+
+bool CommitsToWitness(const CTransaction& tx)
+{
+    if (tx.IsCoinBase()) return false;
+    return std::any_of(tx.vin.begin(), tx.vin.end(), [](const CTxIn& txin) { return txin.scriptSig.IsWitnessCommitment(); });
 }

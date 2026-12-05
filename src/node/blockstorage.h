@@ -53,6 +53,9 @@ public:
     bool WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*>>& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo);
     bool ReadBlockFileInfo(int nFile, CBlockFileInfo& info);
     bool ReadLastBlockFile(int& nFile);
+    bool WriteWitnessFileInfo(const std::vector<std::pair<int, const CBlockFileInfo*>>& file_info, int last_file);
+    bool ReadWitnessFileInfo(int file, CBlockFileInfo& info);
+    bool ReadLastWitnessFile(int& file);
     bool WriteReindexing(bool fReindexing);
     void ReadReindexing(bool& fReindexing);
     bool WriteFlag(const std::string& name, bool fValue);
@@ -101,6 +104,27 @@ struct CBlockIndexWorkComparator {
 struct CBlockIndexHeightOnlyComparator {
     /* Only compares the height of two block indices, doesn't try to tie-break */
     bool operator()(const CBlockIndex* pa, const CBlockIndex* pb) const;
+};
+
+/**
+ * The witnesses of the transactions of a block, as a record of a witness file
+ * (wit?????.dat). Block files hold blocks without them, so that a node can drop the
+ * witnesses of old blocks and keep everything a transaction id is the hash of.
+ */
+struct BlockWitnesses {
+    using Stack = std::vector<std::vector<unsigned char>>;
+
+    uint256 block_hash;
+    //! For each transaction that has a witness: its index in the block and the witness of each of its inputs
+    std::vector<std::pair<uint32_t, std::vector<Stack>>> txs;
+
+    SERIALIZE_METHODS(BlockWitnesses, obj) { READWRITE(obj.block_hash, obj.txs); }
+
+    explicit BlockWitnesses() = default;
+    explicit BlockWitnesses(const CBlock& block, const uint256& hash);
+
+    /** Give the transactions of a block their witnesses. False if the record does not fit the block. */
+    bool AttachTo(CBlock& block) const;
 };
 
 struct PruneLockInfo {
@@ -200,6 +224,21 @@ private:
 
     /** Dirty block file entries. */
     std::set<int> m_dirty_fileinfo;
+
+    /** The witness files, as m_blockfile_info has the block files. Guarded by cs_LastBlockFile. */
+    std::vector<CBlockFileInfo> m_witfile_info;
+    int m_last_witfile = 0;
+    std::set<int> m_dirty_witfile_info;
+
+    /**
+     * Where the witness files have the witnesses of a block, by block hash, while the block
+     * index is rebuilt from the files (-reindex). Empty at any other time.
+     */
+    std::map<uint256, FlatFilePos> m_reindex_witness_pos GUARDED_BY(::cs_main);
+
+    FlatFileSeq WitnessFileSeq() const;
+    AutoFile OpenWitnessFile(const FlatFilePos& pos, bool fReadOnly = false) const;
+    bool FindWitnessPos(FlatFilePos& pos, unsigned int nAddSize, unsigned int nHeight, uint64_t nTime);
 
     /**
      * Map from external index name to oldest block that must not be pruned.
@@ -320,7 +359,50 @@ public:
 
     /** Functions for disk access for blocks */
     std::optional<uint256> ReadBlockFromDisk(CBlock& block, const FlatFilePos& pos) const;
+    /**
+     * Read a block with the witnesses that are stored for it. A block whose witnesses were
+     * dropped comes without them: its inputs still say that they had one (GetWitnessForm).
+     */
     bool ReadBlockFromDisk(CBlock& block, const CBlockIndex& index) const;
+
+    /**
+     * Store the witnesses of a block that has any and note in its index where they are.
+     * With from_files the block was read from this node's block files while the index is
+     * rebuilt, and its witnesses are looked for where the witness files have them.
+     */
+    bool SaveBlockWitnesses(const CBlock& block, CBlockIndex& index, bool from_files) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Give a block that was read without them the witnesses stored for it. True if there are none to give. */
+    bool AttachBlockWitnesses(CBlock& block, const CBlockIndex& index) const;
+    /**
+     * A transaction of a block, read without them, with the witnesses stored for the block.
+     * The transaction as it is if it commits to none, or if they are not stored.
+     */
+    CTransactionRef AttachTxWitnesses(const CTransactionRef& tx, const CBlockIndex& index) const;
+    bool ReadBlockWitnesses(BlockWitnesses& witnesses, const CBlockIndex& index) const;
+    /** Find the records of the witness files, for a block index that is rebuilt from the files. */
+    void ScanWitnessFiles() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    void ReindexFinished() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /**
+     * Delete the witness files that hold nothing of a block at or above the height, and note
+     * in the index of the blocks they held that their witnesses are gone. Returns the number
+     * of files deleted.
+     */
+    int PruneWitnessFiles(int below_height) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** The number of blocks at the tip whose witnesses are kept; 0 keeps all. */
+    [[nodiscard]] int GetWitnessPruneDepth() const { return m_opts.witness_prune_depth; }
+    /**
+     * Whether witnesses that were stored have ever been dropped, or the data of a block given
+     * up for lack of them. Kept in the block tree database.
+     */
+    bool m_have_pruned_witnesses = false;
+    void NoteWitnessesDropped() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /**
+     * Have a block fetched again: what is stored of it is not enough to connect it. The block
+     * is then in the index as one whose block file was pruned.
+     */
+    void ForgetBlockData(CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Whether a block that was received may be without its data: block files were pruned, or a block was given up. */
+    [[nodiscard]] bool MayLackReceivedBlockData() const { return m_have_pruned || m_have_pruned_witnesses; }
 
     bool UndoReadFromDisk(CBlockUndo& blockundo, const CBlockIndex& index) const;
 

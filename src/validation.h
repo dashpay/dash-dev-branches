@@ -1444,6 +1444,16 @@ public:
 bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::RetirementState& state);
 
 /** Deployment* info via ChainstateManager */
+/** Whether no transaction of the block commits to a witness that is not there, or has one that is not its own. */
+bool HasAllWitnesses(const CBlock& block);
+
+/**
+ * What the block built on pindexPrev may cost when transactions have witnesses: its weight
+ * and the bytes of its witnesses. Both follow from the block size limit, so a limit that
+ * changes with the chain changes them here.
+ */
+BlockCostLimits GetBlockCostLimits(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
+
 /** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

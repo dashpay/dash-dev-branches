@@ -138,7 +138,7 @@ struct SpendContext {
         const PrecomputedTransactionData txdata{TxData()};
         ScriptError err{SCRIPT_ERR_UNKNOWN_ERROR};
         const MutableTransactionSignatureChecker checker{&tx, static_cast<unsigned int>(in), spent[in].nValue, txdata, MissingDataBehavior::FAIL};
-        const bool ok{VerifyScript(tx.vin[in].scriptSig, spent[in].scriptPubKey, flags, checker, &err)};
+        const bool ok{VerifyScript(tx.vin[in].scriptSig, spent[in].scriptPubKey, &tx.vin[in].scriptWitness, flags, checker, &err)};
         BOOST_CHECK_EQUAL(ok, err == SCRIPT_ERR_OK);
         return err;
     }
@@ -175,21 +175,30 @@ valtype EcdsaSig(const SpendContext& ctx, size_t in, const uint256& leaf_hash, c
     return WithHashType(sig, hash_type);
 }
 
-/** scriptSig of a spend: the stack elements, bottom first, then the leaf script and control block. */
-CScript SpendScriptSig(const std::vector<valtype>& stack, const pqsig::LeafSpend& leaf)
+/** Witness of a spend: the stack elements, bottom first, then the leaf script and control block. */
+CScriptWitness SpendWitness(const std::vector<valtype>& stack, const pqsig::LeafSpend& leaf)
 {
-    CScript script;
-    for (const valtype& item : stack) {
-        // A one-byte element holding 1 to 16 is only minimally pushed by OP_1 to OP_16.
-        if (item.size() == 1 && item[0] >= 1 && item[0] <= 16) {
-            script << CScript::EncodeOP_N(item[0]);
-        } else {
-            script << item;
-        }
-    }
-    script << valtype{leaf.script.begin(), leaf.script.end()} << leaf.control;
-    return script;
+    CScriptWitness witness;
+    witness.stack = stack;
+    witness.stack.emplace_back(leaf.script.begin(), leaf.script.end());
+    witness.stack.push_back(leaf.control);
+    return witness;
 }
+
+/** Give an input a witness and the scriptSig that commits to it. */
+void SetWitness(CTxIn& in, const std::vector<valtype>& witness_stack)
+{
+    in.scriptWitness.stack = witness_stack;
+    in.scriptSig = WitnessCommitmentScript(in.scriptWitness);
+}
+
+void SetSpend(CTxIn& in, const std::vector<valtype>& stack, const pqsig::LeafSpend& leaf)
+{
+    SetWitness(in, SpendWitness(stack, leaf).stack);
+}
+
+/** The serialized size of the witness of an input, which is what its validation budget follows. */
+size_t WitnessSize(const CTxIn& in) { return ::GetSerializeSize(in.scriptWitness.stack); }
 
 pqsig::ScriptTree SingleLeaf(const CScript& leaf_script)
 {
@@ -359,8 +368,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 5);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "9fb2854577aac0a9c54a061f989b28bf9394dbf760f5f7337449309151096a0d");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 6);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "92e81c748f3f3c6d0f0c88c0f2cd9e728d16bbec2acf627cdd180218eeaf21c8");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -855,24 +864,39 @@ BOOST_AUTO_TEST_CASE(standardness_and_dust)
     const CFeeRate rate{3000};
     const CTxOut legacy{0, GetScriptForDestination(PKHash(MakeEcdsaKey(3).GetPubKey()))};
     BOOST_CHECK_EQUAL(GetDustThreshold(legacy, rate), 546);
-    // 43 bytes of output and 650 bytes to spend it
-    BOOST_CHECK_EQUAL(GetDustThreshold(CTxOut{0, spk}, rate), 2079);
+    // 43 bytes of output and 227 virtual bytes to spend it
+    BOOST_CHECK_EQUAL(GetDustThreshold(CTxOut{0, spk}, rate), 810);
 
     CMutableTransaction tx;
     tx.nVersion = 2;
     tx.vin.emplace_back(COutPoint{uint256::ONE, 0}, CScript{} << valtype(2000, 1));
     tx.vout.emplace_back(COIN, spk);
     std::string reason;
+    // The spending data is in the witness: a scriptSig is held to what it always was
     BOOST_CHECK(!IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason));
     BOOST_CHECK_EQUAL(reason, "scriptsig-size");
-    BOOST_CHECK(IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/true));
-    tx.vin[0].scriptSig = CScript{} << valtype(8000, 1) << valtype(8000, 1) << valtype(8000, 1) << valtype(1000, 1);
     BOOST_CHECK(!IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/true));
     BOOST_CHECK_EQUAL(reason, "scriptsig-size");
+    SetWitness(tx.vin[0], {valtype(8000, 1), valtype(8000, 1), valtype(8000, 1), valtype(1000, 1)});
+    BOOST_CHECK(IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/true));
+    // The commitment is not a list of pushes: it is a standard scriptSig where witnesses are active, and nowhere else
+    BOOST_CHECK(!IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason));
+    BOOST_CHECK_EQUAL(reason, "scriptsig-not-pushonly");
+    // A transaction is standard by its weight: a witness byte counts a quarter
+    tx.vin[0].scriptWitness.stack.assign(49, valtype(7990, 1));
+    tx.vin[0].scriptWitness.stack.push_back(valtype(7700, 1));
+    tx.vin[0].scriptSig = WitnessCommitmentScript(tx.vin[0].scriptWitness);
+    BOOST_CHECK_GT(::GetSerializeSize(TX_WITH_WITNESS(tx)), 399'000U);
+    BOOST_CHECK_LT(GetTransactionWeight(CTransaction{tx}), MAX_STANDARD_TX_WEIGHT);
+    BOOST_CHECK(IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/true));
+    tx.vin[0].scriptWitness.stack.push_back(valtype(1000, 1));
+    BOOST_CHECK(!IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/true));
+    BOOST_CHECK_EQUAL(reason, "tx-size");
+    tx.vin[0].scriptWitness.SetNull();
     tx.vin[0].scriptSig = CScript{};
     BOOST_CHECK(!IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/false));
     BOOST_CHECK_EQUAL(reason, "scriptpubkey");
-    tx.vout[0].nValue = 2078;
+    tx.vout[0].nValue = 809;
     BOOST_CHECK(!IsStandardTx(CTransaction{tx}, std::nullopt, true, rate, reason, /*pq_active=*/true));
     BOOST_CHECK_EQUAL(reason, "dust");
 }
@@ -947,33 +971,41 @@ BOOST_AUTO_TEST_CASE(valid_spends_with_each_scheme)
 
     SpendContext ctx{{PQOutput(shrincs_tree), PQOutput(slh_tree, 3 * COIN), PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree, COIN), PQOutput(shrincs_tree, 5 * COIN)}};
     const auto& sl{shrincs_tree.leaves[0]};
-    ctx.tx.vin[0].scriptSig = SpendScriptSig({ShrincsSig(ctx, 0, LeafHash(sl), shrincs_key, 0)}, sl);
-    ctx.tx.vin[1].scriptSig = SpendScriptSig({SlhDsaSig(ctx, 1, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
-    ctx.tx.vin[2].scriptSig = SpendScriptSig({EcdsaSig(ctx, 2, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
+    SetSpend(ctx.tx.vin[0], {ShrincsSig(ctx, 0, LeafHash(sl), shrincs_key, 0)}, sl);
+    SetSpend(ctx.tx.vin[1], {SlhDsaSig(ctx, 1, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
+    SetSpend(ctx.tx.vin[2], {EcdsaSig(ctx, 2, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
     const auto& hl{hybrid_tree.leaves[0]};
     // The script checks the ECDSA key first, so its signature is on top.
-    ctx.tx.vin[3].scriptSig = SpendScriptSig({ShrincsSig(ctx, 3, LeafHash(hl), shrincs_key, 1), EcdsaSig(ctx, 3, LeafHash(hl), ecdsa_key)}, hl);
+    SetSpend(ctx.tx.vin[3], {ShrincsSig(ctx, 3, LeafHash(hl), shrincs_key, 1), EcdsaSig(ctx, 3, LeafHash(hl), ecdsa_key)}, hl);
     // A later state, and the stateless path, of the same key
-    ctx.tx.vin[4].scriptSig = SpendScriptSig({ShrincsSig(ctx, 4, LeafHash(sl), shrincs_key, 4)}, sl);
-    ctx.tx.vin[5].scriptSig = SpendScriptSig({ShrincsSig(ctx, 5, LeafHash(sl), shrincs_key, std::nullopt)}, sl);
+    SetSpend(ctx.tx.vin[4], {ShrincsSig(ctx, 4, LeafHash(sl), shrincs_key, 4)}, sl);
+    SetSpend(ctx.tx.vin[5], {ShrincsSig(ctx, 5, LeafHash(sl), shrincs_key, std::nullopt)}, sl);
 
     for (size_t in = 0; in < ctx.tx.vin.size(); ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in) == SCRIPT_ERR_OK, "input " << in << ": " << ScriptErrorString(ctx.Verify(in)));
     }
-    // Sizes of the spending data: signature, leaf script and control block with their push opcodes
-    BOOST_CHECK_EQUAL(ctx.tx.vin[0].scriptSig.size(), 3 + 549 + 1 + 51 + 1 + 1U);
-    BOOST_CHECK_EQUAL(ctx.tx.vin[1].scriptSig.size(), 3 + 7857 + 1 + 35 + 1 + 1U);
-    BOOST_CHECK_EQUAL(ctx.tx.vin[5].scriptSig.size(), 3 + 5778 + 1 + 51 + 1 + 1U);
+    // Sizes of the spending data: the witness is the number of its items, then the signature,
+    // the leaf script and the control block, each with its length
+    BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[0]), 1 + 3 + 549 + 1 + 51 + 1 + 1U);
+    BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[1]), 1 + 3 + 7857 + 1 + 35 + 1 + 1U);
+    BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[5]), 1 + 3 + 5778 + 1 + 51 + 1 + 1U);
+    // What the txid covers of each of them is 34 bytes
+    for (const CTxIn& in : ctx.tx.vin) BOOST_CHECK_EQUAL(in.scriptSig.size(), WITNESS_COMMITMENT_SIZE);
 
-    // Without the post-quantum flag the old rules apply: a large element fails, and
-    // the output is spendable with nothing at all.
-    BOOST_CHECK(ctx.Verify(0, STANDARD_SCRIPT_VERIFY_FLAGS) == SCRIPT_ERR_PUSH_SIZE);
+    // Without the post-quantum flag the old rules apply: nothing has a witness, the scriptSig
+    // that commits to one fails as any OP_RETURN does, and the output is spendable with
+    // nothing at all.
+    BOOST_CHECK(ctx.Verify(0, STANDARD_SCRIPT_VERIFY_FLAGS) == SCRIPT_ERR_WITNESS_UNEXPECTED);
+    ctx.tx.vin[0].scriptWitness.SetNull();
+    BOOST_CHECK(ctx.Verify(0, STANDARD_SCRIPT_VERIFY_FLAGS) == SCRIPT_ERR_OP_RETURN);
+    BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_WITNESS_MISSING);
     ctx.tx.vin[0].scriptSig = CScript{};
     BOOST_CHECK(ctx.Verify(0, SCRIPT_VERIFY_P2SH) == SCRIPT_ERR_OK);
-    BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_PQ_SPEND_STACK);
+    BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_WITNESS_COMMITMENT);
 
     // Signatures are bound to their input.
     ctx.tx.vin[4].scriptSig = ctx.tx.vin[5].scriptSig;
+    ctx.tx.vin[4].scriptWitness = ctx.tx.vin[5].scriptWitness;
     BOOST_CHECK(ctx.Verify(4) == SCRIPT_ERR_PQ_SIG);
 
     // The caching checker gives the same answers, with and without a warm cache.
@@ -983,11 +1015,11 @@ BOOST_AUTO_TEST_CASE(valid_spends_with_each_scheme)
     for (int round = 0; round < 2; ++round) {
         for (const size_t in : {size_t{1}, size_t{3}, size_t{5}}) {
             ScriptError err;
-            BOOST_CHECK(VerifyScript(tx.vin[in].scriptSig, ctx.spent[in].scriptPubKey, PQ_FLAGS,
+            BOOST_CHECK(VerifyScript(tx.vin[in].scriptSig, ctx.spent[in].scriptPubKey, &tx.vin[in].scriptWitness, PQ_FLAGS,
                                      CachingTransactionSignatureChecker{&tx, static_cast<unsigned int>(in), ctx.spent[in].nValue, txdata, /*storeIn=*/true}, &err));
         }
         ScriptError err;
-        BOOST_CHECK(!VerifyScript(tx.vin[4].scriptSig, ctx.spent[4].scriptPubKey, PQ_FLAGS,
+        BOOST_CHECK(!VerifyScript(tx.vin[4].scriptSig, ctx.spent[4].scriptPubKey, &tx.vin[4].scriptWitness, PQ_FLAGS,
                                   CachingTransactionSignatureChecker{&tx, 4, ctx.spent[4].nValue, txdata, /*storeIn=*/true}, &err));
         BOOST_CHECK(err == SCRIPT_ERR_PQ_SIG);
     }
@@ -1006,9 +1038,9 @@ BOOST_AUTO_TEST_CASE(merkle_paths_and_control_blocks)
     const auto tree = pqsig::BuildScriptTree(scripts);
     BOOST_REQUIRE(tree.has_value());
     SpendContext ctx{{PQOutput(*tree), PQOutput(*tree), PQOutput(*tree)}};
-    ctx.tx.vin[0].scriptSig = SpendScriptSig({EcdsaSig(ctx, 0, LeafHash(tree->leaves[0]), ecdsa_key)}, tree->leaves[0]);
-    ctx.tx.vin[1].scriptSig = SpendScriptSig({ShrincsSig(ctx, 1, LeafHash(tree->leaves[1]), key_a, 0)}, tree->leaves[1]);
-    ctx.tx.vin[2].scriptSig = SpendScriptSig({ShrincsSig(ctx, 2, LeafHash(tree->leaves[2]), key_b, 0)}, tree->leaves[2]);
+    SetSpend(ctx.tx.vin[0], {EcdsaSig(ctx, 0, LeafHash(tree->leaves[0]), ecdsa_key)}, tree->leaves[0]);
+    SetSpend(ctx.tx.vin[1], {ShrincsSig(ctx, 1, LeafHash(tree->leaves[1]), key_a, 0)}, tree->leaves[1]);
+    SetSpend(ctx.tx.vin[2], {ShrincsSig(ctx, 2, LeafHash(tree->leaves[2]), key_b, 0)}, tree->leaves[2]);
     for (size_t in = 0; in < 3; ++in) BOOST_CHECK(ctx.Verify(in) == SCRIPT_ERR_OK);
     BOOST_CHECK_EQUAL(tree->leaves[0].control.size(), 1 + 2 * 32U);
     BOOST_CHECK_EQUAL(tree->leaves[2].control.size(), 1 + 32U);
@@ -1017,7 +1049,7 @@ BOOST_AUTO_TEST_CASE(merkle_paths_and_control_blocks)
     const auto with_control = [&](valtype control) {
         pqsig::LeafSpend leaf{tree->leaves[1]};
         leaf.control = std::move(control);
-        ctx.tx.vin[1].scriptSig = SpendScriptSig({sig}, leaf);
+        SetSpend(ctx.tx.vin[1], {sig}, leaf);
         return ctx.Verify(1);
     };
     const valtype good{tree->leaves[1].control};
@@ -1048,7 +1080,7 @@ BOOST_AUTO_TEST_CASE(merkle_paths_and_control_blocks)
     const CScript nonsense{CScript{} << OP_RETURN};
     const uint256 future_leaf{ComputePQLeafHash(0xc2, nonsense)};
     SpendContext future{{CTxOut{COIN, pqsig::ScriptForMerkleRoot(future_leaf)}}};
-    future.tx.vin[0].scriptSig = CScript{} << valtype{nonsense.begin(), nonsense.end()} << valtype{0xc3};
+    SetWitness(future.tx.vin[0], {valtype{nonsense.begin(), nonsense.end()}, valtype{0xc3}});
     BOOST_CHECK(future.Verify(0, PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) == SCRIPT_ERR_OK);
     BOOST_CHECK(future.Verify(0) == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_LEAF_VERSION);
 }
@@ -1063,7 +1095,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures_and_keys)
     SpendContext ctx{{PQOutput(tree)}};
     const valtype good{ShrincsSig(ctx, 0, LeafHash(leaf), key, 0)};
     const auto with_sig = [&](const valtype& sig) {
-        ctx.tx.vin[0].scriptSig = SpendScriptSig({sig}, leaf);
+        SetSpend(ctx.tx.vin[0], {sig}, leaf);
         return ctx.Verify(0);
     };
     BOOST_CHECK(with_sig(good) == SCRIPT_ERR_OK);
@@ -1095,7 +1127,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures_and_keys)
     const auto run_leaf = [&](const CScript& leaf_script, const std::vector<valtype>& stack, unsigned int flags = PQ_FLAGS) {
         const pqsig::ScriptTree t = SingleLeaf(leaf_script);
         SpendContext c{{PQOutput(t)}};
-        c.tx.vin[0].scriptSig = SpendScriptSig(stack, t.leaves[0]);
+        SetSpend(c.tx.vin[0], stack, t.leaves[0]);
         return c.Verify(0, flags);
     };
     BOOST_CHECK(run_leaf(CScript{} << key.typed << OP_CHECKSIGVERIFY << OP_TRUE, {{}}) == SCRIPT_ERR_CHECKSIGVERIFY);
@@ -1126,7 +1158,7 @@ BOOST_AUTO_TEST_CASE(invalid_signatures_and_keys)
     SpendContext ectx{{PQOutput(ecdsa_tree)}};
     const valtype ecdsa_good{EcdsaSig(ectx, 0, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)};
     const auto with_ecdsa = [&](const valtype& sig) {
-        ectx.tx.vin[0].scriptSig = SpendScriptSig({sig}, ecdsa_tree.leaves[0]);
+        SetSpend(ectx.tx.vin[0], {sig}, ecdsa_tree.leaves[0]);
         return ectx.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ);
     };
     BOOST_CHECK(with_ecdsa(ecdsa_good) == SCRIPT_ERR_OK);
@@ -1153,7 +1185,7 @@ BOOST_AUTO_TEST_CASE(signature_hash_commitments)
 
     const auto signed_ctx = [&](uint8_t hash_type) {
         SpendContext ctx{{other, PQOutput(tree), other}};
-        ctx.tx.vin[1].scriptSig = SpendScriptSig({ShrincsSig(ctx, 1, leaf_hash, key, 0, hash_type)}, leaf);
+        SetSpend(ctx.tx.vin[1], {ShrincsSig(ctx, 1, leaf_hash, key, 0, hash_type)}, leaf);
         BOOST_REQUIRE(ctx.Verify(1) == SCRIPT_ERR_OK);
         return ctx;
     };
@@ -1219,7 +1251,7 @@ BOOST_AUTO_TEST_CASE(signature_hash_commitments)
     BOOST_CHECK(!SignatureHashPQ(hash, execdata, ctx.tx, 0, SIGHASH_ALL, pqsig::KEY_TYPE_SHRINCS, no_spent));
 }
 
-BOOST_AUTO_TEST_CASE(scriptsig_rules)
+BOOST_AUTO_TEST_CASE(witness_rules)
 {
     const ShrincsKey key = MakeShrincsKey(1);
     const pqsig::ScriptTree tree = SingleLeaf(pqsig::AllOfLeafScript({key.typed}));
@@ -1227,57 +1259,94 @@ BOOST_AUTO_TEST_CASE(scriptsig_rules)
     SpendContext ctx{{PQOutput(tree)}};
     const valtype sig{ShrincsSig(ctx, 0, LeafHash(leaf), key, 0)};
     const valtype script_bytes{leaf.script.begin(), leaf.script.end()};
+    const auto with_witness = [&](const std::vector<valtype>& stack) {
+        SetWitness(ctx.tx.vin[0], stack);
+        return ctx.Verify(0);
+    };
     const auto with_scriptsig = [&](const CScript& script_sig) {
+        ctx.tx.vin[0].scriptWitness.stack = {sig, script_bytes, leaf.control};
         ctx.tx.vin[0].scriptSig = script_sig;
         return ctx.Verify(0);
     };
-    BOOST_CHECK(with_scriptsig(CScript{} << sig << script_bytes << leaf.control) == SCRIPT_ERR_OK);
-    // Anything but a push
-    BOOST_CHECK(with_scriptsig(CScript{} << sig << OP_NOP << script_bytes << leaf.control) == SCRIPT_ERR_SIG_PUSHONLY);
-    BOOST_CHECK(with_scriptsig(CScript{} << sig << OP_RESERVED << script_bytes << leaf.control) == SCRIPT_ERR_SIG_PUSHONLY);
-    // A push that is not minimal: the control block through OP_PUSHDATA1
-    CScript non_minimal{CScript{} << sig << script_bytes};
-    non_minimal << OP_PUSHDATA1 << static_cast<opcodetype>(leaf.control.size());
-    non_minimal.insert(non_minimal.end(), leaf.control.begin(), leaf.control.end());
-    BOOST_CHECK(with_scriptsig(non_minimal) == SCRIPT_ERR_MINIMALDATA);
-    // A truncated push
-    CScript truncated{CScript{} << sig << script_bytes};
-    truncated << static_cast<opcodetype>(5) << OP_NOP;
-    BOOST_CHECK(with_scriptsig(truncated) == SCRIPT_ERR_BAD_OPCODE);
-    // An element left over, below or above the signature
-    BOOST_CHECK(with_scriptsig(CScript{} << valtype{0x42} << sig << script_bytes << leaf.control) == SCRIPT_ERR_CLEANSTACK);
-    // A one-byte element holding 1 to 16 must be pushed with OP_1 to OP_16.
-    BOOST_CHECK(with_scriptsig(CScript{} << valtype{5} << sig << script_bytes << leaf.control) == SCRIPT_ERR_MINIMALDATA);
-    BOOST_CHECK(with_scriptsig(CScript{} << OP_5 << sig << script_bytes << leaf.control) == SCRIPT_ERR_CLEANSTACK);
-    // Too few elements
-    BOOST_CHECK(with_scriptsig(CScript{} << leaf.control) == SCRIPT_ERR_PQ_SPEND_STACK);
-    BOOST_CHECK(with_scriptsig(CScript{} << script_bytes << leaf.control) == SCRIPT_ERR_INVALID_STACK_OPERATION);
+    BOOST_CHECK(with_witness({sig, script_bytes, leaf.control}) == SCRIPT_ERR_OK);
+    const CScript commitment{ctx.tx.vin[0].scriptSig};
+    BOOST_CHECK(commitment.IsWitnessCommitment());
+    BOOST_CHECK(commitment == (CScript{} << OP_RETURN << ToByteVector(ComputeWitnessHash(ctx.tx.vin[0].scriptWitness))));
 
-    // Element and scriptSig size limits, on a leaf that drops what it is given
+    // The scriptSig is the commitment to the witness and nothing else: not the spending data
+    // itself, not nothing, not the hash alone, not the commitment with something around it,
+    // and not the same bytes pushed another way.
+    BOOST_CHECK(with_scriptsig(CScript{} << sig << script_bytes << leaf.control) == SCRIPT_ERR_WITNESS_COMMITMENT);
+    BOOST_CHECK(with_scriptsig(CScript{}) == SCRIPT_ERR_WITNESS_COMMITMENT);
+    BOOST_CHECK(with_scriptsig(CScript{} << ToByteVector(ComputeWitnessHash(ctx.tx.vin[0].scriptWitness))) == SCRIPT_ERR_WITNESS_COMMITMENT);
+    BOOST_CHECK(with_scriptsig(CScript{commitment} << OP_NOP) == SCRIPT_ERR_WITNESS_COMMITMENT);
+    BOOST_CHECK(with_scriptsig(CScript{} << OP_NOP << OP_RETURN << ToByteVector(ComputeWitnessHash(ctx.tx.vin[0].scriptWitness))) == SCRIPT_ERR_WITNESS_COMMITMENT);
+    CScript other_push{CScript{} << OP_RETURN << OP_PUSHDATA1};
+    other_push.insert(other_push.end(), commitment.begin() + 1, commitment.end());
+    BOOST_CHECK(with_scriptsig(other_push) == SCRIPT_ERR_WITNESS_COMMITMENT);
+    BOOST_CHECK(with_scriptsig(commitment) == SCRIPT_ERR_OK);
+
+    // The commitment is to this witness, every byte of it
+    CScript other_hash{commitment};
+    other_hash.back() ^= 1;
+    BOOST_CHECK(with_scriptsig(other_hash) == SCRIPT_ERR_WITNESS_MISMATCH);
+    ctx.tx.vin[0].scriptSig = commitment;
+    ctx.tx.vin[0].scriptWitness.stack = {sig, script_bytes, leaf.control, valtype{}};
+    BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_WITNESS_MISMATCH);
+    ctx.tx.vin[0].scriptWitness.stack = {sig, script_bytes};
+    BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_WITNESS_MISMATCH);
+    // A witness that was left out is told apart from one that is wrong
+    ctx.tx.vin[0].scriptWitness.SetNull();
+    BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_WITNESS_MISSING);
+
+    // An output of another kind has no witness, with or without the rules for post-quantum outputs
+    {
+        SpendContext legacy{{CTxOut{COIN, CScript{} << OP_TRUE}}};
+        BOOST_CHECK(legacy.Verify(0) == SCRIPT_ERR_OK);
+        legacy.tx.vin[0].scriptWitness.stack = {valtype{1}};
+        BOOST_CHECK(legacy.Verify(0) == SCRIPT_ERR_WITNESS_UNEXPECTED);
+        BOOST_CHECK(legacy.Verify(0, STANDARD_SCRIPT_VERIFY_FLAGS) == SCRIPT_ERR_WITNESS_UNEXPECTED);
+        // and nothing is spent through the scriptSig that commits to one
+        SetWitness(legacy.tx.vin[0], {valtype{1}});
+        BOOST_CHECK(legacy.Verify(0) == SCRIPT_ERR_WITNESS_UNEXPECTED);
+        legacy.tx.vin[0].scriptWitness.SetNull();
+        BOOST_CHECK(legacy.Verify(0) == SCRIPT_ERR_OP_RETURN);
+        BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_NONE) == SCRIPT_ERR_OP_RETURN);
+    }
+
+    // An element left over, below the signature
+    BOOST_CHECK(with_witness({valtype{0x42}, sig, script_bytes, leaf.control}) == SCRIPT_ERR_CLEANSTACK);
+    BOOST_CHECK(with_witness({valtype{5}, sig, script_bytes, leaf.control}) == SCRIPT_ERR_CLEANSTACK);
+    BOOST_CHECK(with_witness({valtype{}, sig, script_bytes, leaf.control}) == SCRIPT_ERR_CLEANSTACK);
+    // Too few elements
+    BOOST_CHECK(with_witness({leaf.control}) == SCRIPT_ERR_PQ_SPEND_STACK);
+    BOOST_CHECK(with_witness({script_bytes, leaf.control}) == SCRIPT_ERR_INVALID_STACK_OPERATION);
+
+    // Element and witness size limits, on a leaf that drops what it is given
     const pqsig::ScriptTree drop_tree = SingleLeaf(CScript{} << OP_DROP << OP_TRUE);
     const auto& drop_leaf{drop_tree.leaves[0]};
     SpendContext dctx{{PQOutput(drop_tree)}};
-    dctx.tx.vin[0].scriptSig = SpendScriptSig({valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE, 1)}, drop_leaf);
+    SetSpend(dctx.tx.vin[0], {valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE, 1)}, drop_leaf);
     BOOST_CHECK(dctx.Verify(0) == SCRIPT_ERR_OK);
-    dctx.tx.vin[0].scriptSig = SpendScriptSig({valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE + 1, 1)}, drop_leaf);
+    SetSpend(dctx.tx.vin[0], {valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE + 1, 1)}, drop_leaf);
     BOOST_CHECK(dctx.Verify(0) == SCRIPT_ERR_PUSH_SIZE);
 
     const pqsig::ScriptTree many_tree = SingleLeaf(CScript{} << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_DROP << OP_TRUE);
     SpendContext mctx{{PQOutput(many_tree)}};
     std::vector<valtype> big(13, valtype(7680, 1));
-    mctx.tx.vin[0].scriptSig = SpendScriptSig(big, many_tree.leaves[0]);
-    BOOST_CHECK_GT(mctx.tx.vin[0].scriptSig.size(), MAX_PQ_SCRIPTSIG_SIZE - 150);
-    BOOST_CHECK_LE(mctx.tx.vin[0].scriptSig.size(), MAX_PQ_SCRIPTSIG_SIZE);
+    SetSpend(mctx.tx.vin[0], big, many_tree.leaves[0]);
+    BOOST_CHECK_GT(WitnessSize(mctx.tx.vin[0]), MAX_PQ_WITNESS_SIZE - 150);
+    BOOST_CHECK_LE(WitnessSize(mctx.tx.vin[0]), MAX_PQ_WITNESS_SIZE);
     BOOST_CHECK(mctx.Verify(0) == SCRIPT_ERR_OK);
     big[0].resize(7900);
-    mctx.tx.vin[0].scriptSig = SpendScriptSig(big, many_tree.leaves[0]);
-    BOOST_CHECK_GT(mctx.tx.vin[0].scriptSig.size(), MAX_PQ_SCRIPTSIG_SIZE);
-    BOOST_CHECK(mctx.Verify(0) == SCRIPT_ERR_SCRIPT_SIZE);
+    SetSpend(mctx.tx.vin[0], big, many_tree.leaves[0]);
+    BOOST_CHECK_GT(WitnessSize(mctx.tx.vin[0]), MAX_PQ_WITNESS_SIZE);
+    BOOST_CHECK(mctx.Verify(0) == SCRIPT_ERR_WITNESS_SIZE);
 
     // More elements than the stack may hold
     const pqsig::ScriptTree true_tree = SingleLeaf(CScript{} << OP_TRUE);
     SpendContext sctx{{PQOutput(true_tree)}};
-    sctx.tx.vin[0].scriptSig = SpendScriptSig(std::vector<valtype>(MAX_STACK_SIZE, valtype{}), true_tree.leaves[0]);
+    SetSpend(sctx.tx.vin[0], std::vector<valtype>(MAX_STACK_SIZE, valtype{}), true_tree.leaves[0]);
     BOOST_CHECK(sctx.Verify(0) == SCRIPT_ERR_STACK_SIZE);
 }
 
@@ -1286,7 +1355,7 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     const auto run_leaf = [&](const CScript& leaf_script, const std::vector<valtype>& stack) {
         const pqsig::ScriptTree t = SingleLeaf(leaf_script);
         SpendContext c{{PQOutput(t)}};
-        c.tx.vin[0].scriptSig = SpendScriptSig(stack, t.leaves[0]);
+        SetSpend(c.tx.vin[0], stack, t.leaves[0]);
         return c.Verify(0);
     };
     const valtype big(600, 3);
@@ -1355,8 +1424,8 @@ BOOST_AUTO_TEST_CASE(validation_budget)
         leaf_script << ecdsa << OP_CHECKSIG;
         const pqsig::ScriptTree tree = SingleLeaf(leaf_script);
         SpendContext ctx{{PQOutput(tree)}};
-        ctx.tx.vin[0].scriptSig = SpendScriptSig({EcdsaSig(ctx, 0, LeafHash(tree.leaves[0]), ecdsa_key)}, tree.leaves[0]);
-        const int64_t budget{PQ_VALIDATION_BUDGET_OFFSET + static_cast<int64_t>(ctx.tx.vin[0].scriptSig.size())};
+        SetSpend(ctx.tx.vin[0], {EcdsaSig(ctx, 0, LeafHash(tree.leaves[0]), ecdsa_key)}, tree.leaves[0]);
+        const int64_t budget{PQ_VALIDATION_BUDGET_OFFSET + static_cast<int64_t>(WitnessSize(ctx.tx.vin[0]))};
         const bool affordable{budget >= PQ_VALIDATION_COST_ECDSA * (repeats + 1)};
         const ScriptError err{ctx.Verify(0)};
         BOOST_CHECK_MESSAGE(err == (affordable ? SCRIPT_ERR_OK : SCRIPT_ERR_PQ_VALIDATION_BUDGET), repeats << " repeats: " << ScriptErrorString(err));
@@ -1378,8 +1447,8 @@ BOOST_AUTO_TEST_CASE(validation_budget)
             leaf_script << future_key << OP_CHECKSIG;
             const pqsig::ScriptTree tree = SingleLeaf(leaf_script);
             SpendContext ctx{{PQOutput(tree)}};
-            ctx.tx.vin[0].scriptSig = SpendScriptSig({valtype{0x2a}}, tree.leaves[0]);
-            const int64_t budget{PQ_VALIDATION_BUDGET_OFFSET + static_cast<int64_t>(ctx.tx.vin[0].scriptSig.size())};
+            SetSpend(ctx.tx.vin[0], {valtype{0x2a}}, tree.leaves[0]);
+            const int64_t budget{PQ_VALIDATION_BUDGET_OFFSET + static_cast<int64_t>(WitnessSize(ctx.tx.vin[0]))};
             const ScriptError err{ctx.Verify(0, PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ)};
             BOOST_CHECK_MESSAGE(err == (budget >= PQ_VALIDATION_COST_UNKNOWN * checks ? SCRIPT_ERR_OK : SCRIPT_ERR_PQ_VALIDATION_BUDGET),
                                 checks << " checks of an unknown key type: " << ScriptErrorString(err));
@@ -1452,18 +1521,18 @@ struct SpendsOfEveryKind {
             // OP_CHECKDATASIG takes a signature with a trailing byte, as OP_CHECKSIG does.
             ctx.tx.vin[4].scriptSig = CScript{} << WithHashType(sig) << message;
         }
-        ctx.tx.vin[6].scriptSig = SpendScriptSig({EcdsaSig(ctx, 6, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
+        SetSpend(ctx.tx.vin[6], {EcdsaSig(ctx, 6, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
         const auto& hl{hybrid_tree.leaves[0]};
-        ctx.tx.vin[7].scriptSig = SpendScriptSig({ShrincsSig(ctx, 7, LeafHash(hl), shrincs_key, 0), EcdsaSig(ctx, 7, LeafHash(hl), ecdsa_key)}, hl);
-        ctx.tx.vin[8].scriptSig = SpendScriptSig({ShrincsSig(ctx, 8, LeafHash(shrincs_tree.leaves[0]), shrincs_key, 1)}, shrincs_tree.leaves[0]);
-        ctx.tx.vin[9].scriptSig = SpendScriptSig({SlhDsaSig(ctx, 9, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
-        ctx.tx.vin[10].scriptSig = SpendScriptSig({valtype(700, 1)}, hashlock_tree.leaves[0]);
-        ctx.tx.vin[11].scriptSig = SpendScriptSig({valtype{1}}, reserved_tree.leaves[0]);
+        SetSpend(ctx.tx.vin[7], {ShrincsSig(ctx, 7, LeafHash(hl), shrincs_key, 0), EcdsaSig(ctx, 7, LeafHash(hl), ecdsa_key)}, hl);
+        SetSpend(ctx.tx.vin[8], {ShrincsSig(ctx, 8, LeafHash(shrincs_tree.leaves[0]), shrincs_key, 1)}, shrincs_tree.leaves[0]);
+        SetSpend(ctx.tx.vin[9], {SlhDsaSig(ctx, 9, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
+        SetSpend(ctx.tx.vin[10], {valtype(700, 1)}, hashlock_tree.leaves[0]);
+        SetSpend(ctx.tx.vin[11], {valtype{1}}, reserved_tree.leaves[0]);
         const auto& el{either_tree.leaves[0]};
-        ctx.tx.vin[12].scriptSig = SpendScriptSig({EcdsaSig(ctx, 12, LeafHash(el), ecdsa_key), valtype{1}}, el);
-        ctx.tx.vin[13].scriptSig = SpendScriptSig({ShrincsSig(ctx, 13, LeafHash(el), shrincs_key, 2), valtype{}}, el);
+        SetSpend(ctx.tx.vin[12], {EcdsaSig(ctx, 12, LeafHash(el), ecdsa_key), valtype{1}}, el);
+        SetSpend(ctx.tx.vin[13], {ShrincsSig(ctx, 13, LeafHash(el), shrincs_key, 2), valtype{}}, el);
         const auto& ul{upgrade_tree.leaves[0]};
-        ctx.tx.vin[14].scriptSig = SpendScriptSig({valtype{1}, EcdsaSig(ctx, 14, LeafHash(ul), ecdsa_key)}, ul);
+        SetSpend(ctx.tx.vin[14], {valtype{1}, EcdsaSig(ctx, 14, LeafHash(ul), ecdsa_key)}, ul);
         BOOST_REQUIRE_EQUAL(ecdsa_only.size(), ctx.tx.vin.size());
     }
 };
@@ -1724,6 +1793,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {3, "e3cb1553d471394416f5a24127d38256af34cd6b64247b8040605eb6f5083ec1"},
     {4, "f1dc4b674c812314ff9b93ba5b134f23d3fc541e9802f43884bd17e4268a4458"},
     {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
+    {6, "6a3597a81873eb3f092d4c3d6b30f6936381475337b1594a5f3646570b1a1740"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1812,7 +1882,10 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
                                        SCRIPT_VERIFY_CHECKSEQUENCEVERIFY | SCRIPT_VERIFY_NULLDUMMY};
     const SpendsOfEveryKind kinds;
     SpendContext with_nothing{*kinds.spends};
-    for (CTxIn& in : with_nothing.tx.vin) in.scriptSig = CScript{};
+    for (CTxIn& in : with_nothing.tx.vin) {
+        in.scriptSig = CScript{};
+        in.scriptWitness.SetNull();
+    }
     for (const auto& [pq_active, retired] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
         pqsig::RetirementState state;
         state.pq_active = pq_active;
@@ -1920,7 +1993,8 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
     for (size_t in = 0; in < ctx.spent.size(); ++in) BOOST_CHECK(IsSolvable(provider, ctx.spent[in].scriptPubKey));
     SignatureData dummy;
     BOOST_REQUIRE(ProduceSignature(provider, DUMMY_MAXIMUM_SIGNATURE_CREATOR, ctx.spent[0].scriptPubKey, dummy));
-    BOOST_CHECK_EQUAL(dummy.scriptSig.size(), 3 + shrincs::STATELESS_SIG_SIZE + 1 + 1 + 51 + 1 + 1);
+    BOOST_CHECK_EQUAL(::GetSerializeSize(dummy.scriptWitness.stack), 1 + 3 + shrincs::STATELESS_SIG_SIZE + 1 + 1 + 51 + 1 + 1);
+    BOOST_CHECK(dummy.scriptSig.IsWitnessCommitment());
 
     std::map<int, bilingual_str> errors;
     BOOST_CHECK(SignTransaction(ctx.tx, &provider, coins, SIGHASH_ALL, errors));
@@ -1928,14 +2002,17 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
     for (size_t in = 0; in < ctx.spent.size(); ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in) == SCRIPT_ERR_OK, "input " << in << ": " << ScriptErrorString(ctx.Verify(in)));
     }
-    BOOST_CHECK_EQUAL(ctx.tx.vin[0].scriptSig.size(), dummy.scriptSig.size());
+    BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[0]), ::GetSerializeSize(dummy.scriptWitness.stack));
     // The first leaf that can be signed is used: ECDSA for the two-leaf output.
-    BOOST_CHECK_LT(ctx.tx.vin[3].scriptSig.size(), 200U);
+    BOOST_CHECK_LT(WitnessSize(ctx.tx.vin[3]), 200U);
 
     // Signing again changes nothing: complete inputs are recognised and left alone.
     const CMutableTransaction signed_tx{ctx.tx};
     BOOST_CHECK(SignTransaction(ctx.tx, &provider, coins, SIGHASH_ALL, errors));
-    for (size_t in = 0; in < ctx.spent.size(); ++in) BOOST_CHECK(ctx.tx.vin[in].scriptSig == signed_tx.vin[in].scriptSig);
+    for (size_t in = 0; in < ctx.spent.size(); ++in) {
+        BOOST_CHECK(ctx.tx.vin[in].scriptSig == signed_tx.vin[in].scriptSig);
+        BOOST_CHECK(ctx.tx.vin[in].scriptWitness.stack == signed_tx.vin[in].scriptWitness.stack);
+    }
     PrecomputedTransactionData txdata{ctx.TxData()};
     BOOST_CHECK(DataFromTransaction(ctx.tx, 0, ctx.spent[0], &txdata).complete);
     BOOST_CHECK(!DataFromTransaction(ctx.tx, 0, ctx.spent[0]).complete);
@@ -1949,8 +2026,8 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
     BOOST_CHECK(errors.count(2) && errors.count(4));
     BOOST_CHECK(!errors.count(0) && !errors.count(1) && !errors.count(3));
     BOOST_CHECK(ctx2.Verify(3) == SCRIPT_ERR_OK);
-    BOOST_CHECK_GT(ctx2.tx.vin[3].scriptSig.size(), shrincs::STATELESS_SIG_SIZE);
-    BOOST_CHECK(ctx2.tx.vin[2].scriptSig.empty());
+    BOOST_CHECK_GT(WitnessSize(ctx2.tx.vin[3]), shrincs::STATELESS_SIG_SIZE);
+    BOOST_CHECK(ctx2.tx.vin[2].scriptSig.empty() && ctx2.tx.vin[2].scriptWitness.IsNull());
 
     // A provider that hides secrets signs nothing but still knows the scripts.
     const HidingSigningProvider hiding{&provider, /*hide_secret=*/true, /*hide_origin=*/false};
@@ -1964,7 +2041,7 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
     std::map<COutPoint, Coin> partial{coins};
     partial.erase(ctx4.tx.vin[4].prevout);
     BOOST_CHECK(!SignTransaction(ctx4.tx, &provider, partial, SIGHASH_ALL, errors));
-    BOOST_CHECK(ctx4.tx.vin[0].scriptSig.empty());
+    BOOST_CHECK(ctx4.tx.vin[0].scriptSig.empty() && ctx4.tx.vin[0].scriptWitness.IsNull());
 }
 
 BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
