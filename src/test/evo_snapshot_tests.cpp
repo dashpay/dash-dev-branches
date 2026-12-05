@@ -2765,27 +2765,37 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnap
     // Carry a coinbase with a state of its own: seeding does not prove it, only the load gates do.
     const Consensus::BlockSizeState carried{params.control_floor + 123'456'789, params.buffer_floor + 987'654};
     constexpr uint32_t COUNTED{1'500'000};
-    CMutableTransaction coinbase{*base_block.vtx[0]};
-    {
+    const auto seed = [&](const Consensus::BlockSizeState& state) {
+        CMutableTransaction coinbase{*base_block.vtx[0]};
         auto cbtx{*Assert(DecodeCbTxPayload(*base_block.vtx[0]))};
         BOOST_REQUIRE(cbtx.nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
-        cbtx.blockSizeControl = carried.control;
-        cbtx.blockSizeBuffer = carried.buffer;
+        cbtx.blockSizeControl = state.control;
+        cbtx.blockSizeBuffer = state.buffer;
         cbtx.blockSizeCounted = COUNTED;
         SetTxPayload(coinbase, cbtx);
-    }
-    const auto seeded{EmptyEvoState(m_node, base)};
-    {
+        auto evo{EmptyEvoState(m_node, base)};
         LOCK(::cs_main);
-        auto tx{seeded->evodb->BeginTransaction()};
-        BOOST_REQUIRE(seeded->special_tx->SeedBaseCoinbase(base, CTransaction{coinbase}));
+        auto tx{evo->evodb->BeginTransaction()};
+        BOOST_REQUIRE(evo->special_tx->SeedBaseCoinbase(base, CTransaction{coinbase}));
         tx->Commit();
-    }
+        return evo;
+    };
+    const auto seeded{seed(carried)};
     const AbsentBodies absent{m_node, base->nHeight - 1, base->nHeight};
 
     LOCK(::cs_main);
     const SpecialTxRules rules{GetSpecialTxRules(base, *m_node.chainman)};
     BOOST_REQUIRE(rules.adaptive_blocksize);
+    // A state no chain reaches is damage: refused, never computed from.
+    for (const Consensus::BlockSizeState& damaged : {Consensus::BlockSizeState{params.control_floor - 1, params.buffer_floor},
+                                                     Consensus::BlockSizeState{params.control_floor, params.buffer_floor - 1},
+                                                     Consensus::BlockSizeState{params.control_floor, params.ceiling},
+                                                     Consensus::BlockSizeState{params.ceiling, params.buffer_floor},
+                                                     Consensus::BlockSizeState{0, std::numeric_limits<uint64_t>::max()}}) {
+        BOOST_CHECK(!Consensus::IsBlockSizeStateInRange(params, damaged));
+        BOOST_CHECK_THROW(seed(damaged)->special_tx->GetBlockSizeState(base, rules), BlockDataReadError);
+    }
+    BOOST_CHECK(Consensus::IsBlockSizeStateInRange(params, carried));
     // The limit of B + 1 follows from the carried coinbase alone.
     const auto state{seeded->special_tx->GetBlockSizeState(base, rules)};
     BOOST_REQUIRE(state.has_value());

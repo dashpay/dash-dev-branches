@@ -247,6 +247,13 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
             assert_equal(develop.getbestblockhash(), node.getblockhash(ACTIVATION_HEIGHT - 1))
             self.stop_node(3)
 
+        self.log.info("generateblock commits to the transactions it is given")
+        tx, utxo = self.make_tx(50000)
+        blockhash = self.generateblock(node, "raw(51)", [tx.serialize().hex()], sync_fun=self.no_op)["hash"]
+        self.sync_blocks(self.nodes[:2])
+        self.pool.append(utxo)
+        self.advance(node, blockhash, own_counted=50000)
+
         self.log.info("Demand drives the limit to the ceiling; each block is relayed as a compact block")
         fetcher = peer.add_p2p_connection(P2PInterface())
         submitter = node.add_p2p_connection(P2PDataStore())
