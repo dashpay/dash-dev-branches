@@ -1154,6 +1154,42 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     BOOST_CHECK(chain_after >= 0 && chain_after <= 60);
     BOOST_CHECK_EQUAL(chain.starts, 4 * chain.all.size());
 
+    // The parent may have been signed for under the tip before, and its lock may first be seen as a transaction
+    // that waits no more: the child is signed for then as well
+    {
+        std::vector<uint256> ordered{all.begin(), all.begin() + 14};
+        std::sort(ordered.begin(), ordered.end(), [&](const uint256& a, const uint256& b) {
+            return RelockWalk::Place(tip, a) < RelockWalk::Place(tip, b);
+        });
+        const uint256 child{ordered.front()}, parent{ordered.back()};
+        Uint256HashSet gone;
+        size_t signed_for{0};
+        RelockWalk carried;
+        const auto step = [&] {
+            carried.Step(
+                0, [&](const uint256& txid) { return gone.count(txid) == 0; },
+                [&](const uint256& txid, uint256& blocked_by) -> size_t {
+                    if (txid == child && gone.count(parent) == 0) {
+                        blocked_by = parent;
+                        return 0;
+                    }
+                    ++signed_for;
+                    return 2;
+                });
+        };
+        carried.SetList(InsecureRand256(), {parent}, {});
+        step();
+        carried.SetList(tip, ordered, {});
+        step();
+        // The twelve between the two have the places, and the parent's sessions are those of the tip before
+        BOOST_CHECK_EQUAL(signed_for, 13U);
+        BOOST_CHECK(!carried.InFlight(parent) && !carried.InFlight(child));
+        gone.insert(parent);
+        gone.insert(ordered[1]);
+        step();
+        BOOST_CHECK(carried.InFlight(child));
+    }
+
     // Blocks that come in a burst: what was signed for under a tip stays open and is counted, so that a member
     // opens no more than MAX_OPEN sessions however many tips it is given. Nothing locks here: one member alone.
     RelockModel burst{model()};

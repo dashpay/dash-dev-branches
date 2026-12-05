@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <set>
 #include <tuple>
@@ -130,9 +131,11 @@ public:
     template <typename Waits, typename Start>
     void Step(int64_t now, Waits&& waits, Start&& start)
     {
-        std::erase_if(m_carried, [&](const auto& carried) {
-            return now - carried.second.started >= RETRY_SECONDS || !waits(carried.first);
-        });
+        for (auto it = m_carried.begin(); it != m_carried.end();) {
+            const bool locked{!waits(it->first)};
+            if (locked) Wake(it->first);
+            it = locked || now - it->second.started >= RETRY_SECONDS ? m_carried.erase(it) : std::next(it);
+        }
         //! The sessions of the transactions that hold a place, and of all that can still be open
         size_t sessions{0}, open{Sessions(m_carried)};
         for (auto it = m_in_flight.begin(); it != m_in_flight.end();) {
