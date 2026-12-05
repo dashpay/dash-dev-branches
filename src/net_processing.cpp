@@ -2582,15 +2582,12 @@ void PeerManagerImpl::AskPeersForTransaction(const uint256& txid)
     }
     {
         LOCK(cs_main);
-        // A transaction that was offered while the chain had spent one of its inputs waits as
-        // an orphan, and is asked of nobody while it does. A lock on a payment from a collateral
-        // makes a node give up the block that set the collateral's withdrawal address and the
-        // blocks after it, among them the one that spent the collateral: the payment the node
-        // was offered before the lock is then valid, and without it the lock holds nothing
-        // back. So it is asked for again. Where the rules of DEPLOYMENT_PQMN are not active
-        // this is what it always was.
-        if (const CBlockIndex* tip{m_chainman.ActiveChain().Tip()}; tip != nullptr && IsPqmnActiveAfter(tip, m_chainman)) {
-            m_orphanage.EraseTx(Txid::FromUint256(txid));
+        // The transaction may wait here as an orphan, offered while the chain had spent an input
+        // that the blocks just given up for its lock have handed back: no peer is asked for
+        // what waits as an orphan, so it is tried again. (Only where DEPLOYMENT_PQMN is active.)
+        if (const CBlockIndex* tip{m_chainman.ActiveChain().Tip()};
+            tip != nullptr && IsPqmnActiveAfter(tip, m_chainman) && m_orphanage.SetCandidate(Txid::FromUint256(txid))) {
+            ProcessOrphanTx(/*node_id=*/-1);
         }
         const auto current_time{GetTime<std::chrono::microseconds>()};
         // Register a fresh, preferred (undelayed) MSG_TX announcement from each peer we intend to

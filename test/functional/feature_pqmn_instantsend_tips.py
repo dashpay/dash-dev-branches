@@ -170,9 +170,11 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
             holder = self.holder_of(n, pay, lock)
             holders.append(holder)
             # Where the collateral is spent the payment is kept as an orphan, elsewhere above the
-            # setting block it is refused for the address: the node asks for it again once the
-            # lock has made it give those blocks up
-            self.give_tx(holder)
+            # setting block it is refused for the address. Once the lock has made the node give
+            # those blocks up it tries the orphan again, and asks its peer again for the other.
+            past_spend = height > EVENTS.index("spent")
+            with n.assert_debug_log([f"stored orphan tx {pay_txid}"] if past_spend else []):
+                self.give_tx(holder)
             assert_equal(n.getbestblockhash(), hashes[height - 1])
             with n.assert_debug_log([f"gave collateral {first.collateral_txid}-{first.collateral_vout} a withdrawal address",
                                      f"invalidating block {setting_block}"] if height > SETTING else [],
@@ -181,6 +183,7 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
                 self.wait_until(lambda n=n: n.getbestblockhash() == before_address, timeout=60)
                 self.wait_until(lambda n=n: self.locked_on(n, pay_txid), timeout=60)
             assert pay_txid in n.getrawmempool()
+            assert_equal(holder.tx_requests, 1 if past_spend or height <= SETTING else 2)
             assert_equal(mn.state(n)["pq"]["withdrawalAddressSet"], False)
             # the block stays out for as long as the node holds the lock, whatever asks for it again
             if height > SETTING:
