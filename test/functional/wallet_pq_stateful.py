@@ -216,6 +216,21 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         check("the same with a key", lambda: refused_to_sign_again(lambda tx: node.signrawtransactionwithkey(tx, [])), expect_none=True)
         again = check("the whole transaction signed again", lambda: budget.signrawtransactionwithwallet(signed)["hex"], expect_none=True)
         assert_equal(again, signed)
+        # A transaction of a type that is never written with witnesses would lose the signature
+        # it was given: none is made. (Below DIP0003 the type field of a version 2 transaction
+        # says nothing else; 9 is the type of an asset unlock.)
+        assert_equal(funded[:8], "02000000")
+        typed = "02000900" + funded[8:]
+
+        def not_signed(tx):
+            result = budget.signrawtransactionwithwallet(tx)
+            assert_equal(result["complete"], False)
+            assert_equal(result["hex"], tx)
+            for error in result["errors"]:
+                assert "has no witnesses" in error["error"], error
+            return tx
+
+        check("a transaction of a type without witnesses", lambda: not_signed(typed), expect_none=True)
         psbt = check("walletcreatefundedpsbt", lambda: budget.walletcreatefundedpsbt([], {self.dest: 1})["psbt"], expect_none=True)
         check("walletprocesspsbt that does not sign", lambda: budget.walletprocesspsbt(psbt, False)["psbt"], expect_none=True)
         processed = check("walletprocesspsbt", lambda: node.finalizepsbt(budget.walletprocesspsbt(psbt)["psbt"])["hex"])

@@ -123,7 +123,7 @@ class PQWitnessRelayTest(BitcoinTestFramework):
         self.num_nodes = 2
         # The first node also speaks the encrypted transport, which learns the type of a
         # message after its length
-        self.extra_args = [PQ_ARGS + ["-v2transport=1"], PQ_ARGS]
+        self.extra_args = [PQ_ARGS + ["-v2transport=1"], PQ_ARGS + ["-v2transport=0"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -340,20 +340,27 @@ class PQWitnessRelayTest(BitcoinTestFramework):
                 peer.send_message(RawMessage(msgtype, too_long))
                 peer.wait_for_disconnect()
 
-        # The encrypted transport has the length of a message before its type
+        # The encrypted transport has the length of a message before its type, and has always
+        # let a packet be as long as the longest message with the longest name of a type: 13
+        # bytes more than the message
+        longer = too_long + bytes(13)
         peer = node.add_p2p_connection(P2PInterface())
         assert peer.supports_v2_p2p
-        with node.assert_debug_log([f"V2 transport error: message too large (tx, {len(too_long)} bytes)"]):
-            peer.send_message(RawMessage(b"tx", too_long))
+        with node.assert_debug_log(["V2 transport error: message too large (tx, "]):
+            peer.send_message(RawMessage(b"tx", longer))
             peer.wait_for_disconnect()
         peer = node.add_p2p_connection(P2PInterface())
-        with node.assert_debug_log([f"received: block ({len(too_long)} bytes)"], unexpected_msgs=["too large"], timeout=60):
-            peer.send_message(RawMessage(b"block", too_long))
+        with node.assert_debug_log(["V2 transport error: message too large (nosuchtype, "]):
+            peer.send_message(RawMessage(b"nosuchtype", longer))
+            peer.wait_for_disconnect()
+        peer = node.add_p2p_connection(P2PInterface())
+        with node.assert_debug_log([f"received: block ({len(longer)} bytes)"], unexpected_msgs=["too large"], timeout=60):
+            peer.send_message(RawMessage(b"block", longer))
         node.disconnect_p2ps()
         peer = node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False)
         assert peer.supports_v2_p2p
         with node.assert_debug_log(["V2 transport error: packet too large"]):
-            peer.send_message(RawMessage(b"block", too_long + bytes(13)))
+            peer.send_message(RawMessage(b"block", longer))
             peer.wait_for_disconnect()
 
 

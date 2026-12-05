@@ -599,12 +599,20 @@ bool SignTransaction(CMutableTransaction& mtx, const SigningProvider* keystore, 
         const CScript& prevPubKey = coin->second.out.scriptPubKey;
         const CAmount& amount = coin->second.out.nValue;
 
-        if (IsTxWitnessKnown() && prevPubKey.IsPayToMerkleRoot() && txin.scriptSig.IsWitnessCommitment() && txin.scriptWitness.IsNull()) {
-            // The input is signed, and this is a copy without the signature. To sign it again
-            // would make another transaction with another txid, and use up another state of a
-            // key that has states.
-            input_errors[i] = Untranslated("The input is already signed and its witness was stripped from this copy: use the original, with its witnesses (to sign anew, clear the scriptSig)");
-            continue;
+        if (IsTxWitnessKnown() && prevPubKey.IsPayToMerkleRoot()) {
+            if (!TxMayHaveWitness(mtx.nType)) {
+                // The signature would be made, with a state of a key that has states, and
+                // left out of the transaction when it is written
+                input_errors[i] = Untranslated("A transaction of this type has no witnesses: it cannot spend a post-quantum output");
+                continue;
+            }
+            if (txin.scriptSig.IsWitnessCommitment() && txin.scriptWitness.IsNull()) {
+                // The input is signed, and this is a copy without the signature. To sign it
+                // again would make another transaction with another txid, and use up another
+                // state of a key that has states.
+                input_errors[i] = Untranslated("The input is already signed and its witness was stripped from this copy: use the original, with its witnesses (to sign anew, clear the scriptSig)");
+                continue;
+            }
         }
 
         SignatureData sigdata = DataFromTransaction(mtx, i, coin->second.out, &txdata);

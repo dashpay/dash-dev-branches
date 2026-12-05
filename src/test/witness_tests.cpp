@@ -43,6 +43,12 @@ struct WitnessKnownSetup : BasicTestingSetup {
     ~WitnessKnownSetup() { SetPQOutputsKnown(false); }
 };
 
+/** For its lifetime, the chain is one without witnesses. */
+struct WitnessesUnknown {
+    WitnessesUnknown() { SetTxWitnessKnown(false); }
+    ~WitnessesUnknown() { SetTxWitnessKnown(true); }
+};
+
 uint256 Sha(const std::string& data)
 {
     uint256 out;
@@ -396,17 +402,18 @@ BOOST_AUTO_TEST_CASE(what_was_valid_without_inputs_is_read_as_it_was)
                 const valtype bytes{Ser(TX_NO_WITNESS(tx))};
 
                 // As a node read it before witnesses, and as one reads it on a chain without them
-                SetTxWitnessKnown(false);
                 DataStream before{bytes};
                 const CMutableTransaction read_before{deserialize, TX_NO_WITNESS, before};
                 BOOST_REQUIRE(before.empty());
                 BOOST_REQUIRE(read_before.vin.empty());
                 BOOST_REQUIRE_EQUAL(read_before.vout.size(), outputs);
-                DataStream unscheduled{bytes};
-                const CMutableTransaction read_unscheduled{deserialize, unscheduled};
-                BOOST_CHECK(unscheduled.empty());
-                BOOST_CHECK(read_unscheduled.GetHash() == read_before.GetHash());
-                SetTxWitnessKnown(true);
+                {
+                    const WitnessesUnknown chain_without;
+                    DataStream unscheduled{bytes};
+                    const CMutableTransaction read_unscheduled{deserialize, unscheduled};
+                    BOOST_CHECK(unscheduled.empty());
+                    BOOST_CHECK(read_unscheduled.GetHash() == read_before.GetHash());
+                }
 
                 TxValidationState state;
                 if (!CheckTransaction(CTransaction{read_before}, state)) {
@@ -533,11 +540,10 @@ BOOST_AUTO_TEST_CASE(only_what_carries_a_block_may_be_as_long_as_one)
     BOOST_CHECK(!header_taken(NetMsgType::VERSION, MAX_PROTOCOL_MESSAGE_LENGTH + 1, false));
 
     // On a chain without witnesses nothing is longer than it was
-    SetTxWitnessKnown(false);
+    const WitnessesUnknown chain_without;
     BOOST_CHECK_EQUAL(MaxProtocolMessageLength(), MAX_PROTOCOL_MESSAGE_LENGTH);
     BOOST_CHECK_EQUAL(MaxProtocolMessageLength(NetMsgType::BLOCK), MAX_PROTOCOL_MESSAGE_LENGTH);
     BOOST_CHECK(!header_taken(NetMsgType::BLOCK, MAX_PROTOCOL_MESSAGE_LENGTH + 1, true));
-    SetTxWitnessKnown(true);
 }
 
 BOOST_AUTO_TEST_CASE(orphans_are_bounded_as_standard_transactions_are)

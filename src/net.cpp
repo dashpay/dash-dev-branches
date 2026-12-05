@@ -1376,19 +1376,22 @@ bool V2Transport::ProcessReceivedPacketBytes() noexcept
                 // ignored, but can be used for future extensions.
                 SetReceiveState(RecvState::APP);
                 break;
-            case RecvState::APP: {
-                // Application message decrypted correctly. Its type is known only now: the
-                // length limit of the type is applied here, as the other transport applies it
-                // when it has read the header.
-                Span<const uint8_t> contents{m_recv_decode_buffer};
-                if (const auto msg_type{GetMessageType(contents)}; msg_type && contents.size() > MaxMessageLength(*msg_type)) {
-                    LogPrint(BCLog::NET, "V2 transport error: message too large (%s, %u bytes), peer=%d\n", SanitizeString(*msg_type), contents.size(), m_nodeid);
-                    return false;
+            case RecvState::APP:
+                // Application message decrypted correctly. A packet longer than any could be
+                // before blocks had witnesses was let in because a block may be that long,
+                // and only now is it known what it carries: the limit of its type is applied
+                // here, as the other transport applies it when it has read the header.
+                if (m_recv_decode_buffer.size() > 1 + CMessageHeader::COMMAND_SIZE + MAX_PROTOCOL_MESSAGE_LENGTH) {
+                    Span<const uint8_t> contents{m_recv_decode_buffer};
+                    const auto msg_type{GetMessageType(contents)};
+                    if (!msg_type || contents.size() > MaxMessageLength(*msg_type)) {
+                        LogPrint(BCLog::NET, "V2 transport error: message too large (%s, %u bytes), peer=%d\n", msg_type ? SanitizeString(*msg_type) : "of no known type", m_recv_decode_buffer.size(), m_nodeid);
+                        return false;
+                    }
                 }
                 // It can be extracted using GetMessage().
                 SetReceiveState(RecvState::APP_READY);
                 break;
-            }
             default:
                 // Any other state is invalid (this function should not have been called).
                 Assume(false);

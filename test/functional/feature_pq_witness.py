@@ -691,8 +691,9 @@ class PQWitnessTest(BitcoinTestFramework):
         assert "WITNESS" in keeper.getnetworkinfo()["localservicesnames"]
         assert_equal(keeper.add_p2p_connection(P2PInterface()).nServices & NODE_WITNESS, NODE_WITNESS)
         # The one that dropped witnesses is told to keep them from now on, and to build its
-        # index again. The files do not have what it dropped, and it finds that out while it
-        # reads them: at no time does it say that it has every witness
+        # index again. The files do not have what it dropped: when it has read them it does
+        # not say that it has every witness (while it reads them it would not say so either,
+        # which the unit test of the rule checks)
         keep_all = [a for a in self.extra_args[2] if not a.startswith("-prunewitness")]
         with pruner.assert_debug_log(["bad-witness-missing"], timeout=240):
             self.restart_node(2, extra_args=keep_all + ["-reindex"])
