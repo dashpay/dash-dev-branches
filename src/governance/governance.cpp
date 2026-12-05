@@ -67,15 +67,25 @@ bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, con
                       const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
 {
     if (IsLatticeSigned(orphan_vote.vote)) {
+        // A share that is full keeps its newest votes: whoever sends a key's old votes again
+        // (anyone can, they are signed) takes no room from a vote the key signs now
         const bool by_voting_key{UsesVotingKey(orphan_vote.vote)};
         size_t of_key{0};
-        for (const auto& item : cache.GetItemList()) {
-            if (item.value.vote.GetMasternodeOutpoint() == orphan_vote.vote.GetMasternodeOutpoint() &&
-                UsesVotingKey(item.value.vote) == by_voting_key) {
+        const auto& items{cache.GetItemList()};
+        auto oldest{items.end()};
+        for (auto it{items.begin()}; it != items.end(); ++it) {
+            if (it->value.vote.GetMasternodeOutpoint() == orphan_vote.vote.GetMasternodeOutpoint() &&
+                UsesVotingKey(it->value.vote) == by_voting_key) {
                 ++of_key;
+                if (oldest == items.end() || it->value.vote.GetTimestamp() < oldest->value.vote.GetTimestamp()) oldest = it;
             }
         }
-        if (of_key >= MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE_KEY) return false;
+        if (of_key >= MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE_KEY) {
+            if (orphan_vote.vote.GetTimestamp() <= oldest->value.vote.GetTimestamp()) return false;
+            const uint256 oldest_parent{oldest->key};
+            const governance::OrphanVote oldest_vote{oldest->value};
+            cache.Erase(oldest_parent, oldest_vote);
+        }
     }
     const auto& parent = orphan_vote.vote.GetParentHash();
     if (const auto cached{cache.Find(parent, orphan_vote)}) {

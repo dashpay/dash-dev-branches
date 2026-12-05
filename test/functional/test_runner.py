@@ -133,6 +133,7 @@ BASE_SCRIPTS = [
     'feature_pqmn_deadline.py',
     'feature_pqmn_deadline_rotation.py',
     'feature_pqmn_operator_key_unique.py',
+    'feature_pqmn_orphan_votes.py',
     'feature_pqmn_assumeutxo.py',
     'feature_masternode_shares.py',
     'feature_llmq_signing.py --spork21', # NOTE: needs dash_hash to pass
