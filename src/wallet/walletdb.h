@@ -94,6 +94,7 @@ extern const std::string PQ_BACKUP_MARKER;
 extern const std::string PQ_KEY;
 extern const std::string PQ_META;
 extern const std::string PQ_NEXT_INDEX;
+extern const std::string PQ_SPENT_FROM;
 extern const std::string PQ_STATE;
 extern const std::string PQ_STATEFUL_ENDED;
 extern const std::string PQ_STATEFUL_PERMIT;

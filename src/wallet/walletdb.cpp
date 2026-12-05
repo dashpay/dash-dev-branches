@@ -67,6 +67,7 @@ const std::string PQ_BACKUP_MARKER{"pqbackup"};
 const std::string PQ_KEY{"pqkey"};
 const std::string PQ_META{"pqmeta"};
 const std::string PQ_NEXT_INDEX{"pqnext"};
+const std::string PQ_SPENT_FROM{"pqspentfrom"};
 const std::string PQ_STATE{"pqstate"};
 const std::string PQ_STATEFUL_ENDED{"pqstatefulended"};
 const std::string PQ_STATEFUL_PERMIT{"pqstatefulpermit"};
@@ -1108,6 +1109,17 @@ static DBErrors LoadAddressBookRecords(CWallet* pwallet, DatabaseBatch& batch) E
     });
     result = std::max(result, dest_res.m_result);
 
+    // The same mark for a post-quantum address, under the root of its script tree and not
+    // under the address as it is written: the mark is the same however addresses are written
+    LoadResult pq_spent_res = LoadRecords(pwallet, batch, DBKeys::PQ_SPENT_FROM,
+        [] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet) {
+        uint256 root;
+        key >> root;
+        pwallet->LoadAddressPreviouslySpent(PQMerkleRoot{root});
+        return DBErrors::LOAD_OK;
+    });
+    result = std::max(result, pq_spent_res.m_result);
+
     return result;
 }
 
@@ -1554,6 +1566,12 @@ void MaybeCompactWalletDB(WalletContext& context)
 bool WalletBatch::WriteAddressPreviouslySpent(const CTxDestination& dest, bool previously_spent)
 {
     auto key{std::make_pair(DBKeys::DESTDATA, std::make_pair(EncodeDestination(dest), std::string("used")))};
+    if (const auto* const root{std::get_if<PQMerkleRoot>(&dest)}) {
+        const auto by_root{std::make_pair(DBKeys::PQ_SPENT_FROM, uint256{*root})};
+        if (previously_spent) return WriteIC(by_root, uint8_t{1});
+        // (and the mark as a version before this one wrote it, under the address as text)
+        return EraseIC(by_root) && EraseIC(key);
+    }
     return previously_spent ? WriteIC(key, std::string("1")) : EraseIC(key);
 }
 

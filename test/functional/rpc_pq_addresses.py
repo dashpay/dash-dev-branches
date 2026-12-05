@@ -311,6 +311,24 @@ class PQAddressRPCTest(BitcoinTestFramework):
         # A caller who says so spends what is at the reused address: more than the other address holds
         avoids.sendtoaddress(address=funder.getnewaddress(), amount=8, avoid_reuse=False)
         assert sum(u["amount"] for u in avoids.listunspent(0) if u.get("address") == paid_twice) < 6
+        funder.sendtoaddress(paid_twice, 1)
+        self.generate(active, 1, sync_fun=self.no_op)
+        avoids.unloadwallet()
+        # The mark is kept under the root of the address's script tree, not under the address as
+        # it is written: no record of the wallet file holds the address as text for it
+        database = sqlite3.connect(f"file:{self.wallet_file(active, 'avoids')}?mode=ro", uri=True)
+        try:
+            records = [(bytes(key), bytes(value)) for key, value in database.execute("SELECT key, value FROM main")]
+        finally:
+            database.close()
+        root = bytes.fromhex(active.validateaddress(paid_twice)["scriptPubKey"])[2:]
+        assert_equal(len(root), 32)
+        assert_equal([value for key, value in records if key == b"\x0bpqspentfrom" + root], [b"\x01"])
+        assert not any(paid_twice.encode() in key and key.endswith(b"\x04used") for key, _ in records)
+        # and is there when the wallet is loaded again
+        active.loadwallet("avoids")
+        at_the_reused_address = [u["reused"] for u in avoids.listunspent(0) if u.get("address") == paid_twice]
+        assert at_the_reused_address and all(at_the_reused_address)
         avoids.unloadwallet()
 
         self.log.info("A wallet file with copies of a key's record at indexes no wallet reaches is loaded without them, and a payment to the key's address is taken as any other")
