@@ -24,9 +24,36 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <vector>
+
+static void ReadAdaptiveBlockSizeArgs(const ArgsManager& args,
+                                      std::optional<CChainParams::AdaptiveBlockSizeOptions>& options)
+{
+    if (!args.IsArgSet("-adaptiveblocksize")) return;
+
+    const std::string arg{args.GetArg("-adaptiveblocksize", "")};
+    const std::vector<std::string> fields{SplitString(arg, ':')};
+    CChainParams::AdaptiveBlockSizeOptions parsed{};
+    const auto read_field = [&](size_t pos, std::optional<uint64_t>& out) {
+        if (fields.size() <= pos) return true;
+        uint64_t value;
+        if (!ParseUInt64(fields[pos], &value)) return false;
+        out = value;
+        return true;
+    };
+    if (fields.empty() || fields.size() > 4 || !ParseInt32(fields[0], &parsed.activation_height) ||
+        !read_field(1, parsed.ceiling_bytes) || !read_field(2, parsed.gamma_reciprocal) ||
+        !read_field(3, parsed.theta_reciprocal) || !parsed.IsValid()) {
+        throw std::runtime_error(strprintf("Invalid -adaptiveblocksize=<height>[:<ceiling>[:<gammareciprocal>[:<thetareciprocal>]]] (%s): "
+                                           "the height is at least 1, the ceiling is between 2000000 and %d bytes and the reciprocals are at least 1",
+                                           arg, Consensus::AdaptiveBlockSizeParams::MAX_CEILING_BYTES));
+    }
+    LogPrintf("Setting adaptive block size parameters to %s\n", arg);
+    options = parsed;
+}
 
 static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
 {
@@ -215,6 +242,7 @@ void ReadRegTestArgs(const ArgsManager& args, CChainParams::RegTestOptions& opti
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
     ReadRegTestLLMQTestArgs(args, options, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
     ReadRegTestLLMQInstantSendDIP0024Args(args, options);
+    ReadAdaptiveBlockSizeArgs(args, options.adaptive_blocksize);
 }
 
 static void ReadDevNetSubsidyAndDiffArgs(const ArgsManager& args, CChainParams::DevNetOptions& options)
@@ -295,6 +323,7 @@ void ReadDevNetArgs(const ArgsManager& args, CChainParams::DevNetOptions& option
     }
     ReadDevNetLLMQDevnetParamsArgs(args, options);
     ReadDevNetPowTargetSpacingArgs(args, options);
+    ReadAdaptiveBlockSizeArgs(args, options.adaptive_blocksize);
 }
 
 static std::unique_ptr<const CChainParams> globalChainParams;
@@ -337,6 +366,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
 
     argsman.AddArg("-budgetparams=<masternode>:<budget>:<superblock>", "Override masternode, budget and superblock start heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-dip3params=<activation>:<enforcement>", "Override DIP3 activation and enforcement heights (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-adaptiveblocksize=<height>[:<ceiling>[:<gammareciprocal>[:<thetareciprocal>]]]", "Put the block size limit that follows demand in force from this block height, optionally with another ceiling in bytes and other reciprocals of the per-block rates of its control value and its buffer (default: never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-highsubsidyblocks=<n>", "The number of blocks with a higher than normal subsidy to mine at the start of a chain. Block after that height will have fixed subsidy base. (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-highsubsidyfactor=<n>", "The factor to multiply the normal block subsidy by while in the highsubsidyblocks window of a chain (default: 1, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqchainlocks=<quorum name>", "Override the default LLMQ type used for ChainLocks. Allows using ChainLocks with smaller LLMQs. (default: llmq_devnet, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);

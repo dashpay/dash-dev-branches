@@ -118,6 +118,32 @@ static CBlock FindDevNetGenesisBlock(const CBlock &prevBlock, const std::string&
     assert(false);
 }
 
+static Consensus::AdaptiveBlockSizeParams ApplyAdaptiveBlockSizeOptions(Consensus::AdaptiveBlockSizeParams params,
+                                                                        const CChainParams::AdaptiveBlockSizeOptions& opts)
+{
+    params.activation_height = opts.activation_height;
+    if (opts.ceiling_bytes) {
+        // One past the largest ceiling stands for every larger value, which IsValid() refuses
+        params.ceiling = std::min(*opts.ceiling_bytes, Consensus::AdaptiveBlockSizeParams::MAX_CEILING_BYTES + 1)
+                         << Consensus::AdaptiveBlockSizeParams::FRAC_BITS;
+    }
+    if (opts.gamma_reciprocal) params.gamma_reciprocal = *opts.gamma_reciprocal;
+    if (opts.theta_reciprocal) params.theta_reciprocal = *opts.theta_reciprocal;
+    return params;
+}
+
+bool CChainParams::AdaptiveBlockSizeOptions::IsValid() const
+{
+    return activation_height >= 1 && ApplyAdaptiveBlockSizeOptions({}, *this).IsValid();
+}
+
+void CChainParams::UpdateAdaptiveBlockSize(const std::optional<AdaptiveBlockSizeOptions>& opts)
+{
+    if (!opts) return;
+    assert(opts->IsValid());
+    consensus.adaptive_blocksize = ApplyAdaptiveBlockSizeOptions(consensus.adaptive_blocksize, *opts);
+}
+
 bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
 {
     if (nBit < 0 || nBit >= VERSIONBITS_NUM_BITS) return false;
@@ -239,6 +265,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nThresholdMin = 2420;       // 60% of 4032
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -451,6 +481,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
 
@@ -635,6 +669,10 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -700,6 +738,7 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
+        UpdateAdaptiveBlockSize(opts.adaptive_blocksize);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -931,6 +970,14 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nFalloffCoeff = 5;                 // this corresponds to 10 periods
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -949,6 +996,7 @@ public:
         UpdateActivationParameters(opts);
         UpdateDIP3Parameters(opts);
         UpdateBudgetParameters(opts);
+        UpdateAdaptiveBlockSize(opts.adaptive_blocksize);
 
         genesis = CreateGenesisBlock(1417713337, 1096447, 0x207fffff, 1, 50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();

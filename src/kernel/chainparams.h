@@ -202,6 +202,20 @@ public:
     };
 
     /**
+     * AdaptiveBlockSizeOptions holds the devnet and regtest configuration of the adaptive block size limit
+     */
+    struct AdaptiveBlockSizeOptions {
+        //! Height from which the rules are in force
+        int activation_height;
+        std::optional<uint64_t> ceiling_bytes{};
+        std::optional<uint64_t> gamma_reciprocal{};
+        std::optional<uint64_t> theta_reciprocal{};
+
+        //! Whether a chain can be built from these values
+        [[nodiscard]] bool IsValid() const;
+    };
+
+    /**
      * DevNetOptions holds configurations for creating a devnet CChainParams.
      */
     struct DevNetOptions {
@@ -218,6 +232,7 @@ public:
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
+        std::optional<AdaptiveBlockSizeOptions> adaptive_blocksize{};
     };
 
     /**
@@ -233,6 +248,7 @@ public:
         std::unordered_map<Consensus::LLMQType, LLMQParameters> llmq_test_parameters{};
         //! Name of the LLMQ to use for InstantSend (DIP0024)
         std::optional<std::string> llmq_dip0024_instantsend{};
+        std::optional<AdaptiveBlockSizeOptions> adaptive_blocksize{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);
@@ -242,6 +258,8 @@ public:
 
 protected:
     CChainParams() {}
+
+    void UpdateAdaptiveBlockSize(const std::optional<AdaptiveBlockSizeOptions>& opts);
 
     Consensus::Params consensus;
     MessageStartChars pchMessageStart;

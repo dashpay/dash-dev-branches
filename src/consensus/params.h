@@ -6,6 +6,8 @@
 #ifndef BITCOIN_CONSENSUS_PARAMS_H
 #define BITCOIN_CONSENSUS_PARAMS_H
 
+#include <consensus/blocksize.h>
+#include <consensus/consensus.h>
 #include <uint256.h>
 #include <llmq/params.h>
 
@@ -44,6 +46,7 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_V24,         // Deployment of doubling withdrawal limit, extended addresses
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
+    DEPLOYMENT_ADAPTIVE_BLOCKSIZE, // Deployment of the block size limit that follows demand
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -205,6 +208,20 @@ struct Params {
     LLMQType llmqTypeDIP0024InstantSend{LLMQType::LLMQ_NONE};
     LLMQType llmqTypePlatform{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
+
+    AdaptiveBlockSizeParams adaptive_blocksize;
+    //! Whether DEPLOYMENT_ADAPTIVE_BLOCKSIZE can ever be active on this chain. Where it cannot,
+    //! every bound is the constant it has always been.
+    [[nodiscard]] bool AdaptiveBlockSizeCanActivate() const
+    {
+        return adaptive_blocksize.activation_height != AdaptiveBlockSizeParams::NEVER ||
+               vDeployments[DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime != BIP9Deployment::NEVER_ACTIVE;
+    }
+    //! Largest serialized block that any rule of this chain can accept
+    [[nodiscard]] uint64_t MaxBlockSizeCeiling() const
+    {
+        return AdaptiveBlockSizeCanActivate() ? adaptive_blocksize.CeilingBytes() : MAX_DIP0001_BLOCK_SIZE;
+    }
 
     int DeploymentHeight(BuriedDeployment dep) const
     {
