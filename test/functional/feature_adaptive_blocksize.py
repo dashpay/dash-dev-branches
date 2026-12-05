@@ -15,19 +15,26 @@ environment variable DEVELOP_DASHD) runs beside the others until the activation 
 from contextlib import nullcontext
 from decimal import Decimal
 import os
+import time
 
 from test_framework.blocksize import AdaptiveBlockSize, block_from_template, pad_tx_to, split_sizes
 from test_framework.messages import (
-    CBTX_EXT_BLOCK_SIZE_STATE,
+    CBlockHeader,
     CInv,
     COIN,
     CTxOut,
     MSG_BLOCK,
+    from_hex,
+    msg_block,
     msg_getdata,
+    msg_headers,
+    msg_sendcmpct,
 )
-from test_framework.p2p import P2PDataStore, P2PInterface
+from test_framework.p2p import MAGIC_BYTES, P2PDataStore, P2PInterface
 from test_framework.script import CScript, OP_CHECKSIG
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.authproxy import JSONRPCException
+from test_framework.messages import CBTX_EXT_BLOCK_SIZE_STATE
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 from test_framework.wallet import MiniWallet, MiniWalletMode
 
@@ -53,6 +60,17 @@ COMMON_ARGS = [
     "-whitelist=noban@127.0.0.1",
 ]
 ADAPTIVE_ARGS = COMMON_ARGS + [f"-adaptiveblocksize={ACTIVATION_HEIGHT}:{CEILING}:{RATE}:{RATE}"]
+
+
+class CompactBlockPeer(P2PInterface):
+    """A peer that asked for compact block announcements and remembers which blocks it was sent."""
+
+    def __init__(self):
+        super().__init__()
+        self.compact_blocks = set()
+
+    def on_cmpctblock(self, message):
+        self.compact_blocks.add(message.header_and_shortids.header.rehash())
 
 
 class AdaptiveBlockSizeTest(BitcoinTestFramework):
@@ -131,6 +149,34 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
             value = Decimal(tx.vout[0].nValue + FEE_RATE * len(tx.serialize())) / COIN
             self.pool.insert(0, {"txid": f"{prevout.hash:064x}", "vout": prevout.n, "value": value, "height": 0, "coinbase": False, "confirmations": 1})
 
+    @staticmethod
+    def is_stored(node, blockhash):
+        try:
+            node.getblock(blockhash, 0)
+        except JSONRPCException:
+            return False
+        return True
+
+    def arrival_peers(self, node):
+        """A peer that sends node blocks, and one node announces blocks to as compact blocks."""
+        sender = node.add_p2p_connection(P2PInterface())
+        announced = node.add_p2p_connection(CompactBlockPeer())
+        announced.send_and_ping(msg_sendcmpct(announce=True, version=1))
+        return sender, announced
+
+    def refused_on_arrival(self, node, peers, block, reason):
+        """A block on node's tip is refused when a peer sends it: before it is stored, before it is announced."""
+        sender, announced = peers
+        tip = node.getbestblockhash()
+        # A node announces a block as a compact block to a peer that it knows to have the block's parent
+        announced.send_and_ping(msg_headers([from_hex(CBlockHeader(), node.getblockheader(tip, False))]))
+        with node.assert_debug_log([reason]):
+            sender.send_and_ping(msg_block(block))
+        assert_equal(node.getbestblockhash(), tip)
+        assert not self.is_stored(node, block.hash)
+        announced.sync_with_ping()
+        assert block.sha256 not in announced.compact_blocks
+
     def check_state(self, node, *, active=True):
         """node's view of the next block's limit equals the Python implementation's."""
         info = node.getblocksizeinfo()
@@ -192,7 +238,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         self.pool = []
         for coinbase in [self.wallet.get_utxo() for _ in range(5)]:
             self.pool.extend(self.wallet.send_self_transfer_multi(from_node=node, utxos_to_spend=[coinbase], num_outputs=50)["new_utxos"])
-        self.generate(self.wallet, ACTIVATION_HEIGHT - 3 - 105, sync_fun=self.no_op)
+        self.generate(self.wallet, ACTIVATION_HEIGHT - 5 - 105, sync_fun=self.no_op)
         self.sync_blocks(self.nodes[:2] + ([self.nodes[3]] if self.have_develop else []))
         assert_equal(node.getdeploymentinfo()["deployments"]["v24"]["active"], True)
         assert "adaptive_blocksize" not in node.getdeploymentinfo()["deployments"]
@@ -210,12 +256,44 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         if self.have_develop:
             assert_equal(self.nodes[3].getbestblockhash(), blockhash)
 
-        self.log.info("Before activation: a block over 2 MB and a block that carries the state are refused")
+        self.log.info("Before activation: a block over 2 MB or over 40,000 signature operations is refused on arrival, as develop refuses it")
+        for n in [node] + ([self.nodes[3]] if self.have_develop else []):
+            peers = self.arrival_peers(n)
+            block, txs, _ = self.block_of_size(node, FLOOR + 1)
+            self.refused_on_arrival(n, peers, block, "bad-blk-length")
+            self.return_coins(txs)
+            tx, _ = self.make_tx(60000, sigops=40001)
+            self.refused_on_arrival(n, peers, block_from_template(node, [tx]), "bad-blk-sigops")
+            self.return_coins([tx])
+            # The peer does hear of a block the node takes
+            tip = self.generate(node, 1, sync_fun=self.no_op)[0]
+            self.sync_blocks(self.nodes[:2] + ([self.nodes[3]] if self.have_develop else []))
+            peers[1].wait_until(lambda: int(tip, 16) in peers[1].compact_blocks)
+            for p in peers:
+                p.peer_disconnect()
+                p.wait_for_disconnect()
+
+        self.log.info("Before the handshake a peer is held to the message limit of today; after it, to the chain's")
+        oversized = MAGIC_BYTES[self.chain] + b"block".ljust(12, b"\x00") + (3 * 1024 * 1024 + 1).to_bytes(4, "little") + bytes(4)
+        early = node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False)
+        early.send_raw_message(oversized)
+        early.wait_for_disconnect()
+        late = node.add_p2p_connection(P2PInterface())
+        late.send_raw_message(oversized)
+        time.sleep(1)
+        assert late.is_connected
+        late.peer_disconnect()
+        late.wait_for_disconnect()
+        assert_equal(node.getblocksizeinfo()["maxmessagelength"], 12000000)
+
+        self.log.info("Before activation: a block that carries the state is refused")
         block, txs, _ = self.block_of_size(node, FLOOR + 1)
         assert_equal(node.submitblock(block.serialize().hex()), "bad-blk-length")
         self.return_coins(txs)
         block = block_from_template(node, [], change_cbtx=lambda cbtx: setattr(cbtx, "nVersion", 5))
         assert_equal(node.submitblock(block.serialize().hex()), "bad-cbtx-version")
+        while node.getblockcount() < ACTIVATION_HEIGHT - 2:
+            self.generate(node, 1, sync_fun=self.no_op)
         block, txs, change = self.block_of_size(node, FLOOR)
         assert_equal(node.submitblock(block.serialize().hex()), None)
         self.pool.extend(change)
@@ -267,6 +345,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
                 self.check_whole_block_relay(node, peer, submitter, fetcher)
                 self.check_rules_at(node, self.model.limit(self.state))
                 self.sync_blocks(self.nodes[:2])
+                self.check_order_of_arrival()
                 continue
             with peer.assert_debug_log(["Successfully reconstructed block"], timeout=60) if limit > 3000000 else nullcontext():
                 block = self.mine_from_mempool(limit - FILL_MARGIN)
@@ -328,26 +407,79 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
 
     def check_rules_at(self, node, limit):
         self.log.info(f"At a limit of {limit}: the block's own limit and the commitment are enforced")
+        peers = self.arrival_peers(node)
         block, txs, _ = self.block_of_size(node, limit + 1)
-        assert_equal(node.submitblock(block.serialize().hex()), "bad-blk-length")
+        assert_greater_than(CEILING, limit + 1)
+        self.refused_on_arrival(node, peers, block, "bad-blk-length")
         self.return_coins(txs)
         for field, delta, reason in (("blockSizeControl", 1, "bad-cbtx-blocksize-state"), ("blockSizeBuffer", -1, "bad-cbtx-blocksize-state"),
-                                     ("blockSizeCounted", 1, "bad-cbtx-blocksize-counted")):
+                                     ("blockSizeCounted", 1, "bad-cbtx-blocksize-counted"),
+                                     # The mask is the set of extensions in force, and a bit nobody knows cannot be read
+                                     ("extensions", -CBTX_EXT_BLOCK_SIZE_STATE, "bad-cbtx-extensions"),
+                                     ("extensions", 1, "bad-cbtx-payload"), ("extensions", 2, "bad-cbtx-payload"),
+                                     ("extensions", 8, "bad-cbtx-payload"), ("extensions", 128, "bad-cbtx-payload")):
             block = block_from_template(node, [], change_cbtx=lambda cbtx: setattr(cbtx, field, getattr(cbtx, field) + delta))
             assert_equal(node.submitblock(block.serialize().hex()), reason)
 
         self.log.info("Signature operations follow the limit")
         sigops_limit = limit // 50
         assert_greater_than(sigops_limit, 40000 + 20000)
-        for sigops, reason in ((sigops_limit + 1, "bad-blk-sigops"), (sigops_limit, None)):
-            tx, utxo = self.make_tx(99000, sigops=sigops)
-            block = block_from_template(node, [tx])
-            assert_equal(node.submitblock(block.serialize().hex()), reason)
-            if reason:
-                self.return_coins([tx])
-            else:
-                self.pool.append(utxo)
-                self.advance(node, block.hash, own_counted=99000)
+        tx, _ = self.make_tx(99000, sigops=sigops_limit + 1)
+        self.refused_on_arrival(node, peers, block_from_template(node, [tx]), "bad-blk-sigops")
+        self.return_coins([tx])
+        tx, utxo = self.make_tx(99000, sigops=sigops_limit)
+        block = block_from_template(node, [tx])
+        assert_equal(node.submitblock(block.serialize().hex()), None)
+        self.pool.append(utxo)
+        self.advance(node, block.hash, own_counted=99000)
+        peers[1].wait_until(lambda: block.sha256 in peers[1].compact_blocks)
+        for p in peers:
+            p.peer_disconnect()
+            p.wait_for_disconnect()
+
+    def check_order_of_arrival(self):
+        """A block over its limit, on a parent the node has or has not connected yet.
+
+        The node that has connected the parent refuses the child when it arrives. The node that
+        knows only the parent's header cannot tell the child's limit, holds it to the ceiling,
+        stores it, and refuses it when it connects it. Both end on the same tip with the child
+        marked invalid, and neither announces it."""
+        first, second = self.nodes[0], self.nodes[1]
+        self.log.info("A block over its limit is refused by a node whatever the order in which it and its parent arrive")
+        self.disconnect_nodes(1, 0)
+        parent = block_from_template(first, [])
+        assert_equal(first.submitblock(parent.serialize().hex()), None)
+        self.advance(first, parent.hash)
+        limit = self.check_state(first)
+        child, txs, _ = self.block_of_size(first, limit + 1)
+        self.return_coins(txs)
+
+        peers = self.arrival_peers(first)
+        self.refused_on_arrival(first, peers, child, "bad-blk-length")
+
+        sender, announced = self.arrival_peers(second)
+        announced.send_and_ping(msg_headers([from_hex(CBlockHeader(), second.getblockheader(second.getbestblockhash(), False))]))
+        sender.send_and_ping(msg_headers([CBlockHeader(parent)]))
+        sender.send_and_ping(msg_block(child))
+        assert self.is_stored(second, child.hash)
+        assert_equal(second.getbestblockhash(), f"{parent.hashPrevBlock:064x}")
+        with second.assert_debug_log(["bad-blk-length"]):
+            sender.send_and_ping(msg_block(parent))
+            self.wait_until(lambda: second.getbestblockhash() == parent.hash)
+        announced.sync_with_ping()
+        assert child.sha256 not in announced.compact_blocks
+        assert parent.sha256 in announced.compact_blocks
+
+        for n in (first, second):
+            assert_equal(n.getbestblockhash(), parent.hash)
+            assert_equal([tip["status"] for tip in n.getchaintips() if tip["hash"] == child.hash], ["invalid"])
+        assert not self.is_stored(first, child.hash)
+        for p in list(peers) + [sender, announced]:
+            p.peer_disconnect()
+            p.wait_for_disconnect()
+        self.connect_nodes(1, 0)
+        self.sync_blocks(self.nodes[:2])
+        self.check_state(second)
 
     def check_whole_block_relay(self, node, peer, submitter, fetcher):
         limit = self.check_state(node)
