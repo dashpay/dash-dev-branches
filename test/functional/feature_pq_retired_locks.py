@@ -988,7 +988,7 @@ class PQRetiredLocksTest(DashTestFramework):
         for index in apart:
             force_finish_mnsync(self.nodes[index])
         pq_coins = [coins[i][1] for i in range(3)]
-        for _ in range(4):
+        for _ in range(9):
             address = node.pqgetnewaddress()
             pq_coins.append(self.coin_of(node.sendtoaddress(address, 3), address))
         self.mine(node)
@@ -1029,7 +1029,7 @@ class PQRetiredLocksTest(DashTestFramework):
             seen["the block, tried again"] = next(tip["status"] for tip in n.getchaintips() if tip["hash"] in blocks)
             return seen
 
-        def block_then_lock(taken_at_its_word, since_the_retirement_was_set, depth):
+        def block_then_lock(taken_at_its_word, since_the_retirement_was_set, depth, at_the_boundary=False):
             for index in apart:
                 self.cut_off(index)
             a, c = self.nodes[first], self.nodes[miner]
@@ -1066,6 +1066,9 @@ class PQRetiredLocksTest(DashTestFramework):
                         for raw in raws:
                             assert_equal(n.submitblock(raw), None)
                         assert_equal(n.getbestblockhash(), blocks[-1])
+                        if at_the_boundary:
+                            # The blocks are from before the retirement, and the node's tip is one after which ECDSA is retired
+                            assert n.getblockcount() < n.getpqinfo()["retirement_height"] and n.getpqinfo()["ecdsa_retired"]
                     elif which == "lock":
                         taken_up = self.lock_processed(n, pay)
                         peer.send_message(peer.lock)
@@ -1140,9 +1143,17 @@ class PQRetiredLocksTest(DashTestFramework):
 
         self.spend_tripwire()
         self.mine(node)
-        self.mine(node, node.getpqinfo()["retirement_height"] - 1 - node.getblockcount())
+        retirement = node.getpqinfo()["retirement_height"]
+        self.log.info("At the boundary: a block from before the retirement is given up for a lock by the rule of before the retirement, also when the lock comes at a tip after which ECDSA is retired")
+        # What a node decides about a block does not depend on its tip when the lock comes: the
+        # same lock and the same blocks, one block earlier, are the case above
+        self.mine(node, retirement - 3 - node.getblockcount())
+        block_then_lock(True, False, 2, at_the_boundary=True)
+        assert_equal(node.getblockcount(), retirement - 2)
+        block_then_lock(True, False, 1, at_the_boundary=True)
+        assert_equal(node.getblockcount(), retirement - 1)
         assert node.getpqinfo()["ecdsa_retired"]
-        self.log.info("With ECDSA retired, a lock of a quorum from before the retirement was set: nothing is given up for it without its payment")
+        self.log.info("With ECDSA retired, a lock of a quorum from before the retirement was set, and a block for which ECDSA is retired: nothing is given up for it without its payment")
         block_then_lock(False, False, 1)
 
         self.mine_cycle_quorum()

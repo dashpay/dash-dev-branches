@@ -112,6 +112,14 @@ protected:
      * signed no lock for a transaction that the retirement makes invalid.
      */
     bool SignedSinceRetirementWasSet(const instantsend::InstantSendLock& islock) const;
+    //! Whether ECDSA is retired for this block: the rule the block was judged by when it was connected
+    bool IsEcdsaRetiredFor(const CBlockIndex& block) const;
+    /**
+     * Whether a block from before the retirement, without a ChainLock, holds another spend of
+     * an output that the lock names. Such a block was judged by the rule of before the
+     * retirement, and is held against the lock by that rule whenever the lock comes.
+     */
+    bool SpentInBlockBeforeRetirement(const instantsend::InstantSendLock& islock) const;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;
