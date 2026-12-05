@@ -900,8 +900,9 @@ private:
     /** Whether a final commitment that this peer announces is left to the other peers that announce it. With the
      *  quorums on BLS24-509 a commitment that fails costs its receiver two verifications of that curve and its
      *  sender the connection, and an address that was discouraged for it is taken again while there is room
-     *  (CConnman::AcceptConnection): the next connection from it is not asked. Not before the deployment is
-     *  active, and not for a peer that the operator added or exempted. */
+     *  (CConnman::AcceptConnection): the next connection from it is not asked. An announcement does not say
+     *  which quorum type its commitment is of, so this holds for the commitments of every type. Not before the
+     *  deployment is active, and not for a peer that the operator added or exempted. */
     bool CommitmentNotAskedOf(const CNode& peer) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /** Whether we've completed initial sync yet, for determining when to turn
