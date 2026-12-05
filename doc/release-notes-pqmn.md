@@ -40,10 +40,30 @@ What the holder of a collateral checks before signing a consent:
 - **The text begins with your own address**, one you can spend from, read on the device that
   signs. A consent sends the coins nowhere but to the address in it, whoever holds the
   masternode's lattice owner key. Never sign a consent that begins with an address you did not
-  choose. A device that shows a long text in pages shows the address on the first; a device
-  that shows only a hash of the text (the legacy Ledger Bitcoin-family app does) shows nothing
-  you can read: compare its hash with `signMessageSha256` from a machine you trust, or sign on
-  a device that shows the text.
+  choose.
+- **What each device shows.**
+  - **Trezor (both models): first the address that signs, then the text.** The first address
+    on the screen is your collateral's own, the key that signs. It is always yours and is
+    not the one to check. The address to check is the first word of the message on the
+    screens after it (the text is about 236 characters, four pages on a Trezor One, and the
+    address breaks across the first two lines of the first page). Compare all of it.
+  - **Ledger (the Dash app): only a hash.** The Dash app shows "Message hash" and 64 hex
+    characters for every message and never the text, so you cannot check the address on the
+    device. Check it on a second machine that whoever asks you to sign does not control: the
+    text is made of public data only (the address, the masternode's `proTxHash`, the
+    collateral's outpoint, the chain), so write it out yourself with your own address, compute
+    `printf '%s' '<text>' | sha256sum` (no line end after the text), and compare the result
+    with what the device shows, without regard to upper and lower case. `signMessageSha256`
+    of `protx pq_withdrawal_consent` is the same number when it comes from a node of your
+    own. A hash that somebody else gives you tells you nothing. **A Dash app for Ledger
+    that shows the text of a message is a requirement before these rules are activated on
+    mainnet.**
+  - **Dash Core** (`signmessage`, `signmessagewithprivkey`) shows nothing and signs what it is
+    given: read the text before you pass it.
+- **The signature has one valid encoding** (a header byte from 27 to 34 and the lower of the
+  two values of S; `bad-protx-pq-withdrawal-consent` otherwise). Dash Core and the devices
+  above sign in it, and `protx pq_set_withdrawal_address` and `pq_register` bring a
+  `collateralSig` in another encoding into it.
 - **`protx pq_withdrawal_consent` refuses** when the masternode already has a lattice owner key
   and you do not give that key's seed (`ownerSeed`). It then names the key and the last block
   in which an elliptic curve key decided about the masternode's lattice keys. If you did not
@@ -74,19 +94,31 @@ Seeds:
 
 - A seed is given to an RPC as 64 hex characters or as `file:<name>`, the name of a file in
   the node's seed directory (`pqseeds` in the data directory of the network, or `-pqseeddir`).
-  The name is a file name and nothing else: no path, no `..`, and the file must be a regular
-  file, not a link. `-masternodepqkey` in the node's own configuration also takes
-  `file:<absolute path>`, and a file it names in either form may be a link (a mounted
-  secret is one). With hex a seed is in the shell history and in the process list;
+  The name is a file name and nothing else: no path, no `..`. On Linux and macOS the file
+  must be a regular file with one name (no link of either kind), must belong to the user the
+  node runs as and be readable by nobody else (`chmod 600`), and the directory must be
+  writable by its owner only (`chmod 700`): a seed that others can read, or a directory in
+  which others can put a file, is refused with the reason. `-masternodepqkey` in the node's
+  own configuration also takes `file:<absolute path>`, and a file it names in either form
+  may be a link and have other permissions (a mounted secret is a link that belongs to
+  root): there the operator answers for who can read it. With hex a seed is in the shell history and in the process list;
   `dash-cli -stdin` and the seed directory avoid both. `protx` and `gobject` commands are kept
   out of the GUI console history.
 - `protx pq_keygen` returns the seed of a key it makes. Given a seed it returns the public key
   and the identifier and not the seed, and it reads no file.
-- **`rpcwhitelist` is per method.** A user who may call `protx` (a dashboard that calls
-  `protx list`) may call every `protx` command: it can make the node sign provider
-  transactions, proofs and `pq_sign` messages with every seed in the seed directory, and so
-  act as the owner, voter or operator of those masternodes. It cannot read a seed, and it
-  cannot make the node read any other file. Keep in a node's seed directory only the seeds
+- **`rpcwhitelist` is per method, and `protx` is the wallet.** A user who may call `protx`
+  (a dashboard that calls `protx list`) may call every `protx` command. With an unlocked
+  wallet that is everything the wallet's keys can do to a masternode, as it always was
+  (`protx register_fund` pays the wallet's coins into a collateral at any address). With
+  these rules it includes this: **for a masternode that has no lattice owner key yet, a
+  wallet that holds its ECDSA owner key and its collateral's key lets such a user register a
+  lattice owner key of the user's own and set a withdrawal address of the user's own**, in
+  one `protx pq_register`; the wallet signs both, and no seed in the seed directory is
+  needed for it. The user can also make the node sign provider transactions, proofs and
+  `pq_sign` messages with every seed in the seed directory, and so act as the owner, voter or
+  operator of those masternodes. It cannot read a seed, and it cannot make the node read any
+  other file. Give `protx` to nobody you would not give the unlocked wallet to; a dashboard
+  gets a node without a wallet. Keep in a node's seed directory only the seeds
   that node needs (a masternode needs its operator seed, and that only as `-masternodepqkey`),
   and keep owner and voting seeds on the machine that signs for the owner.
 
@@ -96,9 +128,11 @@ For operators:
   key: the registered key, the configured one, the height from which peers require it, and
   `MISSING` or `MISMATCH` if the node cannot sign with it. The same is logged as a warning at
   start and at every block.
-- After a key is registered, peers still accept the BLS key alone for `-pqmnmnauthgrace`
-  blocks (576, a day) and up to a quarter of that more: each masternode has a height of its
-  own in that last quarter, a function of its registration, shown as `requiredFromHeight`.
+- After a key is registered, peers still accept the BLS key alone for 576 to 720 blocks (24
+  to 30 hours; `-pqmnmnauthgrace` blocks and up to a quarter of that more): each masternode
+  has a height of its own in that last quarter, a function of its registration, shown as
+  `requiredFromHeight`. Until that height whoever has the BLS key alone can still be taken
+  for the masternode by peers it is not connected to.
   During the grace, connections that came with the BLS key alone are closed one by one at
   random times, and all that are left are closed at that height. A masternode whose node does
   not have the key by then is not a verified peer, its DKG messages are not accepted, and it
