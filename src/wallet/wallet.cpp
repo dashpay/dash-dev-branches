@@ -3853,6 +3853,10 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
                                 "The wallet might had been created on a newer version.\n"
                                 "Please try running the latest software version.\n"), walletFile);
             return nullptr;
+        } else if (nLoadWalletRet == DBErrors::PQ_ADDRESS_IN_BASE58_FORM) {
+            error = strprintf(_("Error loading %s: the wallet names a post-quantum address in a Base58 form that only experimental builds wrote and that is no address any more.\n\n"
+                                "The wallet was not changed. Open it with the build that wrote it.\n"), walletFile);
+            return nullptr;
         } else if (nLoadWalletRet == DBErrors::UNEXPECTED_LEGACY_ENTRY) {
             error = strprintf(_("Unexpected legacy entry in descriptor wallet found. Loading wallet %s\n\n"
                                 "The wallet might have been tampered with or created with malicious intent.\n"), walletFile);

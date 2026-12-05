@@ -17,6 +17,8 @@ this form; this test is about the form.
 """
 
 import json
+import shutil
+import sqlite3
 import time
 from decimal import Decimal
 
@@ -24,6 +26,7 @@ from test_framework.address import byte_to_base58, program_to_witness
 from test_framework.descriptors import descsum_create
 from test_framework.segwit_addr import Encoding, bech32_encode, convertbits, decode_segwit_address, encode_segwit_address
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
@@ -270,6 +273,46 @@ class PQBech32AddressTest(BitcoinTestFramework):
         self.check_invalid(node, PQ_ADDRESS_BASE58, "Invalid checksum or length of Base58 address (P2PKH or P2SH)")
         assert_raises_rpc_error(-5, "Invalid Dash address", default.sendtoaddress, PQ_ADDRESS_BASE58, 1)
         assert_raises_rpc_error(-5, "Address is not valid", node.getdescriptorinfo, f"addr({PQ_ADDRESS_BASE58})")
+
+        self.log.info("A wallet that names an address in that form is not loaded, and the node says why")
+        node.createwallet(wallet_name="oldform", disable_private_keys=True)
+        node.unloadwallet("oldform")
+
+        def wallets_dir(of_node):
+            return of_node.wallets_path if of_node.wallets_path.is_dir() else of_node.chain_path
+        wallet_dir = wallets_dir(node) / "oldform"
+
+        def ser_string(text):
+            return bytes([len(text)]) + text.encode()
+
+        def records():
+            database = sqlite3.connect(wallet_dir / self.wallet_data_filename)
+            try:
+                return database.execute("SELECT key, value FROM main ORDER BY key").fetchall()
+            finally:
+                database.close()
+        database = sqlite3.connect(wallet_dir / self.wallet_data_filename)
+        database.execute("INSERT INTO main VALUES (?, ?)", (ser_string("name") + ser_string(PQ_ADDRESS_BASE58), ser_string("a label")))
+        database.commit()
+        database.close()
+        shutil.copytree(wallet_dir, wallets_dir(dormant) / "oldform")
+        written = records()
+        cause = "names a post-quantum address in a Base58 form that only experimental builds wrote and that is no address any more"
+        assert_raises_rpc_error(-4, cause, node.loadwallet, "oldform")
+        assert "oldform" not in node.listwallets()
+        assert_equal(records(), written)
+        self.stop_node(1)
+        node.assert_start_raises_init_error(self.extra_args[1] + ["-wallet=oldform"], cause, match=ErrorMatch.PARTIAL_REGEX)
+        assert_equal(records(), written)
+        self.start_node(1, self.extra_args[1])
+        self.connect_nodes(1, 2)
+        assert_equal(node.listwallets(), [self.default_wallet_name])
+        default = node.get_wallet_rpc(self.default_wallet_name)
+        # Where the rules do not schedule the outputs nothing is an address of theirs and nothing
+        # is looked for: the label is under a string that is no address, as on any version
+        dormant.loadwallet("oldform")
+        assert_equal(dormant.get_wallet_rpc("oldform").listlabels(), ["a label"])
+        assert_equal(dormant.get_wallet_rpc("oldform").getaddressesbylabel("a label"), {"": {"purpose": "unknown"}})
 
         self.log.info("A proposal names the address in lower case: its hash covers the text")
         now = int(time.time())

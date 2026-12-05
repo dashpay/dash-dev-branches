@@ -10,11 +10,13 @@
 
 #include <wallet/walletdb.h>
 
+#include <base58.h>
 #include <common/system.h>
 #include <governance/common.h>
 #include <key_io.h>
 #include <protocol.h>
 #include <script/script.h>
+#include <script/solver.h>
 #include <serialize.h>
 #include <sync.h>
 #include <util/check.h>
@@ -32,7 +34,9 @@
 #include <wallet/wallet.h>
 #include <validation.h>
 
+#include <array>
 #include <atomic>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -1290,6 +1294,53 @@ static DBErrors LoadDashRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIV
     return result;
 }
 
+//! Experimental builds before the Bech32m form wrote a post-quantum address as Base58Check of this prefix and the Merkle root
+static constexpr std::array<unsigned char, 2> PQ_BASE58_ADDRESS_PREFIX{181, 91};
+
+static bool IsPQAddressInBase58Form(const std::string& address)
+{
+    std::vector<unsigned char> data;
+    const size_t size{PQ_BASE58_ADDRESS_PREFIX.size() + uint256::size()};
+    return DecodeBase58Check(address, data, size) && data.size() == size &&
+           std::equal(PQ_BASE58_ADDRESS_PREFIX.begin(), PQ_BASE58_ADDRESS_PREFIX.end(), data.begin());
+}
+
+//! The records that name a post-quantum address in the Base58 form of experimental builds. Reads only.
+static int CountPQAddressesInBase58Form(DatabaseBatch& batch)
+{
+    int count{0};
+    const auto scan = [&](const std::string& type, const std::function<bool(DataStream& key, DataStream& value)>& names_one) {
+        DataStream prefix;
+        prefix << type;
+        std::unique_ptr<DatabaseCursor> cursor{batch.GetNewPrefixCursor(prefix)};
+        if (!cursor) return;
+        DataStream key, value;
+        while (cursor->Next(key, value) == DatabaseCursor::Status::MORE) {
+            try {
+                std::string record_type;
+                key >> record_type;
+                if (names_one(key, value)) ++count;
+            } catch (const std::ios_base::failure&) {
+                // The loader of the record says what is wrong with it
+            }
+        }
+    };
+    for (const std::string& type : {DBKeys::NAME, DBKeys::PURPOSE, DBKeys::DESTDATA}) {
+        scan(type, [](DataStream& key, DataStream&) {
+            std::string address;
+            key >> address;
+            return IsPQAddressInBase58Form(address);
+        });
+    }
+    scan(DBKeys::WALLETDESCRIPTOR, [](DataStream&, DataStream& value) {
+        std::string text;
+        value >> text;
+        const std::string body{text.substr(0, text.find('#'))};
+        return body.starts_with("addr(") && body.ends_with(")") && IsPQAddressInBase58Form(body.substr(5, body.size() - 6));
+    });
+    return count;
+}
+
 static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
 {
     AssertLockHeld(pwallet->cs_wallet);
@@ -1407,6 +1458,14 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
             return DBErrors::EXTERNAL_SIGNER_SUPPORT_REQUIRED;
         }
 #endif
+
+        // Only a chain whose rules schedule post-quantum outputs has addresses of theirs
+        if (ArePQOutputsKnown()) {
+            if (const int count{CountPQAddressesInBase58Form(*m_batch)}; count > 0) {
+                pwallet->WalletLogPrintf("Error: %d records name a post-quantum address in a Base58 form that only experimental builds wrote and that is no address any more. The wallet is not loaded and was not changed\n", count);
+                return DBErrors::PQ_ADDRESS_IN_BASE58_FORM;
+            }
+        }
 
         // Load legacy wallet keys
         result = std::max(LoadLegacyWalletRecords(pwallet, *m_batch, last_client), result);
