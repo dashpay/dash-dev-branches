@@ -8,13 +8,16 @@ Two members of a three-member quorum lock a payment from a collateral at a block
 collateral has no withdrawal address. Meanwhile the chain goes on elsewhere, one event a block:
 a new registration on the collateral, its first address, another address, a revocation (which
 bans the masternode), the collateral spent to its address or moved into a new registration,
-and a block after that. One node stands at each of those blocks, the third member of the quorum
-at the block that spent the collateral, and each is given the payment and then the lock where
-it stands. Every one of them must give up the same block, the one that first gave the
-collateral an address, whatever came after it, and hold the lock on the payment against it:
-also the nodes for which the collateral is spent and its masternode, with the address, gone
-from the list, which were offered the payment when it could only be an orphan to them. Then
-they meet, the payment is mined, and its block gets its ChainLock on one chain."""
+and then more blocks than locks are kept for where there are no ChainLocks. One node stands at
+each of the events, the third member of the quorum at the block that spent the collateral, one
+node a block after it and the miner at the last block, and each is given the payment and then
+the lock where it stands; the node a block after the spend is started again first and is given
+the lock alone. Every one of them must give up the same block, the one that first gave the
+collateral an address, whatever came after it and however long ago, and hold the lock on the
+payment against it: also the nodes for which the collateral is spent and its masternode, with
+the address, gone from the list, which were offered the payment when it could only be an
+orphan to them. Then they meet, the payment is mined, and its block gets its ChainLock on one
+chain."""
 
 import copy
 
@@ -34,11 +37,13 @@ from test_framework.pqmn import (
     spend_collaterals,
 )
 from test_framework.test_framework import DashTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, force_finish_mnsync
 
 PQMN_HEIGHT = 150
-EVENTS = ("registered anew", "first address", "second address", "revoked", "spent", "one block more")
+EVENTS = ("registered anew", "first address", "second address", "revoked", "spent")
 SETTING = EVENTS.index("first address")
+KEPT = 6  # nInstantSendKeepLock of regtest
+DEEP = KEPT + 2  # blocks after the one that spent the collateral
 
 
 class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
@@ -46,10 +51,10 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        # node 0 mines; nodes 1 to 4 and the first masternode (node 5) stand at a block each;
-        # the other two masternodes (nodes 6 and 7) are the two members that sign
-        self.set_dash_test_params(8, 3, [["-llmqtestinstantsenddip0024=llmq_test_instantsend",
-                                          f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 8)
+        # node 0 mines; nodes 1 to 5 and the first masternode (node 6) stand at a block each;
+        # the other two masternodes (nodes 7 and 8) are the two members that sign
+        self.set_dash_test_params(9, 3, [["-llmqtestinstantsenddip0024=llmq_test_instantsend",
+                                          f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 9)
         self.set_dash_llmq_test_params(3, 2)
 
     def skip_test_if_missing_module(self):
@@ -101,7 +106,8 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
 
     def walk(self, last_event, port):
         node, bank, wallet = self.nodes[0], self.bank, self.wallet
-        standing, signers = self.nodes[:6], self.nodes[6:]
+        standing, members = self.nodes[:7], self.nodes[6:]
+        signers = members[1:]
         self.log.info(f"A collateral whose masternode is registered anew, given an address and another, revoked and {last_event}")
         first = PqMasternode(self, bank, wallet, port)
         merchant = self.nodes[1].getnewaddress()
@@ -142,17 +148,26 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
             spend = self.moved(mn, second_address)
         next_block(node.sendrawtransaction(spend))
         assert not mn.listed(node)
-        next_block()
-        assert_equal(len(blocks), len(EVENTS))
-        # nodes 1 to 4 stand at the first four of the blocks, the quorum's third member at the
-        # block that spent the collateral, the miner at the last
-        heights = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 0: 6}
+        for _ in range(DEEP):
+            next_block()
+        # Nodes 1 to 4 stand at the first four of the blocks, the quorum's third member at the
+        # block that spent the collateral, node 5 one block after it, the miner at the last:
+        # further past the spend, and past the first address, than locks are kept for where
+        # there are no ChainLocks (there is none above the block the two members stay at).
+        heights = {1: 1, 2: 2, 3: 3, 4: 4, 6: 5, 5: 6, 0: len(blocks)}
+        assert len(blocks) - (EVENTS.index("spent") + 1) > KEPT
         for i, height in heights.items():
             for block in blocks[:height]:
                 if i != 0:
                     assert_equal(self.nodes[i].submitblock(block), None)
             assert_equal(self.nodes[i].getbestblockhash(), hashes[height - 1])
         before_address, setting_block = hashes[SETTING - 1], hashes[SETTING]
+        # Node 5 starts again where it stands: it remembers no transaction it saw mined, has
+        # no orphan and no peer that announced the payment
+        restarted = 5
+        self.restart_node(restarted)
+        force_finish_mnsync(self.nodes[restarted])
+        assert_equal(self.nodes[restarted].getbestblockhash(), hashes[heights[restarted] - 1])
 
         self.log.info("The two members lock a payment from the collateral, which has no address where they are")
         pay_txid = signers[0].sendrawtransaction(pay)
@@ -172,9 +187,12 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
             # Where the collateral is spent the payment is kept as an orphan, elsewhere above the
             # setting block it is refused for the address. Once the lock has made the node give
             # those blocks up it tries the orphan again, and asks its peer again for the other.
-            past_spend = height > EVENTS.index("spent")
-            with n.assert_debug_log([f"stored orphan tx {pay_txid}"] if past_spend else []):
-                self.give_tx(holder)
+            # The node that started again is given the lock alone, and asks whoever gave it
+            # the lock for the payment.
+            keeps_orphan = height > EVENTS.index("spent") and i != restarted
+            if i != restarted:
+                with n.assert_debug_log([f"stored orphan tx {pay_txid}"] if keeps_orphan else []):
+                    self.give_tx(holder)
             assert_equal(n.getbestblockhash(), hashes[height - 1])
             with n.assert_debug_log([f"gave collateral {first.collateral_txid}-{first.collateral_vout} a withdrawal address",
                                      f"invalidating block {setting_block}"] if height > SETTING else [],
@@ -183,7 +201,10 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
                 self.wait_until(lambda n=n: n.getbestblockhash() == before_address, timeout=60)
                 self.wait_until(lambda n=n: self.locked_on(n, pay_txid), timeout=60)
             assert pay_txid in n.getrawmempool()
-            assert_equal(holder.tx_requests, 1 if past_spend or height <= SETTING else 2)
+            assert_equal(holder.tx_requests, 1 if keeps_orphan or i == restarted or height <= SETTING else 2)
+            if keeps_orphan:
+                # the blocks it gave up are not candidates again: the payment was in its mempool before they could be
+                assert_equal([t["status"] for t in n.getchaintips() if t["hash"] == hashes[height - 1]], ["invalid"])
             assert_equal(mn.state(n)["pq"]["withdrawalAddressSet"], False)
             # the block stays out for as long as the node holds the lock, whatever asks for it again
             if height > SETTING:
@@ -195,9 +216,9 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("They meet: one chain, on which the payment is mined and its block gets its ChainLock")
         for holder in holders:
             holder.peer_disconnect()
-        for i in range(1, 6):
+        for i in range(1, 7):
             self.connect_nodes(i, 0)
-        for i in (6, 7):
+        for i in (7, 8):
             self.reconnect_isolated_node(i, 0)
         self.sync_blocks()
         for n in signers:
@@ -208,7 +229,7 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         # member signs for a block is announced once to the members it is connected to
         def members_connected():
             self.bump_mocktime(1)  # a masternode tries a member again that it could not reach, after a while of its clock
-            return all(sum(1 for peer in n.getpeerinfo() if peer.get("verified_proregtx_hash")) >= 2 for n in self.nodes[5:])
+            return all(sum(1 for peer in n.getpeerinfo() if peer.get("verified_proregtx_hash")) >= 2 for n in members)
 
         self.wait_until(members_connected, timeout=60, sleep=0.5)
         self.bump_mocktime(1)
@@ -217,7 +238,7 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         self.bump_mocktime(10 * 60 + 1)
         # (asked of the members, which make it: a node that is sent a ChainLock it did not ask
         # for drops it, which a slow node now and then does to one that two peers offer)
-        for n in self.nodes[5:]:
+        for n in members:
             self.wait_for_chainlocked_block(n, tip, timeout=60)
         self.sync_blocks()
         for n in self.nodes:

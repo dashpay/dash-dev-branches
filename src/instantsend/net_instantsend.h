@@ -104,7 +104,8 @@ private:
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
         const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
+    //! `tx_in_chain`: the locked transaction is in a block of the active chain
+    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock, bool tx_in_chain);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 

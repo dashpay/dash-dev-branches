@@ -171,16 +171,18 @@ public:
     //! The masternodes of the list of pindexPrev whose collateral is one of these outpoints
     [[nodiscard]] std::vector<uint256> MasternodesOnCollaterals(const std::vector<COutPoint>& outpoints,
                                                                 const CBlockIndex* pindexPrev) const;
-    //! The block of the active chain, at or below `tip`, that first gave the collateral a
-    //! withdrawal address, searched down to `floor_height` (exclusive). There is one such
-    //! block on a chain: an address is replaced and never removed, and a block that replaces
-    //! one is not it. The search starts at the last block whose list has the address, so a
-    //! tip above the block that spent the collateral names the block that the tip before the
-    //! spend names, for as long as the floor lies below both. nullptr with `set_below_floor`
-    //! false: the collateral had no address at any block from the floor up. nullptr with it
-    //! true: it had one at the floor already. No list below the floor is read.
-    [[nodiscard]] const CBlockIndex* FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* tip,
-                                                                   int floor_height, bool& set_below_floor) const;
+    //! The block that first gave the collateral a withdrawal address, on the chain of `from`
+    //! and above `floor_height`. There is one such block on a chain: an address is replaced
+    //! and never removed, and a block that replaces one is not it. `from` is the last block at
+    //! which the collateral can have had the address: the tip while it is unspent, the block
+    //! before the one that spent it otherwise. With `search_down` that block is not known and
+    //! is looked for from `from` down to the floor (the collateral is spent and nothing
+    //! recorded where). nullptr with `set_below_floor` false: the collateral had no address
+    //! there. nullptr with it true: it has one in the list of the floor block already, which
+    //! stands. No list below the floor is read.
+    [[nodiscard]] const CBlockIndex* FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* from,
+                                                                   bool search_down, int floor_height,
+                                                                   bool& set_below_floor) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
     bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
 

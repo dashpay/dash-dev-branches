@@ -1164,21 +1164,19 @@ std::vector<uint256> CSpecialTxProcessor::MasternodesOnCollaterals(const std::ve
     return result;
 }
 
-const CBlockIndex* CSpecialTxProcessor::FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* tip,
-                                                                      int floor_height, bool& set_below_floor) const
+const CBlockIndex* CSpecialTxProcessor::FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* from,
+                                                                      bool search_down, int floor_height,
+                                                                      bool& set_below_floor) const
 {
     set_below_floor = false;
-    if (tip == nullptr || !IsPqmnActiveAfter(tip, m_chainman)) return nullptr;
+    if (from == nullptr || from->nHeight < floor_height || !IsPqmnActiveAfter(from, m_chainman)) return nullptr;
     const auto has_address = [&](const CBlockIndex* index) {
         const auto dmn{m_dmnman.GetListForBlock(index).GetMNByCollateral(collateral)};
         return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
     };
-    // The last block at which the collateral had an address: the tip, or the block before the
-    // one that spent the collateral, which took its masternode out of the list and the address
-    // with it. A node that has connected the spend and one that has not must name the same block.
-    const CBlockIndex* last{tip};
+    const CBlockIndex* last{from};
     while (!has_address(last)) {
-        if (last->pprev == nullptr || last->nHeight <= floor_height) return nullptr;
+        if (!search_down || last->pprev == nullptr || last->nHeight <= floor_height) return nullptr;
         last = last->pprev;
     }
     if (last->nHeight <= floor_height) {

@@ -317,15 +317,13 @@ void CInstantSendManager::TryEmplacePendingLock(const uint256& hash, const NodeI
 }
 
 std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> CInstantSendManager::RetrieveISConflicts(
-    const uint256& islockHash, const instantsend::InstantSendLock& islock,
-    const std::function<bool(const COutPoint&)>& exempt)
+    const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     // Lets first collect all non-locked TXs which conflict with the given ISLOCK
     std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> conflicts;
     {
         LOCK(cs_nonLocked);
         for (const auto& in : islock.inputs) {
-            if (exempt && exempt(in)) continue;
             auto it = nonLockedTxsByOutpoints.find(in);
             if (it != nonLockedTxsByOutpoints.end()) {
                 auto& conflictTxid = it->second;

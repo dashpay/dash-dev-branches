@@ -27,7 +27,6 @@
 #include <node/txreconciliation.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
-#include <pqmn/deployment.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <protocol_ser_params.h>
@@ -669,6 +668,10 @@ public:
     void PeerRelayTransaction(const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void PeerAskPeersForTransaction(const uint256& txid) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
+    void PeerAskPeerForTransaction(NodeId node_id, const uint256& txid) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
+    bool PeerRetryOrphanTransaction(const uint256& txid) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
     size_t PeerGetRequestedObjectCount(NodeId nodeid) const override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
@@ -2582,13 +2585,6 @@ void PeerManagerImpl::AskPeersForTransaction(const uint256& txid)
     }
     {
         LOCK(cs_main);
-        // The transaction may wait here as an orphan, offered while the chain had spent an input
-        // that the blocks just given up for its lock have handed back: no peer is asked for
-        // what waits as an orphan, so it is tried again. (Only where DEPLOYMENT_PQMN is active.)
-        if (const CBlockIndex* tip{m_chainman.ActiveChain().Tip()};
-            tip != nullptr && IsPqmnActiveAfter(tip, m_chainman) && m_orphanage.SetCandidate(Txid::FromUint256(txid))) {
-            ProcessOrphanTx(/*node_id=*/-1);
-        }
         const auto current_time{GetTime<std::chrono::microseconds>()};
         // Register a fresh, preferred (undelayed) MSG_TX announcement from each peer we intend to
         // ask, so the transaction is requested ASAP. We deliberately do not forget existing
@@ -7089,6 +7085,21 @@ void PeerManagerImpl::PeerRelayTransaction(const uint256& txid)
 void PeerManagerImpl::PeerAskPeersForTransaction(const uint256& txid)
 {
     AskPeersForTransaction(txid);
+}
+
+void PeerManagerImpl::PeerAskPeerForTransaction(NodeId node_id, const uint256& txid)
+{
+    LOCK(cs_main);
+    if (State(node_id) == nullptr) return;
+    WITH_LOCK(m_object_request_mutex, m_object_request.ReceivedInv(node_id, CInv(MSG_TX, txid), /*preferred=*/true,
+                                                                   GetTime<std::chrono::microseconds>()));
+}
+
+bool PeerManagerImpl::PeerRetryOrphanTransaction(const uint256& txid)
+{
+    LOCK(cs_main);
+    if (m_orphanage.SetCandidate(Txid::FromUint256(txid))) ProcessOrphanTx(/*node_id=*/-1);
+    return m_mempool.exists(txid);
 }
 
 size_t PeerManagerImpl::PeerGetRequestedObjectCount(NodeId nodeid) const
