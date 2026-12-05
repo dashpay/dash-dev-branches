@@ -6,6 +6,7 @@
 
 #include <bls/bls.h>
 #include <bls/bls_batchverifier.h>
+#include <bls/bls_ies.h>
 #include <bls/bls_worker.h>
 #include <bls24/fr.h>
 #include <random.h>
@@ -503,7 +504,7 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
     BOOST_CHECK(!bls24::Verify(g2(repeated["aggregate_key"]), uint256{ParseHex(repeated["message"].get_str())},
                                g1(aggregate["aggregate_signature"])));
 
-    BOOST_REQUIRE_EQUAL(vectors["rejected"].size(), 18U);
+    BOOST_REQUIRE_EQUAL(vectors["rejected"].size(), 20U);
     for (const UniValue& vector : vectors["rejected"].getValues()) {
         const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
         bls24::G1 point1;
@@ -520,6 +521,126 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
         BOOST_CHECK_MESSAGE(is_g1 ? point1.Decode(encoding) : point2.Decode(encoding), vector["case"].get_str());
         BOOST_CHECK_EQUAL(is_g1 ? point1.IsInfinity() : point2.IsInfinity(), vector["infinity"].get_bool());
         BOOST_CHECK_EQUAL(is_g1 ? HexStr(Encoded(point1)) : HexStr(Encoded(point2)), vector["encoding"].get_str());
+    }
+}
+
+BOOST_AUTO_TEST_CASE(reference_vectors_of_proofs_keys_signs_and_encrypted_shares)
+{
+    // More of what contrib/bls24/reference.py --json writes: what an implementation in another language needs to
+    // get right beside signatures. Each is the script's own computation; this code produced none of it.
+    const UniValue all{read_json(json_tests::bls24_vectors)};
+    const UniValue& vectors{all[0]};
+    const auto g1 = [](const UniValue& hex) {
+        bls24::G1 point;
+        BOOST_REQUIRE(point.Decode(ParseHex(hex.get_str())));
+        return point;
+    };
+    const auto g2 = [](const UniValue& hex) {
+        bls24::G2 point;
+        BOOST_REQUIRE(point.Decode(ParseHex(hex.get_str())));
+        return point;
+    };
+
+    // A proof of possession, and what is none: another key's, another context's, a signature, the other root
+    BOOST_REQUIRE_EQUAL(vectors["possession"].size(), 8U);
+    for (const UniValue& vector : vectors["possession"].getValues()) {
+        BOOST_CHECK_MESSAGE(bls24::VerifyPossession(g2(vector["public_key"]), g1(vector["proof"]),
+                                                    ParseHex(vector["context"].get_str())) == vector["valid"].get_bool(),
+                            vector["case"].get_str());
+    }
+
+    // A key and its negative, each with a proof of possession: their sum is no key, and nothing verifies under it
+    const UniValue& cancelling{vectors["aggregate_cancelling"]};
+    const uint256 message{ParseHex(cancelling["message"].get_str())};
+    const std::vector<uint8_t> context{ParseHex(cancelling["context"].get_str())};
+    std::vector<CBLSPublicKey> keys;
+    CBLSSignature sum_of_signatures;
+    bls24::G2 key_sum;
+    bls24::G1 signature_sum;
+    for (size_t i{0}; i < 2; i++) {
+        const CBLSSecretKey secret{ParseHex(cancelling["secrets"][i].get_str()), BLSCurve::Bls24_509};
+        BOOST_REQUIRE(secret.IsValid());
+        BOOST_CHECK_EQUAL(secret.GetPublicKey().ToString(), cancelling["public_keys"][i].get_str());
+        BOOST_CHECK_EQUAL(secret.ProvePossession(context).ToString(), cancelling["proofs"][i].get_str());
+        BOOST_CHECK(bls24::VerifyPossession(g2(cancelling["public_keys"][i]), g1(cancelling["proofs"][i]), context));
+        BOOST_CHECK_EQUAL(secret.Sign(message).ToString(), cancelling["signatures"][i].get_str());
+        keys.push_back(secret.GetPublicKey());
+        key_sum.Add(g2(cancelling["public_keys"][i]));
+        signature_sum.Add(g1(cancelling["signatures"][i]));
+    }
+    BOOST_CHECK(key_sum.IsInfinity());
+    BOOST_CHECK(signature_sum.IsInfinity());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(key_sum)), cancelling["aggregate_key"].get_str());
+    BOOST_CHECK_EQUAL(HexStr(Encoded(signature_sum)), cancelling["aggregate_signature"].get_str());
+    BOOST_CHECK(!bls24::Verify(key_sum, message, signature_sum));
+    // Through the wrappers, as a commitment's members' signature is verified: the sum of the signatures is no
+    // signature, and no signature verifies under keys that sum to nothing
+    BOOST_CHECK(!sum_of_signatures.VerifyAggregatedOfPossessedKeys(keys, message));
+    CBLSSignature any_signature;
+    any_signature.SetBytes(ParseHex(cancelling["signatures"][0].get_str()), BLSScheme::Bls24);
+    BOOST_REQUIRE(any_signature.IsValid());
+    BOOST_CHECK(!any_signature.VerifyAggregatedOfPossessedKeys(keys, message));
+    // Beside a third key the two count for nothing: what verifies is the third key's signature
+    const UniValue& third{cancelling["with_a_third"]};
+    CBLSPublicKey third_key;
+    third_key.SetBytes(ParseHex(third["public_key"].get_str()), BLSScheme::Bls24);
+    CBLSSignature third_signature;
+    third_signature.SetBytes(ParseHex(third["signature"].get_str()), BLSScheme::Bls24);
+    keys.push_back(third_key);
+    BOOST_CHECK(third_signature.VerifyAggregatedOfPossessedKeys(keys, message));
+    BOOST_CHECK_EQUAL(third["aggregate_key"].get_str(), third["public_key"].get_str());
+    BOOST_CHECK_EQUAL(third["aggregate_signature"].get_str(), third["signature"].get_str());
+
+    // hash_to_curve: the script gives every step; here the end of them
+    BOOST_REQUIRE_EQUAL(vectors["hash_to_curve"].size(), 6U);
+    for (const UniValue& vector : vectors["hash_to_curve"].getValues()) {
+        BOOST_CHECK_EQUAL(HexStr(Encoded(bls24::HashToG1(ParseHex(vector["message"].get_str()), vector["dst"].get_str()))),
+                          vector["point"].get_str());
+    }
+
+    // Which 52 bytes are a secret key
+    BOOST_REQUIRE_EQUAL(vectors["secret_keys"].size(), 7U);
+    for (const UniValue& vector : vectors["secret_keys"].getValues()) {
+        const std::vector<uint8_t> bytes{ParseHex(vector["encoding"].get_str())};
+        BOOST_REQUIRE_EQUAL(bytes.size(), bls24::SCALAR_SIZE);
+        BOOST_CHECK_MESSAGE(bls24::IsSecretScalar(bytes.data()) == vector["valid"].get_bool(), vector["case"].get_str());
+        BOOST_CHECK_MESSAGE(CBLSSecretKey(bytes, BLSCurve::Bls24_509).IsValid() == vector["valid"].get_bool(),
+                            vector["case"].get_str());
+    }
+
+    // The sign of a y whose highest coordinates are zero. Such a point is outside the group and no key; it is read
+    // as a point of the twist, and its sum with the generator tells which of the two y the decoder took.
+    BOOST_REQUIRE_EQUAL(vectors["sign_of_y"].size(), 6U);
+    for (const UniValue& vector : vectors["sign_of_y"].getValues()) {
+        const std::vector<uint8_t> encoding{ParseHex(vector["encoding"].get_str())};
+        bls24::G2 point, in_group;
+        BOOST_CHECK(!in_group.Decode(encoding));
+        BOOST_REQUIRE(bls24::DecodeAnyCurvePoint(point, encoding));
+        BOOST_CHECK_EQUAL(HexStr(Encoded(point)), vector["encoding"].get_str());
+        BOOST_CHECK_EQUAL((encoding[0] & 0x20) != 0, vector["sign_bit"].get_bool());
+        point.Add(bls24::GeneratorOfG2());
+        BOOST_CHECK_EQUAL(HexStr(Encoded(point)), vector["sum_with_generator"].get_str());
+    }
+
+    // A share of a DKG contribution as it is encrypted to a member
+    BOOST_REQUIRE_EQUAL(vectors["share_encryption"].size(), 2U);
+    for (const UniValue& vector : vectors["share_encryption"].getValues()) {
+        const CBLSSecretKey recipient{ParseHex(vector["recipient_secret"].get_str()), BLSCurve::Bls24_509};
+        const CBLSSecretKey ephemeral{ParseHex(vector["ephemeral_secret"].get_str()), BLSCurve::Bls24_509};
+        BOOST_CHECK_EQUAL(ephemeral.GetPublicKey().ToString(), vector["ephemeral_public_key"].get_str());
+        BOOST_CHECK_EQUAL(recipient.GetPublicKey().ToString(), vector["recipient_public_key"].get_str());
+        const CBLSIESEncryptedObject<CBLSSecretKey> encrypted{ephemeral.GetPublicKey(),
+                                                              uint256{ParseHex(vector["iv_seed"].get_str())},
+                                                              ParseHex(vector["ciphertext"].get_str())};
+        const size_t index{static_cast<size_t>(vector["index"].getInt<int>())};
+        BOOST_CHECK_EQUAL(HexStr(Span{encrypted.GetIV(index)}.first(16)), vector["iv"].get_str());
+        CBLSSecretKey share;
+        BOOST_REQUIRE(encrypted.Decrypt(index, recipient, share));
+        BOOST_CHECK_EQUAL(HexStr(share.ToByteVector()), vector["share"].get_str());
+        // Another member's place in the contribution gives another vector, and not the share
+        CBLSSecretKey other;
+        BOOST_CHECK(!encrypted.Decrypt(index + 1, recipient, other) ||
+                    HexStr(other.ToByteVector()) != vector["share"].get_str());
     }
 }
 

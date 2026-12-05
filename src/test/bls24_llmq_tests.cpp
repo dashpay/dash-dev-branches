@@ -8,6 +8,7 @@
 #include <bls24/bls24.h>
 #include <chain.h>
 #include <chainlock/chainlock.h>
+#include <chainlock/clsig.h>
 #include <chainparams.h>
 #include <consensus/validation.h>
 #include <dbwrapper.h>
@@ -27,6 +28,7 @@
 #include <llmq/dkgmessages.h>
 #include <llmq/dkgsession.h>
 #include <llmq/params.h>
+#include <llmq/signhash.h>
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
 #include <llmq/utils.h>
@@ -1150,6 +1152,186 @@ BOOST_AUTO_TEST_CASE(asset_unlock_version_3)
     CMutableTransaction tx_long{tx_a};
     tx_long.vExtraPayload.resize(ASSET_UNLOCK_SCHEME_PAYLOAD_MAX_SIZE + 1);
     BOOST_CHECK(!IsAssetUnlockPayload(tx_long));
+}
+
+BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
+{
+    // What a quorum on BLS24-509 signs and how the signed objects are written, as contrib/bls24/reference.py builds
+    // them byte by byte (src/test/data/bls24_vectors.json, "messages"): this code's own objects serialise to those
+    // bytes, hash to those hashes and verify those signatures.
+    const UniValue all{read_json(json_tests::bls24_vectors)};
+    const UniValue& vectors{all[0]["messages"]};
+    const auto hash_of = [](const UniValue& hex) { return uint256{ParseHex(hex.get_str())}; };
+    const auto key_of = [](const UniValue& hex) {
+        CBLSPublicKey key;
+        key.SetBytes(ParseHex(hex.get_str()), BLSScheme::Bls24);
+        BOOST_REQUIRE(key.IsValid());
+        return key;
+    };
+    const auto signature_of = [](const UniValue& hex) {
+        CBLSSignature signature;
+        signature.SetBytes(ParseHex(hex.get_str()), BLSScheme::Bls24);
+        BOOST_REQUIRE(signature.IsValid());
+        return signature;
+    };
+    const auto type_of = [](const UniValue& vector) {
+        return static_cast<Consensus::LLMQType>(vector["llmq_type"].getInt<int>());
+    };
+    const auto transaction_of = [](const UniValue& hex) {
+        CMutableTransaction tx;
+        DataStream ss{ParseHex(hex.get_str())};
+        ss >> TX_NO_WITNESS(tx);
+        BOOST_CHECK(ss.empty());
+        return tx;
+    };
+    const CBLSPublicKey quorum_key{key_of(vectors["quorum_public_key"])};
+    const uint256 quorum_hash{hash_of(vectors["quorum_hash"])};
+
+    {
+        const UniValue& vector{vectors["chainlock"]};
+        const CBLSSignature signature{signature_of(vector["signature"])};
+        const chainlock::ChainLockSig clsig{vector["height"].getInt<int32_t>(), hash_of(vector["block_hash"]), signature};
+        BOOST_CHECK_EQUAL(HexStr(Bytes(clsig)), vector["clsigbls24"].get_str());
+        BOOST_CHECK(::SerializeHash(clsig) == hash_of(vector["inventory_hash"]));
+        const uint256 request_id{chainlock::GenSigRequestId(clsig.getHeight())};
+        BOOST_CHECK(request_id == hash_of(vector["request_id"]));
+        const llmq::SignHash sign_hash{type_of(vector), quorum_hash, request_id, clsig.getBlockHash()};
+        BOOST_CHECK(sign_hash.Get() == hash_of(vector["sign_hash"]));
+        BOOST_CHECK(signature.VerifyInsecure(quorum_key, sign_hash.Get()));
+    }
+    {
+        const UniValue& vector{vectors["instantsend_lock"]};
+        instantsend::InstantSendLock lock;
+        lock.nVersion = instantsend::InstantSendLock::BLS24_VERSION;
+        for (const UniValue& input : vector["inputs"].getValues()) {
+            lock.inputs.emplace_back(Txid::FromUint256(hash_of(input["txid"])), input["index"].getInt<uint32_t>());
+        }
+        lock.txid = hash_of(vector["txid"]);
+        lock.cycleHash = hash_of(vector["cycle_hash"]);
+        const CBLSSignature signature{signature_of(vector["signature"])};
+        lock.sig.Set(signature);
+        BOOST_CHECK_EQUAL(HexStr(Bytes(lock)), vector["isdlock"].get_str());
+        BOOST_CHECK(::SerializeHash(lock) == hash_of(vector["inventory_hash"]));
+        BOOST_CHECK(lock.GetRequestId() == hash_of(vector["request_id"]));
+        for (size_t i{0}; i < lock.inputs.size(); i++) {
+            BOOST_CHECK(instantsend::GenInputLockRequestId(lock.inputs[i]) == hash_of(vector["input_request_ids"][i]));
+        }
+        const llmq::SignHash sign_hash{type_of(vector), quorum_hash, lock.GetRequestId(), lock.txid};
+        BOOST_CHECK(sign_hash.Get() == hash_of(vector["sign_hash"]));
+        BOOST_CHECK(signature.VerifyInsecure(quorum_key, sign_hash.Get()));
+    }
+    BOOST_REQUIRE_EQUAL(vectors["commitments"].size(), 2U);
+    for (const UniValue& vector : vectors["commitments"].getValues()) {
+        llmq::CFinalCommitment qc;
+        qc.nVersion = vector["version"].getInt<uint16_t>();
+        qc.llmqType = type_of(vector);
+        qc.quorumHash = quorum_hash;
+        qc.quorumIndex = vector["quorum_index"].isNull() ? 0 : vector["quorum_index"].getInt<int16_t>();
+        std::vector<CBLSPublicKey> signers;
+        for (size_t i{0}; i < vector["signers"].size(); i++) {
+            qc.signers.push_back(vector["signers"][i].get_bool());
+            qc.validMembers.push_back(vector["valid_members"][i].get_bool());
+            if (qc.signers.back()) signers.push_back(key_of(vector["operator_public_keys"][i]));
+        }
+        qc.quorumPublicKey = quorum_key;
+        qc.quorumVvecHash = hash_of(vector["verification_vector_hash"]);
+        qc.quorumSig = signature_of(vector["quorum_signature"]);
+        qc.membersSig = signature_of(vector["members_signature"]);
+        BOOST_CHECK(qc.GetBLSScheme() == BLSScheme::Bls24);
+        BOOST_CHECK_EQUAL(qc.IsIndexed(), !vector["quorum_index"].isNull());
+        BOOST_CHECK_EQUAL(HexStr(Bytes(qc)), vector["serialised"].get_str());
+        const uint256 commitment_hash{llmq::BuildCommitmentHash(qc.llmqType, qc.quorumHash, qc.validMembers,
+                                                                qc.quorumPublicKey, qc.quorumVvecHash, BLSScheme::Bls24)};
+        BOOST_CHECK(commitment_hash == hash_of(vector["commitment_hash"]));
+        BOOST_CHECK(qc.quorumSig.VerifyInsecure(quorum_key, commitment_hash));
+        BOOST_CHECK(llmq::utils::VerifyMembersSig(qc.membersSig, signers, commitment_hash, BLSScheme::Bls24));
+        BOOST_CHECK_EQUAL(CBLSPublicKey::AggregateInsecure(signers).ToString(), vector["sum_of_signers_keys"].get_str());
+        // Not under the keys of all the members where one of them did not sign
+        std::vector<CBLSPublicKey> everyone;
+        for (const UniValue& key : vector["operator_public_keys"].getValues()) {
+            everyone.push_back(key_of(key));
+        }
+        BOOST_CHECK(!llmq::utils::VerifyMembersSig(qc.membersSig, everyone, commitment_hash, BLSScheme::Bls24));
+    }
+    BOOST_REQUIRE_EQUAL(vectors["coinbase_payloads"].size(), 2U);
+    for (const UniValue& vector : vectors["coinbase_payloads"].getValues()) {
+        CCbTx cbtx;
+        cbtx.nVersion = CCbTx::Version::CLSIG_SCHEME;
+        cbtx.nHeight = vector["height"].getInt<int32_t>();
+        cbtx.merkleRootMNList = hash_of(vector["merkle_root_mn_list"]);
+        cbtx.merkleRootQuorums = hash_of(vector["merkle_root_quorums"]);
+        cbtx.bestCLHeightDiff = vector["best_cl_height_diff"].getInt<uint32_t>();
+        cbtx.creditPoolBalance = vector["credit_pool_balance"].getInt<int64_t>();
+        cbtx.merkleRootAssetUnlocks = hash_of(vector["merkle_root_asset_unlocks"]);
+        cbtx.bls24SwitchHeight = vector["bls24_switch_height"].getInt<uint32_t>();
+        const bool with_chainlock{vector["best_cl_scheme"].getInt<int>() == CCbTx::CL_SCHEME_BLS24_509};
+        if (with_chainlock) cbtx.bestCLSignature.Set(signature_of(vector["best_cl_proof"]));
+        BOOST_CHECK_EQUAL(HexStr(Bytes(cbtx)), vector["serialised"].get_str());
+        const CCbTx read{Read<CCbTx>(ParseHex(vector["serialised"].get_str()))};
+        BOOST_CHECK_EQUAL(read.bestCLSignature.Get().IsValid(), with_chainlock);
+        BOOST_CHECK_EQUAL(read.bls24SwitchHeight, cbtx.bls24SwitchHeight);
+        BOOST_CHECK_EQUAL(read.creditPoolBalance, cbtx.creditPoolBalance);
+    }
+    {
+        const UniValue& vector{vectors["asset_unlock"]};
+        const CBLSSignature signature{signature_of(vector["signature"])};
+        const uint64_t index{vector["index"].getInt<uint64_t>()};
+        const CAssetUnlockPayload payload{
+            3,           index,    vector["fee"].getInt<uint32_t>(), vector["requested_height"].getInt<uint32_t>(),
+            quorum_hash, signature};
+        BOOST_CHECK_EQUAL(HexStr(Bytes(payload)), vector["payload"].get_str());
+        const CAssetUnlockPayload without_proof{
+            3, index, payload.getFee(), payload.getRequestedHeight(), quorum_hash, CBLSSignature{}};
+        BOOST_CHECK_EQUAL(HexStr(Bytes(without_proof)), vector["payload_without_proof"].get_str());
+        CMutableTransaction tx{transaction_of(vector["transaction"])};
+        BOOST_CHECK_EQUAL(tx.nType, TRANSACTION_ASSET_UNLOCK);
+        BOOST_CHECK_EQUAL(HexStr(tx.vExtraPayload), vector["payload"].get_str());
+        // The id of the transaction is that of its first 13 bytes of payload: whichever quorum signs it, and when
+        BOOST_CHECK(tx.GetHash().ToUint256() == hash_of(vector["txid"]));
+        BOOST_CHECK(CTransaction{tx}.GetHash().ToUint256() == hash_of(vector["txid"]));
+        // What the quorum signs is the transaction with the proof left out (CheckAssetUnlockTx)
+        CMutableTransaction unsigned_tx{tx};
+        SetTxPayload(unsigned_tx, without_proof);
+        const uint256 message_hash{::SerializeHash(unsigned_tx)};
+        BOOST_CHECK(message_hash == hash_of(vector["message_hash"]));
+        const uint256 request_id{::SerializeHash(std::make_pair(std::string{"plwdtx"}, index))};
+        BOOST_CHECK(request_id == hash_of(vector["request_id"]));
+        const llmq::SignHash sign_hash{type_of(vector), quorum_hash, request_id, message_hash};
+        BOOST_CHECK(sign_hash.Get() == hash_of(vector["sign_hash"]));
+        BOOST_CHECK(signature.VerifyInsecure(quorum_key, sign_hash.Get()));
+    }
+    {
+        const UniValue& vector{vectors["ehf_signal"]};
+        const CBLSSignature signature{signature_of(vector["signature"])};
+        MNHFTxPayload payload;
+        payload.nVersion = MNHFTxPayload::BLS24_VERSION;
+        payload.signal.versionBit = vector["version_bit"].getInt<uint8_t>();
+        payload.signal.quorumHash = quorum_hash;
+        payload.signal.sig = signature;
+        BOOST_CHECK_EQUAL(HexStr(Bytes(payload)), vector["payload"].get_str());
+        BOOST_CHECK(payload.GetRequestId() == hash_of(vector["request_id"]));
+        CMutableTransaction tx{transaction_of(vector["transaction"])};
+        BOOST_CHECK_EQUAL(tx.nType, TRANSACTION_MNHF_SIGNAL);
+        MNHFTxPayload unsigned_payload{payload};
+        unsigned_payload.signal.sig = CBLSSignature();
+        BOOST_CHECK_EQUAL(HexStr(Bytes(unsigned_payload)), vector["payload_without_signature"].get_str());
+        SetTxPayload(tx, unsigned_payload);
+        const uint256 message_hash{tx.GetHash().ToUint256()};
+        BOOST_CHECK(message_hash == hash_of(vector["message_hash"]));
+        const llmq::SignHash sign_hash{type_of(vector), quorum_hash, payload.GetRequestId(), message_hash};
+        BOOST_CHECK(sign_hash.Get() == hash_of(vector["sign_hash"]));
+        BOOST_CHECK(signature.VerifyInsecure(quorum_key, sign_hash.Get()));
+    }
+    {
+        const UniValue& vector{vectors["recovered_signature"]};
+        CBLSLazySignature lazy;
+        lazy.Set(signature_of(vector["signature"]));
+        const llmq::CRecoveredSig recovered{type_of(vector), quorum_hash, hash_of(vector["request_id"]),
+                                            hash_of(vector["message_hash"]), lazy};
+        BOOST_CHECK_EQUAL(HexStr(Bytes(recovered)), vector["qsigrec"].get_str());
+        BOOST_CHECK(recovered.GetHash() == hash_of(vector["inventory_hash"]));
+        BOOST_CHECK(recovered.buildSignHash().Get() == hash_of(vectors["chainlock"]["sign_hash"]));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(masternode_list_diff_version_2)

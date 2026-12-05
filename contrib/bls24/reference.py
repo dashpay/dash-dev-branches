@@ -347,6 +347,156 @@ def share_encryption_key(secret, public):
     return hashlib.sha256(b"\x09BLS24-IES" + encode(shared, 256)).digest()
 
 
+def verify_possession(public, proof, context=b""):
+    """A proof of possession is a signature of the key's own encoding and the context, under POP_DST"""
+    return public is not None and verify(public, encode(public, 256) + context, proof, POP_DST)
+
+
+def field_pow(field, a, e):
+    out = field.one()
+    while e:
+        if e & 1:
+            out = field.mul(out, a)
+        a = field.mul(a, a)
+        e >>= 1
+    return out
+
+
+def fp4_cube_root(a):
+    """A cube root of a in F_p4, or None if a is no cube. p^4 - 1 = 3^s * t with 3 not dividing t: a^t lies in the
+    subgroup of order 3^s, where its logarithm to the base of a generator is found by trying."""
+    f = FP4
+    q1 = P**4 - 1
+    if f.is_zero(a):
+        return a
+    if field_pow(f, a, q1 // 3) != f.one():
+        return None
+    s, t = 0, q1
+    while t % 3 == 0:
+        s, t = s + 1, t // 3
+    c = ((2, 1), (1, 0))
+    while field_pow(f, c, q1 // 3) == f.one():
+        c = ((c[0][0] + 1, 1), (1, 0))
+    g = field_pow(f, c, t)
+    alpha = next(k for k in (1, 2) if (k * t + 1) % 3 == 0)
+    root = field_pow(f, a, (alpha * t + 1) // 3)
+    b = field_pow(f, a, t)
+    g3 = field_pow(f, g, 3)
+    power, m = f.one(), 0
+    while power != b:
+        power, m = f.mul(power, g3), m + 1
+        assert m < 3**s
+    root = f.mul(root, field_pow(f, g, 3**s - alpha * m % 3**s))
+    assert f.mul(f.mul(root, root), root) == a
+    return root
+
+
+# What follows writes bytes as Dash serialises them, for the vectors of messages: numbers little-endian, a hash
+# as its 32 bytes, a count as a "compact size".
+def sha256d(data):
+    return hashlib.sha256(hashlib.sha256(data).digest()).digest()
+
+
+def compact_size(n):
+    assert n < 0xfd
+    return bytes([n])
+
+
+def ser_string(text):
+    return compact_size(len(text)) + text
+
+
+def dyn_bitset(bits):
+    """The number of bits, then the bits, the first in the lowest bit of the first byte"""
+    out = bytearray((len(bits) + 7) // 8)
+    for i, bit in enumerate(bits):
+        if bit:
+            out[i // 8] |= 1 << (i % 8)
+    return compact_size(len(bits)) + bytes(out)
+
+
+def sign_hash(llmq_type, quorum_hash, request_id, message_hash):
+    """What a quorum signs: SHA256d of its type, its hash, the id of the request and the message"""
+    return sha256d(bytes([llmq_type]) + quorum_hash + request_id + message_hash)
+
+
+# AES-256, to encrypt, as FIPS 197 has it: only for the vector of an encrypted share
+def _aes_tables():
+    sbox, p, q = [0] * 256, 1, 1
+    while True:
+        p = p ^ ((p << 1) & 0xff) ^ (0x1b if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xff
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ (q << 1 | q >> 7) & 0xff ^ (q << 2 | q >> 6) & 0xff ^ (q << 3 | q >> 5) & 0xff ^ (q << 4 | q >> 4) & 0xff
+        sbox[p] = (x ^ 0x63) & 0xff
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+AES_SBOX = _aes_tables()
+
+
+def aes256_encrypt_block(key, block):
+    def xtime(a):
+        return ((a << 1) ^ 0x1b) & 0xff if a & 0x80 else a << 1
+
+    words = [list(key[i:i + 4]) for i in range(0, 32, 4)]
+    rcon = 1
+    for i in range(8, 60):
+        w = list(words[i - 1])
+        if i % 8 == 0:
+            w = [AES_SBOX[b] for b in w[1:] + w[:1]]
+            w[0] ^= rcon
+            rcon = xtime(rcon)
+        elif i % 8 == 4:
+            w = [AES_SBOX[b] for b in w]
+        words.append([a ^ b for a, b in zip(words[i - 8], w)])
+    round_keys = [sum(words[4 * r:4 * r + 4], []) for r in range(15)]
+    state = [a ^ b for a, b in zip(block, round_keys[0])]
+    for r in range(1, 15):
+        state = [AES_SBOX[b] for b in state]
+        state = [state[(i + 4 * (i % 4)) % 16] for i in range(16)]
+        if r < 14:
+            mixed = []
+            for c in range(0, 16, 4):
+                a = state[c:c + 4]
+                total = a[0] ^ a[1] ^ a[2] ^ a[3]
+                mixed += [a[i] ^ total ^ xtime(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+            state = mixed
+        state = [a ^ b for a, b in zip(state, round_keys[r])]
+    return bytes(state)
+
+
+assert aes256_encrypt_block(bytes(range(32)), bytes.fromhex("00112233445566778899aabbccddeeff")).hex() == "8ea2b7ca516745bfeafc49904b496089"
+
+
+def aes256_cbc_encrypt(key, iv, data):
+    """Without padding: the data is a whole number of blocks"""
+    assert len(key) == 32 and len(iv) == 16 and len(data) % 16 == 0
+    out, previous = b"", iv
+    for i in range(0, len(data), 16):
+        previous = aes256_encrypt_block(key, bytes(a ^ b for a, b in zip(data[i:i + 16], previous)))
+        out += previous
+    return out
+
+
+def encrypt_share(ephemeral_secret, recipient_public, iv_seed, index, share):
+    """A DKG share for the member at this index of a contribution, encrypted to the member's operator key: AES-256
+    in CBC mode under share_encryption_key, the share as 52 bytes followed by zeros up to 64. The initialisation
+    vector is the first 16 bytes of the contribution's 32-byte seed hashed (SHA256d) once for every member before."""
+    iv = iv_seed
+    for _ in range(index):
+        iv = sha256d(iv)
+    plaintext = share.to_bytes(52, "big") + bytes(12)
+    return iv[:16], plaintext, aes256_cbc_encrypt(share_encryption_key(ephemeral_secret, recipient_public), iv[:16], plaintext)
+
+
 def field_sqrt(field, a):
     """A square root of a in F_p or in one of its extensions here, or None if a has none.
     In F(sqrt(n)), with a = a0 + a1*sqrt(n) and s a root of the norm a0^2 - n*a1^2 in F:
@@ -834,6 +984,8 @@ def further_vectors():
         ("G2", "the point at infinity with the sign bit", bytes([0xe0]) + bytes(255)),
         ("G2", "the point at infinity with a bit of x", bytes([0xc0]) + bytes(254) + bytes([1])),
         ("G2", "c0 = p", flagged(p_bytes, set_=0x80) + g2_valid[64:]),
+        ("G2", "c1 = p", g2_valid[:64] + p_bytes + g2_valid[128:]),
+        ("G2", "c2 = p", g2_valid[:128] + p_bytes + g2_valid[192:]),
         ("G2", "c3 = p", g2_valid[:192] + p_bytes),
         ("G2", "no point has this x", first_x(E2, 256, "no point")),
         ("G2", "a point of the twist outside the group", first_x(E2, 256, "outside")),
@@ -855,6 +1007,235 @@ def further_vectors():
     for group, case, encoding in accepted:
         point = decode(encoding, len(encoding))
         out["accepted"].append({"group": group, "case": case, "encoding": encoding.hex(), "infinity": point is None})
+
+    def secret_hex(a):
+        return a.to_bytes(52, "big").hex()
+
+    # Proofs of possession, and what is none
+    context = bytes(range(0x40, 0x60)) + bytes(range(0x80, 0xa0))
+    other_context = bytes(range(0x41, 0x61)) + bytes(range(0x80, 0xa0))
+    proof = prove_possession(secret, context)
+    as_signature = sign(secret, hashlib.sha256(encode(public, 256) + context).digest())
+    possession = [
+        ("the proof of the key for the context", public, context, proof),
+        ("the same for a context that differs in the first byte", public, other_context, proof),
+        ("the proof of the secret 2 for the context, offered for the key", public, context, prove_possession(TEST_SECRETS[1], context)),
+        ("the proof for the empty context, offered for the context", public, context, prove_possession(secret)),
+        ("a signature of the key over SHA-256 of what a proof signs, under the DST of signatures", public, context, as_signature),
+        ("the proof with the other y", public, context, (proof[0], -proof[1] % P)),
+        ("the point at infinity as the key", None, context, proof),
+        ("the point at infinity as the proof", public, context, None),
+    ]
+    out["possession"] = [{"case": case, "public_key": g2(pk), "context": ctx.hex(), "proof": g1(pop),
+                          "valid": verify_possession(pk, pop, ctx)} for case, pk, ctx, pop in possession]
+    assert [v["valid"] for v in out["possession"]] == [True] + [False] * 7
+
+    # A key and its negative, each with a valid proof: the sum of the two is the point at infinity, and so is the sum
+    # of their signatures. No members' signature verifies under it, though e(0, g2) = e(H, 0).
+    negative = R - secret
+    pair_keys = [public, public_key(negative)]
+    assert pair_keys[1] == (public[0], FP4.neg(public[1]))
+    pair_proofs = [prove_possession(k, context) for k in (secret, negative)]
+    pair_signatures = [sign(k, aggregate_message) for k in (secret, negative)]
+    pair_key, pair_signature = aggregate_members(pair_keys, pair_signatures)
+    assert pair_key is None and pair_signature is None
+    assert all(verify_possession(k, pop, context) for k, pop in zip(pair_keys, pair_proofs))
+    assert not verify(pair_key, aggregate_message, pair_signature)
+    with_third = aggregate_members(pair_keys + [keys[1]], pair_signatures + [signatures[1]])
+    assert with_third == (keys[1], signatures[1]) and verify(*[with_third[0], aggregate_message, with_third[1]])
+    out["aggregate_cancelling"] = {
+        "message": aggregate_message.hex(), "context": context.hex(), "secrets": [secret_hex(secret), secret_hex(negative)],
+        "public_keys": [g2(k) for k in pair_keys], "proofs": [g1(pop) for pop in pair_proofs],
+        "signatures": [g1(sig) for sig in pair_signatures], "aggregate_key": g2(pair_key),
+        "aggregate_signature": g1(pair_signature), "valid": False,
+        "with_a_third": {"public_key": g2(keys[1]), "signature": g1(signatures[1]), "aggregate_key": g2(with_third[0]),
+                         "aggregate_signature": g1(with_third[1]), "valid": True}}
+
+    # hash_to_curve, step by step
+    def affine(point):
+        return {"x": f"{point[0]:0128x}", "y": f"{point[1]:0128x}"}
+    out["hash_to_curve"] = []
+    for dst in (SIG_DST, POP_DST):
+        for msg in (b"", b"abc", bytes(range(32))):
+            uniform = expand_message_xmd(msg, dst, 2 * L)
+            u0, u1 = (int.from_bytes(part, "big") % P for part in (uniform[:L], uniform[L:]))
+            q0, q1 = map_to_curve_svdw(u0), map_to_curve_svdw(u1)
+            both = E1.add(q0, q1)
+            point = E1.mul(both, H_EFF)
+            assert point == hash_to_g1(msg, dst)
+            out["hash_to_curve"].append({"dst": dst.decode(), "message": msg.hex(), "uniform_bytes": uniform.hex(),
+                                         "u0": f"{u0:0128x}", "u1": f"{u1:0128x}", "q0": affine(q0), "q1": affine(q1),
+                                         "sum": affine(both), "point": g1(point)})
+
+    # Secret keys: 52 bytes, a number above zero and below the group order
+    secret_keys = [("zero", 0, False), ("one", 1, True), ("the group order less one", R - 1, True), ("the group order", R, False),
+                   ("the group order and one", R + 1, False), ("2^409, the first number of more bits than the order", 1 << 409, False),
+                   ("all bits set", (1 << 416) - 1, False)]
+    assert R.bit_length() == 409
+    out["secret_keys"] = [{"case": case, "encoding": secret_hex(number), "valid": valid} for case, number, valid in secret_keys]
+
+    # The sign of y where the highest coordinates of y are zero: points of the twist that are outside the group, which
+    # no decoder of keys accepts. Each is given with its sum with the generator of G2, which shows the y a decoder took.
+    out["sign_of_y"] = []
+    for shape in ((1, 0, 0, 0), (1, 1, 0, 0), (1, 1, 1, 0)):
+        found = 0
+        for k in range(2, 400):
+            if found == 2:
+                break
+            coordinates = [(k + 17 * i) * used for i, used in enumerate(shape)]
+            y = ((coordinates[0], coordinates[1]), (coordinates[2], coordinates[3]))
+            x = fp4_cube_root(FP4.sub(FP4.mul(y, y), TWIST_B))
+            if x is None:
+                continue
+            # one with the lower y and one with the higher
+            if found == 1:
+                y = FP4.neg(y)
+            point = (x, y)
+            assert E2.on_curve(point) and E2.mul(point, R) is not None
+            encoding = encode(point, 256)
+            assert bool(encoding[0] & 0x20) == (found == 1)
+            out["sign_of_y"].append({"y": [f"{c:0128x}" for c in flatten(y)], "sign_bit": found == 1, "encoding": encoding.hex(),
+                                     "sum_with_generator": g2(E2.add(point, G2_GENERATOR))})
+            found += 1
+        assert found == 2
+
+    # A share of a DKG contribution, encrypted to a member
+    ephemeral, recipient = TEST_SECRETS[3], TEST_SECRETS[1]
+    iv_seed = hashlib.sha256(b"dash bls24 test iv seed").digest()
+    share = secret_share(coefficients, ids[2])
+    out["share_encryption"] = []
+    for index in (0, 2):
+        iv, plaintext, ciphertext = encrypt_share(ephemeral, public_key(recipient), iv_seed, index, share)
+        out["share_encryption"].append({
+            "ephemeral_secret": secret_hex(ephemeral), "ephemeral_public_key": g2(public_key(ephemeral)),
+            "recipient_secret": secret_hex(recipient), "recipient_public_key": g2(public_key(recipient)),
+            "key": share_encryption_key(ephemeral, public_key(recipient)).hex(), "iv_seed": iv_seed.hex(), "index": index,
+            "iv": iv.hex(), "share": secret_hex(share), "plaintext": plaintext.hex(), "ciphertext": ciphertext.hex()})
+    assert share_encryption_key(ephemeral, public_key(recipient)) == share_encryption_key(recipient, public_key(ephemeral))
+
+    out["messages"] = message_vectors()
+    return out
+
+
+def message_vectors():
+    """What a quorum on BLS24-509 signs and how the signed objects are serialised: the ChainLock, the InstantSend lock
+    of version 2, the final commitment of versions 5 and 6, the coinbase payload of version 5, the asset unlock of
+    version 3, the EHF signal of version 2 and the recovered signature. The quorum's key is the fourth test key;
+    the quorum types are testnet's (117 ChainLocks and EHF, 118 InstantSend, 119 Platform)."""
+    def g1(point):
+        return encode(point, 64).hex()
+
+    def test_hash(label):
+        return hashlib.sha256(b"dash bls24 test " + label).digest()
+
+    quorum_secret = TEST_SECRETS[3]
+    quorum_key = encode(public_key(quorum_secret), 256)
+    quorum_hash = test_hash(b"quorum hash")
+    out = {"quorum_public_key": quorum_key.hex(), "quorum_hash": quorum_hash.hex()}
+
+    # ChainLock
+    height, block_hash = 1234567, test_hash(b"block hash")
+    request_id = sha256d(ser_string(b"clsig") + height.to_bytes(4, "little", signed=True))
+    signed = sign_hash(117, quorum_hash, request_id, block_hash)
+    chainlock_signature = encode(sign(quorum_secret, signed), 64)
+    message = height.to_bytes(4, "little", signed=True) + block_hash + b"\x01" + compact_size(64) + chainlock_signature
+    out["chainlock"] = {"llmq_type": 117, "height": height, "block_hash": block_hash.hex(), "request_id": request_id.hex(),
+                        "sign_hash": signed.hex(), "signature": chainlock_signature.hex(), "clsigbls24": message.hex(),
+                        "inventory_hash": sha256d(message).hex()}
+
+    # InstantSend lock, version 2
+    inputs = [(test_hash(b"input 0"), 0), (test_hash(b"input 1"), 1)]
+    txid, cycle_hash = test_hash(b"txid"), test_hash(b"cycle hash")
+    outpoints = [input_txid + index.to_bytes(4, "little") for input_txid, index in inputs]
+    request_id = sha256d(ser_string(b"islock") + compact_size(len(outpoints)) + b"".join(outpoints))
+    signed = sign_hash(118, quorum_hash, request_id, txid)
+    lock_signature = encode(sign(quorum_secret, signed), 64)
+    message = b"\x02" + compact_size(len(outpoints)) + b"".join(outpoints) + txid + cycle_hash + lock_signature
+    out["instantsend_lock"] = {
+        "llmq_type": 118, "inputs": [{"txid": input_txid.hex(), "index": index} for input_txid, index in inputs],
+        "txid": txid.hex(), "cycle_hash": cycle_hash.hex(), "request_id": request_id.hex(),
+        "input_request_ids": [sha256d(ser_string(b"inlock") + outpoint).hex() for outpoint in outpoints],
+        "sign_hash": signed.hex(), "signature": lock_signature.hex(), "isdlock": message.hex(),
+        "inventory_hash": sha256d(message).hex()}
+
+    # Final commitments: version 5 of a type that does not rotate, version 6 of one that does. The members' operator
+    # keys are the four test keys in their order; the members' signature is the sum of the signers' signatures.
+    vvec_hash = test_hash(b"verification vector hash")
+    out["commitments"] = []
+    # (Never the first and the third key together: their secrets are 1 and r - 1, and the keys sum to nothing.)
+    for version, llmq_type, valid, signers, quorum_index in ((5, 110, [True, True, True], [True, True, False], None),
+                                                            (6, 112, [True, True, True, True], [False, True, True, True], 1)):
+        commitment_hash = sha256d(bytes([llmq_type]) + quorum_hash + dyn_bitset(valid) + quorum_key + vvec_hash)
+        quorum_signature = encode(sign(quorum_secret, commitment_hash), 64)
+        member_secrets = [TEST_SECRETS[i] for i, signs in enumerate(signers) if signs]
+        signers_key, members_signature = aggregate_members([public_key(k) for k in member_secrets],
+                                                           [sign(k, commitment_hash) for k in member_secrets])
+        assert verify(signers_key, commitment_hash, members_signature)
+        serialised = (version.to_bytes(2, "little") + bytes([llmq_type]) + quorum_hash
+                      + (b"" if quorum_index is None else quorum_index.to_bytes(2, "little", signed=True))
+                      + dyn_bitset(signers) + dyn_bitset(valid) + quorum_key + vvec_hash + quorum_signature
+                      + encode(members_signature, 64))
+        out["commitments"].append({
+            "version": version, "llmq_type": llmq_type, "quorum_index": quorum_index, "signers": signers, "valid_members": valid,
+            "verification_vector_hash": vvec_hash.hex(), "commitment_hash": commitment_hash.hex(),
+            "operator_public_keys": [encode(public_key(k), 256).hex() for k in TEST_SECRETS[:len(valid)]],
+            "sum_of_signers_keys": encode(signers_key, 256).hex(), "quorum_signature": quorum_signature.hex(),
+            "members_signature": encode(members_signature, 64).hex(), "serialised": serialised.hex()})
+
+    # Coinbase payload, version 5: without a ChainLock, and with the ChainLock above as the best one
+    merkle_mn, merkle_quorums, merkle_unlocks = test_hash(b"merkle root mn list"), test_hash(b"merkle root quorums"), test_hash(b"merkle root asset unlocks")
+    out["coinbase_payloads"] = []
+    for scheme, proof, diff, switch_height in ((0, b"", 0, 0), (1, chainlock_signature, 2, 1234600)):
+        payload = ((5).to_bytes(2, "little") + (height + 3).to_bytes(4, "little", signed=True) + merkle_mn + merkle_quorums
+                   + compact_size(diff) + bytes(96) + (987654321).to_bytes(8, "little", signed=True) + merkle_unlocks
+                   + bytes([scheme]) + compact_size(len(proof)) + proof + switch_height.to_bytes(4, "little"))
+        out["coinbase_payloads"].append({
+            "height": height + 3, "merkle_root_mn_list": merkle_mn.hex(), "merkle_root_quorums": merkle_quorums.hex(),
+            "best_cl_height_diff": diff, "credit_pool_balance": 987654321, "merkle_root_asset_unlocks": merkle_unlocks.hex(),
+            "best_cl_scheme": scheme, "best_cl_proof": proof.hex(), "bls24_switch_height": switch_height, "serialised": payload.hex()})
+
+    # A transaction of the special type that carries a payload: version 3, no input, one output
+    def special_transaction(tx_type, payload):
+        output = (100000000).to_bytes(8, "little") + ser_string(bytes.fromhex("76a914") + bytes(range(20)) + bytes.fromhex("88ac"))
+        return ((3 | tx_type << 16).to_bytes(4, "little") + compact_size(0) + compact_size(1) + output + bytes(4)
+                + compact_size(len(payload)) + payload)
+
+    # Asset unlock, version 3
+    index, fee, requested_height = 77, 3000, height
+    without_proof = bytes([3]) + index.to_bytes(8, "little") + fee.to_bytes(4, "little") + requested_height.to_bytes(4, "little") + quorum_hash + b"\x01" + compact_size(0)
+    request_id = sha256d(ser_string(b"plwdtx") + index.to_bytes(8, "little"))
+    message_hash = sha256d(special_transaction(9, without_proof))
+    signed = sign_hash(119, quorum_hash, request_id, message_hash)
+    unlock_signature = encode(sign(quorum_secret, signed), 64)
+    payload = without_proof[:-1] + compact_size(64) + unlock_signature
+    transaction = special_transaction(9, payload)
+    out["asset_unlock"] = {
+        "llmq_type": 119, "index": index, "fee": fee, "requested_height": requested_height, "request_id": request_id.hex(),
+        "payload_without_proof": without_proof.hex(), "message_hash": message_hash.hex(), "sign_hash": signed.hex(),
+        "signature": unlock_signature.hex(), "payload": payload.hex(), "transaction": transaction.hex(),
+        "txid": sha256d(special_transaction(9, payload[:13])).hex()}
+
+    # EHF signal, version 2
+    bit = 9
+    request_id = sha256d(ser_string(b"mnhf") + bit.to_bytes(8, "little"))
+    unsigned = bytes([2, bit]) + quorum_hash + bytes(64)
+    message_hash = sha256d(special_transaction(7, unsigned))
+    signed = sign_hash(117, quorum_hash, request_id, message_hash)
+    signal_signature = encode(sign(quorum_secret, signed), 64)
+    payload = unsigned[:-64] + signal_signature
+    out["ehf_signal"] = {
+        "llmq_type": 117, "version_bit": bit, "request_id": request_id.hex(), "payload_without_signature": unsigned.hex(),
+        "message_hash": message_hash.hex(), "sign_hash": signed.hex(), "signature": signal_signature.hex(), "payload": payload.hex(),
+        "transaction": special_transaction(7, payload).hex()}
+
+    # A recovered signature as it is relayed: that of the ChainLock above
+    chainlock = out["chainlock"]
+    message = bytes([117]) + quorum_hash + bytes.fromhex(chainlock["request_id"]) + block_hash + chainlock_signature
+    out["recovered_signature"] = {"llmq_type": 117, "request_id": chainlock["request_id"], "message_hash": block_hash.hex(),
+                                  "signature": chainlock_signature.hex(), "qsigrec": message.hex(),
+                                  "inventory_hash": sha256d(message).hex()}
+    for name in ("chainlock", "instantsend_lock", "asset_unlock", "ehf_signal"):
+        assert verify(public_key(quorum_secret), bytes.fromhex(out[name]["sign_hash"]), decode(bytes.fromhex(out[name]["signature"]), 64))
     return out
 
 
@@ -915,6 +1296,146 @@ def further_markdown(vectors):
     out += ["", "**Encodings that decode**, for comparison:"]
     for case in vectors["accepted"]:
         out += ["", *block(f"{case['group']}: {case['case']}", case["encoding"])]
+
+    out += ["", "**Proofs of possession, and what is none.** The key is the fourth above; the context is that of the",
+            "registration above. A verifier accepts the first and none of the others."]
+    for case in vectors["possession"]:
+        out += ["", *block(f"case       = {case['case']}", f"public key = {case['public_key']}", f"context    = {case['context'] or '(empty)'}",
+                           f"proof      = {case['proof']}", f"accepted   = {'yes' if case['valid'] else 'no'}")]
+    cancelling = vectors["aggregate_cancelling"]
+    out += ["", "**Keys that sum to nothing.** The fourth secret and its negative `r - secret`: each has a valid proof of",
+            "possession for the context above, and each signs the message of the members' aggregate. The sum of the two keys is",
+            "the point at infinity and so is the sum of the two signatures. **A verifier refuses a members' signature under",
+            "keys that sum to the point at infinity**, though the pairing equation holds for it (`e(0, g2) = e(H, 0)`): an",
+            "implementation that leaves the check out accepts a commitment that nobody signed. Beside a third key the two",
+            "cancel, and what verifies is the third key's own signature: whoever holds both secrets gains two seats that",
+            "count as signers, which they could have signed for.", ""]
+    lines = [f"message = {cancelling['message']}", f"context = {cancelling['context']}"]
+    for index in range(2):
+        lines += [f"secret {index}     = {cancelling['secrets'][index]}", f"public key {index} = {cancelling['public_keys'][index]}",
+                  f"proof {index}      = {cancelling['proofs'][index]}", f"signature {index}  = {cancelling['signatures'][index]}"]
+    lines += [f"sum of keys = {cancelling['aggregate_key']}", f"sum of signatures = {cancelling['aggregate_signature']}", "accepted = no",
+              f"third key = {cancelling['with_a_third']['public_key']}", f"third signature = {cancelling['with_a_third']['signature']}",
+              f"sum of the three keys = {cancelling['with_a_third']['aggregate_key']}",
+              f"sum of the three signatures = {cancelling['with_a_third']['aggregate_signature']}", "accepted = yes"]
+    out += block(*lines)
+
+    out += ["", "**`hash_to_curve`, step by step**, for three of the messages above under each DST: the 2 * 88 bytes of",
+            "`expand_message_xmd`, the two field elements, the two points of the Shallue-van de Woestijne map, their sum, and",
+            "that sum times `1 - x`, which is the point above. Coordinates are 64 bytes each."]
+    for case in vectors["hash_to_curve"]:
+        out += ["", *block(f"DST   = {case['dst']}", f"msg   = {case['message'] or '(empty)'}", f"uniform_bytes = {case['uniform_bytes']}",
+                           f"u0    = {case['u0']}", f"u1    = {case['u1']}", f"Q0.x  = {case['q0']['x']}", f"Q0.y  = {case['q0']['y']}",
+                           f"Q1.x  = {case['q1']['x']}", f"Q1.y  = {case['q1']['y']}", f"sum.x = {case['sum']['x']}",
+                           f"sum.y = {case['sum']['y']}", f"point = {case['point']}")]
+
+    out += ["", "**Secret keys**: 52 bytes, a number above zero and below the group order.", ""]
+    lines = []
+    for case in vectors["secret_keys"]:
+        lines += [f"{case['case']}: {'a secret key' if case['valid'] else 'refused'}", f"  {case['encoding']}"]
+    out += block(*lines)
+
+    out += ["", "**The sign of y in G2 where the highest coordinates of y are zero.** The sign bit says whether y is the larger of",
+            "y and -y, decided by the highest coordinate of y that is not zero. No point of the group has a y with a zero",
+            "coordinate that anyone could find, so these are points of the twist outside the group: **a decoder of keys refuses",
+            "every one of them.** They are for a decoder's inner step, which takes the x and the sign bit and finds y. Each is",
+            "given with the coordinates of its y and with the encoding of its sum with the generator of G2, which differs if",
+            "the other y was taken."]
+    for case in vectors["sign_of_y"]:
+        out += ["", *block(*[f"y.c{i} = {c}" for i, c in enumerate(case["y"])], f"sign bit = {int(case['sign_bit'])}",
+                           f"encoded = {case['encoding']}", f"encoded sum with the generator = {case['sum_with_generator']}")]
+
+    out += ["", "**An encrypted share of a DKG contribution.** The share of a member is encrypted to its operator key with a",
+            "key that the sender makes for the contribution (the ephemeral key): AES-256 in CBC mode, without padding of the",
+            "cipher's own, under the share encryption key above. What is encrypted is the share's 52 bytes followed by twelve",
+            "zero bytes; a reader refuses any other padding. The initialisation vector is the first 16 bytes of `iv_i`, with",
+            "`iv_0` the 32-byte seed that the contribution carries and `iv_(i+1) = SHA256d(iv_i)`, for the member at position",
+            "`i` of the quorum. The share is the one above at the third id."]
+    for case in vectors["share_encryption"]:
+        out += ["", *block(f"ephemeral secret     = {case['ephemeral_secret']}", f"ephemeral public key = {case['ephemeral_public_key']}",
+                           f"member's secret      = {case['recipient_secret']}", f"member's public key  = {case['recipient_public_key']}",
+                           f"AES key    = {case['key']}", f"seed       = {case['iv_seed']}", f"position   = {case['index']}",
+                           f"iv         = {case['iv']}", f"share      = {case['share']}", f"plaintext  = {case['plaintext']}",
+                           f"ciphertext = {case['ciphertext']}")]
+    return "\n".join(out) + "\n" + message_markdown(vectors["messages"])
+
+
+def message_markdown(messages):
+    out = ["", "**What a quorum signs, and the objects as they are serialised.** Every hash is given as its 32 bytes in the order",
+           "they are serialised and hashed, which is the reverse of the hex string that RPC shows. A quorum signs",
+           "`SHA256d(type, quorum hash, request id, message hash)`: one byte, then three hashes. Counts and lengths are one byte",
+           "here (a \"compact size\" below 253). The quorum's key is the fourth key above; the quorum hash is",
+           "`SHA-256(\"dash bls24 test quorum hash\")`, and the other hashes are made the same way from the words in their names.",
+           "The types are testnet's: 117 for ChainLocks and EHF signals, 118 for InstantSend, 119 for Platform.", "",
+           *block(f"quorum public key = {messages['quorum_public_key']}", f"quorum hash = {messages['quorum_hash']}")]
+    chainlock = messages["chainlock"]
+    out += ["", "**ChainLock.** The request id is `SHA256d(5, \"clsig\", height)`, the height as four bytes little-endian; the",
+            "message hash is the block hash. The `clsigbls24` message is the height, the block hash, the scheme id 1 and the",
+            "signature as a byte string; its inventory hash is the SHA256d of those bytes.", "",
+            *block(f"type = {chainlock['llmq_type']}", f"height = {chainlock['height']}", f"block hash = {chainlock['block_hash']}",
+                   f"request id = {chainlock['request_id']}", f"sign hash = {chainlock['sign_hash']}", f"signature = {chainlock['signature']}",
+                   f"clsigbls24 = {chainlock['clsigbls24']}", f"inventory hash = {chainlock['inventory_hash']}")]
+    lock = messages["instantsend_lock"]
+    lines = [f"type = {lock['llmq_type']}"]
+    for index, lock_input in enumerate(lock["inputs"]):
+        lines += [f"input {index} = {lock_input['txid']} : {lock_input['index']}", f"input {index} request id = {lock['input_request_ids'][index]}"]
+    lines += [f"txid = {lock['txid']}", f"cycle hash = {lock['cycle_hash']}", f"request id = {lock['request_id']}",
+              f"sign hash = {lock['sign_hash']}", f"signature = {lock['signature']}", f"isdlock = {lock['isdlock']}",
+              f"inventory hash = {lock['inventory_hash']}"]
+    out += ["", "**InstantSend lock, version 2.** An input is the 32 bytes of a transaction id and the index of the output as four",
+            "bytes little-endian. The request id of the lock is `SHA256d(6, \"islock\", count, inputs)`, that of one input",
+            "`SHA256d(6, \"inlock\", input)`; the message hash is the transaction id. The `isdlock` message is the version 2, the",
+            "count, the inputs, the transaction id, the cycle hash and the 64 bytes of the signature.", "", *block(*lines)]
+    out += ["", "**Final commitment.** The commitment hash, which the quorum and the members sign, is",
+            "`SHA256d(type, quorum hash, valid members, quorum public key, verification vector hash)`. A set of members is the",
+            "number of members and then one bit for each, the first in the lowest bit of the first byte. Version 5 is of a type",
+            "that does not rotate; version 6 has the quorum's index, two bytes little-endian, after the quorum hash. The operator",
+            "keys of the members are the four keys above in their order; the members' signature is the sum of the signers'",
+            "signatures, which verifies under the sum of the signers' keys."]
+    for commitment in messages["commitments"]:
+        lines = [f"version = {commitment['version']}", f"type = {commitment['llmq_type']}"]
+        if commitment["quorum_index"] is not None:
+            lines.append(f"quorum index = {commitment['quorum_index']}")
+        lines += [f"signers = {''.join(str(int(b)) for b in commitment['signers'])}",
+                  f"valid members = {''.join(str(int(b)) for b in commitment['valid_members'])}",
+                  f"verification vector hash = {commitment['verification_vector_hash']}",
+                  f"commitment hash = {commitment['commitment_hash']}", f"sum of the signers' keys = {commitment['sum_of_signers_keys']}",
+                  f"quorum signature = {commitment['quorum_signature']}", f"members' signature = {commitment['members_signature']}",
+                  f"serialised = {commitment['serialised']}"]
+        out += ["", *block(*lines)]
+    out += ["", "**Coinbase payload, version 5**: the version, the height, two Merkle roots, the distance to the best ChainLock,",
+            "the 96 bytes of a signature of BLS12-381 (zeros when the best ChainLock is not of that curve, and when there is",
+            "none), the credit pool balance, the Merkle root of the asset unlocks, and then the scheme of the best ChainLock, its",
+            "proof as a byte string and the switch height. The first has no ChainLock; the second has the ChainLock above."]
+    for payload in messages["coinbase_payloads"]:
+        out += ["", *block(f"height = {payload['height']}", f"distance to the best ChainLock = {payload['best_cl_height_diff']}",
+                           f"credit pool balance = {payload['credit_pool_balance']}", f"scheme = {payload['best_cl_scheme']}",
+                           f"proof = {payload['best_cl_proof'] or '(empty)'}", f"switch height = {payload['bls24_switch_height']}",
+                           f"serialised = {payload['serialised']}")]
+    unlock = messages["asset_unlock"]
+    out += ["", "**Asset unlock, version 3.** The payload is the version, the index (8 bytes), the fee (4), the requested height",
+            "(4), the quorum hash, the scheme id 1 and the signature as a byte string. The request id is",
+            "`SHA256d(6, \"plwdtx\", index)`. The message hash is the SHA256d of the whole transaction with the proof empty (the",
+            "payload ends in the scheme id and a zero). The transaction id is the SHA256d of the transaction with the payload",
+            "cut to its first 13 bytes. The transaction here is of version 3 and type 9, without inputs, with one output.", "",
+            *block(f"type = {unlock['llmq_type']}", f"index = {unlock['index']}", f"fee = {unlock['fee']}",
+                   f"requested height = {unlock['requested_height']}", f"request id = {unlock['request_id']}",
+                   f"payload without the proof = {unlock['payload_without_proof']}", f"message hash = {unlock['message_hash']}",
+                   f"sign hash = {unlock['sign_hash']}", f"signature = {unlock['signature']}", f"payload = {unlock['payload']}",
+                   f"transaction = {unlock['transaction']}", f"txid = {unlock['txid']}")]
+    signal = messages["ehf_signal"]
+    out += ["", "**EHF signal, version 2.** The payload is the version, the bit, the quorum hash and the 64 bytes of the signature.",
+            "The request id is `SHA256d(4, \"mnhf\", bit)`, the bit as eight bytes little-endian. The message hash is the id of",
+            "the transaction with the 64 bytes of the signature zero.", "",
+            *block(f"type = {signal['llmq_type']}", f"bit = {signal['version_bit']}", f"request id = {signal['request_id']}",
+                   f"payload with the signature zero = {signal['payload_without_signature']}", f"message hash = {signal['message_hash']}",
+                   f"sign hash = {signal['sign_hash']}", f"signature = {signal['signature']}", f"payload = {signal['payload']}",
+                   f"transaction = {signal['transaction']}")]
+    recovered = messages["recovered_signature"]
+    out += ["", "**Recovered signature** as members relay it (`qsigrec`): the type, the quorum hash, the request id, the message",
+            "hash and the signature. This is the one of the ChainLock above; what it signs is that ChainLock's sign hash.", "",
+            *block(f"type = {recovered['llmq_type']}", f"request id = {recovered['request_id']}", f"message hash = {recovered['message_hash']}",
+                   f"signature = {recovered['signature']}", f"qsigrec = {recovered['qsigrec']}", f"inventory hash = {recovered['inventory_hash']}")]
     return "\n".join(out) + "\n"
 
 

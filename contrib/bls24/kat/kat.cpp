@@ -145,11 +145,13 @@ static void Transcript()
         for (const auto& v : vvec) vvec_pointers.push_back(&v);
         std::vector<bls24::G1> share_sigs;
         std::vector<uint256> ids;
+        std::vector<bls24::Scalar> share_numbers;
         for (uint32_t m = 0; m < 8; m++) {
             uint256 id;
             Fill(id.begin(), 32, round * 13 + m, 6);
             std::array<uint8_t, bls24::SCALAR_SIZE> share;
             const bool share_ok = bls24::SecretKeyShare(share.data(), coefficient_pointers, id);
+            share_numbers.push_back(share);
             bls24::G2 pk_share;
             const bool pk_share_ok = bls24::PublicKeyShare(pk_share, vvec_pointers, id);
             std::cout << "share " << share_ok << " " << ToHex(share) << " " << pk_share_ok << " "
@@ -163,6 +165,28 @@ static void Transcript()
         const bool recover_ok = bls24::Recover(recovered, sig_pointers, Span<const uint256>{ids}.subspan(2, 5));
         std::cout << "recover " << recover_ok << " " << Encoded<bls24::G1, bls24::G1_SIZE>(recovered) << " "
                   << bls24::Verify(vvec[0], hash, recovered) << "\n";
+
+        // The shares in one equation against the verification vector, as a justification is checked: the factors
+        // of the points, whether their sum is nothing, and whether it is with a share that is another member's
+        {
+            std::vector<bls24::Scalar> weights;
+            for (uint32_t m = 0; m < 8; m++) {
+                bls24::Scalar weight{};
+                Fill(weight.data() + bls24::SCALAR_SIZE - 16, 16, round * 19 + m, 10);
+                weights.push_back(weight);
+            }
+            const bls24::G2 generator = bls24::GeneratorOfG2();
+            std::vector<const bls24::G2*> points{vvec_pointers};
+            points.push_back(&generator);
+            std::vector<bls24::Scalar> check;
+            const bool factors_ok = bls24::RevealedSharesFactors(check, vvec.size(), ids, share_numbers, weights);
+            std::cout << "revealed " << factors_ok;
+            for (const auto& factor : check) std::cout << " " << ToHex(factor);
+            std::cout << " " << bls24::WeightedSum(Span<const bls24::G2* const>{points}, check).IsInfinity();
+            std::swap(share_numbers[1], share_numbers[6]);
+            const bool wrong_ok = bls24::RevealedSharesFactors(check, vvec.size(), ids, share_numbers, weights);
+            std::cout << " " << wrong_ok << " " << bls24::WeightedSum(Span<const bls24::G2* const>{points}, check).IsInfinity() << "\n";
+        }
 
         // The plain sum that a members' aggregate is, and weighted sums by the short path and by the bucket method
         bls24::G2 plain;
