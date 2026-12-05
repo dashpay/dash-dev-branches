@@ -73,6 +73,25 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         voting_key = PqKey(node, ROLE_VOTING)
         operator_key = PqKey(node, ROLE_OPERATOR)
         assert_raises_rpc_error(None, "bad-tx-type-check", mn.pq_register, {"owner": owner_key.seed})
+
+        self.log.info("A seed is given in hex or as a file of the node's seed directory; no command reads another file, or gives back a seed it did not make")
+        seed_dir = node.chain_path / "pqseeds"
+        outside = node.chain_path / "outside.seed"
+        seed_dir.mkdir()
+        (seed_dir / "owner.seed").write_text(owner_key.seed + "\n")
+        outside.write_text(owner_key.seed)
+        (seed_dir / "link").symlink_to(outside)
+        assert "seed" in node.protx("pq_keygen", "owner")
+        derived = node.protx("pq_keygen", "owner", owner_key.seed)
+        assert_equal((derived["publicKey"], derived["keyId"], "seed" in derived), (owner_key.pubkey.hex(), owner_key.key_id_hex, False))
+        assert_raises_rpc_error(-8, "a seed in hex is expected", node.protx, "pq_keygen", "owner", "file:owner.seed")
+        assert_equal(node.protx("pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)["publicKey"], owner_key.pubkey.hex())
+        for name, reason in ((str(outside), "without a path"), ("../outside.seed", "without a path"), ("", "without a path"),
+                             ("link", "is not a regular file"), ("none", "is not a regular file")):
+            assert_raises_rpc_error(-8, reason, node.protx, "pq_pop", "owner", f"file:{name}", mn.pro_tx_hash)
+            assert_raises_rpc_error(-8, reason, node.protx, "pq_sign", "owner", f"file:{name}", "pop",
+                                    {"anchorType": 1, "anchor": mn.pro_tx_hash})
+
         early = PqMasternode.__new__(PqMasternode)
         assert_raises_rpc_error(None, "bad-protx-payload", PqMasternode.__init__, early, self, bank, wallet, 21009,
                                 {"owner": owner_key.seed})

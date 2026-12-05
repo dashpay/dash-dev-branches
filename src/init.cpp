@@ -852,10 +852,16 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-llmq-qvvec-sync=<quorum_name>:<mode>", strprintf("Defines from which LLMQ type the masternode should sync quorum verification vectors. Can be used multiple times with different LLMQ types. <mode>: %d (sync always from all quorums of the type defined by <quorum_name>), %d (sync from all quorums of the type defined by <quorum_name> if a member of any of the quorums)", (int32_t)llmq::QvvecSyncMode::Always, (int32_t)llmq::QvvecSyncMode::OnlyIfTypeMember), ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
     argsman.AddArg("-masternodeblsprivkey=<hex>", "Set the masternode BLS private key and enable the client to act as a masternode", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
     argsman.AddArg("-masternodepqkey=<hex>",
-                   "Set the 32-byte seed of the masternode operator's lattice (ML-DSA-65) key (in hex, or file:<path> "
-                   "of a file that holds it), see \"protx pq_keygen operator\". Used once the masternode's entry names "
-                   "the key; needs -masternodeblsprivkey",
+                   "Set the 32-byte seed of the masternode operator's lattice (ML-DSA-65) key (in hex, or file:<name> "
+                   "of a file in the seed directory that holds it, or file:<absolute path>), see \"protx pq_keygen "
+                   "operator\". Used once the masternode's entry names the key; needs -masternodeblsprivkey",
                    ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
+    argsman.AddArg("-pqseeddir=<dir>",
+                   strprintf("The directory of the files that hold seeds of lattice masternode keys: an RPC argument "
+                             "file:<name> names a file in it and reads no other file (default: %s in the data "
+                             "directory of the network)",
+                             pqmn::DEFAULT_SEED_DIR),
+                   ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
     argsman.AddArg("-deprecated-platform-user=<user>", "Set the username for the \"platform user\", a restricted user intended to be used by Dash Platform, to the specified username.", ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
 
     argsman.AddArg("-acceptnonstdtxn", strprintf("Relay and mine \"non-standard\" transactions (test networks only; default: %u)", DEFAULT_ACCEPT_NON_STD_TXN), ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::NODE_RELAY);
@@ -2244,7 +2250,8 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
                                                           *node.mn_sync, operator_sk, dash_db_params, quorums_watch);
         if (const auto pq_seed_str{args.GetArg("-masternodepqkey", "")}; !pq_seed_str.empty()) {
             std::string pq_error;
-            auto pq_key{pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, pq_seed_str, pq_error)};
+            auto pq_key{pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, pq_seed_str, pqmn::SeedDir(args),
+                                                pqmn::SeedCaller::CONFIG, pq_error)};
             if (!pq_key) {
                 return InitError(Untranslated(strprintf("Invalid masternodepqkey: %s", pq_error)));
             }

@@ -129,7 +129,7 @@ class PqKey:
     def __init__(self, node, role, seed=None):
         ret = node.protx("pq_keygen", ROLE_NAMES[role], seed or "")
         self.role = role
-        self.seed = ret["seed"]
+        self.seed = seed or ret["seed"]
         self.pubkey = bytes.fromhex(ret["publicKey"])
         self.key_id = key_id(role, self.pubkey)
         self.chain_id = REGTEST_CHAIN_ID

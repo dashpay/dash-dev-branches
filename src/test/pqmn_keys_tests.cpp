@@ -304,30 +304,54 @@ BOOST_AUTO_TEST_CASE(the_consent_of_a_collateral_names_the_address_and_the_maste
     }
 }
 
-BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file)
+BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_directory)
 {
+    using pqmn::SeedCaller;
     const std::string hex(64, '7');
     std::string error;
-    const auto from_hex{pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, hex, error)};
+    const fs::path dir{m_args.GetDataDirBase() / "seeds"};
+    const fs::path outside{m_args.GetDataDirBase() / "outside.seed"};
+    fs::create_directories(dir / "sub");
+    const auto write = [](const fs::path& path, const std::string& text) {
+        std::ofstream file{path};
+        file << text;
+    };
+    const auto read = [&](const std::string& spec, SeedCaller caller = SeedCaller::RPC) {
+        return pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, spec, dir, caller, error);
+    };
+    const auto from_hex{read(hex)};
     BOOST_REQUIRE(from_hex);
     BOOST_CHECK(from_hex->GetKeyId() == KeyFromByte(pqmn::Role::OPERATOR, 0x77).GetKeyId());
-    const fs::path path{m_args.GetDataDirBase() / "seed.txt"};
-    {
-        std::ofstream file{path};
-        file << hex << "\n";
+    for (const char* ending : {"", "\n", "\r\n"}) {
+        write(dir / "operator", hex + ending);
+        const auto from_file{read("file:operator")};
+        BOOST_REQUIRE(from_file);
+        BOOST_CHECK(from_file->GetKeyId() == from_hex->GetKeyId());
     }
-    const auto from_file{pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, "file:" + fs::PathToString(path), error)};
-    BOOST_REQUIRE(from_file);
-    BOOST_CHECK(from_file->GetKeyId() == from_hex->GetKeyId());
-    {
-        std::ofstream file{path};
-        file << hex << "00\n";
+    write(dir / "long", hex + "00\n");
+    BOOST_CHECK(!read("file:long"));
+    BOOST_CHECK(!read("file:none"));
+    BOOST_CHECK(!read(std::string(63, '7')));
+    BOOST_CHECK(!read(std::string(64, 'g')));
+
+    // An RPC caller names a file of the directory, and the node reads no other file for it:
+    // no path, nothing above the directory, no directory, and no link to a file elsewhere
+    write(outside, hex);
+    write(dir / "sub" / "inner", hex);
+    fs::create_symlink(outside, dir / "link");
+    for (const std::string& name : {fs::PathToString(outside), std::string{"../outside.seed"}, std::string{"sub/inner"},
+                                    std::string{"sub\\inner"}, std::string{"sub"}, std::string{"."}, std::string{".."},
+                                    std::string{""}, std::string{"link"}}) {
+        error.clear();
+        BOOST_CHECK_MESSAGE(!read("file:" + name), name);
+        BOOST_CHECK(!error.empty());
+        BOOST_CHECK(error.find(hex) == std::string::npos);
     }
-    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, "file:" + fs::PathToString(path), error));
-    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, "file:" + fs::PathToString(path) + ".none", error));
-    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, std::string(63, '7'), error));
-    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, std::string(64, 'g'), error));
-    BOOST_CHECK(!error.empty());
+    // The node's own configuration names any file by its absolute path, or a file of the directory
+    BOOST_CHECK(read("file:" + fs::PathToString(outside), SeedCaller::CONFIG));
+    BOOST_CHECK(read("file:operator", SeedCaller::CONFIG));
+    BOOST_CHECK(!read("file:../outside.seed", SeedCaller::CONFIG));
+    BOOST_CHECK(!read("file:link", SeedCaller::CONFIG));
 }
 
 BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternode_list)

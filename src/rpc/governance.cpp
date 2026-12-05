@@ -12,6 +12,7 @@
 #include <governance/superblock.h>
 #include <governance/vote.h>
 #include <masternode/sync.h>
+#include <common/args.h>
 #include <pqmn/keys.h>
 
 #include <chainparams.h>
@@ -475,16 +476,18 @@ static RPCHelpMan gobject_submit()
 #ifdef ENABLE_WALLET
 static RPCArg LatticeVotingSeedArg()
 {
-    return {"pqVotingSeed", RPCArg::Type::STR_HEX, RPCArg::Default{""},
-            "The 32-byte seed of the lattice voting key (see \"protx pq_keygen voting\"). A masternode whose entry\n"
+    return {"pqVotingSeed", RPCArg::Type::STR, RPCArg::Default{""},
+            "The 32-byte seed of the lattice voting key in hex, or file:<name> of a file in the seed directory\n"
+            "(-pqseeddir) that holds it (see \"protx pq_keygen voting\"). A masternode whose entry\n"
             "names a lattice voting key votes on the funding of proposals with that key and with no other."};
 }
 
 static std::optional<pqmn::CSecretKey> ParseLatticeVotingSeed(const UniValue& value)
 {
     if (value.isNull() || value.get_str().empty()) return std::nullopt;
-    auto key{IsHex(value.get_str()) ? pqmn::CSecretKey::FromSeed(pqmn::Role::VOTING, ParseHex(value.get_str())) : std::nullopt};
-    if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, "pqVotingSeed must be a 32-byte seed in hex");
+    std::string error;
+    auto key{pqmn::SecretKeyFromSpec(pqmn::Role::VOTING, value.get_str(), pqmn::SeedDir(gArgs), pqmn::SeedCaller::RPC, error)};
+    if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("pqVotingSeed: %s", error));
     return key;
 }
 

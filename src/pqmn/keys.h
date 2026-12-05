@@ -12,6 +12,7 @@
 #include <span.h>
 #include <support/allocators/secure.h>
 #include <uint256.h>
+#include <util/fs.h>
 
 #include <array>
 #include <concepts>
@@ -26,6 +27,8 @@ class UniValue;
 namespace Consensus {
 struct Params;
 } // namespace Consensus
+
+class ArgsManager;
 
 /** Lattice (ML-DSA) keys of a masternode: the roles, what each key signs, and the records
  *  that provider transactions and the masternode state carry. */
@@ -115,10 +118,23 @@ public:
     [[nodiscard]] bool Sign(const uint256& message, std::vector<uint8_t>& sig) const;
 };
 
-/** A secret key from what a user gives for its seed: 64 hex characters, or `file:<path>` for a
- *  file that holds them (so that the seed is in no argument list, shell history or console
- *  history). What is read is wiped. nullopt and `error` if it is neither. */
-[[nodiscard]] std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, std::string& error);
+inline constexpr const char* DEFAULT_SEED_DIR{"pqseeds"};
+/** The directory of the seed files (-pqseeddir; relative to the data directory of the network). */
+[[nodiscard]] fs::path SeedDir(const ArgsManager& args);
+
+/** Whose word a seed is taken from: who may make this node read a file. */
+enum class SeedCaller {
+    RPC,    //!< `file:` names a file of the seed directory, and no path
+    CONFIG, //!< the node's own command line or configuration: an absolute path as well
+};
+
+/** A secret key from what a user gives for its seed: 64 hex characters, or `file:<name>` for a
+ *  file of `seed_dir` that holds them (so that the seed is in no argument list, shell history
+ *  or console history). The name is a file name and nothing else, and the file a regular file
+ *  that is no link: whoever may call an RPC makes the node read no other file. What is read
+ *  is wiped. nullopt and `error` otherwise. */
+[[nodiscard]] std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, const fs::path& seed_dir,
+                                                          SeedCaller caller, std::string& error);
 
 /** A key as it is registered: role, public key, proof of possession. */
 class CKeyEntry

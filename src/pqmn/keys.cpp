@@ -5,6 +5,7 @@
 #include <pqmn/keys.h>
 
 #include <addresstype.h>
+#include <common/args.h>
 #include <consensus/params.h>
 #include <hash.h>
 #include <key_io.h>
@@ -271,13 +272,33 @@ UniValue CMnState::ToJson() const
     return obj;
 }
 
-std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, std::string& error)
+fs::path SeedDir(const ArgsManager& args)
+{
+    return AbsPathForConfigVal(args, args.GetPathArg("-pqseeddir", fs::PathFromString(DEFAULT_SEED_DIR)));
+}
+
+std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, const fs::path& seed_dir,
+                                            SeedCaller caller, std::string& error)
 {
     static constexpr std::string_view FILE_PREFIX{"file:"};
     std::array<char, 2 * MLDSA_SEED_SIZE> hex{};
     std::string_view hex_view;
     if (spec.starts_with(FILE_PREFIX)) {
-        const std::string path{spec.substr(FILE_PREFIX.size())};
+        const std::string name{spec.substr(FILE_PREFIX.size())};
+        fs::path path{fs::PathFromString(name)};
+        if (caller == SeedCaller::CONFIG && path.is_absolute()) {
+            // the node's operator names any file
+        } else if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\") != std::string::npos) {
+            error = strprintf("file:<name> names a file in %s, without a path", fs::PathToString(seed_dir));
+            return std::nullopt;
+        } else {
+            path = seed_dir / path;
+        }
+        std::error_code ec;
+        if (!fs::is_regular_file(fs::symlink_status(path, ec))) {
+            error = strprintf("%s is not a regular file", fs::PathToString(path));
+            return std::nullopt;
+        }
         std::ifstream file{path, std::ios::binary};
         // room for an end of line of either kind, and to see that nothing follows it
         std::array<char, 2 * MLDSA_SEED_SIZE + 8> buffer{};
@@ -289,7 +310,7 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         if (whole) std::copy_n(buffer.begin(), hex.size(), hex.begin());
         memory_cleanse(buffer.data(), buffer.size());
         if (!whole) {
-            error = strprintf("%s does not hold a 32-byte seed in hex and nothing else", path);
+            error = strprintf("%s does not hold a 32-byte seed in hex and nothing else", fs::PathToString(path));
             return std::nullopt;
         }
         hex_view = std::string_view{hex.data(), hex.size()};
@@ -305,7 +326,7 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         key = CSecretKey::FromSeed(role, seed);
     }
     memory_cleanse(hex.data(), hex.size());
-    if (!key) error = "a 32-byte seed in hex, or file:<path> of a file that holds one, is expected";
+    if (!key) error = "a 32-byte seed in hex, or file:<name> of a file in the seed directory that holds one, is expected";
     return key;
 }
 

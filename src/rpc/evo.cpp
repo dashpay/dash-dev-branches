@@ -2413,7 +2413,7 @@ static pqmn::Role ParsePqRole(const UniValue& value)
 static pqmn::CSecretKey ParsePqSeed(const UniValue& value, pqmn::Role role, const std::string& name)
 {
     std::string error;
-    const auto key{pqmn::SecretKeyFromSpec(role, value.get_str(), error)};
+    const auto key{pqmn::SecretKeyFromSpec(role, value.get_str(), pqmn::SeedDir(gArgs), pqmn::SeedCaller::RPC, error)};
     if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s: %s", name, error));
     return *key;
 }
@@ -2488,7 +2488,10 @@ static RPCResult PqKeyResult(bool with_seed)
         {RPCResult::Type::STR, "role", "owner, voting or operator"},
         {RPCResult::Type::STR, "algorithm", "The ML-DSA parameter set of the role"},
     };
-    if (with_seed) fields.push_back({RPCResult::Type::STR_HEX, "seed", "The 32-byte secret the key is made from. Back it up."});
+    if (with_seed) {
+        fields.push_back({RPCResult::Type::STR_HEX, "seed", /*optional=*/true,
+                          "The 32-byte secret a new key is made from. Back it up. Absent for a seed that was given."});
+    }
     fields.push_back({RPCResult::Type::STR_HEX, "publicKey", "The public key"});
     fields.push_back({RPCResult::Type::STR_HEX, "keyId", "The identifier the masternode list names the key by"});
     return {RPCResult::Type::OBJ, "", "", fields};
@@ -2498,18 +2501,25 @@ static RPCHelpMan protx_pq_keygen()
 {
     return RPCHelpMan{
         "protx pq_keygen",
-        "\nMakes a lattice (ML-DSA) masternode key for a role: from the given seed, or from 32 fresh random bytes.\n"
-        "The seed is the secret; nothing is stored.\n",
+        "\nMakes a lattice (ML-DSA) masternode key for a role: from 32 fresh random bytes, which are returned as the\n"
+        "seed, or from the given seed, which is not returned. The seed is the secret; nothing is stored.\n",
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner (ML-DSA-87), voting (ML-DSA-44) or operator (ML-DSA-65)"},
-            {"seed", RPCArg::Type::STR_HEX, RPCArg::Default{""}, "A 32-byte seed in hex. Random if empty."},
+            {"seed", RPCArg::Type::STR_HEX, RPCArg::Default{""},
+             "A 32-byte seed in hex, to learn its public key. Random if empty. Not a file: this command reads none."},
         },
         PqKeyResult(/*with_seed=*/true),
         RPCExamples{HelpExampleCli("protx", "pq_keygen owner")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             const pqmn::Role role{ParsePqRole(request.params[0])};
+            // What prints a seed prints none it was handed, and reads no file: nobody learns a
+            // seed from this command who did not have it
+            if (!request.params[1].isNull() && request.params[1].get_str().starts_with("file:")) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "seed: a seed in hex is expected");
+            }
             const auto given{ParseOptionalPqSeed(request.params[1], role, "seed")};
-            return PqKeyToJson(given ? *given : pqmn::CSecretKey::Generate(role), /*with_seed=*/true);
+            return given ? PqKeyToJson(*given, /*with_seed=*/false)
+                         : PqKeyToJson(pqmn::CSecretKey::Generate(role), /*with_seed=*/true);
         },
     };
 }
@@ -2524,7 +2534,7 @@ static RPCHelpMan protx_pq_sign()
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner, voting or operator"},
             {"seed", RPCArg::Type::STR, RPCArg::Optional::NO,
-             "The key's 32-byte seed in hex, or file:<path> of a file that holds it"},
+             "The key's 32-byte seed in hex, or file:<name> of a file in the seed directory (-pqseeddir) that holds it"},
             {"purpose", RPCArg::Type::STR, RPCArg::Optional::NO,
              "What is signed: \"protx\" (a provider transaction), \"pop\" (a proof of possession), \"vote\" (a "
              "governance vote),\n"
