@@ -287,7 +287,7 @@ public:
      */
     [[nodiscard]] bool NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
     /** Where the names and the record are kept from now on, and taken up from (pqsig::SignatureLedger::KeepIn). */
-    std::optional<std::string> KeepPQSignatureLedgerIn(const fs::path& path);
+    std::optional<std::string> KeepPQSignatureLedgerIn(const fs::path& path, std::function<void()> failed_to_commit = {});
     /** What was recorded after this sequence number, in its order. */
     std::vector<pqsig::LedgerEntry> PQSignatureLedgerSince(uint64_t sequence);
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);

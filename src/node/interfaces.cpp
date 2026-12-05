@@ -1643,12 +1643,14 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->LeavesAtEcdsaRetirement(txid);
     }
-    void pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) override
+    bool pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) override
     {
         // A name is for good (pqsig::SignatureLedger): a wallet that takes its names back is
         // still told, when it is loaded again, what was verified under its keys meanwhile
-        if (!name || GetMainSignals().NamePQStatefulKeys(typed_pubkeys)) return;
+        if (!name || GetMainSignals().NamePQStatefulKeys(typed_pubkeys)) return true;
+        // The wallet does not use the keys (it is told so), and the node stops
         chainman().GetNotifications().fatalError("Failed to write the ledger of post-quantum signatures", _("Failed to write the ledger of post-quantum signatures."));
+        return false;
     }
     std::vector<pqsig::LedgerEntry> pqSignatureLedgerSince(uint64_t sequence) override
     {

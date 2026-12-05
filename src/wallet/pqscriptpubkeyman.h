@@ -384,9 +384,11 @@ public:
      * and where a name is taken back (the second argument false): a node records what it
      * verifies of signatures made with a state under keys that were named to it, and of no
      * others (ObserveVerifiedSignature). A key that is known to have signed twice is no
-     * longer named: there is nothing more to learn of it.
+     * longer named: there is nothing more to learn of it. The namer returns whether the node
+     * has the names for good. While it has not, no address is handed out and no key signs
+     * with a state: a second signer of such a key would not be found out.
      */
-    void SetKeyNamer(std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> namer);
+    void SetKeyNamer(std::function<bool(const std::vector<pqsig::TypedPubKey>&, bool)> namer);
     /** Takes back every name this wallet gave: it is being unloaded. */
     void UnnameKeys();
     /** Whether the wallet is loaded as far as it has to be to compare what a node recorded. */
@@ -591,7 +593,7 @@ private:
     //! The same signature seen again costs a comparison.
     mutable std::map<std::pair<KeyId, uint64_t>, uint256> m_own_signature_ids;
     std::function<std::optional<std::pair<int, uint256>>()> m_chain_position;
-    std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> m_key_namer;
+    std::function<bool(const std::vector<pqsig::TypedPubKey>&, bool)> m_key_namer;
     //! The keys this wallet has named and not taken back
     std::set<pqsig::TypedPubKey> m_named_keys;
     void NameKey(const KeyId& id, const pqsig::TypedPubKey& pubkey);
@@ -600,7 +602,9 @@ private:
     //! makes them (m_names_held_back)
     std::vector<pqsig::TypedPubKey> m_names_to_send;
     bool m_names_held_back{false};
-    void SendNames();
+    //! The node was told and did not take them: they are still in m_names_to_send
+    bool m_names_not_recorded{false};
+    bool SendNames();
     //! The scheme of the records, once it is known (KeyScheme)
     mutable std::optional<PQKeyScheme> m_scheme;
     //! Whether the user was told that this wallet's addresses are of an earlier scheme

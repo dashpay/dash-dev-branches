@@ -617,12 +617,11 @@ bool PQScriptPubKeyMan::CommitLoad()
 {
     LOCK(m_wallet_mutex);
     if (std::exchange(m_load_committed, true)) return true;
-    // The keys that the file held are named to the node now, in one call: until here the
-    // load could still be refused, and a wallet that is not loaded names nothing
-    SendNames();
     // (every descriptor of the wallet is loaded now)
     m_cannot_sign.reset();
-    bool recorded{true};
+    // The keys that the file held are named to the node now, in one call: until here the
+    // load could still be refused, and a wallet that is not loaded names nothing
+    bool recorded{SendNames()};
     if (m_load_is_copy) {
         // This file is a copy made by backupwallet, or the wallet stopped while making one. The
         // original may have signed since, or may sign with keys this copy has not made yet.
@@ -679,7 +678,9 @@ void PQScriptPubKeyMan::SetWaitingReason(std::function<std::string()> waiting_re
 std::string PQScriptPubKeyMan::StatefulWaitingReason() const
 {
     LOCK(m_wallet_mutex);
-    if (!IsStatefulAllowed() || CaughtUp()) return {};
+    if (!IsStatefulAllowed()) return {};
+    if (m_names_not_recorded) return "the node could not record the keys of this wallet";
+    if (CaughtUp()) return {};
     std::string reason{m_waiting_reason ? m_waiting_reason() : std::string{}};
     return reason.empty() ? "the wallet has not caught up with the chain" : reason;
 }
@@ -826,7 +827,15 @@ bool PQScriptPubKeyMan::GenerateKey(WalletBatch& batch, PQAddressType type, uint
 bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, bilingual_str& error)
 {
     LOCK(m_wallet_mutex);
-    if (ReadyCount(type) >= count) return true;
+    if (ReadyCount(type) >= count) {
+        // (the keys are there. If the node has not taken their names yet, it is told again,
+        // and nothing is handed out while it has not)
+        if (m_load_committed && !SendNames()) {
+            error = _("The node could not record the keys of this wallet: no post-quantum address is handed out");
+            return false;
+        }
+        return true;
+    }
     // While a wallet file is being loaded nothing is written for it, and whether the keys it
     // makes may sign statefully is not settled. The wallet tops up when the load has gone through.
     if (!m_load_committed) return false;
@@ -860,17 +869,20 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
     for (uint32_t index = next; ReadyCount(type) < count; ++index) {
         if (index > PQ_MAX_KEY_INDEX) {
             error = _("This wallet has made every post-quantum address of this type that it can");
-            SendNames();
+            (void)SendNames();
             return false;
         }
         if (m_entries.count({type, index})) continue;
         if (!GenerateKey(batch, type, index, error)) {
             if (error.empty()) error = _("Failed to generate a post-quantum key");
-            SendNames();
+            (void)SendNames();
             return false;
         }
     }
-    SendNames();
+    if (!SendNames()) {
+        error = _("The node could not record the keys of this wallet: no post-quantum address is handed out");
+        return false;
+    }
     return true;
 }
 
@@ -904,6 +916,11 @@ util::Result<CTxDestination> PQScriptPubKeyMan::PeekPQDestination(PQAddressType 
     if (m_meta && !MayMakeAddresses(error)) return util::Error{error};
     if (ReadyCount(type) == 0 && !TopUpType(type, 1, error)) {
         return util::Error{error.empty() ? _("Failed to generate a post-quantum key") : error};
+    }
+    // No address while the node has not got every key of the wallet by name: the one that
+    // is ready may be among those it did not take. (It is told again here.)
+    if (m_load_committed && !SendNames()) {
+        return util::Error{_("The node could not record the keys of this wallet: no post-quantum address is handed out")};
     }
     const uint32_t index{m_next_index.count(type) ? m_next_index[type] : 0};
     const auto it = m_entries.find({type, index});
@@ -1010,6 +1027,8 @@ std::optional<uint64_t> PQScriptPubKeyMan::NextStatefulCounter(const KeyId& id) 
     if (!m_meta || m_meta->seed_id != m_permit->seed_id) return std::nullopt;
     // A wallet that has not seen the whole chain may not have seen its own signatures
     if (!CaughtUp()) return std::nullopt;
+    // A node that has not got the wallet's keys by name records nothing under them
+    if (m_names_not_recorded) return std::nullopt;
     const auto it = m_states.find(id);
     if (it == m_states.end() || it->second.reused) return std::nullopt;
     if (it->second.next >= SHRINCS_CAPACITY) return std::nullopt;
@@ -1513,7 +1532,7 @@ void PQScriptPubKeyMan::DisableStateful()
 bool PQScriptPubKeyMan::IsStatefulWaiting() const
 {
     LOCK(m_wallet_mutex);
-    return IsStatefulAllowed() && !CaughtUp();
+    return IsStatefulAllowed() && (!CaughtUp() || m_names_not_recorded);
 }
 
 std::vector<CScript> PQScriptPubKeyMan::ReusedScripts() const
@@ -1612,14 +1631,15 @@ std::vector<PQScriptPubKeyMan::AddressInfo> PQScriptPubKeyMan::ListAddresses() c
     return out;
 }
 
-void PQScriptPubKeyMan::SetKeyNamer(std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> namer)
+void PQScriptPubKeyMan::SetKeyNamer(std::function<bool(const std::vector<pqsig::TypedPubKey>&, bool)> namer)
 {
     LOCK(m_wallet_mutex);
     m_key_namer = std::move(namer);
     for (const auto& [id, entry] : m_entries) {
         if (!entry.record.shrincs.empty()) NameKey(id, entry.record.shrincs);
     }
-    SendNames();
+    // (a wallet gives the namer before it reads its file, and has nothing to name yet)
+    if (m_load_committed) (void)SendNames();
 }
 
 void PQScriptPubKeyMan::NameKey(const KeyId& id, const pqsig::TypedPubKey& pubkey)
@@ -1630,16 +1650,19 @@ void PQScriptPubKeyMan::NameKey(const KeyId& id, const pqsig::TypedPubKey& pubke
     m_names_to_send.push_back(pubkey);
     // The keys of a load and those of a top-up go to the node in one call (CommitLoad,
     // TopUpType): it writes the names of a call to its disk together. Any other at once.
-    if (m_load_committed && !m_names_held_back) SendNames();
+    if (m_load_committed && !m_names_held_back) (void)SendNames();
 }
 
-void PQScriptPubKeyMan::SendNames()
+bool PQScriptPubKeyMan::SendNames()
 {
-    // Before the call returns the node has the names on its disk, and so before a key that
-    // was made is handed out and before a key that was loaded signs
+    // When the call returns true the node has the names on its disk: before a key that was
+    // made is handed out, and before a key that was loaded signs with a state
     m_names_held_back = false;
-    if (m_key_namer && !m_names_to_send.empty()) m_key_namer(m_names_to_send, /*name=*/true);
-    m_names_to_send.clear();
+    if (!m_key_namer || m_names_to_send.empty()) return !m_names_not_recorded;
+    m_names_not_recorded = !m_key_namer(m_names_to_send, /*name=*/true);
+    // (the ones the node did not take are sent again with the next)
+    if (!m_names_not_recorded) m_names_to_send.clear();
+    return !m_names_not_recorded;
 }
 
 void PQScriptPubKeyMan::UnnameKeys()

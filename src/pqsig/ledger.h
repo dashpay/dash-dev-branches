@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -41,13 +42,18 @@ namespace pqsig {
  * A name is for good. A wallet that is unloaded, or that is not loaded when the node starts, is
  * still told what was verified under its keys meanwhile: it reads the ledger from its beginning
  * when it is loaded. With KeepIn() the names and the record are in a file and taken up from
- * it when the node starts: what was recorded is not lost with the process. A name is written
- * and committed to the disk before Name() returns. A change of the record is written to the
- * file before Note() returns, so that it outlives the process from then on, and committed to
- * the disk by a thread of the ledger's own at once after: Note() runs where a peer's message
- * is handled, and a commit there would be milliseconds that only the node of the key's wallet
- * spends. The only way to add a name is to load a wallet on this node, and the only way to add
- * to the record is a signature that verifies under a named key, so no peer makes either grow.
+ * it when the node starts: what was recorded is not lost with the process. Whatever is added
+ * is written to the file before Name() or Note() returns, so that it outlives the process
+ * from then on, and is committed to the disk by a thread of the ledger's own, outside the
+ * ledger's lock. Name() returns when its names are committed: a wallet waits for that.
+ * Note() does not wait: it runs where a peer's message is handled, and waiting for a disk
+ * there would be milliseconds that only the node of the key's wallet spends. For the same
+ * reason nothing waits for a disk while it holds the lock, which Note() takes for every
+ * signature on every node. After each commit the thread writes how far the file is
+ * committed; a node that starts drops what a write that was cut short left behind that
+ * point, and refuses a file that is damaged before it. The only way to add a name is to load
+ * a wallet on this node, and the only way to add to the record is a signature that verifies
+ * under a named key, so no peer makes either grow.
  */
 class SignatureLedger
 {
@@ -65,19 +71,24 @@ public:
 
     /**
      * Keeps the names and the record in this file from now on, and takes up what an earlier
-     * run kept there. The file is made when the first key is named. A last record that a
-     * crash cut short is dropped; anything else that cannot be read is an error, which is
-     * returned, and nothing is kept in the file then.
+     * run kept there. The file is made when the first key is named. What stands behind the
+     * last point up to which the file is known to be committed, and is no whole record, is
+     * what a write that was cut short left: it is dropped. A file that is damaged before
+     * that point, or is no such file, is an error, which is returned, and nothing is kept in
+     * the file then. failed_to_commit is called, from the ledger's thread, if a commit to
+     * the disk fails.
      */
-    std::optional<std::string> KeepIn(const fs::path& path) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    std::optional<std::string> KeepIn(const fs::path& path, std::function<void()> failed_to_commit = {}) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     /** Whether a name or a change could not be written to the file, or committed. It is in memory then, and no further. */
     bool FailedToKeep() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     /** Returns when every change so far is committed to the disk, or could not be. */
     void WaitUntilCommitted() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
-    /** A wallet names these typed keys. Returns false if a new name could not be written to the file. */
-    bool Name(const std::vector<std::vector<uint8_t>>& pubkeys) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-
+    /**
+     * A wallet names these typed keys. Returns when a new name is committed to the disk, and
+     * false if it could not be: the caller does not use the keys then.
+     */
+    [[nodiscard]] bool Name(const std::vector<std::vector<uint8_t>>& pubkeys) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     /** A signature that verified under its key for its message. Returns whether the ledger changed. */
     bool Note(const VerifiedStatefulSignature& verified) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
@@ -122,14 +133,19 @@ private:
     fs::path m_path GUARDED_BY(m_mutex);
     FILE* m_file GUARDED_BY(m_mutex){nullptr};
     bool m_failed_to_keep GUARDED_BY(m_mutex){false};
-    //! The file holds a change of the record that is not committed to the disk yet
-    bool m_uncommitted GUARDED_BY(m_mutex){false};
-    //! The thread is committing: m_file is not closed and not replaced meanwhile
-    bool m_committing GUARDED_BY(m_mutex){false};
+    //! How many bytes the file has, where its last record that is no mark of a commit ends,
+    //! and up to where it is committed to the disk
+    uint64_t m_file_end GUARDED_BY(m_mutex){0};
+    uint64_t m_content_end GUARDED_BY(m_mutex){0};
+    uint64_t m_committed_through GUARDED_BY(m_mutex){0};
+    //! The directory has a new entry for the file, which is not committed yet
+    bool m_directory_uncommitted GUARDED_BY(m_mutex){false};
     bool m_stop_committing GUARDED_BY(m_mutex){false};
     mutable std::condition_variable m_commit_wanted;
     mutable std::condition_variable m_commit_done;
-    //! Commits what Note() wrote; runs from when there is a file to the end of the ledger
+    std::function<void()> m_failed_to_commit GUARDED_BY(m_mutex);
+    //! Commits what was written; runs from when there is a file to the end of the ledger.
+    //! Once it runs, m_file is not replaced and not closed before it has ended.
     std::thread m_commit_thread;
     void CommitChanges() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
@@ -141,9 +157,9 @@ private:
     std::optional<Keys::iterator> AddKey(const std::vector<uint8_t>& pubkey) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Returns whether it is the first message for the key and state, or a second, different one
     bool Record(Keys::iterator key, uint64_t state, const uint256& message, const uint256& signature_id) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
-    //! Written to the file before it returns, and with commit_now committed to the disk as
-    //! well; without, the thread is told to. Nothing to do without a file.
-    bool Keep(Span<const uint8_t> records, bool commit_now) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    //! Written to the file before it returns, and the thread is told to commit it. Nothing
+    //! to do without a file.
+    bool Keep(Span<const uint8_t> records) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Takes up the records of a file; returns how many of the bytes were whole records
     size_t TakeUp(Span<const uint8_t> records) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 };

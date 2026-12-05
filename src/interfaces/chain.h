@@ -255,7 +255,7 @@ public:
     //! Names these typed SHRINCS public keys to the node, or takes names back that this
     //! wallet gave. The node records what it verifies of signatures made with a state under
     //! named keys (pqsig::SignatureLedger), and of no others.
-    virtual void pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) = 0;
+    virtual bool pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) = 0;
 
     //! What the node has recorded so after this sequence number, in its order
     //! (Notifications::pqSignatureLedgerChanged).

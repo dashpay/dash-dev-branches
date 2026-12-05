@@ -260,11 +260,12 @@ void CMainSignals::TransactionRemovedFromMempool(const CTransactionRef& tx, MemP
 }
 
 bool CMainSignals::NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
-    return !m_internals || m_internals->m_pq_ledger.Name(pubkeys);
+    // (without the node's signals there is no ledger: nothing was named)
+    return m_internals && m_internals->m_pq_ledger.Name(pubkeys);
 }
 
-std::optional<std::string> CMainSignals::KeepPQSignatureLedgerIn(const fs::path& path) {
-    return Assert(m_internals)->m_pq_ledger.KeepIn(path);
+std::optional<std::string> CMainSignals::KeepPQSignatureLedgerIn(const fs::path& path, std::function<void()> failed_to_commit) {
+    return Assert(m_internals)->m_pq_ledger.KeepIn(path, std::move(failed_to_commit));
 }
 
 std::vector<pqsig::LedgerEntry> CMainSignals::PQSignatureLedgerSince(uint64_t sequence) {

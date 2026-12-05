@@ -54,6 +54,7 @@
 #include <net_processing.h>
 #include <netbase.h>
 #include <netgroup.h>
+#include <node/abort.h>
 #include <node/blockmanager_args.h>
 #include <node/blockstorage.h>
 #include <node/caches.h>
@@ -1604,7 +1605,10 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     // What this node verified of signatures under the keys of its wallets is kept in the data
     // directory, so that a wallet which was not loaded, or a node that died, loses none of it.
     // A node that never had a wallet with post-quantum keys has no such file and makes none.
-    if (const auto error{GetMainSignals().KeepPQSignatureLedgerIn(args.GetDataDirNet() / "pq_signature_ledger.dat")}) {
+    const auto ledger_not_committed{[&node] {
+        ::node::AbortNode(node.exit_status, "Failed to commit the ledger of post-quantum signatures to the disk", _("Failed to write the ledger of post-quantum signatures."));
+    }};
+    if (const auto error{GetMainSignals().KeepPQSignatureLedgerIn(args.GetDataDirNet() / "pq_signature_ledger.dat", ledger_not_committed)}) {
         return InitError(Untranslated(*error));
     }
 

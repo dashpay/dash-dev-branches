@@ -14,6 +14,8 @@
 #include <util/threadnames.h>
 
 #include <algorithm>
+#include <optional>
+#include <utility>
 
 namespace pqsig {
 namespace {
@@ -22,6 +24,10 @@ namespace {
 constexpr std::array<uint8_t, 8> FILE_MAGIC{'D', 'P', 'Q', 'L', 'D', 'G', 1, '\n'};
 constexpr uint8_t RECORD_NAME{1}; //!< a typed public key
 constexpr uint8_t RECORD_NOTE{2}; //!< the key's length in one byte, the key, the state in eight, the message, the signature's name
+//! A number of bytes, in eight: when this was written, the file was committed to the disk up
+//! to there. Written after a commit and not itself committed before the next: it says
+//! nothing of what follows it, and need not be there.
+constexpr uint8_t RECORD_COMMITTED{3};
 constexpr size_t RECORD_OVERHEAD{1 + 2 + 4};
 constexpr size_t MAX_RECORD_SIZE{RECORD_OVERHEAD + 1 + SignatureLedger::MAX_KEY_SIZE + 8 + 32 + 32};
 
@@ -50,6 +56,25 @@ void AppendNote(std::vector<uint8_t>& to, const std::vector<uint8_t>& pubkey, ui
     payload.insert(payload.end(), signature_id.begin(), signature_id.end());
     AppendRecord(to, RECORD_NOTE, payload);
 }
+void AppendCommitted(std::vector<uint8_t>& to, uint64_t through)
+{
+    uint8_t through_le[8];
+    WriteLE64(through_le, through);
+    AppendRecord(to, RECORD_COMMITTED, through_le);
+}
+
+//! A whole record at the beginning of these bytes: its size, or nothing
+std::optional<size_t> WholeRecord(Span<const uint8_t> bytes)
+{
+    if (bytes.size() < RECORD_OVERHEAD) return std::nullopt;
+    const size_t payload_size{size_t{bytes[1]} | size_t{bytes[2]} << 8};
+    const size_t size{RECORD_OVERHEAD + payload_size};
+    if (size > MAX_RECORD_SIZE || bytes.size() < size) return std::nullopt;
+    std::array<uint8_t, CSHA256::OUTPUT_SIZE> hash;
+    CSHA256().Write(bytes.data(), 3 + payload_size).Finalize(hash.data());
+    if (!std::equal(hash.begin(), hash.begin() + 4, bytes.data() + 3 + payload_size)) return std::nullopt;
+    return size;
+}
 } // namespace
 
 SignatureLedger::SignatureLedger(uint64_t k0, uint64_t k1) : m_k0{k0}, m_k1{k1}, m_tags(MIN_BUCKETS, Bucket{}) {}
@@ -71,30 +96,42 @@ void SignatureLedger::CommitChanges()
     util::ThreadRename("pqledger");
     WAIT_LOCK(m_mutex, lock);
     while (true) {
-        m_commit_wanted.wait(lock, [this]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_uncommitted || m_stop_committing; });
-        if (!m_uncommitted) return;
-        m_uncommitted = false;
-        m_committing = true;
+        m_commit_wanted.wait(lock, [this]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_content_end > m_committed_through || m_stop_committing; });
+        if (m_content_end <= m_committed_through || m_failed_to_keep) return;
+        const uint64_t through{m_file_end};
+        const bool directory{std::exchange(m_directory_uncommitted, false)};
         FILE* const file{m_file};
+        const fs::path parent{m_path.parent_path()};
         bool committed;
         {
             // Not under the lock: whoever asks the table of tags meanwhile does not wait for a disk
             REVERSE_LOCK(lock);
-            committed = file != nullptr && FileCommit(file);
+            committed = FileCommit(file);
+            if (committed && directory) DirectoryCommit(parent);
         }
-        m_committing = false;
-        if (!committed && !m_failed_to_keep) {
-            LogPrintf("ERROR: %s: cannot commit %s to the disk: what this node verifies of signatures under the keys of its wallets is not kept from here on\n", __func__, fs::PathToString(m_path));
-            m_failed_to_keep = true;
+        if (committed) {
+            m_committed_through = through;
+            // (not committed itself until the next commit, and not waited for by anyone)
+            std::vector<uint8_t> mark;
+            AppendCommitted(mark, through);
+            if (fwrite(mark.data(), 1, mark.size(), file) == mark.size() && fflush(file) == 0) m_file_end += mark.size();
+            m_commit_done.notify_all();
+            continue;
         }
+        LogPrintf("ERROR: %s: cannot commit %s to the disk: what this node verifies of signatures under the keys of its wallets is not kept from here on\n", __func__, fs::PathToString(m_path));
+        m_failed_to_keep = true;
         m_commit_done.notify_all();
+        const auto failed{m_failed_to_commit};
+        REVERSE_LOCK(lock);
+        if (failed) failed();
+        return;
     }
 }
 
 void SignatureLedger::WaitUntilCommitted() const
 {
     WAIT_LOCK(m_mutex, lock);
-    m_commit_done.wait(lock, [this]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return (!m_uncommitted && !m_committing) || !m_commit_thread.joinable(); });
+    m_commit_done.wait(lock, [this]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_committed_through >= m_content_end || m_failed_to_keep; });
 }
 
 uint64_t SignatureLedger::Tag(Span<const uint8_t> pubkey) const
@@ -174,13 +211,17 @@ std::optional<SignatureLedger::Keys::iterator> SignatureLedger::AddKey(const std
 
 bool SignatureLedger::Name(const std::vector<std::vector<uint8_t>>& pubkeys)
 {
-    LOCK(m_mutex);
+    WAIT_LOCK(m_mutex, lock);
     std::vector<uint8_t> records;
     for (const auto& pubkey : pubkeys) {
         if (AddKey(pubkey)) AppendRecord(records, RECORD_NAME, pubkey);
     }
-    // A wallet waits for this, and no peer: on the disk before the key is used
-    return records.empty() || Keep(records, /*commit_now=*/true);
+    if (!records.empty() && !Keep(records)) return false;
+    // On the disk before the key is used, also a name that another caller added a moment
+    // ago. A wallet waits for this, and nobody else does: the lock is not held meanwhile
+    const uint64_t mine{m_content_end};
+    m_commit_done.wait(lock, [&]() EXCLUSIVE_LOCKS_REQUIRED(m_mutex) { return m_committed_through >= mine || m_failed_to_keep; });
+    return !m_failed_to_keep;
 }
 
 bool SignatureLedger::Record(Keys::iterator key, uint64_t state, const uint256& message, const uint256& signature_id)
@@ -214,37 +255,36 @@ bool SignatureLedger::Note(const VerifiedStatefulSignature& verified)
     // this process; the thread commits it to the disk
     std::vector<uint8_t> record;
     AppendNote(record, verified.pubkey, *state, verified.message, verified.id);
-    Keep(record, /*commit_now=*/false);
+    Keep(record);
     return true;
 }
 
-bool SignatureLedger::Keep(Span<const uint8_t> records, bool commit_now)
+bool SignatureLedger::Keep(Span<const uint8_t> records)
 {
     if (m_path.empty()) return true;
     if (m_failed_to_keep) return false;
-    // The file is made for the first name, which is committed here: the thread never sees it change
     const bool made_now{m_file == nullptr};
     if (made_now) {
-        if (!Assume(commit_now && !m_committing)) return false;
         m_file = fsbridge::fopen(m_path, "wb+");
         if (m_file != nullptr && fwrite(FILE_MAGIC.data(), 1, FILE_MAGIC.size(), m_file) != FILE_MAGIC.size()) {
             fclose(m_file);
             m_file = nullptr;
         }
     }
-    if (m_file == nullptr || fwrite(records.data(), 1, records.size(), m_file) != records.size() || fflush(m_file) != 0 || (commit_now && !FileCommit(m_file))) {
+    if (m_file == nullptr || fwrite(records.data(), 1, records.size(), m_file) != records.size() || fflush(m_file) != 0) {
         LogPrintf("ERROR: %s: cannot write %s: what this node verifies of signatures under the keys of its wallets is not kept from here on\n", __func__, fs::PathToString(m_path));
         m_failed_to_keep = true;
+        m_commit_done.notify_all();
         return false;
     }
     if (made_now) {
-        DirectoryCommit(m_path.parent_path());
+        m_file_end = FILE_MAGIC.size();
+        m_directory_uncommitted = true;
         m_commit_thread = std::thread{[this] { CommitChanges(); }};
     }
-    if (!commit_now) {
-        m_uncommitted = true;
-        m_commit_wanted.notify_one();
-    }
+    m_file_end += records.size();
+    m_content_end = m_file_end;
+    m_commit_wanted.notify_one();
     return true;
 }
 
@@ -257,34 +297,29 @@ bool SignatureLedger::FailedToKeep() const
 size_t SignatureLedger::TakeUp(Span<const uint8_t> records)
 {
     size_t taken{0};
-    while (records.size() - taken >= RECORD_OVERHEAD) {
-        const uint8_t* const record{records.data() + taken};
-        const size_t payload_size{size_t{record[1]} | size_t{record[2]} << 8};
-        const size_t size{RECORD_OVERHEAD + payload_size};
-        if (size > MAX_RECORD_SIZE || records.size() - taken < size) break;
-        std::array<uint8_t, CSHA256::OUTPUT_SIZE> hash;
-        CSHA256().Write(record, 3 + payload_size).Finalize(hash.data());
-        if (!std::equal(hash.begin(), hash.begin() + 4, record + 3 + payload_size)) break;
-        const Span<const uint8_t> payload{record + 3, payload_size};
-        if (record[0] == RECORD_NAME) {
+    while (const auto size{WholeRecord(records.subspan(taken))}) {
+        const uint8_t kind{records[taken]};
+        const Span<const uint8_t> payload{records.subspan(taken + 3, *size - RECORD_OVERHEAD)};
+        if (kind == RECORD_NAME) {
             AddKey({payload.begin(), payload.end()});
-        } else if (record[0] == RECORD_NOTE && payload_size >= 1 && payload_size == 1 + size_t{payload[0]} + 8 + 32 + 32 && payload[0] > 0) {
+        } else if (kind == RECORD_NOTE && payload.size() >= 1 && payload.size() == 1 + size_t{payload[0]} + 8 + 32 + 32 && payload[0] > 0) {
             const std::vector<uint8_t> pubkey{payload.begin() + 1, payload.begin() + 1 + payload[0]};
             const uint8_t* const rest{payload.data() + 1 + payload[0]};
             AddKey(pubkey);
             Record(m_keys.find(pubkey), ReadLE64(rest), uint256{Span{rest + 8, 32}}, uint256{Span{rest + 40, 32}});
-        } else {
+        } else if (kind != RECORD_COMMITTED || payload.size() != 8) {
             break;
         }
-        taken += size;
+        taken += *size;
     }
     return taken;
 }
 
-std::optional<std::string> SignatureLedger::KeepIn(const fs::path& path)
+std::optional<std::string> SignatureLedger::KeepIn(const fs::path& path, std::function<void()> failed_to_commit)
 {
     LOCK(m_mutex);
     if (!Assume(m_path.empty() && m_keys.empty())) return "The ledger of post-quantum signatures is already in use";
+    m_failed_to_commit = std::move(failed_to_commit);
     const std::string name{fs::PathToString(path)};
     if (!fs::exists(path)) {
         // (the file, and the thread that commits it, are there from the first name on)
@@ -303,11 +338,17 @@ std::optional<std::string> SignatureLedger::KeepIn(const fs::path& path)
                          "wallets while they were not loaded; if it is moved away, the wallets that are loaded name their keys again and what was recorded is lost", name);
     }
     const size_t whole{FILE_MAGIC.size() + TakeUp(Span{content}.subspan(FILE_MAGIC.size()))};
-    // What a machine that stopped left of changes which were written and not committed: a
-    // record cut short, or a length that the file was given for bytes that never arrived
-    const bool never_written{std::all_of(content.begin() + whole, content.end(), [](uint8_t byte) { return byte == 0; })};
-    if (content.size() - whole >= MAX_RECORD_SIZE && !never_written) {
-        // More than one record that a crash cut short can be
+    // What follows is no whole record. A write that was cut short leaves such bytes, of any
+    // number and kind, and nobody was told that they were written: they are dropped. But if
+    // a mark behind them says that the file was committed to beyond where they begin, they
+    // were whole once and the file is damaged.
+    bool damaged{false};
+    for (size_t at{whole}; at + RECORD_OVERHEAD + 8 <= content.size() && !damaged; ++at) {
+        if (content[at] != RECORD_COMMITTED || content[at + 1] != 8 || content[at + 2] != 0 || !WholeRecord(Span{content}.subspan(at))) continue;
+        const uint64_t through{ReadLE64(content.data() + at + 3)};
+        damaged = through > whole && through <= at;
+    }
+    if (damaged) {
         fclose(file);
         m_changes.clear();
         m_keys.clear();
@@ -331,6 +372,7 @@ std::optional<std::string> SignatureLedger::KeepIn(const fs::path& path)
     LogPrintf("%s: %u keys that wallets of this node named and %u records under them, from %s\n", __func__, m_keys.size(), m_changes.size(), name);
     m_path = path;
     m_file = file;
+    m_file_end = m_content_end = m_committed_through = whole;
     m_commit_thread = std::thread{[this] { CommitChanges(); }};
     return std::nullopt;
 }

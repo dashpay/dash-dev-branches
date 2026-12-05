@@ -174,7 +174,7 @@ struct TestWallet {
      */
     TestWallet(interfaces::Chain* chain, uint8_t seed_byte_in, bool stateful, MockableData records = {},
                std::optional<fs::path> permit_dir_in = std::nullopt, bool is_copy = false, bool commit = true,
-               std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> namer_from_the_start = {})
+               std::function<bool(const std::vector<pqsig::TypedPubKey>&, bool)> namer_from_the_start = {})
         : wallet{chain, "", CreateMockableWalletDatabase(records)},
           seed_byte{seed_byte_in},
           permit_dir{permit_dir_in ? *permit_dir_in : NewPermitDir()},
@@ -491,6 +491,7 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
     std::set<pqsig::TypedPubKey> named;
     w.man.SetKeyNamer([&named](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
         for (const auto& key : keys) BOOST_CHECK_EQUAL(name ? named.insert(key).second : named.erase(key) == 1, true);
+        return true;
     });
     // The one handed out and the ones that are ready; no key of the other type
     BOOST_CHECK_EQUAL(named.size(), 1U + TEST_KEYPOOL);
@@ -503,6 +504,7 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
     std::set<pqsig::TypedPubKey> named_again;
     again.man.SetKeyNamer([&named_again](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
         for (const auto& key : keys) BOOST_CHECK_EQUAL(name ? named_again.insert(key).second : named_again.erase(key) == 1, true);
+        return true;
     });
     BOOST_CHECK(named_again == named);
     // In the order of a wallet that is loaded, which can name before it reads its file: the
@@ -515,6 +517,7 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
             BOOST_CHECK(name);
             calls.push_back(keys.size());
             named_at_load.insert(keys.begin(), keys.end());
+            return true;
         }};
         TestWallet refused{m_node.chain.get(), 3, false, w.Records(), w.permit_dir, /*is_copy=*/false, /*commit=*/false, namer};
         BOOST_CHECK(calls.empty());
@@ -524,6 +527,39 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
         // (one that it makes afterwards is named when it is made)
         loaded.NewAddress(PQAddressType::SHRINCS);
         BOOST_CHECK((calls == std::vector<size_t>{named.size(), 1}));
+    }
+    // While the node does not take the names (it could not write them), no address is handed
+    // out and no key signs with a state: a second signer of such a key would not be found out
+    {
+        bool node_takes_names{true};
+        std::vector<size_t> calls;
+        TestWallet own{m_node.chain.get(), 49, true, {}, std::nullopt, /*is_copy=*/false, /*commit=*/true,
+                       [&](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
+                           if (name) calls.push_back(keys.size());
+                           return node_takes_names;
+                       }};
+        const CTxDestination first{own.NewAddress(PQAddressType::SHRINCS)};
+        BOOST_CHECK(Spend(own.man, first, 1).IsStateful());
+        BOOST_CHECK(own.man.StatefulWaitingReason().empty());
+        node_takes_names = false;
+        const size_t calls_before{calls.size()};
+        // The address that was ready had its name with the node: it is handed out. The key
+        // that is made behind it has not, and from there on nothing is.
+        BOOST_CHECK(own.man.GetNewPQDestination(PQAddressType::SHRINCS));
+        BOOST_CHECK_EQUAL(calls.size(), calls_before + 1);
+        BOOST_CHECK(!own.man.GetNewPQDestination(PQAddressType::SHRINCS));
+        BOOST_CHECK(own.man.StatefulWaitingReason().find("could not record the keys") != std::string::npos);
+        const Spend meanwhile{own.man, first, 2};
+        BOOST_CHECK(meanwhile.complete && meanwhile.Verifies() && !meanwhile.IsStateful());
+        // (asked again, it tells the node again, and hands out nothing while the node does not take the names)
+        const size_t calls_meanwhile{calls.size()};
+        BOOST_CHECK(!own.man.GetNewPQDestination(PQAddressType::SHRINCS));
+        BOOST_CHECK_GT(calls.size(), calls_meanwhile);
+        // When the node takes them, the wallet goes on
+        node_takes_names = true;
+        BOOST_CHECK(own.man.GetNewPQDestination(PQAddressType::SHRINCS));
+        BOOST_CHECK(own.man.StatefulWaitingReason().empty());
+        BOOST_CHECK(Spend(own.man, first, 3).IsStateful());
     }
     // And takes every name back when it is unloaded, each once
     again.man.UnnameKeys();

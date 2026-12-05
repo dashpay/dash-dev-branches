@@ -5639,7 +5639,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         });
     // The node records what it verifies of signatures under the keys a wallet has named to it
     m_pq_spk_man->SetKeyNamer([this](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
-        if (HaveChain()) chain().pqNameStatefulKeys(keys, name);
+        return !HaveChain() || chain().pqNameStatefulKeys(keys, name);
     });
     m_pq_spk_man->SetChainPosition([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::optional<std::pair<int, uint256>> {
         if (!HaveChain() || m_last_block_processed_height < 0) return std::nullopt;

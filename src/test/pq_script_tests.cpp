@@ -8,6 +8,7 @@
 #include <consensus/consensus.h>
 #include <core_io.h>
 #include <crypto/common.h>
+#include <crypto/sha256.h>
 #include <hash.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
@@ -50,6 +51,8 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -682,7 +685,7 @@ BOOST_AUTO_TEST_CASE(what_a_node_records_of_signatures_under_named_keys)
 
     // Nothing is recorded under a key that nobody names
     BOOST_CHECK(!ledger.Note(VerifiedUnder(named, 0, 1)));
-    ledger.Name({named.typed});
+    BOOST_REQUIRE(ledger.Name({named.typed}));
     BOOST_CHECK(!ledger.Note(VerifiedUnder(stranger, 0, 1)));
     BOOST_CHECK_EQUAL(ledger.Entries(), 0U);
 
@@ -724,7 +727,7 @@ BOOST_AUTO_TEST_CASE(what_a_node_records_of_signatures_under_named_keys)
     constexpr uint32_t MANY{100'000};
     std::vector<std::vector<uint8_t>> many;
     for (uint32_t i = 0; i < MANY; ++i) many.push_back(Under(first, i).pubkey);
-    ledger.Name(many);
+    BOOST_REQUIRE(ledger.Name(many));
     BOOST_CHECK_EQUAL(ledger.NamedKeys(), MANY + 1U);
     BOOST_CHECK_GE(ledger.TagSlots(), 2U * (MANY + 1));
     BOOST_CHECK_LE(ledger.TagSlots(), 8U * (MANY + 1));
@@ -772,10 +775,14 @@ BOOST_AUTO_TEST_CASE(what_a_node_recorded_is_there_after_the_node_has_stopped_or
         BOOST_REQUIRE_EQUAL(recorded.size(), 3U);
         {
             // What Note() returned from is in the file for whoever reads it, whether this
-            // ledger lives on or not: a process that is killed here has lost nothing
+            // ledger lives on or not: a process that is killed here has lost nothing. (Read
+            // from a copy: the ledger's thread may be writing the mark of its commit.)
+            const fs::path copy{m_args.GetDataDirBase() / "pq_signature_ledger_as_it_is.dat"};
+            fs::copy_file(file, copy, fs::copy_options::overwrite_existing);
             pqsig::SignatureLedger reader{13, 14};
-            BOOST_CHECK(!reader.KeepIn(file));
+            BOOST_CHECK(!reader.KeepIn(copy));
             BOOST_CHECK(same(reader.Since(0), recorded));
+            BOOST_CHECK_EQUAL(reader.NamedKeys(), 2U);
         }
         // and is committed to the disk without anyone asking
         ledger.WaitUntilCommitted();
@@ -800,56 +807,120 @@ BOOST_AUTO_TEST_CASE(what_a_node_recorded_is_there_after_the_node_has_stopped_or
         recorded = ledger.Since(0);
         BOOST_REQUIRE_EQUAL(recorded.size(), 4U);
     }
-    const auto whole{fs::file_size(file)};
-    const auto with_a_tail{[&](size_t bytes, uint8_t value) {
-        fs::resize_file(file, whole);
-        FILE* const appended{fsbridge::fopen(file, "ab")};
-        BOOST_REQUIRE(appended != nullptr);
-        const std::vector<uint8_t> tail(bytes, value);
-        BOOST_REQUIRE_EQUAL(fwrite(tail.data(), 1, tail.size(), appended), tail.size());
-        fclose(appended);
+    // The file as a node leaves it that stops: it ends with the mark of its last commit
+    const auto read_file{[&] {
+        std::vector<uint8_t> bytes(fs::file_size(file));
+        FILE* const opened{fsbridge::fopen(file, "rb")};
+        BOOST_REQUIRE(opened != nullptr);
+        BOOST_REQUIRE_EQUAL(fread(bytes.data(), 1, bytes.size(), opened), bytes.size());
+        fclose(opened);
+        return bytes;
     }};
-    // A record that a crash cut short, at any length, is dropped, and the file ends where the last whole one does
-    for (const size_t cut : {size_t{1}, size_t{3}, size_t{40}, size_t{110}}) {
-        // (the beginning of a record like the last one: the node died while it wrote it)
-        fs::resize_file(file, whole - cut);
+    const auto write_file{[&](Span<const uint8_t> bytes) {
+        FILE* const opened{fsbridge::fopen(file, "wb")};
+        BOOST_REQUIRE(opened != nullptr);
+        BOOST_REQUIRE_EQUAL(fwrite(bytes.data(), 1, bytes.size(), opened), bytes.size());
+        fclose(opened);
+    }};
+    const std::vector<uint8_t> original{read_file()};
+    const size_t whole{original.size()};
+    constexpr size_t MARK{1 + 2 + 8 + 4};
+    const size_t note{1 + 2 + (1 + owner.typed.size() + 8 + 32 + 32) + 4};
+    const auto mark_of{[](uint64_t through) {
+        std::vector<uint8_t> mark{3, 8, 0};
+        mark.resize(3 + 8);
+        WriteLE64(mark.data() + 3, through);
+        uint8_t hash[CSHA256::OUTPUT_SIZE];
+        CSHA256().Write(mark.data(), mark.size()).Finalize(hash);
+        mark.insert(mark.end(), hash, hash + 4);
+        return mark;
+    }};
+    BOOST_REQUIRE_GT(whole, MARK + note);
+    BOOST_CHECK(std::equal(original.end() - MARK, original.end(), mark_of(whole - MARK).begin()));
+
+    // What a write that was cut short leaves at the end, at any length, is dropped, and the
+    // file ends where the last whole record does: the last mark, or the record before it too
+    for (const size_t cut : {size_t{1}, MARK - 1, MARK, MARK + 1, MARK + 40, MARK + note - 1}) {
+        write_file(Span{original}.first(whole - cut));
+        const bool last_record_lost{cut > MARK};
         pqsig::SignatureLedger ledger{31, 32};
         BOOST_CHECK(!ledger.KeepIn(file));
-        BOOST_CHECK_EQUAL(ledger.Since(0).size(), 3U);
-        BOOST_CHECK(fs::file_size(file) < whole - cut);
-        BOOST_CHECK(ledger.Note(VerifiedUnder(other, 3, 1)));
+        BOOST_CHECK_EQUAL(ledger.Since(0).size(), last_record_lost ? 3U : 4U);
+        BOOST_CHECK_EQUAL(fs::file_size(file), whole - MARK - (last_record_lost ? note : 0));
+        BOOST_CHECK_EQUAL(ledger.Note(VerifiedUnder(other, 3, 1)), last_record_lost);
         BOOST_CHECK(same(ledger.Since(0), recorded));
-        BOOST_CHECK_EQUAL(fs::file_size(file), whole);
+        BOOST_CHECK(!ledger.FailedToKeep());
     }
-    with_a_tail(200, 0xee);
-    {
+    // So are bytes that never were a record, of any number and kind: a write of many names
+    // at once that the machine did not live to commit can leave anything, and nobody was told
+    // that it was written. A mark among them that speaks of the file before them changes nothing.
+    for (const auto& [bytes, value, with_a_mark] : {std::tuple{size_t{200}, uint8_t{0xee}, false}, std::tuple{size_t{4000}, uint8_t{0}, false},
+                                                      std::tuple{size_t{4000}, uint8_t{0xee}, false}, std::tuple{size_t{70'000}, uint8_t{0x5a}, true}}) {
+        std::vector<uint8_t> content{original};
+        content.insert(content.end(), bytes, value);
+        if (with_a_mark) {
+            const auto mark{mark_of(whole)};
+            content.insert(content.end(), mark.begin(), mark.end());
+            content.insert(content.end(), 100, value);
+        }
+        write_file(content);
         pqsig::SignatureLedger ledger{41, 42};
         BOOST_CHECK(!ledger.KeepIn(file));
         BOOST_CHECK(same(ledger.Since(0), recorded));
+        BOOST_CHECK_EQUAL(ledger.NamedKeys(), 2U);
         BOOST_CHECK_EQUAL(fs::file_size(file), whole);
     }
-    // A length that the file was given for bytes which never arrived, as a machine that
-    // stopped can leave it: dropped as well, however long
-    with_a_tail(4000, 0);
+    // A file that is damaged where it was committed is another matter: a mark behind the
+    // damage says that the file was whole up to beyond it. The node does not start on it,
+    // and does not write to it.
     {
-        pqsig::SignatureLedger ledger{43, 44};
-        BOOST_CHECK(!ledger.KeepIn(file));
-        BOOST_CHECK(same(ledger.Since(0), recorded));
-        BOOST_CHECK_EQUAL(fs::file_size(file), whole);
-    }
-    // Anything else that is more than a record can be long is no record cut short: the node
-    // does not start on it, and does not write to it
-    with_a_tail(400, 0xee);
-    {
+        // (one byte of the first name; the marks of every later commit follow it)
+        std::vector<uint8_t> content{original};
+        content[8 + 5] ^= 1;
+        write_file(content);
         pqsig::SignatureLedger ledger{51, 52};
         const auto error{ledger.KeepIn(file)};
         BOOST_REQUIRE(error.has_value());
-        BOOST_CHECK(error->find("is damaged") != std::string::npos);
+        BOOST_CHECK(error->find("is damaged 8 bytes from its beginning") != std::string::npos);
         BOOST_CHECK_EQUAL(ledger.NamedKeys(), 0U);
-        BOOST_CHECK_EQUAL(fs::file_size(file), whole + 400);
+        BOOST_CHECK(read_file() == content);
+        // (and bytes that are no record, with a mark behind them that counts them as committed)
+        content = original;
+        content.insert(content.end(), 300, 0xee);
+        const auto mark{mark_of(whole + 300)};
+        content.insert(content.end(), mark.begin(), mark.end());
+        write_file(content);
+        pqsig::SignatureLedger second{53, 54};
+        BOOST_CHECK(second.KeepIn(file).has_value());
+        BOOST_CHECK(read_file() == content);
+    }
+    // A name waits for the disk and holds nobody up meanwhile: signatures that another
+    // thread hands in while a wallet names a thousand keys are answered, and the keys are
+    // named when the node starts again
+    {
+        const fs::path busy{m_args.GetDataDirBase() / "pq_signature_ledger_busy.dat"};
+        std::vector<std::vector<uint8_t>> many;
+        for (uint32_t i = 0; i < 1000; ++i) {
+            std::vector<uint8_t> key{stranger.typed};
+            WriteLE32(key.data() + 1, i);
+            if (key != stranger.typed) many.push_back(std::move(key));
+        }
+        const auto of_a_stranger{VerifiedUnder(stranger, 0, 1)};
+        {
+            pqsig::SignatureLedger ledger{71, 72};
+            BOOST_CHECK(!ledger.KeepIn(busy));
+            std::thread wallet{[&] { BOOST_CHECK(ledger.Name(many)); }};
+            for (int i = 0; i < 1000; ++i) BOOST_CHECK(!ledger.Note(of_a_stranger));
+            wallet.join();
+            BOOST_CHECK_EQUAL(ledger.NamedKeys(), many.size());
+        }
+        pqsig::SignatureLedger again{73, 74};
+        BOOST_CHECK(!again.KeepIn(busy));
+        BOOST_CHECK_EQUAL(again.NamedKeys(), many.size());
+        fs::remove(busy);
     }
     // Neither on a file that is something else
-    fs::resize_file(file, 4);
+    write_file(Span{original}.first(4));
     {
         pqsig::SignatureLedger ledger{61, 62};
         const auto error{ledger.KeepIn(file)};
