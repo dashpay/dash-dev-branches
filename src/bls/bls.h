@@ -508,10 +508,12 @@ class CBLSRevealedShares
 public:
     using Sum = std::shared_ptr<const bls24::G2>;
 
+#ifndef BUILD_BITCOIN_INTERNAL
     //! No value unless the vector, the ids and the shares are valid objects of BLS24-509 and there is a share
     //! for every id
     static std::optional<CBLSRevealedShares> Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
                                                   Span<const CBLSSecretKey> shares);
+#endif
 
     [[nodiscard]] size_t Points() const;
     //! The sum of the points from begin up to end, each times its factor
