@@ -1615,7 +1615,7 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
         return c.Verify(0);
     };
     const valtype big(600, 3);
-    const valtype small(MAX_SCRIPT_ELEMENT_SIZE, 3);
+    const valtype small_item(MAX_SCRIPT_ELEMENT_SIZE, 3);
 
     // Opcodes that are not available, executed or not
     for (const opcodetype op : {OP_CODESEPARATOR, OP_CHECKMULTISIG, OP_CHECKMULTISIGVERIFY, OP_CHECKDATASIG, OP_CHECKDATASIGVERIFY}) {
@@ -1634,7 +1634,7 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     // A push in the leaf may be larger than the 520 bytes an element was. What bounds it is the
     // leaf, which is an item of the witness: the largest push that fits a leaf with two more
     // opcodes is five bytes short of what an item may be.
-    BOOST_CHECK(run_leaf(CScript{} << small << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
+    BOOST_CHECK(run_leaf(CScript{} << small_item << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(CScript{} << valtype(521, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(CScript{} << valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE - 5, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(CScript{} << valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE - 4, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_PUSH_SIZE);
@@ -1644,7 +1644,7 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     // or without: in what unlocks an output, and in the output's own script
     {
         SpendContext legacy{{CTxOut{COIN, CScript{} << OP_DROP << OP_TRUE}}};
-        legacy.tx.vin[0].scriptSig = CScript{} << small;
+        legacy.tx.vin[0].scriptSig = CScript{} << small_item;
         BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_OK);
         legacy.tx.vin[0].scriptSig = CScript{} << valtype(521, 1);
         BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_PUSH_SIZE);
@@ -1658,11 +1658,11 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     }
     // A leaf script is itself an element of the scriptSig, which bounds its size.
     CScript long_script;
-    for (int i = 0; i < 15; ++i) long_script << small << OP_DROP;
+    for (int i = 0; i < 15; ++i) long_script << small_item << OP_DROP;
     long_script << OP_TRUE;
     BOOST_CHECK_LE(long_script.size(), size_t{MAX_PQ_SCRIPT_ELEMENT_SIZE});
     BOOST_CHECK(run_leaf(long_script, {}) == SCRIPT_ERR_OK);
-    long_script << small << OP_DROP;
+    long_script << small_item << OP_DROP;
     BOOST_CHECK_GT(long_script.size(), size_t{MAX_PQ_SCRIPT_ELEMENT_SIZE});
     BOOST_CHECK(run_leaf(long_script, {}) == SCRIPT_ERR_PUSH_SIZE);
 
@@ -1684,10 +1684,10 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     BOOST_CHECK(run_leaf(CScript{} << OP_1 << OP_PICK << OP_2DROP << OP_DROP << OP_TRUE, {big, valtype{9}}) == SCRIPT_ERR_PUSH_SIZE);
     BOOST_CHECK(run_leaf(CScript{} << OP_TUCK << OP_2DROP << OP_DROP << OP_TRUE, {valtype{9}, big}) == SCRIPT_ERR_PUSH_SIZE);
     // At the limit a copy is allowed.
-    BOOST_CHECK(run_leaf(CScript{} << OP_DUP << OP_2DROP << OP_TRUE, {small}) == SCRIPT_ERR_OK);
-    BOOST_CHECK(run_leaf(CScript{} << OP_TUCK << OP_2DROP << OP_DROP << OP_TRUE, {valtype{9}, small}) == SCRIPT_ERR_OK);
+    BOOST_CHECK(run_leaf(CScript{} << OP_DUP << OP_2DROP << OP_TRUE, {small_item}) == SCRIPT_ERR_OK);
+    BOOST_CHECK(run_leaf(CScript{} << OP_TUCK << OP_2DROP << OP_DROP << OP_TRUE, {valtype{9}, small_item}) == SCRIPT_ERR_OK);
     // OP_CAT cannot build a large element.
-    BOOST_CHECK(run_leaf(CScript{} << OP_CAT << OP_DROP << OP_TRUE, {small, valtype{9}}) == SCRIPT_ERR_PUSH_SIZE);
+    BOOST_CHECK(run_leaf(CScript{} << OP_CAT << OP_DROP << OP_TRUE, {small_item, valtype{9}}) == SCRIPT_ERR_PUSH_SIZE);
 }
 
 BOOST_AUTO_TEST_CASE(validation_budget)

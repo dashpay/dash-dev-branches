@@ -1562,16 +1562,16 @@ BOOST_AUTO_TEST_CASE(a_second_signer_that_spends_what_the_wallet_does_not_have)
     BOOST_REQUIRE_EQUAL(from_a.State(), 0U);
 
     const COutPoint shared{uint256{1}, 0};
-    const COutPoint far{uint256{9}, 3};
+    const COutPoint far_outpoint{uint256{9}, 3};
     const CTxOut shared_output{COIN, script};
     const CTxOut far_output{5 * COIN, CScript{} << OP_2 << std::vector<unsigned char>(32, 0x77)};
     CMutableTransaction payment;
     payment.nVersion = 2;
-    payment.vin.emplace_back(far);
+    payment.vin.emplace_back(far_outpoint);
     payment.vin.emplace_back(shared);
     payment.vout.emplace_back(6 * COIN - 3000, CScript{} << OP_TRUE);
     std::map<int, bilingual_str> errors;
-    b.man.SignTransaction(payment, {{shared, Coin{shared_output, 1, false}}, {far, Coin{far_output, 1, false}}}, SIGHASH_ALL, errors);
+    b.man.SignTransaction(payment, {{shared, Coin{shared_output, 1, false}}, {far_outpoint, Coin{far_output, 1, false}}}, SIGHASH_ALL, errors);
     BOOST_REQUIRE(!payment.vin[1].scriptWitness.IsNull());
 
     const auto observe{[&](const CMutableTransaction& tx, const CTxOut& far_as_known) {
@@ -1843,13 +1843,13 @@ BOOST_AUTO_TEST_CASE(a_key_made_after_the_permission_waits_for_a_scan)
 
     // The other copy goes on to an address beyond the ones this wallet has, five blocks later
     b.position = std::pair{105, uint256{105}};
-    CTxDestination far;
-    for (unsigned int i = 0; i < TEST_KEYPOOL + 3; ++i) far = b.NewAddress(PQAddressType::SHRINCS);
-    BOOST_REQUIRE_EQUAL(a.man.IsMine(far), ISMINE_NO);
+    CTxDestination far_address;
+    for (unsigned int i = 0; i < TEST_KEYPOOL + 3; ++i) far_address = b.NewAddress(PQAddressType::SHRINCS);
+    BOOST_REQUIRE_EQUAL(a.man.IsMine(far_address), ISMINE_NO);
     // (that copy made it late as well, and the scan it needs finds nothing)
-    BOOST_CHECK(b.Info(far).waits_for_scan);
+    BOOST_CHECK(b.Info(far_address).waits_for_scan);
     b.man.NoteScanned(b.man.KeysWaitingForScan(), 101, 105);
-    const Spend theirs{b.man, far, 4};
+    const Spend theirs{b.man, far_address, 4};
     BOOST_REQUIRE(theirs.IsStateful());
     BOOST_REQUIRE_EQUAL(theirs.State(), 0U);
 
@@ -1858,16 +1858,16 @@ BOOST_AUTO_TEST_CASE(a_key_made_after_the_permission_waits_for_a_scan)
     CTxDestination reached;
     do {
         reached = a.NewAddress(PQAddressType::SHRINCS);
-    } while (!(reached == far));
-    BOOST_CHECK(a.Info(far).waits_for_scan);
-    BOOST_CHECK_EQUAL(a.StoredState(PQAddressType::SHRINCS, a.Info(far).index)->scan_to, 110);
+    } while (!(reached == far_address));
+    BOOST_CHECK(a.Info(far_address).waits_for_scan);
+    BOOST_CHECK_EQUAL(a.StoredState(PQAddressType::SHRINCS, a.Info(far_address).index)->scan_to, 110);
     BOOST_CHECK_EQUAL(*a.man.ScanFromHeight(), 101);
     BOOST_CHECK(!a.man.Warnings().empty());
     // and signs without a state there: no state of the key is used twice
-    const Spend ours{a.man, far, 5};
+    const Spend ours{a.man, far_address, 5};
     BOOST_REQUIRE(ours.complete && ours.Verifies());
     BOOST_CHECK(!ours.IsStateful());
-    BOOST_CHECK_EQUAL(*a.Info(far).state_next, 0U);
+    BOOST_CHECK_EQUAL(*a.Info(far_address).state_next, 0U);
     // What was made earlier goes on signing with a state
     BOOST_CHECK(Spend(a.man, first, 6).IsStateful());
 
@@ -1876,8 +1876,8 @@ BOOST_AUTO_TEST_CASE(a_key_made_after_the_permission_waits_for_a_scan)
         TestWallet reopened{m_node.chain.get(), 31, false, a.Records(), a.permit_dir};
         reopened.position = a.position;
         BOOST_REQUIRE(reopened.man.IsStatefulAllowed());
-        BOOST_CHECK(reopened.Info(far).waits_for_scan);
-        BOOST_CHECK(!Spend(reopened.man, far, 7).IsStateful());
+        BOOST_CHECK(reopened.Info(far_address).waits_for_scan);
+        BOOST_CHECK(!Spend(reopened.man, far_address, 7).IsStateful());
         a.LoadRecords(reopened.Records());
     }
 
@@ -1886,17 +1886,17 @@ BOOST_AUTO_TEST_CASE(a_key_made_after_the_permission_waits_for_a_scan)
     const auto waiting{a.man.KeysWaitingForScan()};
     BOOST_REQUIRE(!waiting.empty());
     a.man.NoteScanned(waiting, 102, 110);
-    BOOST_CHECK(a.Info(far).waits_for_scan);
+    BOOST_CHECK(a.Info(far_address).waits_for_scan);
     a.man.NoteScanned(waiting, 101, 109);
-    BOOST_CHECK(a.Info(far).waits_for_scan);
-    BOOST_CHECK(!Spend(a.man, far, 8).IsStateful());
+    BOOST_CHECK(a.Info(far_address).waits_for_scan);
+    BOOST_CHECK(!Spend(a.man, far_address, 8).IsStateful());
 
     // The scan finds the other copy's spend: a state this wallet did not use
-    a.Observe(far, theirs.tx);
+    a.Observe(far_address, theirs.tx);
     BOOST_CHECK(!a.man.IsStatefulAllowed());
     BOOST_REQUIRE(a.man.GetStatefulEnded());
     BOOST_CHECK(a.man.GetStatefulEnded()->another_signer);
-    BOOST_CHECK(!Spend(a.man, far, 9).IsStateful());
+    BOOST_CHECK(!Spend(a.man, far_address, 9).IsStateful());
 }
 
 BOOST_AUTO_TEST_CASE(a_scan_lets_a_late_key_sign_with_a_state)

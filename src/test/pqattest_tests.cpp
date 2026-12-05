@@ -1854,25 +1854,25 @@ BOOST_AUTO_TEST_CASE(certificates_are_not_enforced_just_above_a_version_bit_acti
     // A node that is below the activation does not know the stages, and is handed locks for
     // heights up to eight blocks above its tip
     Consensus::PQCLParams pqcl;
-    const auto near = [&](int enforce, int64_t period, int min_activation_height) {
+    const auto nearest = [&](int enforce, int64_t period, int min_activation_height) {
         pqcl.enforceHeight = enforce;
         return pqcl.ActivationNearEnforcement(period, min_activation_height);
     };
-    BOOST_CHECK(!near(Consensus::PQCLParams::NEVER, 10, 0));
+    BOOST_CHECK(!nearest(Consensus::PQCLParams::NEVER, 10, 0));
     // The bit becomes active at a multiple of its period: the last one at or below the height
-    BOOST_CHECK_EQUAL(near(340, 10, 250).value_or(-1), 340);
-    BOOST_CHECK_EQUAL(near(303, 10, 300).value_or(-1), 300);
-    BOOST_CHECK_EQUAL(near(347, 10, 250).value_or(-1), 340);
-    BOOST_CHECK(!near(348, 10, 250));
-    BOOST_CHECK(!near(349, 10, 250));
+    BOOST_CHECK_EQUAL(nearest(340, 10, 250).value_or(-1), 340);
+    BOOST_CHECK_EQUAL(nearest(303, 10, 300).value_or(-1), 300);
+    BOOST_CHECK_EQUAL(nearest(347, 10, 250).value_or(-1), 340);
+    BOOST_CHECK(!nearest(348, 10, 250));
+    BOOST_CHECK(!nearest(349, 10, 250));
     // It does not become active below its minimum activation height
-    BOOST_CHECK(!near(347, 10, 341));
-    BOOST_CHECK_EQUAL(near(347, 10, 340).value_or(-1), 340);
+    BOOST_CHECK(!nearest(347, 10, 341));
+    BOOST_CHECK_EQUAL(nearest(347, 10, 340).value_or(-1), 340);
     // Every multiple is that close with a period shorter than the margin
-    BOOST_CHECK_EQUAL(near(349, 4, 0).value_or(-1), 348);
-    BOOST_CHECK_EQUAL(near(10 * 2016 + 7, 2016, 0).value_or(-1), 10 * 2016);
-    BOOST_CHECK(!near(10 * 2016 + 8, 2016, 0));
-    BOOST_CHECK(!near(10 * 2016 - 1, 2016, 0));
+    BOOST_CHECK_EQUAL(nearest(349, 4, 0).value_or(-1), 348);
+    BOOST_CHECK_EQUAL(nearest(10 * 2016 + 7, 2016, 0).value_or(-1), 10 * 2016);
+    BOOST_CHECK(!nearest(10 * 2016 + 8, 2016, 0));
+    BOOST_CHECK(!nearest(10 * 2016 - 1, 2016, 0));
 
     // A chain whose activation is by version bit is refused such a height when it starts
     const auto regtest_with = [](const std::string& params, const std::string& how, const std::string& value) {

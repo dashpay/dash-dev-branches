@@ -181,10 +181,10 @@ FUZZ_TARGET(pq_signature_ledger, .init = initialize_pq_ledger)
         }
         case 3: {
             // Under a key of the many, or just beyond them, which nobody named
-            const uint32_t far{10000 + provider.ConsumeIntegralInRange<uint32_t>(0, 80000)};
+            const uint32_t far_height{10000 + provider.ConsumeIntegralInRange<uint32_t>(0, 80000)};
             const size_t signature{provider.ConsumeIntegralInRange<size_t>(0, STATES)};
             const uint8_t message{provider.ConsumeIntegralInRange<uint8_t>(0, 3)};
-            assert(ledger.Note(Verified(far, signature, message, provider.ConsumeIntegral<uint8_t>())) == model.Note(far, signature, message));
+            assert(ledger.Note(Verified(far_height, signature, message, provider.ConsumeIntegral<uint8_t>())) == model.Note(far_height, signature, message));
             break;
         }
         default: {
