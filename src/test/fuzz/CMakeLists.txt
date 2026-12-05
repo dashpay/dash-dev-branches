@@ -81,6 +81,7 @@ add_executable(fuzz
   prevector.cpp
   primitives_transaction.cpp
   process_message.cpp
+  process_message_witness.cpp
   process_messages.cpp
   protocol.cpp
   psbt.cpp
