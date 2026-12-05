@@ -427,8 +427,9 @@ CBLSWorker& RevealedSharesWorker()
 }
 
 /** Numbers for a target: of the input while it lasts and derived from the whole input after that, so that an input
- *  of any length gives a polynomial of every degree asked for. A corpus of short inputs then reaches what a node
- *  runs with 45 to 340 coefficients; an input that is long enough chooses every number itself. */
+ *  of any length gives a polynomial of every degree asked for. A corpus of short inputs then reaches the sums of
+ *  more than ten points, which is how a node makes its sums of 45 to 340; an input that is long enough chooses
+ *  every number itself. */
 class Numbers
 {
 public:
@@ -467,14 +468,17 @@ private:
 
 FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
 {
-    // A polynomial, ids, factors and one error from the input, with up to 80 coefficients: the sums of more than
-    // ten points are made as a node makes them. The one equation that the shares of a DKG justification are
+    // A polynomial, ids, factors and one error from the input. One input in four has 11 to 24 coefficients, whose
+    // sums of more than ten points are made as a node makes its sums; the others have up to five, and are run
+    // many to the second with the sanitizers. The one equation that the shares of a DKG justification are
     // checked by holds for the shares of the polynomial whatever the factors, and for a set with one wrong share
     // exactly when that share's factor is zero. Then the same shares through what the DKG calls: the check that
     // draws its own factors, summed in one to seven parts, and by the workers of the pool.
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
-    const size_t threshold{provider.ConsumeIntegralInRange<size_t>(1, 80)};
-    const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 12)};
+    const size_t size_class{provider.ConsumeIntegralInRange<size_t>(0, 3)};
+    const size_t threshold{size_class == 0 ? provider.ConsumeIntegralInRange<size_t>(11, 24)
+                                           : provider.ConsumeIntegralInRange<size_t>(1, 5)};
+    const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 8)};
     const size_t wrong{provider.ConsumeIntegralInRange<size_t>(0, count - 1)};
     const size_t parts_asked{provider.ConsumeIntegralInRange<size_t>(1, 7)};
     Numbers numbers{provider, buffer};
@@ -531,8 +535,12 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
 
     // As the DKG has them: the vector of a dealer, the ids of the members that complained, the shares revealed
     auto vvec{std::make_shared<std::vector<CBLSPublicKey>>()};
-    for (const ScalarBytes& coefficient : coefficients) {
-        vvec->push_back(CBLSSecretKey{coefficient, BLSCurve::Bls24_509}.GetPublicKey());
+    for (size_t i{0}; i < threshold; i++) {
+        std::array<uint8_t, bls24::G2_SIZE> encoded;
+        points[i].Encode(encoded.data());
+        CBLSPublicKey& key{vvec->emplace_back()};
+        key.SetBytes(encoded, BLSScheme::Bls24);
+        assert(key.IsValid());
     }
     std::vector<CBLSId> member_ids;
     std::vector<CBLSSecretKey> revealed, revealed_altered;
