@@ -19,9 +19,11 @@ feature_pq_lockdown.py covers the provider transactions.
 
 import json
 
+from test_framework.blocktools import create_block, create_coinbase
 from test_framework.governance import have_trigger_for_height, prepare_object
 from test_framework.masternodes import check_punished
-from test_framework.messages import CAssetUnlockTx, CBlock, CMnEhf, COIN, CTransaction, CTxOut, from_hex, uint256_to_string
+from test_framework.messages import CAssetUnlockTx, CBlock, CMnEhf, COIN, CTransaction, CTxOut, from_hex, tx_from_hex, uint256_to_string
+from test_framework.script import CScript
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, satoshi_round
 
@@ -54,6 +56,31 @@ class PQMasternodesTest(DashTestFramework):
         """Whether any node has a trigger for the superblock at that height, voted in or not."""
         return any(json.loads(trigger["DataString"])["event_block_height"] == height
                    for node in self.nodes for trigger in node.gobject("list", "valid", "triggers").values())
+
+    def block_from_template(self, template, pays):
+        """The block of mining software that reads nothing of a payee but "payee", "script" and "amount",
+        and pays the script of each payee that pays() lets through."""
+        node = self.nodes[0]
+        coinbase = create_coinbase(template["height"])
+        coinbase.vout = []
+        paid = 0
+        for payee in template["masternode"] + template["superblock"]:
+            assert_equal(sorted(set(payee) - {"pqPayee"}), ["amount", "payee", "script"])
+            if not pays(payee):
+                continue
+            coinbase.vout.append(CTxOut(payee["amount"], CScript(bytes.fromhex(payee["script"]))))
+            paid += payee["amount"]
+        own_script = CScript(bytes.fromhex(node.getaddressinfo(node.get_deterministic_priv_key().address)["scriptPubKey"]))
+        coinbase.vout.append(CTxOut(template["coinbasevalue"] - paid, own_script))
+        coinbase.nVersion = 3
+        coinbase.nType = 5
+        coinbase.vExtraPayload = bytes.fromhex(template["coinbase_payload"])
+        coinbase.rehash()
+        block = create_block(int(template["previousblockhash"], 16), coinbase, ntime=template["curtime"], version=template["version"])
+        block.vtx += [tx_from_hex(tx["data"]) for tx in template["transactions"]]
+        block.hashMerkleRoot = block.calc_merkle_root()
+        block.solve()
+        return block
 
     def mine(self, count=1):
         for _ in range(count):
@@ -146,8 +173,20 @@ class PQMasternodesTest(DashTestFramework):
 
         self.log.info("The superblock pays the post-quantum address")
         superblock = self.mine_to_before_superblock()
-        assert_equal([p["script"] for p in node.getblocktemplate()["superblock"]], [payee_script.hex()])
-        self.mine()
+        self.bump_mocktime(1)
+        template = node.getblocktemplate()
+        assert_equal([p["script"] for p in template["superblock"]], [payee_script.hex()])
+        # "payee" keeps to the addresses it always held. For this one it is empty, as it is
+        # for a script that has no address, and the address is in a field of its own.
+        assert_equal([(p["payee"], p.get("pqPayee")) for p in template["superblock"]], [("", payee)])
+        assert all("pqPayee" not in p for p in template["masternode"]), template["masternode"]
+        # Mining software that takes "payee" for an address and leaves out a payee it cannot
+        # read makes a block that its own node refuses: the coinbase keeps what the payee was to get
+        assert_equal(node.submitblock(self.block_from_template(template, lambda p: p["payee"] != "" or p["script"] == "6a").serialize().hex()), "bad-cb-amount")
+        assert_equal(node.getblockcount(), superblock - 1)
+        # Mining software that pays "script", and has never heard of the new field, makes the block
+        assert_equal(node.submitblock(self.block_from_template(template, lambda p: True).serialize().hex()), None)
+        self.sync_blocks()
         assert_equal(node.getblockcount(), superblock)
         coinbase = node.getblock(node.getbestblockhash(), 2)["tx"][0]
         paid = [o for o in coinbase["vout"] if o["scriptPubKey"]["hex"] == payee_script.hex()]
