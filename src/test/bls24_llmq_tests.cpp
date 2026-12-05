@@ -18,6 +18,7 @@
 #include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
 #include <evo/dmnstate.h>
+#include <evo/evochainstate.h>
 #include <evo/mnhftx.h>
 #include <evo/smldiff.h>
 #include <evo/specialtx.h>
@@ -26,6 +27,7 @@
 #include <instantsend/db.h>
 #include <instantsend/lock.h>
 #include <instantsend/relock_walk.h>
+#include <llmq/blockprocessor.h>
 #include <llmq/commitment.h>
 #include <llmq/dkgmessages.h>
 #include <llmq/dkgsession.h>
@@ -35,6 +37,7 @@
 #include <llmq/signing.h>
 #include <llmq/signing_shares.h>
 #include <llmq/utils.h>
+#include <masternode/meta.h>
 #include <net.h>
 #include <net_processing.h>
 #include <netmessagemaker.h>
@@ -2826,6 +2829,104 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
     BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
     // The operator's own choice is asked, whatever is held against its address
     BOOST_CHECK(asked(new_commitment(), ConnectionType::MANUAL, discouraged));
+
+    // A peer whose answers this node took for mining comes before the others at the next tip, for as many as it
+    // has such answers; an answer that is of no use and not wrong gives its sender nothing
+    {
+        auto& held{*m_node.chainman->ActiveEvo().quorum_block_processor};
+        // A commitment from a peer goes through every handler of a message; the fixture has not loaded what
+        // one of them reads
+        if (!m_node.mn_metaman->IsValid()) BOOST_REQUIRE(m_node.mn_metaman->LoadCache(/*load_cache=*/false));
+        const auto next_tip = [&] {
+            CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+            SyncWithValidationInterfaceQueue();
+        };
+        //! What a peer was asked for since it was last looked at
+        const auto requests = [&](NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+            CNode* const node{connman->TestNodes().at(peer)};
+            SetMockTime(GetTime() + 5);
+            peerman->SendMessages(node);
+            LOCK(node->cs_vSend);
+            size_t count{0};
+            for (const CSerializedNetMsg& msg : node->vSendMsg) {
+                if (msg.m_type != NetMsgType::GETDATA) continue;
+                std::vector<CInv> invs;
+                DataStream{msg.data} >> invs;
+                count += std::ranges::count_if(invs, [](const CInv& inv) { return inv.type == MSG_QUORUM_FINAL_COMMITMENT; });
+            }
+            node->vSendMsg.clear();
+            return count;
+        };
+        const auto announce = [&](NodeId peer, const std::vector<uint256>& hashes) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+            CNode* const node{connman->TestNodes().at(peer)};
+            std::vector<CInv> invs;
+            for (const uint256& hash : hashes)
+                invs.emplace_back(MSG_QUORUM_FINAL_COMMITMENT, hash);
+            (void)connman->ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::INV, invs));
+            node->fPauseSend = false;
+            connman->ProcessMessagesOnce(*node);
+        };
+        const auto answer = [&](NodeId peer, const llmq::CFinalCommitment& commitment) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+            CNode* const node{connman->TestNodes().at(peer)};
+            (void)connman->ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::QFCOMMITMENT, commitment));
+            node->fPauseSend = false;
+            connman->ProcessMessagesOnce(*node);
+            BOOST_CHECK(!node->fDisconnect);
+        };
+        //! A commitment of a quorum of the chain, as the bytes of one are; whether it is of use is this test's
+        //! to say, by holding it for mining before the peer's answer comes
+        const auto commitment_of = [&](Consensus::LLMQType type, const uint256& quorum_hash) {
+            llmq::CFinalCommitment commitment{*Assert(Params().GetLLMQ(type)), quorum_hash};
+            commitment.nVersion = llmq::CFinalCommitment::BLS24_NON_INDEXED_QUORUM_VERSION;
+            return commitment;
+        };
+        next_tip();
+        const uint256 quorum_hash{WITH_LOCK(::cs_main, return m_node.chainman->ActiveChain()[96]->GetBlockHash())};
+        // Two peers, each asked for two commitments. The first's are held for mining when its answers come;
+        // the second answers with commitments of a block that nobody knows.
+        const NodeId relay{id}, free_sender{id + 1};
+        const auto useful_1{commitment_of(Consensus::LLMQType::LLMQ_TEST_BLS24, quorum_hash)};
+        const auto useful_2{commitment_of(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24, quorum_hash)};
+        const auto useless_1{commitment_of(Consensus::LLMQType::LLMQ_TEST_BLS24, InsecureRand256())};
+        const auto useless_2{commitment_of(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24, InsecureRand256())};
+        BOOST_CHECK(asked(::SerializeHash(useful_1), ConnectionType::INBOUND, fresh_address()));
+        BOOST_CHECK(asked(::SerializeHash(useless_1), ConnectionType::INBOUND, fresh_address()));
+        connman->TestNodes().at(relay)->vSendMsg.clear();
+        connman->TestNodes().at(free_sender)->vSendMsg.clear();
+        announce(relay, {::SerializeHash(useful_2)});
+        announce(free_sender, {::SerializeHash(useless_2)});
+        BOOST_CHECK_EQUAL(requests(relay), 1U);
+        BOOST_CHECK_EQUAL(requests(free_sender), 1U);
+        for (const auto* commitment : {&useful_1, &useful_2}) {
+            BOOST_REQUIRE(held.AddMineableCommitment(*commitment));
+            answer(relay, *commitment);
+        }
+        for (const auto* commitment : {&useless_1, &useless_2})
+            answer(free_sender, *commitment);
+
+        // At the next tip forty peers at forty addresses announce one each before these two announce five each:
+        // the tip's sixteen are used up, and what the two announced is kept
+        next_tip();
+        for (int i{0}; i < 40; i++)
+            (void)asked(new_commitment(), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/5);
+        std::vector<uint256> of_relay, of_free_sender;
+        for (int i{0}; i < 5; i++) {
+            of_relay.push_back(new_commitment());
+            of_free_sender.push_back(new_commitment());
+        }
+        (void)requests(relay);
+        (void)requests(free_sender);
+        announce(relay, of_relay);
+        announce(free_sender, of_free_sender);
+        BOOST_CHECK_EQUAL(requests(relay), 0U);
+        BOOST_CHECK_EQUAL(requests(free_sender), 0U);
+        // The tip after: the peer with two commitments taken is asked for two before anybody, and has its turn
+        // with the 25 others for the rest; the other peer has that turn alone
+        next_tip();
+        const size_t relay_asked{requests(relay)}, free_asked{requests(free_sender)};
+        BOOST_CHECK_MESSAGE(relay_asked >= 2 && relay_asked <= 3, relay_asked);
+        BOOST_CHECK_MESSAGE(free_asked <= 1, free_asked);
+    }
     SetMockTime(0);
 
     UnregisterValidationInterface(peerman);
