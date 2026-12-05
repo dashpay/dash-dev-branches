@@ -710,6 +710,7 @@ class Bls24QuorumsTest(DashTestFramework):
                 assert not self.is_locked(apart, lock["txid"])
         for txid in many:
             self.lagging.sendrawtransaction(node.getrawtransaction(txid))
+
         # And two that have no lock at all when the deciding block comes: they reach the masternodes while spork 2
         # has transactions locked only when they are mined, and nothing signs for a transaction a second time
         def spork_2_is(value):
