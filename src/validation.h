@@ -391,6 +391,12 @@ public:
     //! blocks that matter are the ones its payment raced.
     static constexpr size_t MAX_BLOCKS{6};
     static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
+    //! Of a transaction that spends an output whose script is longer than any that a
+    //! standard transaction makes, nothing is kept: 201 bytes, a bare multisig of one of
+    //! three keys of 65 bytes. Longer ones exist only where a miner put them (a multisig of
+    //! twenty keys is 1323 bytes, and anyone may then spend it with a standard transaction,
+    //! at 52 bytes), and no wallet of this software pays with one.
+    static constexpr size_t MAX_SCRIPT_SIZE{201};
     //! What is kept of one block, counted as the outputs with their outpoints (the memory it
     //! takes is two to three times that), is at most this many times the size of the block
     //! itself. With MAX_BLOCKS that bounds what is kept by the size that a block may have,
@@ -398,22 +404,22 @@ public:
     //!
     //! No block of standard transactions reaches it, so that nobody but a miner decides what
     //! is kept, and that is so by counting bytes: it rests on nothing that a signer cannot
-    //! do. An input is 41 bytes of a block and what unlocks the output. Of the outputs that a
-    //! standard transaction makes, the one with the longest script for the bytes that
-    //! spending it takes is a bare multisig of one of three keys of 65 bytes: a script of 201
-    //! bytes, counted here as 246. It is spent with an empty element and one signature, and
-    //! no signature is shorter than 9 bytes: an input of 52 bytes, 4.73 times. (Such a
-    //! signature exists for whoever wants one: the message of a SIGHASH_SINGLE input without
-    //! an output of its number is the number one for every transaction, and a key is easily
-    //! made for which a given short signature signs that. With signatures that sign their
-    //! transaction it is 2.39 times, with the nonce one half.) Longer scripts are in outputs
-    //! that only a miner puts into a block or spends.
+    //! do. An output that is kept counts 246 bytes at the most (MAX_SCRIPT_SIZE and 45). An
+    //! input is 41 bytes of a block and what unlocks the output, and a standard transaction
+    //! unlocks nothing with less than a signature, which is no shorter than 9 bytes with the
+    //! byte that pushes it: for the bare multisig, an empty element and the signature, an
+    //! input of 52 bytes, 4.73 times. (Such a signature exists for whoever wants one: the
+    //! message of a SIGHASH_SINGLE input without an output of its number is the number one
+    //! for every transaction, and a key is easily made for which a given short signature
+    //! signs that. With signatures that sign their transaction it is 2.39 times, with the
+    //! nonce one half.) An output that is spent with nothing at all is one of a kind that
+    //! only a miner spends.
     static constexpr size_t MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK{5};
     static size_t MaxBytesOf(const CBlock& block);
 
     //! What is kept of a block: every output spent by a transaction of it that spends a
-    //! post-quantum output; if that is over MaxBytesOf() the block, of the transactions with
-    //! the fewest bytes, as many as fit.
+    //! post-quantum output and no output with a script over MAX_SCRIPT_SIZE; if that is over
+    //! MaxBytesOf() the block, of the transactions with the fewest bytes, as many as fit.
     static std::vector<std::pair<COutPoint, CTxOut>> OfBlock(const CBlock& block, const CBlockUndo& undo);
     void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);
     void BlockDisconnected(const uint256& block);

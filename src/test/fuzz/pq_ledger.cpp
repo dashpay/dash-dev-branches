@@ -333,7 +333,8 @@ FUZZ_TARGET(pq_signature_channel, .init = initialize_pq_ledger)
 FUZZ_TARGET(pq_recently_spent_of_block)
 {
     // What is kept of a block's spent outputs: every output of the transactions that spend a
-    // post-quantum output, the ones with the fewest bytes first, within the bound
+    // post-quantum output and none with a script over 201 bytes, the ones with the fewest
+    // bytes first, within the bound
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
     CBlock block;
     CBlockUndo undo;
@@ -359,7 +360,8 @@ FUZZ_TARGET(pq_recently_spent_of_block)
                 script << OP_DUP << OP_HASH160 << std::vector<unsigned char>(20, 1) << OP_EQUALVERIFY << OP_CHECKSIG;
                 break;
             default: {
-                const size_t size{std::min(long_scripts_left, provider.ConsumeIntegralInRange<size_t>(0, 10'000))};
+                // (around the longest script of which anything is kept, and far over it)
+                const size_t size{std::min(long_scripts_left, provider.ConsumeBool() ? provider.ConsumeIntegralInRange<size_t>(150, 210) : provider.ConsumeIntegralInRange<size_t>(0, 10'000))};
                 long_scripts_left -= size;
                 const std::vector<unsigned char> filler(size, OP_NOP);
                 script = CScript(filler.begin(), filler.end());
@@ -379,6 +381,7 @@ FUZZ_TARGET(pq_recently_spent_of_block)
         const auto& coins{undo.vtxundo[i - 1].vprevout};
         if (coins.size() != block.vtx[i]->vin.size()) continue;
         if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
+        if (std::any_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.size() > 201; })) continue;
         size_t bytes{0};
         for (const Coin& coin : coins) bytes += PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
         wanted.emplace_back(bytes, i);

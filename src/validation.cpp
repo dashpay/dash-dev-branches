@@ -1881,12 +1881,13 @@ std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock&
         const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
         if (coins.size() != block.vtx[i]->vin.size()) continue;
         if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
+        if (std::any_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.size() > MAX_SCRIPT_SIZE; })) continue;
         size_t bytes{0};
         for (const Coin& coin : coins) bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
         wanted.emplace_back(bytes, i);
     }
     // The smallest first, until the next does not fit. Only whoever makes the block can go
-    // over the bound, with outputs that are not standard; taken in this order they do not
+    // over the bound, with spends that are not standard; taken in this order they do not
     // push out a payment that is smaller than they are, and a block has room for only so
     // many transactions.
     std::vector<std::pair<COutPoint, CTxOut>> spent;

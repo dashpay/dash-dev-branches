@@ -565,19 +565,37 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_is_bounded_by_th
     // Every output of a transaction that spends a post-quantum output, and none of another
     BOOST_CHECK((kept({{3, 25, 148}, {3, 25, 148, false}, {1, 0, 589}}) == Kept{0, 2}));
 
-    // Up to five times the bytes of the block itself, whatever the scripts are
+    // Nothing of a transaction that spends an output with a script longer than any that a
+    // standard transaction makes
+    BOOST_CHECK_EQUAL(PQRecentlySpent::MAX_SCRIPT_SIZE, 201U);
+    BOOST_CHECK((kept({{2, 202, 148}, {2, 201, 148}}) == Kept{1}));
+
+    // Up to five times the bytes of the block itself, and not a byte more. (Inputs of 41
+    // bytes, which unlock their outputs with nothing: only a miner spends such outputs.)
     BOOST_CHECK_EQUAL(PQRecentlySpent::MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK, 5U);
     const size_t each{PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT};
-    const size_t of_two_inputs{PQRecentlySpent::MaxBytesOf(block_of({{2, 0, 148}}).first)};
-    BOOST_CHECK_EQUAL(of_two_inputs, 5 * ::GetSerializeSize(block_of({{2, 0, 148}}).first));
-    const size_t room{of_two_inputs - (each + post_quantum.size()) - each};
-    BOOST_CHECK((kept({{2, room, 148}}) == Kept{0}));
-    BOOST_CHECK((kept({{2, room + 1, 148}}) == Kept{}));
-    // Over the bound the smallest are kept, wherever they stand in the block: outputs with
-    // long scripts, which whoever makes the block can put in it, do not push out a payment
-    // that is smaller than they are
-    BOOST_CHECK((kept({{2, 200'000, 148}, {2, 25, 148}, {1 + 150, 25, 148}, {3, 25, 148}}) == Kept{1, 2, 3}));
-    BOOST_CHECK((kept({{1 + 30, 4'000, 148}, {1 + 20, 4'000, 148}, {2, 25, 148}}) == Kept{2}));
+    {
+        constexpr size_t OTHERS{40};
+        const size_t bound{PQRecentlySpent::MaxBytesOf(block_of({{1 + OTHERS, 0, 41}}).first)};
+        BOOST_CHECK_EQUAL(bound, 5 * ::GetSerializeSize(block_of({{1 + OTHERS, 0, 41}}).first));
+        // The longest script that the others can have for the transaction to fit
+        const size_t fits{(bound - (each + post_quantum.size())) / OTHERS - each};
+        BOOST_REQUIRE_LT(fits, PQRecentlySpent::MAX_SCRIPT_SIZE);
+        BOOST_CHECK((kept({{1 + OTHERS, fits, 41}}) == Kept{0}));
+        BOOST_CHECK((kept({{1 + OTHERS, fits + 1, 41}}) == Kept{}));
+    }
+    // Over the bound the smallest are kept, wherever they stand in the block: what whoever
+    // makes the block puts into it does not push out a payment that is smaller than it is
+    {
+        const Spend large{1 + 200, 201, 41}, middling{1 + 30, 201, 41}, payment{2, 25, 148};
+        const size_t bound{PQRecentlySpent::MaxBytesOf(block_of({large, middling, payment}).first)};
+        const size_t of_large{each + post_quantum.size() + 200 * (each + 201)}, of_middling{each + post_quantum.size() + 30 * (each + 201)};
+        BOOST_REQUIRE_LT(of_middling + 2 * each + post_quantum.size() + 25, bound);
+        BOOST_REQUIRE_GT(of_large + of_middling, bound);
+        BOOST_CHECK((kept({large, middling, payment}) == Kept{1, 2}));
+        BOOST_CHECK((kept({payment, large, middling}) == Kept{0, 2}));
+        BOOST_CHECK((kept({middling, payment, large}) == Kept{0, 1}));
+    }
 
     // No block of standard transactions is over the bound, at any size that blocks may have,
     // and that by counting bytes. Of the outputs that such transactions make, a bare multisig
@@ -589,6 +607,7 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_is_bounded_by_th
     // number: the message is then the number one for every transaction, and a key for which
     // a signature of 9 bytes signs it is easily made. No input is shorter.
     constexpr size_t MULTISIG_SCRIPT{201}, POST_QUANTUM_INPUT{41 + 548}, SHORTEST_MULTISIG_INPUT{41 + 1 + 1 + 9};
+    BOOST_CHECK_EQUAL(MULTISIG_SCRIPT, PQRecentlySpent::MAX_SCRIPT_SIZE);
     BOOST_CHECK_LT(each + MULTISIG_SCRIPT, PQRecentlySpent::MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK * SHORTEST_MULTISIG_INPUT);
     for (const size_t multisig_input : {size_t{114}, size_t{103}, size_t{99}, SHORTEST_MULTISIG_INPUT}) {
         // Transactions of the largest standard size, nothing but such inputs behind the one
@@ -608,6 +627,16 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_is_bounded_by_th
             BOOST_CHECK_EQUAL(counted > 3 * bytes_of_block, multisig_input == SHORTEST_MULTISIG_INPUT);
             BOOST_CHECK_LT(counted, 5 * bytes_of_block);
         }
+    }
+    // Outputs that only a miner makes and anyone then spends with standard transactions: a
+    // bare multisig of one of twenty keys of 65 bytes is 1323 bytes and is spent with the
+    // same 52, twenty-six times its bytes. Nothing is kept of what spends one (review 9's
+    // second reading), and the payment next to them is.
+    {
+        std::vector<Spend> spends{{1 + 29, 25, 148, true, POST_QUANTUM_INPUT}};
+        for (int i = 0; i < 300; ++i) spends.push_back({1 + 100, 1323, SHORTEST_MULTISIG_INPUT, true, POST_QUANTUM_INPUT});
+        BOOST_CHECK_GT(300 * 100 * (each + 1323), PQRecentlySpent::MaxBytesOf(block_of(spends).first));
+        BOOST_CHECK((kept(spends) == Kept{0}));
     }
     // What someone who is no miner did against a payment with 29 ordinary inputs, when the
     // bound was 2,000,000 bytes: 978 transactions of one post-quantum input and eight of

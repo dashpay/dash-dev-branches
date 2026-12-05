@@ -814,8 +814,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         # block, which no block of standard transactions reaches, the transactions with the
         # fewest bytes first. A miner can go over it: a block has an ordinary payment of one
         # wallet and, of another, a payment that spends its coin next to 451 outputs with
-        # scripts of 10 kB, which are not standard. The first is kept, and its copy found out;
-        # the second is not, and its copy's payment is not looked at.
+        # scripts of 201 bytes that are unlocked with nothing, which is not standard. The
+        # first is kept, and its copy found out; the second is not, and its copy's payment
+        # is not looked at.
         wallet, copy, address, coins, far = pair("bound_kept", 1)
         # (a second pair, made by hand: twins() would give the first pair's copy the permit of its original)
         self.connect_nodes(0, 1)
@@ -835,8 +836,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal((big_wallet.pqgetwalletinfo()["stateful_allowed"], big_copy.pqgetwalletinfo()["stateful_allowed"]), (True, True))
         self.disconnect_nodes(0, 1)
         funder = node.get_wallet_rpc(self.default_wallet_name)
-        long_script = CScript([bytes(520), OP_DROP] * 19 + [OP_TRUE])
-        assert_equal(len(long_script), 9957)
+        # (the longest script of which the node keeps anything)
+        long_script = CScript([bytes(75), OP_DROP] * 2 + [bytes(44), OP_DROP, OP_TRUE])
+        assert_equal(len(long_script), 201)
         # (such outputs are not standard: every transaction that makes or spends them goes into a block as it is)
         long_outputs, fundings = [], []
         for _ in range(51):
