@@ -507,8 +507,14 @@ bool PQScriptPubKeyMan::BuildEntry(Entry& entry, PQAddressType type) const
         leaf_scripts = {pqsig::AllOfLeafScript({r.mldsa}), pqsig::AllOfLeafScript({r.slhdsa})};
         break;
     }
-    if ((HasShrincs(type) && !pqsig::IsValidTypedPubKey(r.shrincs)) || (HasSlhDsa(type) && !pqsig::IsValidTypedPubKey(r.slhdsa)) ||
-        (HasEcdsa(type) && !pqsig::IsValidTypedPubKey(r.ecdsa)) || (HasMlDsa(type) && (r.mldsa.size() != 1 + pqsig::MLDSA44_PUBKEY_SIZE || r.mldsa[0] != pqsig::KEY_TYPE_MLDSA44))) {
+    // Each key the address type has is a key of its scheme, and a record has an ML-DSA key
+    // only if its address type has one
+    const auto is_key{[](const pqsig::TypedPubKey& key, std::initializer_list<uint8_t> schemes) {
+        return pqsig::IsValidTypedPubKey(key) && std::find(schemes.begin(), schemes.end(), key[0]) != schemes.end();
+    }};
+    if ((HasShrincs(type) && !is_key(r.shrincs, {pqsig::KEY_TYPE_SHRINCS})) || (HasSlhDsa(type) && !is_key(r.slhdsa, {pqsig::KEY_TYPE_SLHDSA_SHA2_128S})) ||
+        (HasEcdsa(type) && !is_key(r.ecdsa, {pqsig::KEY_TYPE_ECDSA_EVEN, pqsig::KEY_TYPE_ECDSA_ODD})) ||
+        (HasMlDsa(type) ? !is_key(r.mldsa, {pqsig::KEY_TYPE_MLDSA44}) : !r.mldsa.empty())) {
         return false;
     }
     const auto tree = pqsig::BuildScriptTree(leaf_scripts);

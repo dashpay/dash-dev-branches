@@ -56,21 +56,31 @@ BOOST_AUTO_TEST_CASE(acvp_keygen)
     }
 }
 
-// FIPS 204 ML-DSA.Sign (pure, with a context), the deterministic and the hedged variant
+// FIPS 204 ML-DSA.Sign (pure), the deterministic and the hedged variant, with a context and,
+// as post-quantum outputs sign, with none
 BOOST_AUTO_TEST_CASE(acvp_siggen)
 {
     const UniValue vectors{read_json(json_tests::pqsig_mldsa44_acvp)[0]["siggen"]};
-    BOOST_REQUIRE_EQUAL(vectors.size(), 12U);
-    size_t deterministic{0};
+    BOOST_REQUIRE_EQUAL(vectors.size(), 14U);
+    size_t deterministic{0}, without_context{0};
     for (size_t i = 0; i < vectors.size(); ++i) {
         const UniValue& test{vectors[i]};
         if (test["deterministic"].get_bool()) ++deterministic;
+        const std::vector<uint8_t> context{Bytes(test["context"])};
         std::vector<uint8_t> sig;
-        BOOST_REQUIRE(pqsig::MlDsa44Sign(Bytes(test["message"]), SecKey(test["sk"]), Bytes(test["rnd"]), sig, Bytes(test["context"])));
+        BOOST_REQUIRE(pqsig::MlDsa44Sign(Bytes(test["message"]), SecKey(test["sk"]), Bytes(test["rnd"]), sig, context));
         BOOST_CHECK_EQUAL(sig.size(), pqsig::MLDSA44_SIG_SIZE);
         BOOST_CHECK_MESSAGE(Sha256Hex(sig) == test["sig_sha256"].get_str(), "tcId " << test["tcId"].getInt<int>());
+        if (context.empty()) {
+            // The default of the argument is the empty context
+            ++without_context;
+            std::vector<uint8_t> by_default;
+            BOOST_REQUIRE(pqsig::MlDsa44Sign(Bytes(test["message"]), SecKey(test["sk"]), Bytes(test["rnd"]), by_default));
+            BOOST_CHECK(by_default == sig);
+        }
     }
-    BOOST_CHECK_EQUAL(deterministic, 6U);
+    BOOST_CHECK_EQUAL(deterministic, 7U);
+    BOOST_CHECK_EQUAL(without_context, 2U);
 }
 
 // FIPS 204 ML-DSA.Verify, with the ACVP cases of a modified signature, message and key

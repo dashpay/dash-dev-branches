@@ -13,6 +13,7 @@ unsigned-integer-overflow:blst/
 unsigned-integer-overflow:FuzzedDataProvider::ConsumeIntegralInRange
 unsigned-integer-overflow:leveldb/
 unsigned-integer-overflow:minisketch/
+unsigned-integer-overflow:pqsig/slhdsa-c/
 unsigned-integer-overflow:secp256k1*
 unsigned-integer-overflow:test/fuzz/crypto_diff_fuzz_chacha20.cpp
 implicit-integer-sign-change:*/include/boost/
@@ -38,6 +39,7 @@ shift-base:blst/
 shift-base:leveldb/
 shift-base:minisketch/
 shift-base:pqattest/mldsa-native/mldsa/src/fips202/keccakf1600.c
+shift-base:pqsig/slhdsa-c/
 # Vendored immer's HAMT merge computes a bitmap shift past the hash width when
 # two keys share a full 64-bit hash. Only reachable through deliberately
 # colliding test keys (evo_snapshot_tests MN fixtures); harmless in immer.

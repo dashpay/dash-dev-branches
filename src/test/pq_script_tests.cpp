@@ -1463,13 +1463,17 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     BOOST_CHECK(run_leaf(CScript{} << OP_NOTIF << OP_TRUE << OP_ELSE << OP_TRUE << OP_ENDIF, {valtype{2}}) == SCRIPT_ERR_PQ_MINIMALIF);
     // Numbers must be minimally encoded.
     BOOST_CHECK(run_leaf(CScript{} << OP_1ADD << OP_DROP << OP_TRUE, {valtype{1, 0}}) == SCRIPT_ERR_UNKNOWN_ERROR);
-    // A push in the leaf may be as large as an item of the witness, which the leaf itself is:
-    // the largest that fits is three bytes of push opcode and two more of script short of it.
+    // A push in the leaf may be larger than the 520 bytes an element was. What bounds it is the
+    // leaf, which is an item of the witness: the largest push that fits a leaf with two more
+    // opcodes is five bytes short of what an item may be.
     BOOST_CHECK(run_leaf(CScript{} << small << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(CScript{} << valtype(521, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(CScript{} << valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE - 5, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(CScript{} << valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE - 4, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_PUSH_SIZE);
-    // Outside a leaf the limit is the 520 bytes it was, with the rules for post-quantum outputs or without
+    // In a branch that is not taken it is the same push, allowed as it is where it is taken
+    BOOST_CHECK(run_leaf(CScript{} << OP_FALSE << OP_IF << valtype(1313, 1) << OP_DROP << OP_ENDIF << OP_TRUE, {}) == SCRIPT_ERR_OK);
+    // Outside a leaf the limit is the 520 bytes it was, with the rules for post-quantum outputs
+    // or without: in what unlocks an output, and in the output's own script
     {
         SpendContext legacy{{CTxOut{COIN, CScript{} << OP_DROP << OP_TRUE}}};
         legacy.tx.vin[0].scriptSig = CScript{} << small;
@@ -1477,6 +1481,12 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
         legacy.tx.vin[0].scriptSig = CScript{} << valtype(521, 1);
         BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_PUSH_SIZE);
         BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH) == SCRIPT_ERR_PUSH_SIZE);
+
+        SpendContext in_output{{CTxOut{COIN, CScript{} << valtype(521, 1) << OP_DROP << OP_TRUE}}};
+        BOOST_CHECK(in_output.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_PUSH_SIZE);
+        BOOST_CHECK(in_output.Verify(0, SCRIPT_VERIFY_P2SH) == SCRIPT_ERR_PUSH_SIZE);
+        SpendContext not_taken{{CTxOut{COIN, CScript{} << OP_FALSE << OP_IF << valtype(521, 1) << OP_ENDIF << OP_TRUE}}};
+        BOOST_CHECK(not_taken.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_PUSH_SIZE);
     }
     // A leaf script is itself an element of the scriptSig, which bounds its size.
     CScript long_script;

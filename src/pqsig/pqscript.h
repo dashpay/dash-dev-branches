@@ -70,7 +70,10 @@ bool HasPQSpendShape(const CTxIn& txin);
 
 /**
  * Whether a witness has an item of the size of a SHRINCS signature made with a state, with
- * its hash type. Says nothing about what the item is.
+ * its hash type, under the leaf and the control block that end a spend, and the leaf does not
+ * say that it cannot be one: a leaf that is keys alone, none of them a SHRINCS key, has no such
+ * signature under it (a signature of another scheme can have that size). Says nothing else
+ * about what the item is.
  */
 bool MayCarryStatefulSignature(const CScriptWitness& witness);
 

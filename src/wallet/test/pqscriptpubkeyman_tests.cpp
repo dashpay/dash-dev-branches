@@ -1686,6 +1686,14 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     BOOST_CHECK_EQUAL(lattice.SignatureSizes().size(), 1U);
     BOOST_CHECK_EQUAL(lattice.SignatureSizes().at(0), pqsig::MLDSA44_SIG_SIZE + 1);
     BOOST_CHECK_EQUAL(lattice.tx.vin[0].scriptWitness.stack.back().size(), 1U + 32U);
+    // Its signature has a size that a SHRINCS signature made with a state can have. The leaf says
+    // that it is not one, and a node does not look closer at such a spend that it refuses; under
+    // a leaf that says nothing the same item is worth a look.
+    BOOST_CHECK(pqsig::HasPQSpendShape(lattice.tx.vin[0]));
+    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(lattice.tx.vin[0].scriptWitness));
+    CScriptWitness under_another_leaf{lattice.tx.vin[0].scriptWitness};
+    under_another_leaf.stack[1] = {OP_DROP, OP_TRUE};
+    BOOST_CHECK(pqsig::MayCarryStatefulSignature(under_another_leaf));
     // Signed again it is another signature: the wallet signs with fresh randomness
     Spend again{w.man, dest};
     BOOST_CHECK(again.Verifies());
@@ -1723,6 +1731,13 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     PQKeyRecord other_scheme{good};
     other_scheme.mldsa = good.slhdsa;
     loaded.man.LoadKey(PQAddressType::MLDSA, 0, other_scheme);
+    PQKeyRecord swapped{good};
+    swapped.slhdsa = good.mldsa;
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, swapped);
+    // nor is a record of another address type with such a key in it
+    PQKeyRecord stray{plain};
+    stray.mldsa = good.mldsa;
+    loaded.man.LoadKey(PQAddressType::SLHDSA, 0, stray);
     BOOST_CHECK(loaded.man.ListAddresses().empty());
     loaded.man.LoadKey(PQAddressType::MLDSA, 0, good);
     BOOST_CHECK_EQUAL(loaded.man.IsMine(dest), ISMINE_SPENDABLE);

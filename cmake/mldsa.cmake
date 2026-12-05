@@ -12,5 +12,6 @@ target_compile_definitions(dash_mldsa44 PRIVATE "MLD_CONFIG_FILE=\"pqsig/mldsa44
 target_include_directories(dash_mldsa44 PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(dash_mldsa44 PRIVATE core_interface)
 set_target_properties(dash_mldsa44 PROPERTIES
+  C_STANDARD 99
   EXPORT_COMPILE_COMMANDS OFF
 )
