@@ -710,8 +710,6 @@ private:
          * every check and is added. Never set while ECDSA is not retired, where what conflicts
          * gives way in PreChecks as it always did. */
         bool m_lock_waits{false};
-        /** Something left the mempool for this transaction when it was added (m_lock_waits). */
-        bool m_gave_way{false};
         /** A temporary cache containing serialized transaction data for signature verification.
          * Reused across PolicyScriptChecks and ConsensusScriptChecks. */
         PrecomputedTransactionData m_precomputed_txdata;
@@ -797,6 +795,8 @@ private:
     Chainstate& m_active_chainstate;
     CSpecialTxProcessor& m_special_tx;
     llmq::CInstantSendManager* const m_isman;
+    //! More than one transaction is being looked at: nothing in the mempool gives way to one of them
+    bool m_package{false};
 
 };
 
@@ -942,9 +942,15 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // as he sent it. From then on what conflicts gives way only when the transaction has
     // passed every check, its scripts included, and is added (Finalize), and never for one
     // that is then refused or was only being tried.
-    if (pqsig::IsEcdsaRetiredAtTip() && m_isman && m_isman->IsWaitingForTx(hash)) {
+    // In a package nothing gives way then: the other members were checked against a mempool
+    // that still held what would leave, and one of them may spend from it. A member that a lock
+    // waits for is a transaction like any other there, refused if something conflicts with it;
+    // sent alone, it makes that give way.
+    const bool lock_waits{m_isman && m_isman->IsWaitingForTx(hash)};
+    const bool ecdsa_retired{pqsig::IsEcdsaRetiredAtTip()};
+    if (lock_waits && ecdsa_retired && !m_package) {
         ws.m_lock_waits = true;
-    } else if (m_isman && m_isman->IsWaitingForTx(hash)) {
+    } else if (lock_waits && !ecdsa_retired) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
         m_pool.removeAssetUnlockConflicts(tx);
@@ -1344,7 +1350,6 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
 
     // With ECDSA retired, what conflicts with a transaction that an InstantSend lock waits for
     // gives way to it now that it has passed every check
-    const size_t pool_size_before{m_pool.size()};
     if (ws.m_lock_waits) {
         std::vector<uint256> spends_from;
         spends_from.reserve(ws.m_ancestors.size());
@@ -1356,9 +1361,6 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
         // ws.m_ancestors points at entries that are gone.
         if (std::any_of(spends_from.begin(), spends_from.end(), [&](const uint256& txid) { return !m_pool.exists(txid); })) {
             ws.m_ancestors.clear();
-            ws.m_gave_way = true;
-            // (and the view has them from when they were there: a package is looked at again)
-            for (const CTxIn& txin : tx.vin) m_view.Uncache(txin.prevout);
             return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
         }
     }
@@ -1366,8 +1368,6 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     // when this one is fresher, or when a lock waits for this one; the held claimant and its
     // descendants give way now.
     m_pool.removeAssetUnlockConflicts(tx);
-    // (the other members of a package were checked against a view that still held what left)
-    ws.m_gave_way = ws.m_lock_waits && m_pool.size() != pool_size_before;
 
     // Store transaction in memory
     m_pool.addUnchecked(*entry, ws.m_ancestors, validForFeeEstimation);
@@ -1409,26 +1409,11 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
         return !m_pool.exists(ws.m_ptx->GetHash()); }));
 
     bool all_submitted = true;
-    // With ECDSA retired, what conflicts with a transaction that an InstantSend lock waits for
-    // leaves the mempool when that transaction is added (Finalize), after every member of the
-    // package was checked against a view that still held it. A member that comes after may
-    // spend from what left, or from the transaction if it was not added, and
-    // ConsensusScriptChecks asserts that every input is there. So nothing after such a member
-    // is tried, and what the view holds of their inputs is dropped.
-    bool stopped{false};
     // ConsensusScriptChecks adds to the script cache and is therefore consensus-critical;
     // CheckInputsFromMempoolAndCache asserts that transactions only spend coins available from the
     // mempool or UTXO set. Submit each transaction to the mempool immediately after calling
     // ConsensusScriptChecks to make the outputs available for subsequent transactions.
     for (Workspace& ws : workspaces) {
-        if (stopped) {
-            for (const CTxIn& txin : ws.m_ptx->vin) m_view.Uncache(txin.prevout);
-            ws.m_state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
-            results.emplace(ws.m_ptx->GetHash(), MempoolAcceptResult::Failure(ws.m_state));
-            all_submitted = false;
-            package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-            continue;
-        }
         if (!ConsensusScriptChecks(args, ws)) {
             results.emplace(ws.m_ptx->GetHash(), MempoolAcceptResult::Failure(ws.m_state));
             // Since PolicyScriptChecks() passed, this should never fail.
@@ -1461,17 +1446,12 @@ bool MemPoolAccept::SubmitPackage(const ATMPArgs& args, std::vector<Workspace>& 
         // submitting transactions individually and then trim at the very end.
         if (!Finalize(args, ws)) {
             results.emplace(ws.m_ptx->GetHash(), MempoolAcceptResult::Failure(ws.m_state));
+            // Since LimitMempoolSize() won't be called, this should never fail.
+            Assume(false);
             all_submitted = false;
-            if (ws.m_lock_waits) {
-                package_state.Invalid(PackageValidationResult::PCKG_TX, "transaction failed");
-            } else {
-                // Since LimitMempoolSize() won't be called, this should never fail.
-                Assume(false);
-                package_state.Invalid(PackageValidationResult::PCKG_MEMPOOL_ERROR,
-                                      strprintf("BUG! Adding to mempool failed: %s", ws.m_ptx->GetHash().ToString()));
-            }
+            package_state.Invalid(PackageValidationResult::PCKG_MEMPOOL_ERROR,
+                                  strprintf("BUG! Adding to mempool failed: %s", ws.m_ptx->GetHash().ToString()));
         }
-        if (ws.m_gave_way) stopped = true;
     }
 
     // It may or may not be the case that all the transactions made it into the mempool. Regardless,
@@ -1612,6 +1592,7 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
 PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::vector<CTransactionRef>& txns, ATMPArgs& args)
 {
     AssertLockHeld(cs_main);
+    m_package = true;
 
     // These context-free package limits can be done before taking the mempool lock.
     PackageValidationState package_state;
@@ -1702,6 +1683,7 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
 PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, ATMPArgs& args)
 {
     AssertLockHeld(cs_main);
+    m_package = true;
     // Used if returning a PackageMempoolAcceptResult directly from this function.
     PackageValidationState package_state_quit_early;
 

@@ -33,7 +33,7 @@ from test_framework.messages import CInv, COIN, COutPoint, CTransaction, CTxIn, 
 from test_framework.script import CScript, LegacySignatureHash, OP_RETURN, SIGHASH_ALL
 from test_framework.script_util import key_to_p2pkh_script
 from test_framework.test_framework import DashTestFramework
-from test_framework.util import assert_equal, force_finish_mnsync, get_datadir_path
+from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync, get_datadir_path
 
 GRACE = 12
 # A post-quantum output whose tree is one leaf, the script OP_TRUE, and the script that spends it:
@@ -601,7 +601,8 @@ class PQRetiredLocksTest(DashTestFramework):
 
         def signed(inputs, fee, parents=()):
             spent = [{"txid": i, "vout": 0} if isinstance(i, str) else i for i in inputs]
-            raw = node.createrawtransaction(spent, {node.pqgetnewaddress(): Decimal(3) * len(spent) - fee})
+            value = sum(Decimal(str(parent["vout"][0]["value"])) for parent in parents) + Decimal(3) * (len(spent) - len(parents))
+            raw = node.createrawtransaction(spent, {node.pqgetnewaddress(): value - fee})
             prevtxs = [{"txid": parent["txid"], "vout": 0, "scriptPubKey": parent["vout"][0]["scriptPubKey"]["hex"], "amount": parent["vout"][0]["value"]} for parent in parents]
             result = node.signrawtransactionwithwallet(raw, prevtxs)
             assert result["complete"], result
@@ -625,31 +626,58 @@ class PQRetiredLocksTest(DashTestFramework):
         mempool = target.getrawmempool()
         assert conflict["txid"] in mempool and child["txid"] in mempool
 
-        self.log.info("The package: the child, the locked payment, and a payment that spends from both")
-        # Together with the last one the locked payment pays enough. When it is added, what
-        # conflicts with it gives way, the child included: the last payment's input is gone,
-        # and the node does not look at it against a view that still has it.
-        value = child["vout"][0]["value"] + locked["vout"][0]["value"] - Decimal("0.05")
-        raw = node.createrawtransaction([{"txid": child["txid"], "vout": 0}, {"txid": locked["txid"], "vout": 0}], {node.pqgetnewaddress(): value})
-        last = node.signrawtransactionwithwallet(raw, [{"txid": parent["txid"], "vout": 0, "scriptPubKey": parent["vout"][0]["scriptPubKey"]["hex"],
-                                                         "amount": parent["vout"][0]["value"]} for parent in (child, locked)])
-        assert last["complete"], last
-        last_txid = node.decoderawtransaction(last["hex"])["txid"]
-        try:
-            target.submitpackage([child_hex, locked_hex, last["hex"]])
-            raise AssertionError("the package was taken whole")
-        except JSONRPCException as refused:
-            assert_equal(refused.error["message"], f"{last_txid} failed: bad-txns-inputs-missingorspent")
+        self.log.info("In a package nothing gives way: one with the locked payment is refused, and the mempool is as it was")
+        def refused_whole(package, failed_txid, reason):
+            before = sorted(target.getrawmempool())
+            fee_before = target.getmempoolinfo()["mempoolminfee"]
+            for tried in target.testmempoolaccept(package):
+                assert not tried.get("allowed", False), tried
+            try:
+                target.submitpackage(package)
+                raise AssertionError("the package was taken")
+            except JSONRPCException as refused:
+                assert_equal(refused.error["message"], f"{failed_txid} failed: {reason}")
+            assert_equal(sorted(target.getrawmempool()), before)
+            assert_equal(target.getmempoolinfo()["mempoolminfee"], fee_before)
+
+        def spending_both(first, second, fee):
+            value = first["vout"][0]["value"] + second["vout"][0]["value"] - fee
+            raw = node.createrawtransaction([{"txid": first["txid"], "vout": 0}, {"txid": second["txid"], "vout": 0}], {node.pqgetnewaddress(): value})
+            result = node.signrawtransactionwithwallet(raw, [{"txid": parent["txid"], "vout": 0, "scriptPubKey": parent["vout"][0]["scriptPubKey"]["hex"],
+                                                              "amount": parent["vout"][0]["value"]} for parent in (first, second)])
+            assert result["complete"], result
+            return result["hex"]
+
+        # The child that the mempool has, the locked payment, and a payment that spends from
+        # both and pays for the locked one. If what conflicts with the locked payment gave way
+        # here, the child would go with it, and the last payment's input with the child.
+        refused_whole([child_hex, locked_hex, spending_both(child, locked, Decimal("0.05"))], locked["txid"], "txn-mempool-conflict")
+        # The same with a member the mempool does not have yet, which pays too little alone:
+        # it would be added, and removed again when the locked payment is, and the locked
+        # payment would be in the mempool for a fee that a member which is then refused paid
+        other_child_hex, other_child = signed([child["txid"]], Decimal("0.0001"), [child])
+        assert_equal(target.testmempoolaccept([other_child_hex])[0]["reject-reason"], "mempool min fee not met")
+        # (the first member that failed is named, with why it did: nothing was looked at as a package)
+        refused_whole([other_child_hex, locked_hex, spending_both(other_child, locked, Decimal("0.2"))], other_child["txid"], "mempool min fee not met")
+        after_hex, after = signed([locked["txid"]], Decimal("0.05"), [locked])
+        assert_equal(target.testmempoolaccept([locked_hex, after_hex])[0]["reject-reason"], "txn-mempool-conflict")
+        mempool = target.getrawmempool()
+        assert conflict["txid"] in mempool and child["txid"] in mempool and locked["txid"] not in mempool
+
+        self.log.info("Alone, the locked payment makes what conflicts with it give way, when it pays what the node asks")
+        assert_raises_rpc_error(-26, "mempool min fee not met", target.sendrawtransaction, locked_hex)
+        assert conflict["txid"] in target.getrawmempool()
+        target.prioritisetransaction(locked["txid"], COIN // 100)
+        assert_equal(target.sendrawtransaction(locked_hex), locked["txid"])
         mempool = target.getrawmempool()
         assert locked["txid"] in mempool
-        assert not any(txid in mempool for txid in (conflict["txid"], child["txid"], last_txid))
+        assert not any(txid in mempool for txid in (conflict["txid"], child["txid"]))
         # Everything the mempool holds spends what is there
         for txid in mempool:
             for vin in target.getrawtransaction(txid, True)["vin"]:
                 assert vin["txid"] in mempool or target.gettxout(vin["txid"], vin["vout"], False) is not None
         self.wait_until(lambda: self.has_lock(target, locked["txid"]), timeout=30)
-        # What spends from the locked payment alone is taken after it
-        after_hex, after = signed([locked["txid"]], Decimal("0.05"), [locked])
+        # What spends from the locked payment is taken after it
         assert_equal(target.sendrawtransaction(after_hex), after["txid"])
         target.disconnect_p2ps()
 
