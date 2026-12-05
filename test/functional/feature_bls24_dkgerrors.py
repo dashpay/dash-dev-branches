@@ -45,8 +45,9 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
             # A member that sends a message which the others refuse outright (a complaint that names too many) is
             # scored 100 by each of them and disconnected. Every quorum type runs its DKG in the same blocks, so
             # what that member sent for the other types in the same phase arrives or does not by which came
-            # first, and the framework waits for all of it. The faults here are judged by what the DKG does with
-            # them; the connections stay.
+            # first. A whitelist keeps such a connection at the node that accepted it and not at the one that made
+            # it, so it does not keep them all: the DKG with that fault is one in which the framework waits for the
+            # messages of its own type alone (`own_type_only` in faulty_dkg).
             "-whitelist=noban@127.0.0.1",
         ]
         self.set_dash_test_params(6, 5, [args] * 6)
@@ -129,8 +130,15 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         assert_equal(len(members), 3)
         return members
 
-    def faulty_dkg(self, errors, left_out, **expected):
-        """A DKG in which one member simulates these errors. Returns after the commitment is mined."""
+    def faulty_dkg(self, errors, left_out, own_type_only=None, **expected):
+        """A DKG in which one member simulates these errors. Returns after the commitment is mined.
+
+        own_type_only: the fault is one for which the other members end their connections to the faulty one, in
+        the middle of the DKGs of the other quorum types that run in the same blocks. The framework waits for
+        every message of every type when it is told that all masternodes are there, so it is told of all but one
+        that is no member of this DKG, and waits for what the members of this type send and receive. What the
+        others refuse they count as nothing received, so the complaint phase lasts until each of them has logged
+        this text; from then the faulty member may be cut off from them, and is not waited for."""
         node = self.nodes[0]
         # A penalty falls by one with each block: the DKG starts with none left of the one before
         while any(node.protx("info", mn.proTxHash)["state"]["PoSePenalty"] > 0 for mn in self.mninfo):
@@ -142,10 +150,36 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         self.log.info(f"{' and '.join(errors)}: the member is {'left out' if left_out else 'kept'}")
         for error in errors:
             faulty.get_node(self).quorum("dkgsimerror", error, 100)
-        quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24,
-                                       mninfos_valid=[mn for mn in self.mninfo if mn != faulty], **expected)
+        if own_type_only:
+            spare = next(mn for mn in self.mninfo if mn not in members)
+            expected["mninfos_online"] = [mn for mn in self.mninfo if mn != spare]
+            log_sizes = {mn.proTxHash: mn.get_node(self).debug_log_size() for mn in honest}
+            framework_wait = self.wait_for_quorum_phase
+
+            def refused(mn):
+                with open(mn.get_node(self).debug_log_path, encoding="utf-8", errors="replace") as log:
+                    log.seek(log_sizes[mn.proTxHash])
+                    return own_type_only in log.read()
+
+            def wait_for_quorum_phase(quorum_hash, phase, expected_member_count, check_received_messages,
+                                      check_received_messages_count, mninfos, **kwargs):
+                if phase > 3:
+                    expected_member_count -= 1
+                    mninfos = [mn for mn in mninfos if mn != faulty]
+                framework_wait(quorum_hash, phase, expected_member_count, check_received_messages,
+                               check_received_messages_count, mninfos, **kwargs)
+                if phase == 3:
+                    self.wait_until(lambda: all(refused(mn) for mn in honest), timeout=30)
+            self.wait_for_quorum_phase = wait_for_quorum_phase
+        try:
+            quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24,
+                                           mninfos_valid=[mn for mn in self.mninfo if mn != faulty], **expected)
+        finally:
+            if own_type_only:
+                del self.wait_for_quorum_phase
         for error in errors:
             faulty.get_node(self).quorum("dkgsimerror", error, 0)
+        self.sync_blocks()
         quorum = node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)
         valid = {m["proTxHash"]: m["valid"] for m in quorum["members"]}
         assert_equal(set(valid), {mn.proTxHash for mn in members})
@@ -214,18 +248,18 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         # nobody reveals a share for it and nobody checks one. The liar has thrown away the shares it was dealt
         # and signs no commitment; it is a member all the same
         log_sizes = {mn.proTxHash: mn.get_node(self).debug_log_size() for mn in self.mninfo}
-        quorum_hash = self.faulty_dkg(["complain-lie"], left_out=False, expected_contributions=3, expected_complaints=0,
-                                      expected_justifications=0, expected_commitments=2)
+        refusal = "complaint about more members than the quorum has above its threshold, rejecting"
+        quorum_hash = self.faulty_dkg(["complain-lie"], left_out=False, own_type_only=refusal, expected_contributions=3,
+                                      expected_complaints=0, expected_justifications=0, expected_commitments=2)
         assert_equal(self.commitment_of(quorum_hash)["signersCount"], 2)
         assert_equal(self.commitment_of(quorum_hash)["validMembersCount"], 3)
         for mn in self.honest_of_last_dkg:
             with open(mn.get_node(self).debug_log_path, encoding="utf-8", errors="replace") as log:
                 log.seek(log_sizes[mn.proTxHash])
                 text = log.read()
-            assert "complaint about more members than the quorum has above its threshold, rejecting" in text
+            assert refusal in text
             assert "justified for" not in text
-            # The peer it came from is scored for it (and would be disconnected, were the peers of this test not
-            # whitelisted against that)
+            # The peer it came from is scored for it, and disconnected where this member made the connection
             assert "banning node due to failed preverification" in text
         self.faulty_dkg(["commit-omit"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,
                         expected_commitments=2)
@@ -239,9 +273,14 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         # node that has another one computes other PoSe scores from the first commitment that penalises, which no
         # block shows; the masternode list that blocks commit to differs once a score bans, and there the node
         # refuses the chain.
+        # A commitment that leaves a member out adds two thirds of what bans to its score, and a block takes one
+        # off. With fewer than a hundred masternodes that is 66 of 100: a ban takes two such DKGs one after the
+        # other, or three with one between each two, and a member that fails in every third DKG only is never
+        # banned (its 66 are gone after 72 blocks). The faulty masternode is one of five, and a member of three in
+        # five DKGs by the draw: in one run in fifty it is not banned within twelve of them, so they are not counted.
         first = min(self.penalising_heights)
         faulty = None
-        for _ in range(12):
+        for _ in range(60):
             members = self.members_of_next_dkg()
             faulty = faulty or members[0]
             omits = faulty in members

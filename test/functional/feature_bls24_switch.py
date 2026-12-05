@@ -11,6 +11,10 @@ with BLS12-381 and nothing stalls: with too few keys no quorum on BLS24-509 form
 are those of BLS12-381 and decision heights pass. Once enough masternodes register, the quorums form
 and the next decision height decides. A block that names another height than the rule gives is
 invalid. A competing branch decides for itself, a restarted node remembers and a new node agrees.
+
+--seats runs one part alone: with one key more than the switch asks for, it is the members that the quorums in
+use leave out that decide. With one left out of each of the two quorums the decision height passes, and with one
+left out of one of them the next decision height decides.
 """
 
 import struct
@@ -39,6 +43,8 @@ SCHEME_BLS24_509 = 1
 class Bls24SwitchTest(DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
+        parser.add_argument("--seats", action="store_true",
+                            help="Run the part on the seats of the quorums in use, with a key more than the switch asks for")
 
     def set_test_params(self):
         args = [
@@ -108,6 +114,9 @@ class Bls24SwitchTest(DashTestFramework):
         self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
         self.bls24_keys = {}
 
+        if self.options.seats:
+            self.test_seats()
+            return
         self.test_too_few_keys()
         self.test_decision()
         self.test_wrong_switch_heights()
@@ -156,6 +165,81 @@ class Bls24SwitchTest(DashTestFramework):
                    if any(dkg["quorumHeight"] == base and dkg["known"] and dkg["isMember"] for dkg in predictions[mn.proTxHash])]
         assert len(members) == 3, f"at {node.getblockcount()} for the base {base}: {predictions}"
         return members
+
+    def test_seats(self):
+        node = self.nodes[0]
+        self.log.info("All five masternodes hold a key, and four are asked for")
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        self.register(self.mninfo)
+        status = self.switch_info()["bls24_switch"]
+        assert_equal((status["masternodes_valid"], status["masternodes_registered"], status["masternodes_required"]), (5, 5, 4))
+        self.mine_to(node.getblockcount() - node.getblockcount() % DKG_INTERVAL + DKG_INTERVAL + 1)
+        # The restarts of the registration left PoSe scores of the DKGs on BLS12-381 that ran meanwhile: no DKG
+        # until they are gone, so that the masternodes left out below are scored for that once and no more
+        node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 4070908800)
+        self.wait_for_sporks_same()
+        self.mine_to(node.getblockcount() + 3 * DKG_INTERVAL)
+        node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
+        self.wait_for_sporks_same()
+        self.mine_to(node.getblockcount() - node.getblockcount() % DKG_INTERVAL + DKG_INTERVAL + 1)
+
+        def taking_part(status):
+            """A key counts for a masternode that takes part: of those with a key, as many as there are valid seats
+            among the seats of the quorums in use"""
+            seats = sum(quorum["members"] for quorum in status["quorums"].values())
+            valid = sum(quorum["members_valid"] for quorum in status["quorums"].values())
+            taking = status["masternodes_registered"] if seats == 0 else status["masternodes_registered"] * valid // seats
+            assert_equal(status["masternodes_taking_part"], taking)
+            assert_equal(status["ready"], taking >= status["masternodes_required"] and
+                         all(quorum["mined"] >= quorum["needed"] for quorum in status["quorums"].values()))
+            return taking
+
+        # The simulated fault is that of the quorum on BLS12-381 of the round too, which penalises until the
+        # switch: a masternode is left out once, and the framework is told which ones carry a score
+        left_out = []
+
+        def mine_quorum(leave_one_out):
+            absent = None
+            if leave_one_out:
+                absent = next(mn for mn in self.members_of_next_dkg() if mn not in left_out)
+                left_out.append(absent)
+                absent.get_node(self).quorum("dkgsimerror", "contribution-omit", 100)
+            self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24,
+                             expected_contributions=2 if leave_one_out else 3,
+                             mninfos_valid=[mn for mn in self.mninfo if mn not in left_out])
+            if absent is not None:
+                absent.get_node(self).quorum("dkgsimerror", "contribution-omit", 0)
+            return self.switch_info()["bls24_switch"]
+
+        def at_decision_height():
+            decision_height = self.switch_info()["bls24_switch"]["next_decision_height"]
+            self.mine_to(decision_height - 1)
+            status = self.switch_info()["bls24_switch"]
+            taking_part(status)
+            self.mine_to(decision_height)
+            assert_equal(self.coinbase_payload(node)["bls24SwitchHeight"] != 0, status["ready"])
+            return status["ready"]
+
+        self.log.info("One member left out of each of the two quorums in use: four of six seats, three of five take part")
+        mine_quorum(leave_one_out=True)
+        status = mine_quorum(leave_one_out=True)
+        assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 2, "needed": 2, "members": 6, "members_valid": 4}})
+        assert_equal(taking_part(status), 3)
+        assert not at_decision_height()
+        assert "signing_height" not in self.switch_info()
+
+        self.log.info("One left out of one of them: five of six seats, four of five take part, and the switch is decided")
+        status = mine_quorum(leave_one_out=False)
+        assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 2, "needed": 2, "members": 6, "members_valid": 5}})
+        assert_equal(taking_part(status), 4)
+        assert at_decision_height()
+        switch_height = self.coinbase_payload(node)["bls24SwitchHeight"]
+        assert_equal(switch_height, node.getblockcount() + SWITCH_WINDOW)
+        self.generate(node, 2, sync_fun=self.sync_blocks)
+        for n in self.nodes:
+            assert_equal(self.switch_info(n)["signing_height"], switch_height)
+        for mn in self.mninfo:
+            assert_equal(node.protx("info", mn.proTxHash)["state"]["PoSeBanHeight"], -1)
 
     def test_decision(self):
         node = self.nodes[0]
