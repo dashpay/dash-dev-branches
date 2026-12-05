@@ -37,6 +37,7 @@ shift-base:*/include/c++/
 shift-base:blst/
 shift-base:leveldb/
 shift-base:minisketch/
+shift-base:pqattest/mldsa-native/
 # Vendored immer's HAMT merge computes a bitmap shift past the hash width when
 # two keys share a full 64-bit hash. Only reachable through deliberately
 # colliding test keys (evo_snapshot_tests MN fixtures); harmless in immer.
@@ -109,11 +110,3 @@ vptr:bls/bls.h
 # ===============================
 # See QTBUG-133261
 float-cast-overflow:qRound
-# Vendored mldsa-native (src/pqattest/mldsa-native): reduction and packing code that shifts and
-# wraps on purpose, reported by the integer sanitizer only. The same five lines serve every
-# branch that carries the library.
-shift-base:pqattest/mldsa-native/
-unsigned-integer-overflow:pqattest/mldsa-native/
-implicit-integer-sign-change:pqattest/mldsa-native/
-implicit-signed-integer-truncation:pqattest/mldsa-native/
-implicit-unsigned-integer-truncation:pqattest/mldsa-native/
