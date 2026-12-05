@@ -759,6 +759,30 @@ std::vector<bool> CBLSWorker::VerifyContributionShares(const CBLSId& forId, Span
     return AsyncVerifyContributionShares(forId, vvecs, skShares, parallel, aggregated).get();
 }
 
+bool CBLSWorker::VerifyRevealedShares(Span<const CBLSId> forIds, const BLSVerificationVectorPtr& vvec,
+                                      Span<const CBLSSecretKey> skShares)
+{
+    if (vvec == nullptr || !VerifyVerificationVector(*vvec)) return false;
+    const auto check{CBLSRevealedShares::Make(*vvec, forIds, skShares)};
+    if (!check) return false;
+
+    const size_t points{check->Points()};
+    const size_t parts{std::clamp<size_t>(points / REVEALED_SHARES_MIN_PART, 1, std::max(workerPool.size(), 1))};
+    std::vector<std::future<CBLSRevealedShares::Sum>> futures;
+    futures.reserve(parts);
+    for (size_t part{0}; part < parts; part++) {
+        futures.emplace_back(workerPool.push([&check, begin = points * part / parts, end = points * (part + 1) / parts](
+                                                 int) { return check->SumOf(begin, end); }));
+    }
+    // Every job is waited for: they hold a reference to the check
+    std::vector<CBLSRevealedShares::Sum> sums;
+    sums.reserve(parts);
+    for (auto& future : futures) {
+        sums.push_back(future.get());
+    }
+    return CBLSRevealedShares::Holds(sums);
+}
+
 std::future<bool> CBLSWorker::AsyncVerifyContributionShare(const CBLSId& forId,
                                                            const BLSVerificationVectorPtr& vvec,
                                                            const CBLSSecretKey& skContribution)

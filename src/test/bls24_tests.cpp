@@ -1327,6 +1327,117 @@ BOOST_AUTO_TEST_CASE(worker_cache_replaced_while_its_shares_are_queued)
     worker.Stop();
 }
 
+BOOST_AUTO_TEST_CASE(revealed_shares_in_one_equation)
+{
+    // What a justification of a DKG on BLS24-509 is checked by (CDKGSession::ReceiveMessage): the shares a dealer
+    // reveals to the members that complained, all in one equation against its verification vector. The result is
+    // that of checking each share by itself, at the price of one.
+    constexpr size_t THRESHOLD{2 * CBLSWorker::REVEALED_SHARES_MIN_PART + 2}, SHARES{12};
+    std::vector<CBLSSecretKey> coefficients(THRESHOLD);
+    auto vvec{std::make_shared<std::vector<CBLSPublicKey>>()};
+    for (CBLSSecretKey& coefficient : coefficients) {
+        coefficient.MakeNewKey(BLSCurve::Bls24_509);
+        vvec->push_back(coefficient.GetPublicKey());
+    }
+    std::vector<CBLSId> ids;
+    std::vector<CBLSSecretKey> shares;
+    for (size_t i{0}; i < SHARES; i++) {
+        ids.emplace_back(InsecureRand256());
+        BOOST_REQUIRE(shares.emplace_back().SecretKeyShare(coefficients, ids.back()));
+    }
+    const auto single = [&](const CBLSId& id, const CBLSSecretKey& share) {
+        CBLSPublicKey expected;
+        return expected.PublicKeyShare(*vvec, id) && expected == share.GetPublicKey();
+    };
+    // The share plus or minus one: a share that is wrong by a known amount
+    const auto moved = [](const CBLSSecretKey& share, int by) {
+        std::vector<uint8_t> bytes{share.ToByteVector()};
+        BOOST_REQUIRE(bytes.back() > 0 && bytes.back() < 255);
+        bytes.back() = static_cast<uint8_t>(bytes.back() + by);
+        return CBLSSecretKey{bytes, BLSCurve::Bls24_509};
+    };
+
+    CBLSWorker worker;
+    worker.Start(2);
+    BOOST_CHECK(worker.VerifyRevealedShares(ids, vvec, shares));
+    BOOST_CHECK(worker.VerifyRevealedShares(Span{ids}.first(1), vvec, Span{shares}.first(1)));
+    for (size_t i{0}; i < SHARES; i++) {
+        BOOST_CHECK(single(ids[i], shares[i]));
+    }
+
+    // One wrong share among them, wherever it is, and one alone
+    for (const size_t wrong : {size_t{0}, SHARES / 2, SHARES - 1}) {
+        std::vector<CBLSSecretKey> altered{shares};
+        altered[wrong] = shares[(wrong + 1) % SHARES];
+        BOOST_CHECK(!single(ids[wrong], altered[wrong]));
+        BOOST_CHECK(!worker.VerifyRevealedShares(ids, vvec, altered));
+        BOOST_CHECK(!worker.VerifyRevealedShares(Span{ids}.subspan(wrong, 1), vvec, Span{altered}.subspan(wrong, 1)));
+    }
+    // Two shares in each other's place
+    {
+        std::vector<CBLSSecretKey> swapped{shares};
+        std::swap(swapped[2], swapped[7]);
+        BOOST_CHECK(!worker.VerifyRevealedShares(ids, vvec, swapped));
+    }
+    // Two wrong shares whose errors cancel: their sum is the sum of the right ones, so that an equation without
+    // factors holds for them. The factors are what a dealer cannot foresee.
+    {
+        size_t a{0}, b{1};
+        while (shares[a].ToByteVector().back() % 255 == 0)
+            a += 2;
+        while (shares[b].ToByteVector().back() % 255 == 0)
+            b += 2;
+        BOOST_REQUIRE(a < SHARES && b < SHARES);
+        std::vector<CBLSSecretKey> cancelling{shares};
+        cancelling[a] = moved(shares[a], +1);
+        cancelling[b] = moved(shares[b], -1);
+        BOOST_CHECK(!single(ids[a], cancelling[a]));
+        BOOST_CHECK(!single(ids[b], cancelling[b]));
+        CBLSPublicKey right{shares[a].GetPublicKey()}, wrong{cancelling[a].GetPublicKey()};
+        right.AggregateInsecure(shares[b].GetPublicKey());
+        wrong.AggregateInsecure(cancelling[b].GetPublicKey());
+        BOOST_CHECK(right == wrong);
+        for (int attempt{0}; attempt < 4; attempt++) {
+            BOOST_CHECK(!worker.VerifyRevealedShares(ids, vvec, cancelling));
+        }
+    }
+    // Another polynomial
+    {
+        auto other{std::make_shared<std::vector<CBLSPublicKey>>(*vvec)};
+        std::swap((*other)[1], (*other)[2]);
+        BOOST_CHECK(!worker.VerifyRevealedShares(ids, other, shares));
+    }
+
+    // What is no set of shares of this curve
+    BOOST_CHECK(!worker.VerifyRevealedShares(ids, nullptr, shares));
+    BOOST_CHECK(!worker.VerifyRevealedShares(ids, std::make_shared<std::vector<CBLSPublicKey>>(), shares));
+    BOOST_CHECK(!worker.VerifyRevealedShares({}, vvec, {}));
+    BOOST_CHECK(!worker.VerifyRevealedShares(ids, vvec, Span{shares}.first(SHARES - 1)));
+    {
+        std::vector<CBLSSecretKey> with_none{shares};
+        with_none[3] = CBLSSecretKey{};
+        BOOST_CHECK(!worker.VerifyRevealedShares(ids, vvec, with_none));
+        std::vector<CBLSSecretKey> other_curve{shares};
+        other_curve[3].MakeNewKey(BLSCurve::Bls12_381);
+        BOOST_CHECK(!worker.VerifyRevealedShares(ids, vvec, other_curve));
+        std::vector<CBLSId> no_id{ids};
+        no_id[3] = CBLSId{};
+        BOOST_CHECK(!worker.VerifyRevealedShares(no_id, vvec, shares));
+    }
+    worker.Stop();
+
+    // The sum in parts, wherever it is cut, and the generator's part alone
+    const auto check{CBLSRevealedShares::Make(*vvec, ids, shares)};
+    BOOST_REQUIRE(check);
+    BOOST_CHECK_EQUAL(check->Points(), THRESHOLD + 1);
+    for (const size_t cut : {size_t{1}, THRESHOLD / 3, THRESHOLD}) {
+        BOOST_CHECK(CBLSRevealedShares::Holds(std::array{check->SumOf(0, cut), check->SumOf(cut, THRESHOLD + 1)}));
+        // A part left out
+        BOOST_CHECK(!CBLSRevealedShares::Holds(std::array{check->SumOf(cut, THRESHOLD + 1)}));
+    }
+    BOOST_CHECK(!CBLSRevealedShares::Holds(std::array{check->SumOf(0, THRESHOLD)}));
+}
+
 BOOST_AUTO_TEST_CASE(every_thread_can_use_the_curve)
 {
     // RELIC keeps the curve in a context of the thread, set up on first use

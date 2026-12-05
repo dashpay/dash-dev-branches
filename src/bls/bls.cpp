@@ -649,6 +649,69 @@ void CBLSPublicKey::MulInsecure(const CBLSSecretKey& factor)
     Multiply(impl, impl, Scalar(factor.impl));
 }
 
+struct CBLSRevealedShares::Data {
+    std::vector<std::shared_ptr<const bls24::G2>> points;
+    std::vector<bls24::Scalar> factors;
+};
+
+std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
+                                                           Span<const CBLSSecretKey> shares)
+{
+    if (vvec.empty() || ids.empty() || ids.size() != shares.size()) return std::nullopt;
+    auto data{std::make_shared<Data>()};
+    data->points.reserve(vvec.size() + 1);
+    for (const CBLSPublicKey& coefficient : vvec) {
+        if (!coefficient.IsValid() || !coefficient.IsBls24()) return std::nullopt;
+        data->points.push_back(coefficient.bls24);
+    }
+    std::vector<uint256> id_numbers;
+    std::vector<bls24::Scalar> share_numbers, weights;
+    id_numbers.reserve(ids.size());
+    share_numbers.reserve(ids.size());
+    weights.reserve(ids.size());
+    for (size_t i{0}; i < ids.size(); i++) {
+        if (!ids[i].IsValid() || !shares[i].IsValid() || !shares[i].IsBls24()) return std::nullopt;
+        id_numbers.emplace_back(ids[i].ToBytes());
+        std::copy(shares[i].bls24.begin(), shares[i].bls24.end(), share_numbers.emplace_back().begin());
+        bls24::Scalar& weight{weights.emplace_back()};
+        weight.fill(0);
+        if (ids.size() == 1) {
+            // One share needs no factor: the equation is the share's own
+            weight.back() = 1;
+        } else {
+            GetRandBytes(Span{weight}.last(16));
+        }
+    }
+    if (!bls24::RevealedSharesFactors(data->factors, vvec.size(), id_numbers, share_numbers, weights))
+        return std::nullopt;
+    data->points.push_back(std::make_shared<const bls24::G2>(bls24::GeneratorOfG2()));
+    CBLSRevealedShares check;
+    check.m_data = std::move(data);
+    return check;
+}
+
+size_t CBLSRevealedShares::Points() const { return m_data->points.size(); }
+
+CBLSRevealedShares::Sum CBLSRevealedShares::SumOf(size_t begin, size_t end) const
+{
+    assert(begin <= end && end <= m_data->points.size());
+    std::vector<const bls24::G2*> points;
+    points.reserve(end - begin);
+    for (size_t i{begin}; i < end; i++) {
+        points.push_back(m_data->points[i].get());
+    }
+    return std::make_shared<const bls24::G2>(bls24::WeightedSum(points, Span{m_data->factors}.subspan(begin, end - begin)));
+}
+
+bool CBLSRevealedShares::Holds(Span<const Sum> sums)
+{
+    bls24::G2 total;
+    for (const Sum& sum : sums) {
+        total.Add(*sum);
+    }
+    return total.IsInfinity();
+}
+
 bool CBLSPublicKey::DHKeyExchange(const CBLSSecretKey& sk, const CBLSPublicKey& pk)
 {
     fValid = false;

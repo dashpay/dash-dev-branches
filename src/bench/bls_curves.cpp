@@ -193,6 +193,73 @@ void DkgVerifyContribution(benchmark::Bench& bench, BLSCurve curve, size_t size,
     });
 }
 
+//! What one member does with a justification that reveals shares for `complainers` members: on BLS24-509 one
+//! equation for all of them, on BLS12-381 each share against the vector, as the DKG does it
+void DkgVerifyJustification(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold, size_t complainers)
+{
+    Quorum quorum{curve, size, threshold};
+    std::vector<CBLSId> ids;
+    std::vector<CBLSSecretKey> shares;
+    for (size_t i{0}; i < complainers; i++) {
+        ids.push_back(quorum.ids[i]);
+        shares.push_back(quorum.Share(i));
+    }
+    bench.minEpochIterations(1).run([&] {
+        if (curve == BLSCurve::Bls24_509) {
+            const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares)};
+            assert(check);
+            const bool ok{CBLSRevealedShares::Holds(std::array{check->SumOf(0, check->Points())})};
+            assert(ok);
+            return;
+        }
+        for (size_t i{0}; i < complainers; i++) {
+            CBLSPublicKey expected;
+            const bool ok{expected.PublicKeyShare(quorum.verification_vector, ids[i]) &&
+                          expected == shares[i].GetPublicKey()};
+            assert(ok);
+        }
+    });
+}
+void DkgVerifyJustification1(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    DkgVerifyJustification(bench, curve, size, threshold, 1);
+}
+void DkgVerifyJustification4(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    DkgVerifyJustification(bench, curve, size, threshold, 4);
+}
+void DkgVerifyJustification10(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    DkgVerifyJustification(bench, curve, size, threshold, 10);
+}
+//! The same sum in two parts, as two workers take it (CBLSWorker::VerifyRevealedShares): what the parts cost together
+void DkgVerifyJustification10InTwoParts(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    if (curve != BLSCurve::Bls24_509) {
+        DkgVerifyJustification(bench, curve, size, threshold, 10);
+        return;
+    }
+    Quorum quorum{curve, size, threshold};
+    std::vector<CBLSId> ids;
+    std::vector<CBLSSecretKey> shares;
+    for (size_t i{0}; i < 10; i++) {
+        ids.push_back(quorum.ids[i]);
+        shares.push_back(quorum.Share(i));
+    }
+    bench.minEpochIterations(1).run([&] {
+        const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares)};
+        assert(check);
+        const size_t half{check->Points() / 2};
+        const bool ok{CBLSRevealedShares::Holds(std::array{check->SumOf(0, half), check->SumOf(half, check->Points())})};
+        assert(ok);
+    });
+}
+//! Every other member of the quorum complained: the most shares a justification can reveal
+void DkgVerifyJustificationAll(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t threshold)
+{
+    DkgVerifyJustification(bench, curve, size, threshold, size - 1);
+}
+
 //! Reading the verification vector of one received contribution off the wire: a public key per
 //! coefficient, each decompressed and checked to be in the subgroup. A member does this for every
 //! contribution it receives, before it can check anything in it.
@@ -378,6 +445,11 @@ BLS_QUORUM_SHAPES(PublicKeyShare, PublicKeyShare)
 BLS_QUORUM_SHAPES(Recover, Recover)
 BLS_QUORUM_SHAPES(DkgContribute, DkgContribute)
 BLS_QUORUM_SHAPES(DkgVerifyContribution, DkgVerifyContribution)
+BLS_QUORUM_SHAPES(DkgVerifyJustification1, DkgVerifyJustification1)
+BLS_QUORUM_SHAPES(DkgVerifyJustification4, DkgVerifyJustification4)
+BLS_QUORUM_SHAPES(DkgVerifyJustification10, DkgVerifyJustification10)
+BLS_QUORUM_SHAPES(DkgVerifyJustification10InTwoParts, DkgVerifyJustification10InTwoParts)
+BLS_QUORUM_SHAPES(DkgVerifyJustificationAll, DkgVerifyJustificationAll)
 BLS_QUORUM_SHAPES(DkgAggregateVerificationVectors, DkgAggregateVerificationVectors)
 BLS_QUORUM_SHAPES(DkgDecodeContribution, DkgDecodeContribution)
 BLS_QUORUM_SHAPES(DkgAuthenticateContribution, DkgAuthenticateContribution)

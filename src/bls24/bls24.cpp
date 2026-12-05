@@ -104,6 +104,12 @@ void MulMod(Number& out, const Number& a, const Number& b, const Number& order)
     bn_mod(out.get(), out.get(), order.get());
 }
 
+void AddMod(Number& out, const Number& a, const Number& b, const Number& order)
+{
+    bn_add(out.get(), a.get(), b.get());
+    bn_mod(out.get(), out.get(), order.get());
+}
+
 void SubMod(Number& out, const Number& a, const Number& b, const Number& order)
 {
     bn_sub(out.get(), a.get(), b.get());
@@ -665,6 +671,53 @@ bool Recover(G1& out, Span<const G1* const> shares, Span<const uint256> ids)
     if (!Ok()) return false;
     out = WeightedSum(shares, weights);
     return Ok();
+}
+
+bool RevealedSharesFactors(std::vector<Scalar>& out, size_t coefficients, Span<const uint256> ids,
+                           Span<const Scalar> shares, Span<const Scalar> weights)
+{
+    Enter();
+    out.clear();
+    if (coefficients == 0 || ids.empty() || ids.size() != shares.size() || ids.size() != weights.size()) return false;
+    Number order;
+    Order(order.get());
+
+    std::vector<Number> factors(coefficients);
+    for (Number& factor : factors) {
+        bn_zero(factor.get());
+    }
+    Number share_sum, product;
+    bn_zero(share_sum.get());
+    for (size_t i{0}; i < ids.size(); i++) {
+        if (ids[i].IsNull() || !IsSecretScalar(shares[i].data())) return false;
+        const Number x{ids[i]};
+        const Number weight{weights[i].data()};
+        MulMod(product, weight, Number{shares[i].data()}, order);
+        AddMod(share_sum, share_sum, product, order);
+        // The weight times the powers of the id
+        Number term;
+        bn_mod(term.get(), weight.get(), order.get());
+        for (size_t j{0}; j < coefficients; j++) {
+            AddMod(factors[j], factors[j], term, order);
+            if (j + 1 < coefficients) MulMod(term, term, x, order);
+        }
+    }
+    SubMod(share_sum, order, share_sum, order);
+    if (!Ok()) return false;
+    out.reserve(coefficients + 1);
+    for (const Number& factor : factors) {
+        out.push_back(ToScalar(factor));
+    }
+    out.push_back(ToScalar(share_sum));
+    return true;
+}
+
+G2 GeneratorOfG2()
+{
+    Enter();
+    G2 generator;
+    ep4_curve_get_gen(P(generator));
+    return generator;
 }
 
 Scalar ScalarFromId(const uint256& id)

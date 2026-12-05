@@ -144,6 +144,20 @@ void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b);
 //! The number of an id as a factor
 [[nodiscard]] Scalar ScalarFromId(const uint256& id);
 
+/**
+ * The check of shares that a dealer has revealed, s_i for the ids x_i, against the polynomial whose coefficients
+ * C_j it committed to, as one equation. For factors w_i that the checker chooses,
+ *     sum_j (sum_i w_i x_i^j) C_j  -  (sum_i w_i s_i) g2
+ * is the point at infinity whatever the w_i are if every s_i g2 is the polynomial's value at x_i, and for at most
+ * one value of a w_i if one of them is not. Gives the factors of the C_j, lowest first, and after them the factor
+ * of the generator of G2. False for a share that is no secret key and for the id zero. The shares are no secrets
+ * any more: nothing here is done in constant time.
+ */
+[[nodiscard]] bool RevealedSharesFactors(std::vector<Scalar>& out, size_t coefficients, Span<const uint256> ids,
+                                         Span<const Scalar> shares, Span<const Scalar> weights);
+//! The generator of G2
+[[nodiscard]] G2 GeneratorOfG2();
+
 //! Whether a point is in the subgroup, by multiplying it by the group order. The decoders use
 //! RELIC's faster test with the endomorphism; this is the definition, for tests to compare with.
 [[nodiscard]] bool InSubgroupByOrder(const G1& point);

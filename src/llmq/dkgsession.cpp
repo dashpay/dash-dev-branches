@@ -12,6 +12,7 @@
 #include <llmq/dkgsessionmgr.h>
 #include <llmq/utils.h>
 #include <masternode/meta.h>
+#include <util/check.h>
 #include <util/helpers.h>
 #include <util/std23.h>
 
@@ -527,8 +528,30 @@ std::optional<CInv> CDKGSession::ReceiveMessage(const CDKGJustification& qj)
 
     cxxtimer::Timer t1(true);
 
+    // On BLS24-509 a share costs ninety times what it costs on BLS12-381 to check against a verification vector,
+    // and members that complain falsely decide how many there are. So the shares of a justification are checked
+    // in one equation, at the price of one share. If it does not hold, one of them is wrong, whichever: its
+    // sender is bad for that, as it is for a share that fails by itself.
+    if (params.bls24) {
+        std::vector<CBLSId> ids;
+        std::vector<CBLSSecretKey> shares;
+        ids.reserve(qj.contributions.size());
+        shares.reserve(qj.contributions.size());
+        for (const auto& [index, skContribution] : qj.contributions) {
+            ids.emplace_back(Assert(GetMemberAtIndex(index))->id);
+            shares.emplace_back(skContribution);
+        }
+        if (!blsWorker.VerifyRevealedShares(ids, receivedVvecs[member->idx], shares)) {
+            logger.Batch("  %s did send an invalid justification: of its %d shares one or more are wrong",
+                         member->dmn->proTxHash.ToString(), qj.contributions.size());
+            MarkBadMember(member->idx);
+            return inv;
+        }
+    }
+
     std::list<std::future<bool>> futures;
     for (const auto& [index, skContribution] : qj.contributions) {
+        if (params.bls24) break;
         const auto* member2 = GetMemberAtIndex(index);
         assert(member2);
 
@@ -540,7 +563,7 @@ std::optional<CInv> CDKGSession::ReceiveMessage(const CDKGJustification& qj)
         const auto* member2 = GetMemberAtIndex(index);
         assert(member2);
 
-        bool result = (resultIt++)->get();
+        bool result = params.bls24 || (resultIt++)->get();
         if (!result) {
             logger.Batch("  %s did send an invalid justification for %s", member->dmn->proTxHash.ToString(), member2->dmn->proTxHash.ToString());
             MarkBadMember(member->idx);

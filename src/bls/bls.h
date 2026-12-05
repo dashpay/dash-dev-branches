@@ -21,6 +21,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <type_traits>
 #include <variant>
@@ -428,6 +429,8 @@ static_assert(!BLSToBytesTakesScheme<CBLSId>);
 //! CBLSSecretKey is invariant to BLS scheme for Creation / Serialization / Deserialization
 class CBLSSecretKey : public CBLSWrapper<CBLSSecretScalar, BLS_CURVE_SECKEY_SIZE, CBLSSecretKey>
 {
+    friend class CBLSRevealedShares;
+
 public:
     using CBLSWrapper::operator=;
     using CBLSWrapper::operator==;
@@ -471,6 +474,7 @@ class CBLSPublicKey : public CBLSWrapper<blst_p1, BLS_CURVE_PUBKEY_SIZE, CBLSPub
 {
     friend class CBLSSecretKey;
     friend class CBLSSignature;
+    friend class CBLSRevealedShares;
 
 public:
     using CBLSWrapper::operator=;
@@ -489,6 +493,35 @@ public:
     bool DHKeyExchange(const CBLSSecretKey& sk, const CBLSPublicKey& pk);
 
     [[nodiscard]] BLSCurve GetCurve() const { return BLSCurveOf(NativeScheme()); }
+};
+
+/**
+ * Shares of one polynomial that its dealer has revealed, checked against the dealer's verification vector in one
+ * equation (bls24::RevealedSharesFactors). Each share gets a random factor of 128 bits that is drawn here and
+ * told to nobody: shares that are all values of the polynomial pass whatever the factors, so that no two nodes
+ * differ about them, and a set with one that is not passes with a probability of at most 2^-128. The work is
+ * one sum of as many points as the vector has and one more, however many shares there are, and it can be done
+ * in parts side by side. Only for objects of BLS24-509.
+ */
+class CBLSRevealedShares
+{
+public:
+    using Sum = std::shared_ptr<const bls24::G2>;
+
+    //! No value unless the vector, the ids and the shares are valid objects of BLS24-509 and there is a share
+    //! for every id
+    static std::optional<CBLSRevealedShares> Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
+                                                  Span<const CBLSSecretKey> shares);
+
+    [[nodiscard]] size_t Points() const;
+    //! The sum of the points from begin up to end, each times its factor
+    [[nodiscard]] Sum SumOf(size_t begin, size_t end) const;
+    //! Whether sums that cover every point once add up to nothing
+    [[nodiscard]] static bool Holds(Span<const Sum> sums);
+
+private:
+    struct Data;
+    std::shared_ptr<const Data> m_data;
 };
 
 //! A BLS object together with the encoding it has in the structure that owns it.

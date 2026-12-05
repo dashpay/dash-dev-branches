@@ -129,6 +129,17 @@ public:
 
     std::future<bool> AsyncVerifyContributionShare(const CBLSId& forId, const BLSVerificationVectorPtr& vvec, const CBLSSecretKey& skContribution);
 
+    //! Points that one job of VerifyRevealedShares sums at the least. A sum in two parts costs a fifth more than in
+    //! one at 46 points and a seventh more at 241 (bench_dash, DkgVerifyJustification10InTwoParts), and takes half
+    //! the time.
+    static constexpr size_t REVEALED_SHARES_MIN_PART{16};
+    /** Whether each of the shares that a dealer has revealed is the value, at the id it is for, of the polynomial
+     *  the dealer's verification vector commits to: what a justification claims. One equation for all of them
+     *  (CBLSRevealedShares), summed in as many parts as there are workers and the vector has points for. The
+     *  caller waits. Only for a quorum on BLS24-509. */
+    bool VerifyRevealedShares(Span<const CBLSId> forIds, const BLSVerificationVectorPtr& vvec,
+                              Span<const CBLSSecretKey> skShares);
+
     // Simple verification of vectors. Checks x.IsValid() for every entry and checks for duplicate entries
     static bool VerifyVerificationVector(Span<CBLSPublicKey> vvec);
     static bool VerifyVerificationVectors(Span<BLSVerificationVectorPtr> vvecs);
