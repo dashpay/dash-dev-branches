@@ -669,6 +669,7 @@ void NetInstantSend::WorkThreadMain()
             }
             RelockStep();
             FetchStep();
+            AskForLockedTxs();
             return more_work;
         }();
 
@@ -1065,6 +1066,71 @@ void NetInstantSend::FetchStep()
         LOCK(cs_relock);
         m_fetch_asks.erase(peer);
         m_fetch_unanswered.insert(m_fetch_unanswered.end(), txids.begin(), txids.end());
+    }
+}
+
+void NetInstantSend::AskForLockedTxs()
+{
+    // A member signs again for what is in its mempool. A transaction that was shown as final and that too many of
+    // the members do not have (a mempool that was not kept over a restart, a lock that came without its
+    // transaction) would never be locked again, whatever the order of the others. So from the block that decides
+    // the switch until the switch a member goes through the locks of BLS12-381 that it has, a part at a time,
+    // and asks a peer for the transaction of each that is neither in its mempool nor in its chain: MISSING_ASK
+    // transactions every MISSING_SECONDS at most, each request one of the node's requests for transactions.
+    if (m_signer == nullptr || !m_mn_sync.IsBlockchainSynced()) return;
+    const int64_t now{RelockSeconds()};
+    uint256 cursor;
+    {
+        LOCK(cs_relock);
+        if (now - m_missing_asked_at < MISSING_SECONDS) return;
+        m_missing_asked_at = now;
+        cursor = m_missing_cursor;
+    }
+    const CBlockIndex* const tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+    if (tip == nullptr) return;
+    const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, tip)};
+    if (switch_height == 0 || tip->nHeight + 1 >= switch_height) return;
+
+    uint256 last_read;
+    const auto locks{m_is_manager.GetBls12LocksAfter(cursor, MISSING_READ, last_read)};
+    std::vector<uint256> missing;
+    {
+        LOCK2(::cs_main, m_mempool.cs);
+        const CCoinsViewMemPool coins{&m_chainman.ActiveChainstate().CoinsTip(), m_mempool};
+        for (size_t i{0}; i < locks.size(); i++) {
+            const auto& islock{locks[i]};
+            if (missing.size() == MISSING_ASK) {
+                // On from the last that was looked at, the next time
+                last_read = ::SerializeHash(*locks[i - 1]);
+                break;
+            }
+            if (islock->inputs.empty() || m_mempool.exists(islock->txid)) continue;
+            // Its first input is there to be spent: by a block, or by a transaction of the mempool that this one
+            // then follows. Where it is not, the transaction is mined, or a block has spent the input otherwise.
+            Coin coin;
+            if (!coins.GetCoin(islock->inputs.front(), coin)) continue;
+            missing.push_back(islock->txid);
+        }
+    }
+    std::vector<NodeId> peers;
+    if (!missing.empty()) {
+        const auto sources{m_peer_manager->PeerLockSources()};
+        for (const bool chosen : {true, false}) {
+            for (const auto& source : sources) {
+                if (source.chosen == chosen) peers.push_back(source.id);
+            }
+            // The peers that this node chose, where it has any
+            if (!peers.empty()) break;
+        }
+    }
+    LOCK(cs_relock);
+    m_missing_cursor = last_read;
+    if (peers.empty()) return;
+    for (const uint256& txid : missing) {
+        const NodeId peer{peers[m_missing_turn++ % peers.size()]};
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- asking peer=%d for %s, which has a lock of BLS12-381 and is not here\n",
+                 __func__, peer, txid.ToString());
+        m_peer_manager->PeerAskPeerForTransaction(peer, txid);
     }
 }
 

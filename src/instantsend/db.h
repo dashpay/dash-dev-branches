@@ -175,6 +175,14 @@ public:
      * @return IS Lock Pointer associated with that input.
      */
     InstantSendLockPtr GetInstantSendLockByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /**
+     * The locks of BLS12-381 that no lock of BLS24-509 has taken the place of, in the order of their hashes
+     * @param after The hash of the lock that was read last; null to begin
+     * @param max_read At most this many locks are read, whatever their version
+     * @param last_read The hash of the last lock that was read; null if the end was reached
+     */
+    std::vector<InstantSendLockPtr> GetBls12LocksAfter(const uint256& after, size_t max_read, uint256& last_read) const
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     //! The lock of BLS12-381 kept beside the lock of BLS24-509 that took its place (WriteNewInstantSendLock)
     //! Whether the database, not its caches, has a lock of BLS24-509 on the transaction of this lock or on one of
     //! its inputs: what a lock of BLS12-381 is kept beside

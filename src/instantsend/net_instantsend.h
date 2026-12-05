@@ -122,6 +122,9 @@ private:
     [[nodiscard]] static int64_t RelockSeconds();
     //! Asks a peer for the locks of BLS24-509 of the next of them
     void FetchStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    //! A quorum member asks its peers for the transactions that it has a lock of BLS12-381 for and does not
+    //! have, which it could not sign for again
+    void AskForLockedTxs() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Unverified locks of BLS24-509 on these transactions were dropped with the source that sent them. Those
     //! that this node has in its mempool are listed with what it asks its peers for, whatever the height.
     void ListAgain(const std::vector<uint256>& txids) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
@@ -179,6 +182,15 @@ private:
     //! The list is made at each block, and again when it is this old
     static constexpr int64_t RELIST_SECONDS{60};
     std::atomic<int64_t> m_listed_waiting_at{-RELIST_SECONDS};
+    //! The locks that AskForLockedTxs reads from the database at a time, the transactions it asks for at a time,
+    //! and how long it waits before the next time
+    static constexpr size_t MISSING_READ{2048};
+    static constexpr size_t MISSING_ASK{16};
+    static constexpr int64_t MISSING_SECONDS{30};
+    //! The last lock that it read, when it last asked, and whose turn it is among the peers
+    uint256 m_missing_cursor GUARDED_BY(cs_relock);
+    int64_t m_missing_asked_at GUARDED_BY(cs_relock){-MISSING_SECONDS};
+    size_t m_missing_turn GUARDED_BY(cs_relock){0};
 
     Uint256HashSet ProcessPendingInstantSendLocks(const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
                                                   const std::vector<instantsend::PendingISLockEntry>& pend)

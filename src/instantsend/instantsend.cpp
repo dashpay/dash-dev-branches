@@ -777,6 +777,12 @@ size_t CInstantSendManager::GetInstantSendLockCount() const
     return db.GetInstantSendLockCount();
 }
 
+std::vector<instantsend::InstantSendLockPtr> CInstantSendManager::GetBls12LocksAfter(const uint256& after, size_t max_read,
+                                                                                   uint256& last_read) const
+{
+    return db.GetBls12LocksAfter(after, max_read, last_read);
+}
+
 CInstantSendManager::Counts CInstantSendManager::GetCounts() const
 {
     Counts ret;

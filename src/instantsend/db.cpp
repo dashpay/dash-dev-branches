@@ -420,6 +420,31 @@ size_t CInstantSendDb::GetInstantSendLockCount() const
     return cnt;
 }
 
+std::vector<InstantSendLockPtr> CInstantSendDb::GetBls12LocksAfter(const uint256& after, size_t max_read,
+                                                                   uint256& last_read) const
+{
+    LOCK(cs_db);
+    auto it = std::unique_ptr<CDBIterator>(db->NewIterator());
+    auto key = std::make_tuple(std::string{DB_ISLOCK_BY_HASH}, after);
+    std::vector<InstantSendLockPtr> locks;
+    size_t read{0};
+    last_read.SetNull();
+    for (it->Seek(key); it->Valid(); it->Next()) {
+        decltype(key) current;
+        if (!it->GetKey(current) || std::get<0>(current) != DB_ISLOCK_BY_HASH) break;
+        const uint256& hash{std::get<1>(current)};
+        if (hash == after) continue;
+        if (read == max_read) return locks;
+        ++read;
+        last_read = hash;
+        // Not through the cache, which is for the locks that are asked for
+        const auto islock{GetInstantSendLockByHashInternal(hash, /*use_cache=*/false)};
+        if (islock != nullptr && islock->nVersion != InstantSendLock::BLS24_VERSION) locks.push_back(islock);
+    }
+    last_read.SetNull();
+    return locks;
+}
+
 InstantSendLockPtr CInstantSendDb::GetInstantSendLockByHashInternal(const uint256& hash, bool use_cache) const
 {
     AssertLockHeld(cs_db);

@@ -681,6 +681,7 @@ public:
     void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<LockSource> PeerLockSources() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     bool PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint256>& txids) override;
+    bool PeerAskPeerForTransaction(NodeId peer, const uint256& txid) override EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex);
     void PeerAskPeersForTransaction(const uint256& txid) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
     size_t PeerGetRequestedObjectCount(NodeId nodeid) const override
@@ -7248,6 +7249,15 @@ bool PeerManagerImpl::PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint25
         MakeAndPushMessage(*pnode, NetMsgType::GETDATA, invs);
         return true;
     });
+}
+
+bool PeerManagerImpl::PeerAskPeerForTransaction(NodeId peer, const uint256& txid)
+{
+    LOCK(cs_main);
+    if (State(peer) == nullptr) return false;
+    WITH_LOCK(m_object_request_mutex, m_object_request.ReceivedInv(peer, CInv(MSG_TX, txid), /*preferred=*/true,
+                                                                   GetTime<std::chrono::microseconds>()));
+    return true;
 }
 
 void PeerManagerImpl::PeerPushInventory(NodeId nodeid, const CInv& inv)

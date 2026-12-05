@@ -47,6 +47,7 @@ from test_framework.util import (
     assert_equal,
     assert_greater_than,
     force_finish_mnsync,
+    get_datadir_path,
     initialize_datadir,
 )
 
@@ -285,9 +286,29 @@ class Bls24OverlapTest(Bls24QuorumsTest):
         self.template_and_refusals(stayed, D - 1, bound)
         assert_equal(node.getblocktemplate()["height"], D)
 
+        # Three of the five masternodes come back without their mempools: of the four members of the quorum that
+        # locks on BLS24-509, which needs three, two or three have the locks of BLS12-381 and not the transactions.
+        # A member signs again for what is in its mempool, so until the members asked their peers for such
+        # transactions nothing of this test was locked again from here on.
+        self.log.info("Three masternodes lose their mempools and keep their locks")
+        lost = self.mninfo[:3]
+        for mn in lost:
+            self.stop_node(mn.nodeIdx)
+            os.remove(os.path.join(get_datadir_path(self.options.tmpdir, mn.nodeIdx), self.chain, "mempool.dat"))
+        for mn in lost:
+            self.start_masternode(mn)
+        for mn in lost:
+            self.connect_nodes(mn.nodeIdx, 0)
+        self.sync_blocks(connected)
+        for mn in lost:
+            assert_equal(mn.get_node(self).getrawmempool(), [])
+            assert_equal(self.lock_version(mn.get_node(self), txids[0]), 1)
+
         self.log.info("The deciding block: the quorums on BLS24-509 lock again what waits")
         self.mine_to(D)
         assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["signing_height"], S)
+        with lost[0].get_node(self).assert_debug_log(["which has a lock of BLS12-381 and is not here"], timeout=120):
+            self.bump_mocktime(31)
 
         def locked_again():
             self.bump_mocktime(1)

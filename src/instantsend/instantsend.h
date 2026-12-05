@@ -282,6 +282,9 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     size_t GetInstantSendLockCount() const;
+    //! CInstantSendDb::GetBls12LocksAfter
+    std::vector<instantsend::InstantSendLockPtr> GetBls12LocksAfter(const uint256& after, size_t max_read,
+                                                                   uint256& last_read) const;
 
     struct Counts {
         size_t m_verified{0};
