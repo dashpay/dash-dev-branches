@@ -163,6 +163,8 @@ void StartWallets(WalletContext& context)
 void FlushWallets(WalletContext& context)
 {
     for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) {
+        // The node shuts down: a scan that a wallet runs by itself ends here, before what it reads goes
+        pwallet->StopPQStatefulScan();
         if (CCoinJoinClientOptions::IsEnabled()) {
             // Stop CoinJoin, release keys
             Assert(pwallet->chain().coinJoinLoader())->FlushWallet(pwallet->GetName());

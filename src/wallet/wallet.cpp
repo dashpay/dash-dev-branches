@@ -2643,21 +2643,31 @@ bool CWallet::ScanForPQStatefulKeys()
 void CWallet::MaybeStartPQStatefulScan()
 {
     if (!HaveChain() || IsScanning() || !chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) return;
-    if (m_pq_scan_running.exchange(true)) return;
-    if (WITH_LOCK(cs_wallet, return !m_pq_spk_man || m_pq_spk_man->KeysWaitingForScan().empty())) {
-        m_pq_scan_running = false;
+    if (WITH_LOCK(cs_wallet, return !m_pq_spk_man || m_pq_spk_man->KeysWaitingForScan().empty())) return;
+    LOCK(m_pq_scan_mutex);
+    if (m_pq_scan_stopped || m_pq_scan_running) return;
+    // The one before has ended. If it did not complete (another scan held the wallet, a block
+    // could not be read), the next is tried after one call more than the time before.
+    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
+    if (m_pq_scan_failed.exchange(false)) {
+        m_pq_scan_failures = std::min(m_pq_scan_failures + 1, 60);
+        m_pq_scan_skip = m_pq_scan_failures;
+    }
+    if (m_pq_scan_skip > 0) {
+        --m_pq_scan_skip;
         return;
     }
-    // (the one before has ended, or the flag would not have been free)
-    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
+    m_pq_scan_running = true;
     m_pq_scan_thread = std::thread{&util::TraceThread, "pqscan", [this] {
-        ScanForPQStatefulKeys();
+        m_pq_scan_failed = !ScanForPQStatefulKeys();
         m_pq_scan_running = false;
     }};
 }
 
 void CWallet::StopPQStatefulScan()
 {
+    LOCK(m_pq_scan_mutex);
+    m_pq_scan_stopped = true;
     // (a scan that starts takes back an abort that came before it started)
     while (m_pq_scan_running) {
         AbortRescan();

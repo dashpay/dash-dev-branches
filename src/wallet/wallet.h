@@ -551,9 +551,17 @@ private:
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
     //! How far this wallet has read what the node recorded of signatures under named keys
     uint64_t m_pq_ledger_sequence GUARDED_BY(cs_wallet){0};
-    //! The scan that MaybeStartPQStatefulScan started, and whether it still runs
-    std::thread m_pq_scan_thread;
+    //! The scan that MaybeStartPQStatefulScan started, and whether it still runs. The thread
+    //! is started, and waited for, under m_pq_scan_mutex; the scan itself does not take it.
+    Mutex m_pq_scan_mutex;
+    std::thread m_pq_scan_thread GUARDED_BY(m_pq_scan_mutex);
+    //! No scan is started any more: the wallet is being unloaded, or the node shuts down
+    bool m_pq_scan_stopped GUARDED_BY(m_pq_scan_mutex){false};
+    //! After a scan that did not complete, the calls that pass before the next one is tried
+    int m_pq_scan_failures GUARDED_BY(m_pq_scan_mutex){0};
+    int m_pq_scan_skip GUARDED_BY(m_pq_scan_mutex){0};
     std::atomic<bool> m_pq_scan_running{false};
+    std::atomic<bool> m_pq_scan_failed{false};
     //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
     //! of them: all of them once the wallet is loaded.
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
@@ -677,6 +685,9 @@ public:
         // Should not have slots connected at this point.
         assert(NotifyUnload.empty());
         StopPQStatefulScan();
+        // (also a wallet whose load was refused: it named its keys while it was read)
+        LOCK(cs_wallet);
+        if (m_pq_spk_man) m_pq_spk_man->UnnameKeys();
     }
 
     /** Interface to assert chain access */
@@ -976,11 +987,12 @@ public:
      * Starts that scan in a thread of its own if keys wait for it, no scan runs, and the node
      * has an index of block filters, with which the scan reads a filter for a block and only
      * the blocks that match. Without the index it would read every block, which is left to
-     * the user (rescanblockchain).
+     * the user (rescanblockchain). After a scan that did not complete, the next is tried
+     * later each time, up to once an hour.
      */
-    void MaybeStartPQStatefulScan();
-    /** Stops such a scan and waits for its thread: the wallet is being unloaded. */
-    void StopPQStatefulScan();
+    void MaybeStartPQStatefulScan() EXCLUSIVE_LOCKS_REQUIRED(!m_pq_scan_mutex);
+    /** Stops such a scan, waits for its thread, and lets none start again: the wallet is being unloaded, or the node shuts down. */
+    void StopPQStatefulScan() EXCLUSIVE_LOCKS_REQUIRED(!m_pq_scan_mutex);
     /** Set the next time this wallet should resend transactions to 1-3hours from now, ~2 hours on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
     /** Return true if all conditions for periodically resending transactions are met. */
