@@ -312,6 +312,31 @@ class Bls24DeliveryTest(Bls24OverlapTest):
             assert_equal(set(mute.asked), {int(txid, 16) for txid in mine})
         n.disconnect_p2ps()
 
+        self.log.info("The eight peers that a node chose all say that they have no lock, and a peer that connected to it has them")
+        # A peer that answers that it has nothing has had its turn for the transaction and has settled nothing: when
+        # each of the eight has, the peers that connected to the node are asked. On a node that is done with its own
+        # case, as above.
+        n = victims["store"]
+        mine = [self.pay_from_deep(node.getnewaddress()) for _ in range(OWN)]
+        self.wait_for_instantlock(*mine, nodes=self.connected, timeout=120)
+        for txid in mine:
+            self.lock2[txid] = node.getislocks([txid])[0]
+            n.sendrawtransaction(node.getrawtransaction(txid))
+        liars = [n.add_outbound_p2p_connection(LockPeer(), p2p_idx=i, connection_type="outbound-full-relay") for i in range(8)]
+        honest = self.honest_peer(n, mine)
+        force_finish_mnsync(n)
+        seconds = self.seconds_to_locks(n, mine)
+        self.log.info(f"RESULT liars: the eight were asked for {[len(peer.asked) for peer in liars]} transactions, the peer that connected to the node for {len(set(honest.asked))}")
+        self.check("liars", n, mine, seconds, liars + [honest])
+        if not self.options.measure:
+            assert seconds is not None
+            # Each of the eight once for each transaction, two seconds apart, after the list of at most a minute ago
+            assert_greater_than(100, seconds)
+            for peer in liars:
+                assert_equal(sorted(peer.asked), sorted(int(txid, 16) for txid in mine))
+            assert_equal(set(honest.asked), {int(txid, 16) for txid in mine})
+        n.disconnect_p2ps()
+
         self.log.info("At the switch each node refuses the block that spends an input of a transaction it has the lock of")
         self.mine_to(S - 1)
         for name in names:

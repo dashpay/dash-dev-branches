@@ -135,11 +135,10 @@ private:
     //! The one list of what is asked for: transactions of this node's mempool, in the order of their hashes.
     //! Nothing is asked for, kept or queued under a transaction that only a peer has named.
     std::vector<uint256> m_fetch_queue GUARDED_BY(cs_relock);
-    //! ListAgain: transactions of the mempool whose unverified lock was dropped with its source, and how many
-    //! answered requests have named each since. After this many the peers have no lock of it. A subset of the
-    //! mempool: an entry goes when its transaction does, at the next list.
-    static constexpr int LIST_AGAIN_ANSWERS{3};
-    Uint256HashMap<int> m_list_again GUARDED_BY(cs_relock);
+    //! ListAgain: transactions of the mempool whose unverified lock was dropped with its source. Each until every
+    //! peer has been asked for it once (FetchStep): then the peers have no lock of it. A subset of the mempool: an
+    //! entry goes when its transaction does, at the next list.
+    Uint256HashSet m_list_again GUARDED_BY(cs_relock);
     //! What a peer was asked for and has not answered yet. It answers for a transaction with its lock or by
     //! naming it in a notfound, and is asked again when it has answered for each. One that has not after
     //! FETCH_ANSWER_SECONDS is not asked again for FETCH_SILENT_SECONDS, and what is left is asked of another
@@ -153,6 +152,15 @@ private:
     std::map<NodeId, FetchAsk> m_fetch_asks GUARDED_BY(cs_relock);
     std::map<NodeId, int64_t> m_fetch_silent_until GUARDED_BY(cs_relock);
     std::vector<uint256> m_fetch_unanswered GUARDED_BY(cs_relock);
+    //! The peers that have answered for a listed transaction that still waits: with a notfound, or with a lock
+    //! that was not taken. Each is asked for it once; the peers that connected to this node when every chosen peer
+    //! that answers has; and all of them again when all of them have, or this many.
+    static constexpr size_t MAX_FETCH_ANSWERED{32};
+    std::map<uint256, std::vector<NodeId>> m_fetch_answered GUARDED_BY(cs_relock);
+    //! The inbound peers that are still to be asked in this round through them, and whose turn it is: theirs or
+    //! the chosen peers'
+    std::vector<NodeId> m_fetch_inbound_round GUARDED_BY(cs_relock);
+    bool m_fetch_inbound_turn GUARDED_BY(cs_relock){false};
     NodeId m_fetch_last_peer GUARDED_BY(cs_relock){-1};
     size_t m_fetch_next GUARDED_BY(cs_relock){0};
     //! The last transaction of the list that was asked for: the list is in the order of the hashes
