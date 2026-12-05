@@ -384,8 +384,8 @@ static RPCHelpMan masternode_payments()
                             {
                                 {RPCResult::Type::OBJ, "", "",
                                 {
-                                    {RPCResult::Type::STR, "address", /*optional=*/true, "Payee address"},
-                                    {RPCResult::Type::STR, "pqAddress", /*optional=*/true, "Payee address if it is a post-quantum one, given instead of address"},
+                                    {RPCResult::Type::STR, "address", "Payee address if it is a key-hash or script-hash address, else empty"},
+                                    {RPCResult::Type::STR, "pqAddress", /*optional=*/true, "Payee address if it is a post-quantum one; address is empty then"},
                                     {RPCResult::Type::STR_HEX, "script", "Payee scriptPubKey"},
                                     {RPCResult::Type::NUM, "amount", "Amount received by this payee"},
                                 }},
@@ -489,7 +489,11 @@ static RPCHelpMan masternode_payments()
             UniValue obj(UniValue::VOBJ);
             CTxDestination dest;
             ExtractDestination(txout.scriptPubKey, dest);
-            obj.pushKV(std::holds_alternative<PQMerkleRoot>(dest) ? "pqAddress" : "address", EncodeDestination(dest));
+            // "address" is always there, and empty for a script that is no key-hash or
+            // script-hash address, as it is for any script that has none
+            const bool post_quantum{std::holds_alternative<PQMerkleRoot>(dest)};
+            obj.pushKV("address", post_quantum ? std::string{} : EncodeDestination(dest));
+            if (post_quantum) obj.pushKV("pqAddress", EncodeDestination(dest));
             obj.pushKV("script", HexStr(txout.scriptPubKey));
             obj.pushKV("amount", txout.nValue);
             payedPerMasternode += txout.nValue;
@@ -614,7 +618,7 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                     GetRpcResult("proTxHash"),
                     GetRpcResult("service", /*optional=*/true, /*override_name=*/"address"),
                     GetRpcResult("addresses"),
-                    GetRpcResult("payoutAddress", /*optional=*/true, /*override_name=*/"payee"),
+                    GetRpcResult("payoutAddress", /*optional=*/false, /*override_name=*/"payee"),
                     GetRpcResult("pqPayoutAddress", /*optional=*/true, /*override_name=*/"pqPayee"),
                     {RPCResult::Type::STR, "status", "Masternode status (human-readable string)"},
                     GetRpcResult("type_str", /*optional=*/false, /*override_name=*/"type"),
@@ -759,11 +763,14 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 return;
             obj.pushKV(strOutpoint, strInfo);
         } else if (strMode == "json" || strMode == "recent" || strMode == "evo") {
-            std::string strInfo = strprintf("%s %s %s %s %s %d %d %d %s %s %s %s", dmn.proTxHash.ToString(), strAddress,
-                                            payeeStr, pq_payees, dmnToStatus(dmn), dmn.pdmnState->nPoSePenalty,
+            std::string strInfo = strprintf("%s %s %s %s %d %d %d %s %s %s %s", dmn.proTxHash.ToString(), strAddress,
+                                            payeeStr, dmnToStatus(dmn), dmn.pdmnState->nPoSePenalty,
                                             dmnToLastPaidTime(dmn), dmn.pdmnState->nLastPaidHeight, ownerStr,
                                             EncodeDestination(PKHash(dmn.pdmnState->keyIDVoting)), collateralAddressStr,
                                             dmn.pdmnState->OperatorKey().ToString());
+            // What a filter is matched against is what it always was, with the post-quantum
+            // payees after it where there are any
+            if (!pq_payees.empty()) strInfo += " " + pq_payees;
             if (!strFilter.empty() && strInfo.find(strFilter) == std::string::npos &&
                 strOutpoint.find(strFilter) == std::string::npos)
                 return;
@@ -773,7 +780,9 @@ static RPCHelpMan masternodelist_helper(bool is_composite)
                 objMN.pushKV("address", dmn.pdmnState->netInfo->GetPrimary().ToStringAddrPort());
             }
             objMN.pushKV("addresses", GetNetInfoWithLegacyFields(*dmn.pdmnState, dmn.nType));
-            if (!legacy_payees.empty() || pq_payees.empty()) objMN.pushKV("payee", payeeStr);
+            // "payee" is always there: software that reads this object takes it for a required
+            // field, and one masternode without it would cost it the whole list.
+            objMN.pushKV("payee", payeeStr);
             if (!pq_payees.empty()) objMN.pushKV("pqPayee", pq_payees);
             objMN.pushKV("status", dmnToStatus(dmn));
             objMN.pushKV("type", std::string(GetMnType(dmn.nType).description));

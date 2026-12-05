@@ -189,14 +189,16 @@ class PQMasternodesTest(DashTestFramework):
         self.log.info("What prints a payee as an address keeps that field to the addresses it always held, and has another for this one")
         listed = node.masternodelist("json")
         (outpoint,) = [key for key, entry in listed.items() if entry["proTxHash"] == mover.proTxHash]
-        assert "payee" not in listed[outpoint]
+        # "payee" is there for every masternode, as software that reads the list expects, and says
+        # what the modes that print one string say of a masternode without a payee of the old kinds
+        assert_equal(listed[outpoint]["payee"], "UNKNOWN")
         assert_equal(listed[outpoint]["pqPayee"], pq_payout)
         for key, entry in listed.items():
             if key != outpoint:
                 assert "pqPayee" not in entry and not entry["payee"].startswith(pq_payout[:3]), entry
         for mode in ("evo", "recent"):
             for key, entry in node.masternodelist(mode).items():
-                assert_equal(("payee" in entry, entry.get("pqPayee")), (False, pq_payout) if key == outpoint else (True, None))
+                assert_equal((entry["payee"] == "UNKNOWN", entry.get("pqPayee")), (True, pq_payout) if key == outpoint else (False, None))
         assert_equal(node.masternodelist("pqpayee"), {outpoint: pq_payout})
         assert_equal(node.masternodelist("payee")[outpoint], "UNKNOWN")
         for mode in ("full", "info"):
@@ -211,7 +213,14 @@ class PQMasternodesTest(DashTestFramework):
         # (its line has what is left: the address of its operator's share)
         assert not any(payee.startswith(pq_payout[:2]) for line in winners.values() for payee in line.split(", ")), winners
         payments = [payee for block in node.masternode("payments", node.getbestblockhash(), -50) for m in block["masternodes"] for payee in m["payees"]]
-        assert all(("address" in payee) != ("pqAddress" in payee) for payee in payments)
+        # "address" is there for every payee, and empty where the script has no address of the old kinds
+        assert all("address" in payee for payee in payments)
+        assert all(payee["address"] == "" for payee in payments if "pqAddress" in payee)
+        assert not any(payee["address"].startswith(pq_payout[:3]) for payee in payments)
+        # A filter that spans the payee and the status of the line it is matched against finds what it always found
+        (other_outpoint, other_entry) = next((key, entry) for key, entry in listed.items() if key != outpoint)
+        assert_equal(list(node.masternodelist("json", f"{other_entry['payee']} {other_entry['status']}")), [other_outpoint])
+        assert_equal(list(node.masternodelist("json", f"UNKNOWN {listed[outpoint]['status']}")), [outpoint])
         for n in self.nodes:
             assert_equal(n.getpqinfo(), node.getpqinfo() | {"lockdown_signal": n.getpqinfo()["lockdown_signal"]})
 

@@ -191,7 +191,7 @@ class PQLockdownTest(BitcoinTestFramework):
         assert_equal(paid, {pq_payout, second_payout})
         winners = [payee for block in node.masternode("payments", node.getbestblockhash(), -3)
                    for masternode in block["masternodes"] for payee in masternode["payees"]]
-        assert any("pqAddress" in payee and "address" not in payee for payee in winners), winners
+        assert any("pqAddress" in payee and payee["address"] == "" for payee in winners), winners
 
         self.log.info("A window with too few signalling blocks does not lock the miners in")
         pq_funds = node.pqgetnewaddress()
