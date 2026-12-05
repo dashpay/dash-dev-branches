@@ -21,7 +21,7 @@ from test_framework.messages import NODE_BLOOM, NODE_HEADERS_COMPRESSED, NODE_NE
 from test_framework.p2p import MESSAGEMAP, P2PInterface, p2p_lock
 from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
-from test_framework.util import assert_equal, force_finish_mnsync
+from test_framework.util import assert_equal, force_finish_mnsync, p2p_port
 
 PQMN_HEIGHT = 140
 GRACE_BLOCKS = 4
@@ -247,8 +247,10 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(len(self.verified_as(second)), 1)
 
         self.log.info("... or, if it came back with the BLS key alone, at the block from which the lattice key is required")
-        self.connect_nodes(third.nodeIdx, 0)
-        self.wait_until(lambda: len(self.verified_as(third)) == 1)
+        # (its node may have connected again by itself in the meantime)
+        if not self.verified_as(third):
+            self.nodes[third.nodeIdx].addnode(f"127.0.0.1:{p2p_port(0)}", "onetry")
+        self.wait_until(lambda: len(self.verified_as(third)) == 1, timeout=60)
         assert "verified_pq_operator_key" not in self.verified_as(third)[0]
         with node.assert_debug_log(["that authenticated without the lattice key its entry names"], timeout=60):
             self.mine(GRACE_BLOCKS, sync=False)
