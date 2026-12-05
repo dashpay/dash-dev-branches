@@ -197,6 +197,25 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         signed = check("signrawtransactionwithwallet", lambda: budget.signrawtransactionwithwallet(funded)["hex"])
         again = check("the same transaction signed again", lambda: budget.signrawtransactionwithwallet(funded)["hex"], expect_none=True)
         assert_equal(again, signed)
+        # A copy of the signed transaction without its witnesses, which is what an RPC gives of a
+        # transaction unless it is asked for more, is not signed afresh: that would be another
+        # transaction with another txid, and another state of the key
+        without_witnesses = tx_from_hex(signed).serialize_without_witness().hex()
+        assert without_witnesses != signed
+
+        def refused_to_sign_again(sign):
+            result = sign(without_witnesses)
+            assert_equal(result["complete"], False)
+            assert_equal(result["hex"], without_witnesses)
+            assert_equal(len(result["errors"]), self.pq_inputs(node, signed))
+            for error in result["errors"]:
+                assert "already signed and its witness was stripped" in error["error"], error
+            return result["hex"]
+
+        check("a copy without its witnesses", lambda: refused_to_sign_again(budget.signrawtransactionwithwallet), expect_none=True)
+        check("the same with a key", lambda: refused_to_sign_again(lambda tx: node.signrawtransactionwithkey(tx, [])), expect_none=True)
+        again = check("the whole transaction signed again", lambda: budget.signrawtransactionwithwallet(signed)["hex"], expect_none=True)
+        assert_equal(again, signed)
         psbt = check("walletcreatefundedpsbt", lambda: budget.walletcreatefundedpsbt([], {self.dest: 1})["psbt"], expect_none=True)
         check("walletprocesspsbt that does not sign", lambda: budget.walletprocesspsbt(psbt, False)["psbt"], expect_none=True)
         processed = check("walletprocesspsbt", lambda: node.finalizepsbt(budget.walletprocesspsbt(psbt)["psbt"])["hex"])
