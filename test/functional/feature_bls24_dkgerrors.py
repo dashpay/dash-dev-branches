@@ -42,6 +42,12 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
             f"-bls24activationheight={ACTIVATION_HEIGHT}",
             f"-bls24switchdelay={SWITCH_DELAY}",
             "-llmqplatformbls24=none",
+            # A member that sends a message which the others refuse outright (a complaint that names too many) is
+            # scored 100 by each of them and disconnected. Every quorum type runs its DKG in the same blocks, so
+            # what that member sent for the other types in the same phase arrives or does not by which came
+            # first, and the framework waits for all of it. The faults here are judged by what the DKG does with
+            # them; the connections stay.
+            "-whitelist=noban@127.0.0.1",
         ]
         self.set_dash_test_params(6, 5, [args] * 6)
 
@@ -218,6 +224,9 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
                 text = log.read()
             assert "complaint about more members than the quorum has above its threshold, rejecting" in text
             assert "justified for" not in text
+            # The peer it came from is scored for it (and would be disconnected, were the peers of this test not
+            # whitelisted against that)
+            assert "banning node due to failed preverification" in text
         self.faulty_dkg(["commit-omit"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,
                         expected_commitments=2)
         self.faulty_dkg(["commit-lie"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,
