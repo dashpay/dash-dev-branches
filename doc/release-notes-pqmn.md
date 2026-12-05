@@ -76,7 +76,8 @@ Seeds:
   the node's seed directory (`pqseeds` in the data directory of the network, or `-pqseeddir`).
   The name is a file name and nothing else: no path, no `..`, and the file must be a regular
   file, not a link. `-masternodepqkey` in the node's own configuration also takes
-  `file:<absolute path>`, and may point at a link (a mounted secret). With hex a seed is in the shell history and in the process list;
+  `file:<absolute path>`, and a file it names in either form may be a link (a mounted
+  secret is one). With hex a seed is in the shell history and in the process list;
   `dash-cli -stdin` and the seed directory avoid both. `protx` and `gobject` commands are kept
   out of the GUI console history.
 - `protx pq_keygen` returns the seed of a key it makes. Given a seed it returns the public key
@@ -144,8 +145,8 @@ alone.
 
 InstantSend: a transaction that gives a collateral a withdrawal address conflicts with an
 InstantSend lock on a spend of that collateral as a second spend would, in the mempool and in
-a block. A spend of a collateral that has an address is never locked: it is confirmed by a
-block.
+a block. A spend of a collateral that has an address is never locked, also not after it is
+mined: it is confirmed by a block.
 
 New RPCs: `protx pq_keygen`, `pq_sign`, `pq_pop`, `pq_pop_registration`, `pq_key`,
 `pq_status`, `pq_register`, `pq_register_operator`, `pq_withdrawal_consent`,

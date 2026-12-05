@@ -48,7 +48,7 @@ class msg_mnauth_raw:
         return f"msg_mnauth_raw({len(self.data)} bytes)"
 
 
-MESSAGEMAP[b"mnauth"] = msg_mnauth_raw
+MESSAGEMAP[b"mnauth"] = msg_mnauth_raw  # type: ignore[assignment]
 
 
 class Relay(P2PInterface):
@@ -186,7 +186,20 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("From then on a mnauth without the lattice signature authenticates nobody")
         self.mine(required_height - 1 - node.getblockcount())
         assert_equal(len(self.verified_as(first)), 1)
-        self.mine()
+        # With this block every peer drops the masternode's connections, some seconds later. The
+        # sync of the framework wants a peer on every node, so the block is waited for here.
+        self.mine(sync=False)
+        first_node = self.nodes[first.nodeIdx]
+
+        def has_the_block():
+            if first_node.getbestblockhash() == node.getbestblockhash():
+                return True
+            if not first_node.getpeerinfo():
+                self.connect_nodes(first.nodeIdx, 0)
+            return False
+
+        self.wait_until(has_the_block)
+        self.wait_until(lambda: all(n.getbestblockhash() == node.getbestblockhash() for n in self.nodes))
         self.disconnect_nodes(0, first.nodeIdx)
         self.connect_nodes(first.nodeIdx, 0)
         self.wait_until(lambda: self.log_count(NO_LATTICE_SIGNATURE) == 1)
@@ -258,10 +271,19 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(len(self.verified_as(second)), 1)
 
         self.log.info("... or, if it came back with the BLS key alone, at the block from which the lattice key is required")
-        # (its node may have connected again by itself in the meantime)
-        if not self.verified_as(third):
-            self.nodes[third.nodeIdx].addnode(f"127.0.0.1:{p2p_port(0)}", "onetry")
-        self.wait_until(lambda: len(self.verified_as(third)) == 1, timeout=60)
+        # Its node may have connected again by itself in the meantime. If not it is asked to, once
+        # its own end of the closed connection is gone: until then it takes itself for connected.
+        third_node, controller_address = self.nodes[third.nodeIdx], f"127.0.0.1:{p2p_port(0)}"
+
+        def connected_again():
+            if self.verified_as(third):
+                return True
+            if not any(peer["addr"] == controller_address for peer in third_node.getpeerinfo()):
+                third_node.addnode(controller_address, "onetry")
+            return False
+
+        self.wait_until(connected_again, timeout=60)
+        assert_equal(len(self.verified_as(third)), 1)
         assert "verified_pq_operator_key" not in self.verified_as(third)[0]
         with node.assert_debug_log(["that authenticated without the lattice key its entry names"], timeout=60):
             self.mine(third_required_height - node.getblockcount(), sync=False)

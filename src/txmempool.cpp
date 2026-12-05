@@ -650,7 +650,7 @@ bool CTxMemPool::IsLatticeProviderTx(const CTransaction& tx)
     if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) return true;
     if (tx.nType != TRANSACTION_PROVIDER_REGISTER) return false;
     const auto registration{GetTxPayload<CProRegTx>(tx)};
-    return registration && (!registration->pqKeys.empty() || !registration->pqMoveAuth.IsNull());
+    return registration && registration->HasPqSection();
 }
 
 bool CTxMemPool::HasPqOperatorKeyConflict(const CTransaction& tx, const std::vector<CTransactionRef>& leaving) const

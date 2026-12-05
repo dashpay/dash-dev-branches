@@ -156,13 +156,14 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
         def rotation_to(key, by, fee=0, masternode=mn):
             return owner_update_raw(node, bank, masternode, by, [key.entry(node, ANCHOR_PROTX, hash_to_bytes(masternode.pro_tx_hash))], fee=fee)
 
-        next_owner_key = PqKey(node, ROLE_OWNER)
-        self.bump_mocktime(1)
-        assert_equal(node.submitblock(block_with(node, rotation_to(next_owner_key, new_owner_key))), None)
-        last_owner_key = PqKey(node, ROLE_OWNER)
+        next_owner_key, last_owner_key = PqKey(node, ROLE_OWNER), PqKey(node, ROLE_OWNER)
+        rotation_in_block = rotation_to(next_owner_key, new_owner_key)
+        # (both made before the block: a coin the block makes is no input for a node that is behind it)
         by_next_key = rotation_to(last_owner_key, next_owner_key, fee=30000)
-        by_next_key_txid = node.sendrawtransaction(by_next_key)
         unlisted = rotation_to(PqKey(node, ROLE_OWNER), next_owner_key, fee=30000, masternode=SimpleNamespace(pro_tx_hash="ab" * 32))
+        self.bump_mocktime(1)
+        assert_equal(node.submitblock(block_with(node, rotation_in_block)), None)
+        by_next_key_txid = node.sendrawtransaction(by_next_key)
         peer = behind.add_p2p_connection(P2PInterface())
         for raw, reason in ((by_next_key, "bad-protx-pq-auth"), (unlisted, "bad-protx-hash")):
             with behind.assert_debug_log([reason], unexpected_msgs=["Misbehaving"]):
