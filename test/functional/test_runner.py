@@ -130,6 +130,8 @@ BASE_SCRIPTS = [
     'feature_pqmn_mempool.py',
     'feature_pqmn_dkg_grace.py',
     'feature_pqmn_deadline.py',
+    'feature_pqmn_deadline_rotation.py',
+    'feature_pqmn_operator_key_unique.py',
     'feature_masternode_shares.py',
     'feature_llmq_signing.py --spork21', # NOTE: needs dash_hash to pass
     'feature_llmq_simplepose_capabilities.py --disable-spork23', # NOTE: needs dash_hash to pass
