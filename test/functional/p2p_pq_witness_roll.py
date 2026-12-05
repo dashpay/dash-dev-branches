@@ -47,15 +47,10 @@ class PQWitnessRollTest(BitcoinTestFramework):
     def crosses(self, sender, label):
         """A payment made on one end reaches the pool of every node, and a block with it every node."""
         txid = sender.sendtoaddress(sender.getnewaddress(), Decimal("0.1"))
-
-        def in_every_pool():
-            # An announcement goes out a while after the transaction came in
-            self.bump_mocktime(30)
-            return all(txid in node.getrawmempool() for node in self.nodes)
-
-        self.wait_until(in_every_pool, timeout=60)
-        block = self.generate(self.nodes[0], 1, sync_fun=self.no_op)[0]
-        self.wait_until(lambda: all(node.getbestblockhash() == block for node in self.nodes), timeout=60)
+        self.sync_mempools(timeout=60)
+        assert all(txid in node.getrawmempool() for node in self.nodes)
+        block = self.generate(self.nodes[0], 1, sync_fun=lambda: self.sync_blocks(timeout=60))[0]
+        assert all(node.getbestblockhash() == block for node in self.nodes)
         self.log.info(f"  {label}: a payment and its block reached every node")
 
     def run_test(self):
@@ -88,26 +83,19 @@ class PQWitnessRollTest(BitcoinTestFramework):
         self.log.info("A spend of a post-quantum output crosses the network with its witness")
         address = far.pqgetnewaddress()
         paid = far.sendtoaddress(address, 2)
-        self.reached_miner(paid)
+        self.sync_mempools(timeout=60)
         self.generate(miner, 1, sync_fun=self.sync_blocks)
         vout = next(o["n"] for o in far.gettransaction(paid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == address)
         raw = far.createrawtransaction([{"txid": paid, "vout": vout}], {far.getnewaddress(): Decimal("1.999")})
         signed = far.signrawtransactionwithwallet(raw)
         assert_equal(signed["complete"], True)
         spend = far.sendrawtransaction(signed["hex"])
-        self.reached_miner(spend)
+        self.sync_mempools(timeout=60)
         with_witness = miner.getrawtransaction(spend, True)
         assert "txinwitness" in with_witness["vin"][0]
         block = self.generate(miner, 1, sync_fun=self.sync_blocks)[0]
         assert_equal(far.getblock(block, 1)["witnesses"], True)
         assert spend in far.getblock(block, 1)["tx"]
-
-    def reached_miner(self, txid):
-        def there():
-            self.bump_mocktime(30)
-            return txid in self.nodes[0].getrawmempool()
-
-        self.wait_until(there, timeout=60)
 
 
 if __name__ == '__main__':

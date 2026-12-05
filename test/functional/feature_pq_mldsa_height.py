@@ -144,7 +144,7 @@ class PQMlDsaHeightTest(BitcoinTestFramework):
         # The wallet holds addresses with an ML-DSA leaf that nobody checks now, and says so
         warnings = node.pqgetwalletinfo()["warnings"]
         assert_equal(len(warnings), 1)
-        assert "has given out 1 addresses of the type mldsa" in warnings[0], warnings
+        assert "has given out addresses of the type mldsa (1)" in warnings[0], warnings
         self.stop_node(0)
         node.assert_start_raises_init_error(
             extra_args=PQ_ARGS + [f"-pqmldsaheight={MLDSA_HEIGHT}"],

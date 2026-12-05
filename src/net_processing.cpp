@@ -7175,6 +7175,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
     {
         LOCK(cs_main);
         CNodeState& state{*Assert(State(pto->GetId()))};
+        const uint32_t tx_flag{TxFetchFlag(*pto)};
         for (const CInv& inv : requestable) {
             if (AlreadyHave(inv)) {
                 // We have already seen this object, no need to download. This is for belated
@@ -7184,7 +7185,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 continue;
             }
             LogPrint(BCLog::NET, "Requesting %s peer=%d\n", inv.ToString(), pto->GetId());
-            vGetData.push_back(inv.IsMsgTx() || inv.IsMsgDstx() ? CInv{inv.type | TxFetchFlag(*pto), inv.hash} : inv);
+            vGetData.push_back(inv.IsMsgTx() || inv.IsMsgDstx() ? CInv{inv.type | tx_flag, inv.hash} : inv);
             requested.push_back(inv);
             if (vGetData.size() >= MAX_GETDATA_SZ) {
                 MakeAndPushMessage(*pto, NetMsgType::GETDATA, vGetData);

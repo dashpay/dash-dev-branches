@@ -25,6 +25,7 @@
 #include <test/util/net.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
+#include <txmempool.h>
 #include <util/chaintype.h>
 #include <util/check.h>
 #include <validation.h>
@@ -189,4 +190,11 @@ FUZZ_TARGET(process_message_witness, .init = initialize_process_message_witness)
     }
     SyncWithValidationInterfaceQueue();
     g_setup->m_node.connman->StopNodes();
+    // The next input meets the pool as this one met it: a spend that stayed would refuse
+    // every later spend of its coin
+    CTxMemPool& pool{*Assert(g_setup->m_node.mempool)};
+    for (const TxMempoolInfo& info : pool.infoAll()) {
+        LOCK2(::cs_main, pool.cs);
+        pool.removeRecursive(*info.tx, MemPoolRemovalReason::MANUAL);
+    }
 }
