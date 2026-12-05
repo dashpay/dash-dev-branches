@@ -41,6 +41,8 @@ from feature_bls24_quorums import (
 # Transactions that do not exist, named by one peer at a time
 JUNK = 4096
 OWN = 4
+# More than one request for locks names (48)
+MANY = 60
 # What a node holds of one connection before its chain has decided, of four times as many in all
 HELD_PER_PEER = 4096
 
@@ -335,6 +337,24 @@ class Bls24DeliveryTest(Bls24OverlapTest):
             for peer in liars:
                 assert_equal(sorted(peer.asked), sorted(int(txid, 16) for txid in mine))
             assert_equal(set(honest.asked), {int(txid, 16) for txid in mine})
+        n.disconnect_p2ps()
+
+        self.log.info("A chosen peer that has answered for everything that is left passes its turn to the next")
+        # Two chosen peers and more transactions than one request names. The first peer says that it has no lock,
+        # the second has them all. When the second has delivered what it was asked for, what is left is what the
+        # first has answered for and the second was not asked for yet, and the turn is the first's.
+        n = victims["named"]
+        many = [self.pay_from_deep(node.getnewaddress()) for _ in range(MANY)]
+        self.wait_for_instantlock(*many, nodes=self.connected, timeout=240)
+        for txid in many:
+            self.lock2[txid] = node.getislocks([txid])[0]
+            n.sendrawtransaction(node.getrawtransaction(txid))
+        liar = n.add_outbound_p2p_connection(LockPeer(), p2p_idx=0, connection_type="outbound-full-relay")
+        honest = self.honest_peer(n, many, outbound_index=1)
+        force_finish_mnsync(n)
+        seconds = self.seconds_to_locks(n, many)
+        self.log.info(f"RESULT turn: the peer without locks was asked for {len(set(liar.asked))} transactions, the peer that has them for {len(set(honest.asked))}")
+        self.check("turn", n, many, seconds, [liar, honest])
         n.disconnect_p2ps()
 
         self.log.info("At the switch each node refuses the block that spends an input of a transaction it has the lock of")

@@ -913,42 +913,54 @@ void NetInstantSend::FetchStep()
 
         const auto ask_in_turn = [&](const std::vector<NodeId>& free) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
             if (free.empty()) return;
-            const auto next{std::upper_bound(free.begin(), free.end(), m_fetch_last_peer)};
-            const NodeId id{next != free.end() ? *next : free.front()};
-            const auto asks = [&](const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
-                if (!WaitsForBls24Lock(txid)) return false;
-                const auto it{m_fetch_answered.find(txid)};
-                if (it == m_fetch_answered.end() || !among(it->second, id)) return true;
-                // It has answered for this one. Again when every peer has, as the lock may have been made since
-                if (it->second.size() < std::min(answering, MAX_FETCH_ANSWERED)) return false;
-                if (it->second.size() < MAX_FETCH_ANSWERED &&
-                    std::any_of(sources.begin(), sources.end(), [&](const auto& source) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
-                        return m_fetch_silent_until.count(source.id) == 0 && !among(it->second, source.id);
-                    })) {
-                    return false;
+            const size_t first{
+                static_cast<size_t>(std::upper_bound(free.begin(), free.end(), m_fetch_last_peer) - free.begin())};
+            // Every peer in turn is offered the same stretch of the list: one that has answered for all of it
+            // passes its turn to the next, and does not keep it
+            const size_t from{m_fetch_next};
+            const uint256 cursor{m_fetch_cursor};
+            for (size_t turn{0}; turn < free.size(); ++turn) {
+                const NodeId id{free[(first + turn) % free.size()]};
+                const auto asks = [&](const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
+                    const auto it{m_fetch_answered.find(txid)};
+                    if (it == m_fetch_answered.end() || !among(it->second, id)) return WaitsForBls24Lock(txid);
+                    // It has answered for this one. Again when every peer has, as the lock may have been made since
+                    if (it->second.size() < std::min(answering, MAX_FETCH_ANSWERED)) return false;
+                    if (it->second.size() < MAX_FETCH_ANSWERED &&
+                        std::any_of(sources.begin(), sources.end(),
+                                    [&](const auto& source) EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
+                                        return m_fetch_silent_until.count(source.id) == 0 && !among(it->second, source.id);
+                                    })) {
+                        return false;
+                    }
+                    if (!WaitsForBls24Lock(txid)) return false;
+                    // One that is listed only because its lock was dropped with its source has been asked of everyone
+                    m_list_again.erase(txid);
+                    m_fetch_answered.erase(it);
+                    return true;
+                };
+                // What a peer left unanswered first, then through the list from where the last request ended: a
+                // stretch of it in a step, so that a long list of which the peers have answered for most is not
+                // gone through whole every two seconds
+                for (auto it = m_fetch_unanswered.rbegin();
+                     it != m_fetch_unanswered.rend() && txids.size() < FETCH_BATCH; ++it) {
+                    if (asks(*it)) txids.push_back(*it);
                 }
-                // One that is listed only because its lock was dropped with its source has been asked of everyone
-                m_list_again.erase(txid);
-                m_fetch_answered.erase(it);
-                return true;
-            };
-            // What a peer left unanswered first, then through the list from where the last request ended: a
-            // stretch of it in a step, so that a long list of which this peer has answered for most is not gone
-            // through whole every two seconds
-            for (auto it = m_fetch_unanswered.rbegin(); it != m_fetch_unanswered.rend() && txids.size() < FETCH_BATCH;
-                 ++it) {
-                if (asks(*it)) txids.push_back(*it);
+                m_fetch_next = from;
+                m_fetch_cursor = cursor;
+                const size_t look{std::min(m_fetch_queue.size(), FETCH_LOOK)};
+                for (size_t looked{0}; looked < look && txids.size() < FETCH_BATCH; ++looked) {
+                    if (m_fetch_next >= m_fetch_queue.size()) m_fetch_next = 0;
+                    const uint256& txid{m_fetch_queue[m_fetch_next++]};
+                    m_fetch_cursor = txid;
+                    if (asks(txid)) txids.push_back(txid);
+                }
+                if (txids.empty()) continue;
+                peer = id;
+                m_fetch_last_peer = id;
+                return;
             }
-            const size_t look{std::min(m_fetch_queue.size(), FETCH_LOOK)};
-            for (size_t looked{0}; looked < look && txids.size() < FETCH_BATCH; ++looked) {
-                if (m_fetch_next >= m_fetch_queue.size()) m_fetch_next = 0;
-                const uint256& txid{m_fetch_queue[m_fetch_next++]};
-                m_fetch_cursor = txid;
-                if (asks(txid)) txids.push_back(txid);
-            }
-            if (txids.empty()) return;
-            peer = id;
-            m_fetch_last_peer = id;
+            // Nobody is to be asked for anything of this stretch: the next step looks at the next
         };
         const auto ask_inbound_of_what_is_left = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_relock) {
             if (chosen.empty() || inbound_free.empty()) return;
