@@ -56,6 +56,7 @@ class BIP66Test(BitcoinTestFramework):
             '-dip3params=9000:9000',
             '-testactivationheight=v20@9000', # due to changes in CbTx
             '-testactivationheight=mn_rr@9000', # due to changes in CbTx
+            '-permitp2pk',  # the RAW_P2PK MiniWallet pays to P2PK outputs
         ]]
         self.setup_clean_chain = True
         self.rpc_timeout = 240

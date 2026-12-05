@@ -413,6 +413,7 @@ CTxMemPool::CTxMemPool(const Options& opts)
       m_min_relay_feerate{opts.min_relay_feerate},
       m_dust_relay_feerate{opts.dust_relay_feerate},
       m_permit_bare_multisig{opts.permit_bare_multisig},
+      m_permit_p2pk{opts.permit_p2pk},
       m_max_datacarrier_bytes{opts.max_datacarrier_bytes},
       m_require_standard{opts.require_standard},
       m_address_index_enabled{opts.address_index_enabled},
@@ -1402,6 +1403,21 @@ void CTxMemPool::removeExpiredAssetUnlock(int nBlockHeight)
     for (const auto& item: mapAssetUnlockExpiry) {
         if (item.second < nBlockHeight) {
             entries.push_back(get(item.first));
+        }
+    }
+    for (const auto& tx : entries) {
+        removeRecursive(*tx, MemPoolRemovalReason::EXPIRY);
+    }
+}
+
+void CTxMemPool::removeInvalidMNHFSignals(const std::function<bool(const CTransaction&)>& invalid)
+{
+    AssertLockHeld(cs);
+    std::vector<CTransactionRef> entries;
+    for (const auto& entry : mapTx) {
+        const CTransaction& tx = entry.GetTx();
+        if (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_MNHF_SIGNAL && invalid(tx)) {
+            entries.push_back(entry.GetSharedTx());
         }
     }
     for (const auto& tx : entries) {

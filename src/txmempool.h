@@ -38,6 +38,7 @@
 #include <boost/multi_index_container.hpp>
 
 #include <atomic>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -459,6 +460,7 @@ public:
     const CFeeRate m_min_relay_feerate;
     const CFeeRate m_dust_relay_feerate;
     const bool m_permit_bare_multisig;
+    const bool m_permit_p2pk;
     const std::optional<unsigned> m_max_datacarrier_bytes;
     const bool m_require_standard;
     const bool m_address_index_enabled;
@@ -533,6 +535,8 @@ public:
     void removeProTxConflicts(const CTransaction& tx, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Remove the MNHF signals for which invalid() returns true, with their descendants */
+    void removeInvalidMNHFSignals(const std::function<bool(const CTransaction&)>& invalid) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that
      *  masternode. Decided against the current list rather than isKeyChangeProTx, which records the list
      *  at admission and goes stale when a reorg changes the key under a transaction staying in the pool. */

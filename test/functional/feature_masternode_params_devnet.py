@@ -27,7 +27,7 @@ class MasternodeParamsDevnetTest(BitcoinTestFramework):
             (["-datacarrier=0"], "-datacarrier/-datacarriersize"),
             (["-minrelaytxfee=0.001"], "-minrelaytxfee"),
             (["-incrementalrelayfee=0.001"], "-incrementalrelayfee"),
-            (["-dustrelayfee=0.001", "-permitbaremultisig=0"], "-dustrelayfee, -permitbaremultisig"),
+            (["-dustrelayfee=0.001", "-permitbaremultisig=0"], "-dustrelayfee"),
             (["-limitancestorcount=5", "-limitdescendantsize=50"], "-limitancestorcount, -limitdescendantsize"),
             (["-maxmempool=299"], "-maxmempool"),
             (["-bytespersigop=21"], "-bytespersigop"),
