@@ -356,12 +356,15 @@ std::optional<std::string> PQScriptPubKeyMan::CannotSignReason() const
 {
     LOCK(m_wallet_mutex);
     if (!m_meta) return std::nullopt;
-    if (m_cannot_sign) return *m_cannot_sign;
+    // What was found holds until the wallet has other descriptors, or is locked or unlocked
+    const bool locked{m_storage.IsLocked(/*fForMixing=*/false)};
+    if (m_cannot_sign && m_cannot_sign->locked == locked) return m_cannot_sign->reason;
+    const auto found{[&](std::optional<std::string> reason) {
+        m_cannot_sign = CannotSign{locked, reason};
+        return reason;
+    }};
     const auto scheme{KeyScheme()};
-    if (scheme == PQKeyScheme::UNKNOWN) {
-        m_cannot_sign = strprintf("its derivation scheme (%u) is of a later version than this one", m_meta->scheme);
-        return *m_cannot_sign;
-    }
+    if (scheme == PQKeyScheme::UNKNOWN) return found(strprintf("its derivation scheme (%u) is of a later version than this one", m_meta->scheme));
     bool own_seed{false};
     if (scheme == PQKeyScheme::BIP32_BRANCH) {
         platformkeys::ExtKey256 branch;
@@ -371,15 +374,10 @@ std::optional<std::string> PQScriptPubKeyMan::CannotSignReason() const
         own_seed = OwnRoot(root);
         memory_cleanse(root.data(), root.size());
     }
-    if (own_seed) {
-        m_cannot_sign = std::optional<std::string>{};
-        return std::nullopt;
-    }
     // Not told apart while the wallet is locked: no seed can be read then, and the coins of a
-    // locked wallet are spendable once it is unlocked. Asked again at the next call.
-    if (m_storage.IsLocked(/*fForMixing=*/false)) return std::nullopt;
-    m_cannot_sign = std::string{"the wallet does not hold the seed it was made from"};
-    return *m_cannot_sign;
+    // locked wallet are spendable once it is unlocked
+    if (own_seed || locked) return found(std::nullopt);
+    return found(std::string{"the wallet does not hold the seed it was made from"});
 }
 
 std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id) const
@@ -602,6 +600,8 @@ bool PQScriptPubKeyMan::CommitLoad()
 {
     LOCK(m_wallet_mutex);
     if (std::exchange(m_load_committed, true)) return true;
+    // (every descriptor of the wallet is loaded now)
+    m_cannot_sign.reset();
     bool recorded{true};
     if (m_load_is_copy) {
         // This file is a copy made by backupwallet, or the wallet stopped while making one. The

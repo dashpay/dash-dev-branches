@@ -1621,6 +1621,19 @@ void CWallet::FollowEcdsaRetirement()
     // asked about every payment that is in no block, and what it refuses for the retirement
     // is put aside.
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
+    // A wallet that does not broadcast sends its node nothing. It asks all the same: the node
+    // only tries the payment, and nothing is added to a mempool.
+    if (!GetBroadcastTransactions()) {
+        std::vector<uint256> refused;
+        for (const auto& [txid, wtx] : mapWallet) {
+            if (!wtx.isUnconfirmed() || wtx.InMempool() || wtx.IsCoinBase() || IsTxLockedByInstantSend(wtx)) continue;
+            if (chain().refusedForEcdsaRetirement(wtx.tx) || SpendsFromLostToEcdsaRetirement(wtx)) refused.push_back(txid);
+        }
+        for (const uint256& txid : refused) {
+            WalletLogPrintf("Transaction %s rests on ECDSA alone, which is retired, or spends from one that does: abandoning it\n", txid.ToString());
+            AbandonLostToEcdsaRetirement(txid);
+        }
+    }
     // The wallet hears of the blocks of a reorganisation one by one, after the node has made
     // it, and a payment that a block of the chain that was left had taken counts as in a
     // block until the wallet has heard that the block is gone. So the node is asked at every
@@ -5351,9 +5364,6 @@ void CWallet::AddScriptPubKeyMan(const uint256& id, std::unique_ptr<ScriptPubKey
 
     // Update birth time if needed
     MaybeUpdateBirthTime(spkm->GetTimeFirstKey());
-    // The seed of the post-quantum keys is looked for in every descriptor
-    LOCK(cs_wallet);
-    if (m_pq_spk_man) m_pq_spk_man->SeedSourcesChanged();
 }
 
 void CWallet::SetupLegacyScriptPubKeyMan()
@@ -5767,6 +5777,8 @@ ScriptPubKeyMan* CWallet::AddWalletDescriptor(WalletDescriptor& desc, const Flat
         const CKey& key = entry.second;
         spk_man->AddDescriptorKey(key, key.GetPubKey());
     }
+    // The seed of the post-quantum keys is looked for in every descriptor: one may hold it now
+    if (m_pq_spk_man) m_pq_spk_man->SeedSourcesChanged();
 
     // Top up key pool, the manager will generate new scriptPubKeys internally
     if (!spk_man->TopUp()) {

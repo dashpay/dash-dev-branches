@@ -211,7 +211,7 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::STR, "stateful_waiting", /*optional=*/true, "Why SHRINCS keys sign on the stateless path for now although stateful signing is allowed: what the wallet waits for"},
                 {RPCResult::Type::NUM, "stateful_scan_waiting", /*optional=*/true, "How many addresses were made after stateful signing was turned on and sign on the stateless path until the chain since then has been looked through for them: another copy of the wallet could have used them first"},
                 {RPCResult::Type::NUM, "stateful_scan_from", /*optional=*/true, "The height to give rescanblockchain for those addresses. With -blockfilterindex the wallet does this itself when it is loaded"},
-                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed, also one that this version does not know (see warnings). Absent while a wallet whose records an earlier version wrote has not been unlocked"},
+                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed, also one that this version does not know (see warnings). Absent while a wallet whose records an earlier version wrote has not been unlocked, and for such records of a seed that the wallet does not hold"},
                 {RPCResult::Type::STR, "cannot_sign", /*optional=*/true, "If this version cannot sign for the coins at this wallet's post-quantum addresses: why. They are not spendable and are not chosen for a payment"},
                 {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes and hands out addresses in this wallet. Not for an earlier derivation, where it signs for the addresses there are so that the coins can be moved to another wallet, and not when the wallet's seed was replaced since its post-quantum addresses were made"},
                 {RPCResult::Type::ARR, "warnings", /*optional=*/true, "What needs attention", {{RPCResult::Type::STR, "", ""}}},
@@ -263,16 +263,20 @@ RPCHelpMan pqgetwalletinfo()
         result.pushKV("stateful_scan_waiting", static_cast<uint64_t>(man->KeysWaitingForScan().size()));
         result.pushKV("stateful_scan_from", *scan_from);
     }
+    const auto cannot_sign{man->CannotSignReason()};
     if (const auto scheme{man->KeyScheme()}; scheme && *scheme != PQKeyScheme::UNKNOWN) {
-        result.pushKV("key_scheme", static_cast<int>(*scheme));
+        // Records without a number, of a seed that the wallet does not hold, are of a scheme
+        // that cannot be told: none is named
+        const bool told{!cannot_sign || man->RecordedSchemeNumber() != static_cast<uint8_t>(PQKeyScheme::UNKNOWN)};
+        if (told) result.pushKV("key_scheme", static_cast<int>(*scheme));
         bilingual_str why_not;
         result.pushKV("key_scheme_makes_addresses", man->MayMakeAddresses(why_not));
     } else if (scheme) {
         // A number this version does not know: it is said, with what follows from it
-        result.pushKV("key_scheme", static_cast<int>(*Assert(man->RecordedSchemeNumber())));
+        result.pushKV("key_scheme", static_cast<int>(*CHECK_NONFATAL(man->RecordedSchemeNumber())));
         result.pushKV("key_scheme_makes_addresses", false);
     }
-    if (const auto reason{man->CannotSignReason()}) result.pushKV("cannot_sign", *reason);
+    if (cannot_sign) result.pushKV("cannot_sign", *cannot_sign);
     UniValue warnings(UniValue::VARR);
     for (const std::string& warning : man->Warnings()) warnings.push_back(warning);
     result.pushKV("warnings", warnings);

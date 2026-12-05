@@ -501,7 +501,11 @@ private:
     //! The branch the keys of PQKeyScheme::BIP32_BRANCH derive from, under the master key the records name
     bool OwnLegacyBranch(platformkeys::ExtKey256& branch) const;
     //! What CannotSignReason() found last: nullopt if it has not been asked since the sources changed
-    mutable std::optional<std::optional<std::string>> m_cannot_sign;
+    struct CannotSign {
+        bool locked;
+        std::optional<std::string> reason;
+    };
+    mutable std::optional<CannotSign> m_cannot_sign;
     const uint32_t m_coin_type;
     const unsigned int m_keypool_size;
     const fs::path m_permit_dir;

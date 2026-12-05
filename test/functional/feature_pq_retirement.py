@@ -395,7 +395,7 @@ class PQRetirementTest(BitcoinTestFramework):
             n.invalidateblock(boundary)
             assert_equal(n.getpqinfo()["ecdsa_retired"], False)
         self.wait_until(lambda: owed_put_aside() == [False, False])
-        self.generateblock(node, node.getnewaddress(), [legacy_node.gettransaction(owed_txid)["hex"]], sync_fun=lambda: self.sync_blocks(self.net()))
+        given_up = self.generateblock(node, node.getnewaddress(), [legacy_node.gettransaction(owed_txid)["hex"]], sync_fun=lambda: self.sync_blocks(self.net()))["hash"]
         assert_equal((node.getblockcount(), node.getpqinfo()["ecdsa_retired"]), (retirement_height - 1, True))
         self.wait_until(lambda: [wallet.gettransaction(owed_txid)["confirmations"] for wallet in (legacy_node, third)] == [1, 1])
         for n in self.net():
@@ -412,6 +412,33 @@ class PQRetirementTest(BitcoinTestFramework):
             assert_equal((entry["confirmations"], entry.get("abandoned_for")), (0, "ecdsa-retirement"))
         assert_equal(legacy_node.getbalances()["mine"]["trusted"], spendable_before)
         assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
+        self.assert_same_state(self.net())
+
+        self.log.info("A wallet that does not broadcast asks its node too, when the retirement comes")
+        self.restart_node(1, self.pq_args + ["-walletbroadcast=0"])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        self.sync_blocks(self.net())
+        for n in self.net():
+            # (and the block of the branch that was given up above, which is as high)
+            n.invalidateblock(boundary)
+            n.invalidateblock(given_up)
+        assert_equal(legacy_node.getpqinfo()["ecdsa_retired"], False)
+        # A payment that only the wallet has: its node is not sent it
+        quiet_txid = legacy_node.sendtoaddress(third.getnewaddress(), 1)
+        assert quiet_txid not in legacy_node.getrawmempool()
+        assert "abandoned_for" not in legacy_node.gettransaction(quiet_txid)
+        for n in self.net():
+            n.reconsiderblock(boundary)
+        self.sync_blocks(self.net())
+        assert_equal(node.getbestblockhash(), tip)
+        self.wait_until(lambda: legacy_node.gettransaction(quiet_txid).get("abandoned_for") == "ecdsa-retirement")
+        # (and what it had put aside before, and took up again when the retirement was undone)
+        self.wait_until(lambda: owed_put_aside() == [True, True])
+        self.restart_node(1, self.pq_args)
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        self.sync_blocks(self.net())
         self.assert_same_state(self.net())
 
         self.log.info("Nodes that restart, reindex or sync from nothing agree")
