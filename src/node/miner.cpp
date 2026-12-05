@@ -340,7 +340,8 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         CCbTx cbTx;
 
         if (block_size_state) {
-            cbTx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
+            cbTx.nVersion = CCbTx::Version::EXTENSIONS;
+            cbTx.extensions = CCbTx::EXT_BLOCK_SIZE_STATE;
             cbTx.blockSizeControl = block_size_state->control;
             cbTx.blockSizeBuffer = block_size_state->buffer;
             cbTx.blockSizeCounted = CalcBlockSizeCounted(*pblock);

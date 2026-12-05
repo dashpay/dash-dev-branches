@@ -180,7 +180,7 @@ struct AdaptiveBlockSizeSetup : public TestChainSetup {
             uint64_t counted{0};
             for (size_t i{1}; i < block.vtx.size(); ++i) counted += ::GetSerializeSize(*block.vtx[i]);
             const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
-            BOOST_REQUIRE(cbtx && cbtx->nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
+            BOOST_REQUIRE(cbtx && cbtx->nVersion == CCbTx::Version::EXTENSIONS && cbtx->extensions == CCbTx::EXT_BLOCK_SIZE_STATE);
             BOOST_REQUIRE(state == (BlockSizeState{cbtx->blockSizeControl, cbtx->blockSizeBuffer}));
             BOOST_REQUIRE_EQUAL(cbtx->blockSizeCounted, counted);
             BOOST_REQUIRE_LE(::GetSerializeSize(block), BlockSizeLimit(state));
@@ -225,7 +225,7 @@ BOOST_FIXTURE_TEST_SUITE(blocksize_chain_tests, AdaptiveBlockSizeSetup)
 BOOST_AUTO_TEST_CASE(activation)
 {
     BOOST_CHECK(Chainman().GetConsensus().AdaptiveBlockSizeCanActivate());
-    BOOST_CHECK(CCbTx::BlockSizeFieldsExist());
+    BOOST_CHECK(CCbTx::ExtensionsExist());
     BOOST_CHECK_EQUAL(Chainman().GetConsensus().MaxBlockSizeCeiling(), 8'000'000U);
     BOOST_CHECK_EQUAL(MaxProtocolMessageLength(Chainman().GetConsensus().MaxBlockSizeCeiling()), 12'000'000U);
 
@@ -239,7 +239,8 @@ BOOST_AUTO_TEST_CASE(activation)
     BOOST_CHECK(GetTxPayload<CCbTx>(*block.vtx[0])->nVersion == CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS);
     CBlock early{block};
     SetCbTx(early, [&](CCbTx& cbtx) {
-        cbtx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
+        cbtx.nVersion = CCbTx::Version::EXTENSIONS;
+        cbtx.extensions = CCbTx::EXT_BLOCK_SIZE_STATE;
         cbtx.blockSizeControl = m_params.control_floor;
         cbtx.blockSizeBuffer = m_params.buffer_floor;
     });
@@ -259,7 +260,8 @@ BOOST_AUTO_TEST_CASE(activation)
     {
         const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
         BOOST_REQUIRE(cbtx.has_value());
-        BOOST_CHECK(cbtx->nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
+        BOOST_CHECK(cbtx->nVersion == CCbTx::Version::EXTENSIONS);
+        BOOST_CHECK_EQUAL(cbtx->extensions, CCbTx::EXT_BLOCK_SIZE_STATE);
         BOOST_CHECK_EQUAL(cbtx->blockSizeControl, m_params.control_floor);
         BOOST_CHECK_EQUAL(cbtx->blockSizeBuffer, m_params.buffer_floor);
         BOOST_CHECK_EQUAL(cbtx->blockSizeCounted, 0U);
@@ -310,6 +312,7 @@ BOOST_AUTO_TEST_CASE(commitment_and_limits)
              {"bad-cbtx-blocksize-state", [&](CCbTx& cbtx) { cbtx.blockSizeControl = m_params.control_floor; cbtx.blockSizeBuffer = m_params.buffer_floor; }},
              {"bad-cbtx-blocksize-counted", [](CCbTx& cbtx) { cbtx.blockSizeCounted = 1; }},
              {"bad-cbtx-version", [](CCbTx& cbtx) { cbtx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS; }},
+             {"bad-cbtx-extensions", [](CCbTx& cbtx) { cbtx.extensions = 0; }},
          }) {
         CBlock block{valid};
         SetCbTx(block, change);

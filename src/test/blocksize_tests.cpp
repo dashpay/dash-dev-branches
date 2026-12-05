@@ -239,12 +239,13 @@ BOOST_AUTO_TEST_CASE(dormant_chains)
         BOOST_CHECK(chain_params->IsValidMNActivation(23, /*timePast=*/1'800'000'000));
         BOOST_CHECK_EQUAL(MaxProtocolMessageLength(consensus.MaxBlockSizeCeiling()), MAX_PROTOCOL_MESSAGE_LENGTH);
     }
-    BOOST_CHECK(!CCbTx::BlockSizeFieldsExist());
+    BOOST_CHECK(!CCbTx::ExtensionsExist());
 
     // A payload of version 5 is one of an unknown version: its known fields are read and what
     // follows them is left over, as before the version existed
     CCbTx cbtx;
-    cbtx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
+    cbtx.nVersion = CCbTx::Version::EXTENSIONS;
+    cbtx.extensions = CCbTx::EXT_BLOCK_SIZE_STATE;
     cbtx.blockSizeControl = 1;
     DataStream stream{};
     stream << cbtx;
@@ -253,8 +254,8 @@ BOOST_AUTO_TEST_CASE(dormant_chains)
     stream_v4 << cbtx;
     BOOST_CHECK_EQUAL(stream.size(), stream_v4.size());
     TxValidationState state;
-    cbtx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
-    BOOST_CHECK(!CheckCbTx(cbtx, /*pindexPrev=*/nullptr, /*is_v24_active=*/true, /*is_adaptive_blocksize_active=*/false, state));
+    cbtx.nVersion = CCbTx::Version::EXTENSIONS;
+    BOOST_CHECK(!CheckCbTx(cbtx, /*pindexPrev=*/nullptr, /*is_v24_active=*/true, /*extensions_in_force=*/0, state));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cbtx-version");
 }
 

@@ -391,7 +391,7 @@ static RPCHelpMan generateblock()
 
     // Add transactions
     block.vtx.insert(block.vtx.end(), txs.begin(), txs.end());
-    if (auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])}; cbtx && cbtx->nVersion >= CCbTx::Version::BLOCK_SIZE_STATE) {
+    if (auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])}; cbtx && cbtx->HasBlockSizeState()) {
         cbtx->blockSizeCounted = CalcBlockSizeCounted(block);
         CMutableTransaction coinbase{*block.vtx[0]};
         SetTxPayload(coinbase, *cbtx);

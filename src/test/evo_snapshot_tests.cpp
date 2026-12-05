@@ -2768,7 +2768,7 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnap
     const auto seed = [&](const Consensus::BlockSizeState& state) {
         CMutableTransaction coinbase{*base_block.vtx[0]};
         auto cbtx{*Assert(DecodeCbTxPayload(*base_block.vtx[0]))};
-        BOOST_REQUIRE(cbtx.nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
+        BOOST_REQUIRE(cbtx.HasBlockSizeState());
         cbtx.blockSizeControl = state.control;
         cbtx.blockSizeBuffer = state.buffer;
         cbtx.blockSizeCounted = COUNTED;

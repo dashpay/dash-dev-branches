@@ -18,6 +18,7 @@ import os
 
 from test_framework.blocksize import AdaptiveBlockSize, block_from_template, pad_tx_to, split_sizes
 from test_framework.messages import (
+    CBTX_EXT_BLOCK_SIZE_STATE,
     CInv,
     COIN,
     CTxOut,
@@ -159,6 +160,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         block = node.getblock(blockhash, 1)
         cbtx = block["cbTx"]
         assert_equal(cbtx["version"], 5)
+        assert_equal(cbtx["extensions"], CBTX_EXT_BLOCK_SIZE_STATE)
         assert_equal((cbtx["blockSizeControl"], cbtx["blockSizeBuffer"]), self.state)
         if own_counted is not None:
             assert own_counted <= cbtx["blockSizeCounted"] <= own_counted + 2000

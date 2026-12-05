@@ -20,11 +20,10 @@
 #include <util/time.h>
 
 
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, bool is_adaptive_blocksize_active,
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, uint8_t extensions_in_force,
                TxValidationState& state)
 {
-    const CCbTx::Version first_unknown{CCbTx::BlockSizeFieldsExist() ? CCbTx::Version::UNKNOWN
-                                                                      : CCbTx::Version::BLOCK_SIZE_STATE};
+    const CCbTx::Version first_unknown{CCbTx::ExtensionsExist() ? CCbTx::Version::UNKNOWN : CCbTx::Version::EXTENSIONS};
     if (cbTx.nVersion == CCbTx::Version::INVALID || cbTx.nVersion >= first_unknown) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
     }
@@ -52,8 +51,12 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
         }
 
-        if (is_adaptive_blocksize_active != (cbTx.nVersion >= CCbTx::Version::BLOCK_SIZE_STATE)) {
+        const bool is_extended{cbTx.nVersion >= CCbTx::Version::EXTENSIONS};
+        if (is_extended != (extensions_in_force != 0)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+        }
+        if (is_extended && cbTx.extensions != extensions_in_force) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-extensions");
         }
     }
 
@@ -207,9 +210,12 @@ std::string CCbTx::ToString() const
     std::string str{strprintf("CCbTx(nVersion=%d, nHeight=%d, merkleRootMNList=%s, merkleRootQuorums=%s, bestCLHeightDiff=%d, bestCLSig=%s, creditPoolBalance=%d.%08d, merkleRootAssetUnlocks=%s",
         static_cast<uint16_t>(nVersion), nHeight, merkleRootMNList.ToString(), merkleRootQuorums.ToString(), bestCLHeightDiff, bestCLSignature.ToString(),
         creditPoolBalance / COIN, creditPoolBalance % COIN, merkleRootAssetUnlocks.ToString())};
-    if (nVersion >= Version::BLOCK_SIZE_STATE && BlockSizeFieldsExist()) {
-        str += strprintf(", blockSizeControl=%d, blockSizeBuffer=%d, blockSizeCounted=%d", blockSizeControl,
-                         blockSizeBuffer, blockSizeCounted);
+    if (nVersion >= Version::EXTENSIONS && ExtensionsExist()) {
+        str += strprintf(", extensions=%d", extensions);
+        if (HasBlockSizeState()) {
+            str += strprintf(", blockSizeControl=%d, blockSizeBuffer=%d, blockSizeCounted=%d", blockSizeControl,
+                             blockSizeBuffer, blockSizeCounted);
+        }
     }
     return str + ")";
 }
