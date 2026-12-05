@@ -1771,6 +1771,33 @@ BOOST_AUTO_TEST_CASE(switch_waits_for_every_condition)
     status = ready;
     status.quorums[1].mined = 3;
     BOOST_CHECK(!status.Ready());
+    // A key counts for a masternode that takes part: of those with a key, as many as there are valid seats among
+    // the seats of the quorums in use. Ten with a key of ten, eight asked for: with a fifth of the seats left out
+    // that is eight, with one seat more it is seven.
+    status = ready;
+    status.registered = 10;
+    status.seats = 20;
+    status.valid_seats = 16;
+    BOOST_CHECK(status.Ready());
+    status.valid_seats = 15;
+    BOOST_CHECK(!status.Ready());
+    // With exactly the share of keys that is asked for, every seat has to be valid
+    status.registered = 8;
+    status.valid_seats = 19;
+    BOOST_CHECK(!status.Ready());
+    status.valid_seats = 20;
+    BOOST_CHECK(status.Ready());
+    // The evo masternodes by the seats of the quorums that Platform passes to
+    status.seats_evo = 12;
+    status.valid_seats_evo = 11;
+    BOOST_CHECK(!status.Ready());
+    status.registered_evo = 5;
+    BOOST_CHECK(status.Ready());
+    using Status = CSpecialTxProcessor::Bls24SwitchStatus;
+    BOOST_CHECK_EQUAL(Status::TakingPart(2400, 3520, 3520), 2400U);
+    BOOST_CHECK_EQUAL(Status::TakingPart(2400, 3520, 3168), 2160U);
+    BOOST_CHECK_EQUAL(Status::TakingPart(2400, 0, 0), 2400U);
+    BOOST_CHECK_EQUAL(Status::TakingPart(0, 20, 20), 0U);
     status = ready;
     // Platform is to pass to a quorum on BLS24-509 and v24, which its asset unlocks need, is not active
     status.withdrawals_ready = false;

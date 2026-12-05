@@ -143,15 +143,34 @@ CSpecialTxProcessor::Bls24SwitchStatus CSpecialTxProcessor::GetBls24SwitchStatus
         const auto llmq_params{*Assert(Params().GetLLMQ(type))};
         const auto needed{static_cast<size_t>(llmq_params.signingActiveQuorumCount)};
         bool unreadable{false};
-        const size_t mined{llmq_params.useRotation
-                               ? m_qblockman.GetLastMinedCommitmentsPerQuorumIndexUntilBlock(type, pindexPrev, 0, &unreadable).size()
-                               : m_qblockman.GetMinedCommitmentsUntilBlock(type, pindexPrev, needed, &unreadable).size()};
+        const auto mined{llmq_params.useRotation
+                             ? m_qblockman.GetLastMinedCommitmentsPerQuorumIndexUntilBlock(type, pindexPrev, 0, &unreadable)
+                             : m_qblockman.GetMinedCommitmentsUntilBlock(type, pindexPrev, needed, &unreadable)};
+        // The quorums the role would sign with, and how many of their members took part in the DKG
+        size_t seats{0}, valid_seats{0};
+        for (const CBlockIndex* quorum_base : mined) {
+            if (unreadable) break;
+            const auto commitment{m_qblockman.GetMinedCommitment(type, quorum_base->GetBlockHash()).first};
+            if (commitment.IsNull()) {
+                unreadable = true;
+                break;
+            }
+            // A quorum drawn from fewer masternodes than its size has that many members
+            seats += llmq::utils::GetAllQuorumMembers(type, {m_dmnman, m_qsnapman, m_chainman, quorum_base}).size();
+            valid_seats += commitment.CountValidMembers();
+        }
         if (unreadable) {
             throw BlockDataUnavailableError(
                 strprintf("mined commitments of llmqType=%d below block %s are not available", static_cast<int>(type),
                           pindexPrev->GetBlockHash().ToString()));
         }
-        status.quorums.push_back({type, mined, needed});
+        status.quorums.push_back({type, mined.size(), needed, seats, valid_seats});
+        status.seats += seats;
+        status.valid_seats += valid_seats;
+        if (count_evo && type == m_consensus_params.llmqTypePlatformBls24) {
+            status.seats_evo += seats;
+            status.valid_seats_evo += valid_seats;
+        }
     }
     return status;
 }

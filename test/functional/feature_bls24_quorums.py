@@ -464,14 +464,15 @@ class Bls24QuorumsTest(DashTestFramework):
         # ChainLocks and EHF signals pass to llmq_test_bls24, which signs with two quorums
         self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
         status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
-        assert_equal(status["quorums"]["llmq_test_bls24"], {"mined": 2, "needed": 2})
+        assert_equal(status["quorums"]["llmq_test_bls24"], {"mined": 2, "needed": 2, "members": 6, "members_valid": 6})
         assert_equal(status["masternodes_registered"], len(self.mninfo))
+        assert_equal(status["masternodes_taking_part"], len(self.mninfo))
         assert_equal(status["ready"], False)
         self.prepare_small_outputs(self.options.relock_txs)
         # InstantSend passes to the rotating llmq_test_dip0024_bls24, which signs with the two quorums of a cycle
         self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
         status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
-        assert_equal(status["quorums"]["llmq_test_dip0024_bls24"], {"mined": 2, "needed": 2})
+        assert_equal(status["quorums"]["llmq_test_dip0024_bls24"], {"mined": 2, "needed": 2, "members": 8, "members_valid": 8})
         assert_equal(status["ready"], True)
         self.test_locks_around_the_decision()
         assert_greater_than(self.switch_height, ACTIVATION_HEIGHT + SWITCH_DELAY)

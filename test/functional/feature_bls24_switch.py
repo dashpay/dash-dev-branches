@@ -132,7 +132,7 @@ class Bls24SwitchTest(DashTestFramework):
         assert "signing_height" not in info
         status = info["bls24_switch"]
         assert_equal(status["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY + 2 * SWITCH_WINDOW)
-        assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 0, "needed": 2}})
+        assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 0, "needed": 2, "members": 0, "members_valid": 0}})
         assert "llmq_test_bls24" not in node.quorum("list") or node.quorum("list")["llmq_test_bls24"] == []
         for height in (ACTIVATION_HEIGHT + SWITCH_DELAY, ACTIVATION_HEIGHT + SWITCH_DELAY + SWITCH_WINDOW):
             assert_equal(self.coinbase_payload(node, node.getblockhash(height))["bls24SwitchHeight"], 0)
@@ -144,22 +144,64 @@ class Bls24SwitchTest(DashTestFramework):
         self.wait_for_chainlocked_block_all_nodes(tip)
         assert_equal(node.getbestchainlock()["scheme"], SCHEME_BLS12_381)
 
+    def members_of_next_dkg(self):
+        """The masternodes that will be the members of the next quorum on BLS24-509, known eight blocks below its base"""
+        node = self.nodes[0]
+        ahead = DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+        if ahead > 8:
+            self.mine_to(node.getblockcount() + ahead - 8)
+        base = node.getblockcount() + DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL
+        predictions = self.get_upcoming_dkg_predictions(self.mninfo[1].get_node(self), LLMQ_TEST_BLS24)
+        members = [mn for mn in self.mninfo
+                   if any(dkg["quorumHeight"] == base and dkg["known"] and dkg["isMember"] for dkg in predictions[mn.proTxHash])]
+        assert len(members) == 3, f"at {node.getblockcount()} for the base {base}: {predictions}"
+        return members
+
     def test_decision(self):
         node = self.nodes[0]
-        self.log.info("A fourth masternode registers: the quorums form and the next decision height decides")
+        self.log.info("A fourth masternode registers: the quorums form, and a key counts for the switch for a masternode that takes part")
         self.register(self.mninfo[3:4])
         status = self.switch_info()["bls24_switch"]
-        assert_equal((status["masternodes_registered"], status["masternodes_required"]), (4, 4))
+        assert_equal((status["masternodes_registered"], status["masternodes_taking_part"], status["masternodes_required"]), (4, 4, 4))
         assert_equal(status["ready"], False)
         # The members of a quorum are those of the list eight blocks below its base: past the
         # start of the cycle that is under way, so that the next one sees the fourth key
         self.mine_to(node.getblockcount() - node.getblockcount() % DKG_INTERVAL + DKG_INTERVAL + 1)
-        assert_equal(self.switch_info()["bls24_switch"]["quorums"], {"llmq_test_bls24": {"mined": 0, "needed": 2}})
+        assert_equal(self.switch_info()["bls24_switch"]["quorums"],
+                     {"llmq_test_bls24": {"mined": 0, "needed": 2, "members": 0, "members_valid": 0}})
+        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        assert_equal(self.switch_info()["bls24_switch"]["quorums"],
+                     {"llmq_test_bls24": {"mined": 1, "needed": 2, "members": 3, "members_valid": 3}})
+
+        # A member of the second quorum sends no contribution: the quorum forms with two valid members of three,
+        # which is what a quorum takes. Until the sixth review that was the two quorums the switch asks for, with
+        # four keys of the four it asks for, and the next decision height decided.
+        absent = self.members_of_next_dkg()[0]
+        absent.get_node(self).quorum("dkgsimerror", "contribution-omit", 100)
+        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24, expected_contributions=2,
+                         mninfos_valid=[mn for mn in self.mninfo if mn != absent])
+        absent.get_node(self).quorum("dkgsimerror", "contribution-omit", 0)
+        status = self.switch_info()["bls24_switch"]
+        assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 2, "needed": 2, "members": 6, "members_valid": 5}})
+        # Four masternodes have a key and five of six seats are valid: three take part, and four are asked for
+        assert_equal((status["masternodes_registered"], status["masternodes_taking_part"], status["masternodes_required"]), (4, 3, 4))
+        assert_equal(status["ready"], False)
+        undecided = status["next_decision_height"]
+        self.mine_to(undecided)
+        assert_equal(self.coinbase_payload(node)["bls24SwitchHeight"], 0)
+        assert "signing_height" not in self.switch_info()
+        # The simulated fault is that of the quorum on BLS12-381 of the round too, which penalises once at most
+        assert_equal(node.protx("info", absent.proTxHash)["state"]["PoSeBanHeight"], -1)
+
+        self.log.info("When the quorums in use have every member again, the next decision height decides")
         for count in (1, 2):
-            self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+            # (Its score from the quorum on BLS12-381 of that round is not checked here: it falls by one a block.)
+            self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24,
+                             mninfos_valid=[mn for mn in self.mninfo if mn != absent])
             status = self.switch_info()["bls24_switch"]
-            assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": count, "needed": 2}})
-        assert_equal(status["ready"], True)
+            assert_equal(status["quorums"], {"llmq_test_bls24": {"mined": 2, "needed": 2, "members": 6, "members_valid": 4 + count}})
+            assert_equal(status["ready"], count == 2)
+        assert_equal(status["masternodes_taking_part"], 4)
         # No member of the two quorums is the masternode without a key
         outsider = self.mninfo[4].proTxHash
         for quorum_hash in node.quorum("list")["llmq_test_bls24"]:

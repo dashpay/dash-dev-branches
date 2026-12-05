@@ -186,16 +186,33 @@ public:
             Consensus::LLMQType type;
             size_t mined;
             size_t needed;
+            //! The members of those quorums, and those of them that their commitments name as valid
+            size_t seats{0};
+            size_t valid_seats{0};
         };
         //! For each type on BLS24-509 that takes over a role: the quorums it has and the number it signs with
         std::vector<Quorums> quorums;
+        //! The seats of all of them and the valid among them; and of the quorums that Platform passes to
+        size_t seats{0};
+        size_t valid_seats{0};
+        size_t seats_evo{0};
+        size_t valid_seats_evo{0};
+        /** The masternodes that take part, of those that registered a key: as many of them as there are valid
+         *  seats among the seats of the quorums in use. A masternode that registers a key and takes part in no
+         *  DKG is a member that its quorums' commitments leave out, and it counts for the switch as one that
+         *  registered nothing does. So a key by itself moves the decision only until the masternode is drawn. */
+        [[nodiscard]] static size_t TakingPart(size_t registered, size_t seats, size_t valid_seats)
+        {
+            return seats == 0 ? registered : registered * valid_seats / seats;
+        }
         //! False while Platform is to pass to a quorum on BLS24-509 and v24 is not active: an
         //! asset unlock signed on that curve is a payload of v24, so the switch would stop
         //! every withdrawal
         bool withdrawals_ready{true};
         [[nodiscard]] bool Ready() const
         {
-            return withdrawals_ready && registered >= required && registered_evo >= required_evo &&
+            return withdrawals_ready && TakingPart(registered, seats, valid_seats) >= required &&
+                   TakingPart(registered_evo, seats_evo, valid_seats_evo) >= required_evo &&
                    std::ranges::all_of(quorums, [](const auto& q) { return q.mined >= q.needed; });
         }
     };

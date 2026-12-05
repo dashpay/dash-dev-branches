@@ -219,7 +219,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
             assert_equal(status["v24_active"], True)
             lacking = [name for name, count in status["quorums"].items() if count["mined"] < count["needed"]]
             if not lacking:
-                assert status["ready"]
+                assert status["ready"], status
                 return
             assert not status["ready"]
             self.mine_two_member_quorum(lacking[0], types[lacking[0]])

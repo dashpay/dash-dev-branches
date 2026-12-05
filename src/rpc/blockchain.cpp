@@ -1463,10 +1463,14 @@ static UniValue Bls24SwitchToJson(const CSpecialTxProcessor::Bls24SwitchStatus& 
     if (status.switch_height == 0) sw.pushKV("next_decision_height", status.next_decision_height);
     sw.pushKV("masternodes_valid", status.valid);
     sw.pushKV("masternodes_registered", status.registered);
+    sw.pushKV("masternodes_taking_part",
+              CSpecialTxProcessor::Bls24SwitchStatus::TakingPart(status.registered, status.seats, status.valid_seats));
     sw.pushKV("masternodes_required", status.required);
     if (status.required_evo != 0) {
         sw.pushKV("evonodes_valid", status.valid_evo);
         sw.pushKV("evonodes_registered", status.registered_evo);
+        sw.pushKV("evonodes_taking_part", CSpecialTxProcessor::Bls24SwitchStatus::TakingPart(
+                                              status.registered_evo, status.seats_evo, status.valid_seats_evo));
         sw.pushKV("evonodes_required", status.required_evo);
     }
     UniValue quorums(UniValue::VOBJ);
@@ -1474,6 +1478,8 @@ static UniValue Bls24SwitchToJson(const CSpecialTxProcessor::Bls24SwitchStatus& 
         UniValue entry(UniValue::VOBJ);
         entry.pushKV("mined", q.mined);
         entry.pushKV("needed", q.needed);
+        entry.pushKV("members", q.seats);
+        entry.pushKV("members_valid", q.valid_seats);
         quorums.pushKV(std::string{CHECK_NONFATAL(Params().GetLLMQ(q.type))->name}, entry);
     }
     sw.pushKV("quorums", quorums);
@@ -1697,16 +1703,20 @@ const std::vector<RPCResult> RPCHelpForDeployment{
         {RPCResult::Type::NUM, "next_decision_height", /*optional=*/true, "the next height at which a block decides the switch if the conditions hold for its parent (only while it is not decided)"},
         {RPCResult::Type::NUM, "masternodes_valid", "valid masternodes"},
         {RPCResult::Type::NUM, "masternodes_registered", "valid masternodes with an operator key on BLS24-509"},
-        {RPCResult::Type::NUM, "masternodes_required", "the number of them the switch asks for"},
+        {RPCResult::Type::NUM, "masternodes_taking_part", "as many of those as there are valid members among the members of the quorums below"},
+        {RPCResult::Type::NUM, "masternodes_required", "the number of masternodes taking part that the switch asks for"},
         {RPCResult::Type::NUM, "evonodes_valid", /*optional=*/true, "valid evo masternodes (only if Platform passes to a quorum on BLS24-509)"},
         {RPCResult::Type::NUM, "evonodes_registered", /*optional=*/true, "valid evo masternodes with an operator key on BLS24-509"},
-        {RPCResult::Type::NUM, "evonodes_required", /*optional=*/true, "the number of them the switch asks for"},
+        {RPCResult::Type::NUM, "evonodes_taking_part", /*optional=*/true, "as many of those as there are valid members among the members of the quorums that Platform passes to"},
+        {RPCResult::Type::NUM, "evonodes_required", /*optional=*/true, "the number of evo masternodes taking part that the switch asks for"},
         {RPCResult::Type::OBJ_DYN, "quorums", "the quorum types on BLS24-509 that take over a role",
         {
             {RPCResult::Type::OBJ, "name", "a quorum type",
             {
                 {RPCResult::Type::NUM, "mined", "quorums of the type with a mined commitment"},
                 {RPCResult::Type::NUM, "needed", "the number of quorums the type signs with"},
+                {RPCResult::Type::NUM, "members", "the members of those quorums"},
+                {RPCResult::Type::NUM, "members_valid", "those of them that the quorums' commitments name as valid"},
             }},
         }},
         {RPCResult::Type::BOOL, "v24_active", /*optional=*/true, "whether v24 is active, which the asset unlocks of a Platform quorum on BLS24-509 need (only if Platform passes to one)"},
