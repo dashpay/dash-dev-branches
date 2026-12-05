@@ -313,6 +313,15 @@ void SetShowsLatticePayloads(bool shows);
 [[nodiscard]] std::string WithdrawalConsentMessage(const std::string& chain_name, const uint256& pro_tx_hash,
                                                    const COutPoint& collateral, const CScript& withdrawal_script);
 
+/** Whether a consent's signature is in the one encoding that is valid: 65 bytes, a header byte
+ *  from 27 to 34 (27, plus the recovery id, plus 4 for a compressed key) and S in the lower
+ *  half of the group's order. Recovering the key alone would take 64 encodings of one
+ *  signature (any header byte that is the same modulo 8, and either S). */
+[[nodiscard]] bool IsCanonicalConsentSignature(Span<const uint8_t> sig);
+/** Brings a 65-byte message signature that recovers a key under any of those encodings into
+ *  the valid one, for the same key. False, and nothing changed, for another size. */
+bool CanonicalizeConsentSignature(std::vector<uint8_t>& sig);
+
 } // namespace pqmn
 
 #endif // BITCOIN_PQMN_KEYS_H

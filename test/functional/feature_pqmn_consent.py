@@ -14,10 +14,11 @@ coins nowhere but where the holder read that they would go, the node tells a hol
 for the text that somebody else's key is on the masternode, and a wallet signs no consent by
 itself for a lattice owner key it was handed as a public key."""
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from types import SimpleNamespace
 
 from test_framework.descriptors import descsum_create
+from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
     ANCHOR_PROTX,
     LOCK_UNKNOWN,
@@ -39,6 +40,20 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 
 PQMN_HEIGHT = 130
 NO_CONSENT = "bad-protx-pq-withdrawal-consent"
+
+
+SECP256K1_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def other_encodings(consent):
+    """Four of the 63 other encodings of a message signature under which the key is recovered
+    from it: two other header bytes, the negative of S, and that with another header byte"""
+    sig = b64decode(consent)
+    header, s = sig[0], int.from_bytes(sig[33:], "big")
+    assert 27 <= header <= 34 and s <= SECP256K1_ORDER // 2
+    high_s = bytes([27 + (((header - 27) & 7) ^ 1)]) + sig[1:33] + (SECP256K1_ORDER - s).to_bytes(32, "big")
+    return [b64encode(e).decode() for e in (bytes([header + 8]) + sig[1:], bytes([header - 24]) + sig[1:],
+                                            high_s, bytes([high_s[0] + 8]) + high_s[1:])]
 
 
 class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
@@ -200,7 +215,19 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         for bad in ("", consent):
             assert_rejected(node, set_raw(mn, owner_key, a2, bad), NO_CONSENT)
             assert_equal(node.submitblock(block_with(node, set_raw(mn, owner_key, a2, bad, fee=0))), NO_CONSENT)
-        self.mine(set_raw(mn, owner_key, a2, mn.consent(a2, owner_key.seed), fee=0))
+        self.log.info("... in the one encoding its signature has: the others that recover the key are refused, and the wallet "
+                      "command brings a signature it is given into that one")
+        a2_consent = mn.consent(a2, owner_key.seed)
+        twins = other_encodings(a2_consent)
+        for twin in twins:
+            assert node.verifymessage(mn.collateral_address, twin, consent_message(a2, mn.pro_tx_hash, mn.collateral_txid,
+                                                                                    mn.collateral_vout))
+            assert_rejected(node, set_raw(mn, owner_key, a2, twin), NO_CONSENT)
+            assert_equal(node.submitblock(block_with(node, set_raw(mn, owner_key, a2, twin, fee=0))), NO_CONSENT)
+        by_wallet = mn.pq_set_withdrawal_address(owner_key.seed, a2, twins[-1], mn.fee_address)
+        assert b64decode(a2_consent) in tx_from_hex(by_wallet).vExtraPayload
+        assert_equal(node.testmempoolaccept([by_wallet])[0]["allowed"], True)
+        self.mine(set_raw(mn, owner_key, a2, a2_consent, fee=0))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a2)
         self.log.info("... and nothing removes an address")
         assert_rejected(node, owner_update_raw(node, bank, mn, owner_key, fee=100000, lock_op=LOCK_UNKNOWN), "bad-protx-pq-withdrawal")

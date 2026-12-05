@@ -566,6 +566,10 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
     if (vchCollateralSig.size() != (lock_op == pqmn::LockOp::SET ? CPubKey::COMPACT_SIGNATURE_SIZE : 0)) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal-consent");
     }
+    // ... in the one encoding a consent's signature has
+    if (lock_op == pqmn::LockOp::SET && !pqmn::IsCanonicalConsentSignature(vchCollateralSig)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal-consent");
+    }
     // Each way to authorise has its signatures and nothing else, so that a transaction has one
     // encoding per meaning
     const auto has_sizes_of = [this](pqmn::Role role) {

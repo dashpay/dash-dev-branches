@@ -18,6 +18,7 @@
 #include <hash.h>
 #include <key.h>
 #include <key_io.h>
+#include <messagesigner.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <streams.h>
@@ -25,6 +26,7 @@
 #include <uint256.h>
 #include <util/chaintype.h>
 #include <util/fs.h>
+#include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -37,6 +39,9 @@
 
 namespace {
 constexpr std::array ROLES{pqmn::Role::OWNER, pqmn::Role::VOTING, pqmn::Role::OPERATOR};
+//! The signature of the consent vector of the specification (a_consent_signature_has_one_encoding)
+const std::string CONSENT_VECTOR_SIGNATURE{
+    "206212d7b9a00c879e6dd047a4159c5a8df258c2499cb29f7969cb0c437163296d0dcc40fa422a37a3fd0f6e5a1064e8ca1cefc3de44e115a8949078f461e6b6b2"};
 
 pqmn::CSecretKey KeyFromByte(pqmn::Role role, uint8_t byte)
 {
@@ -307,6 +312,61 @@ BOOST_AUTO_TEST_CASE(the_consent_of_a_collateral_names_the_address_and_the_maste
     }
 }
 
+BOOST_AUTO_TEST_CASE(a_consent_signature_has_one_encoding)
+{
+    // The vector of the specification: the key 1, compressed, consents on mainnet
+    CKey key;
+    const std::vector<uint8_t> secret{ParseHex("0000000000000000000000000000000000000000000000000000000000000001")};
+    key.Set(secret.begin(), secret.end(), /*fCompressedIn=*/true);
+    const CKeyID key_id{key.GetPubKey().GetID()};
+    const std::string text{pqmn::WithdrawalConsentMessage("main", uint256S("0b"), COutPoint{uint256S("0c"), 1},
+                                                          GetScriptForDestination(PKHash{uint160{std::vector<uint8_t>(20, 1)}}))};
+    std::vector<uint8_t> signature;
+    BOOST_REQUIRE(CMessageSigner::SignMessage(text, signature, key));
+    BOOST_TEST_MESSAGE("consent vector: text=" << text << " key address=" << EncodeDestination(PKHash{key_id})
+                                               << " signature=" << HexStr(signature));
+    std::string error;
+    BOOST_CHECK(CMessageSigner::VerifyMessage(key_id, signature, text, error));
+    BOOST_CHECK(pqmn::IsCanonicalConsentSignature(signature));
+    BOOST_CHECK_EQUAL(HexStr(signature), CONSENT_VECTOR_SIGNATURE);
+
+    // Every other encoding that recovers the key is refused, and is brought into the one that is valid
+    const auto other_encoding = [&](std::vector<uint8_t> other) {
+        BOOST_CHECK(other != signature);
+        BOOST_CHECK(CMessageSigner::VerifyMessage(key_id, other, text, error));
+        BOOST_CHECK(!pqmn::IsCanonicalConsentSignature(other));
+        BOOST_CHECK(pqmn::CanonicalizeConsentSignature(other));
+        BOOST_CHECK(other == signature);
+    };
+    for (const int turn : {8, 16, 96, 216, 248}) {
+        std::vector<uint8_t> other{signature};
+        other[0] = static_cast<uint8_t>(other[0] + turn);
+        other_encoding(other);
+    }
+    std::vector<uint8_t> high_s{signature};
+    {
+        uint256 s;
+        std::reverse_copy(signature.end() - 32, signature.end(), s.begin());
+        const arith_uint256 order{UintToArith256(uint256S("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"))};
+        const uint256 negative{ArithToUint256(order - UintToArith256(s))};
+        std::reverse_copy(negative.begin(), negative.end(), high_s.end() - 32);
+        high_s[0] = static_cast<uint8_t>(27 + (((high_s[0] - 27) & 7) ^ 1));
+    }
+    BOOST_TEST_MESSAGE("consent vector: high S twin=" << HexStr(high_s));
+    other_encoding(high_s);
+    high_s[0] += 8;
+    other_encoding(high_s);
+
+    // what is no signature of the key stays none
+    std::vector<uint8_t> flipped{signature};
+    flipped[0] = static_cast<uint8_t>(27 + ((flipped[0] - 27) ^ 4)); // the other compression: another key hash
+    BOOST_CHECK(pqmn::IsCanonicalConsentSignature(flipped));
+    BOOST_CHECK(!CMessageSigner::VerifyMessage(key_id, flipped, text, error));
+    std::vector<uint8_t> short_one(64, 1);
+    BOOST_CHECK(!pqmn::CanonicalizeConsentSignature(short_one));
+    BOOST_CHECK(!pqmn::IsCanonicalConsentSignature(short_one));
+}
+
 BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_directory)
 {
     using pqmn::SeedCaller;
@@ -380,7 +440,13 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     by_owner.scriptLock = P2PKH(1);
     by_owner.pqAuth = owner_auth;
     // An address is set with the consent of the collateral's key to it: this is the largest payload there is
-    by_owner.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 1);
+    // (of the form of a signature: the header byte of a compressed key, and a low S)
+    const auto consent_of_form = [](uint8_t header = 31) {
+        std::vector<uint8_t> sig(CPubKey::COMPACT_SIGNATURE_SIZE, 1);
+        sig[0] = header;
+        return sig;
+    };
+    by_owner.vchCollateralSig = consent_of_form();
     BOOST_CHECK_EQUAL(TrivialReason(by_owner), "");
     BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23620U);
     BOOST_CHECK_LE(Bytes(by_owner).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
@@ -421,8 +487,25 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     }
     BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) {
         without_address(p, 0);
-        p.vchCollateralSig.assign(65, 1);
+        p.vchCollateralSig = consent_of_form();
     }), "bad-protx-pq-withdrawal-consent");
+    // ... in one encoding: a header byte from 27 to 34, and S in the lower half of the order
+    for (const uint8_t header : {27, 30, 31, 34}) {
+        BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.vchCollateralSig = consent_of_form(header); }), "");
+    }
+    for (const uint8_t header : {0, 7, 26, 35, 39, 255}) {
+        BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.vchCollateralSig = consent_of_form(header); }),
+                          "bad-protx-pq-withdrawal-consent");
+    }
+    const auto with_s = [&](const std::string& s_hex) {
+        std::vector<uint8_t> sig{consent_of_form()};
+        const std::vector<uint8_t> s_bytes{ParseHex(s_hex)};
+        std::copy(s_bytes.begin(), s_bytes.end(), sig.end() - 32);
+        return with(by_owner, [&](auto& p) { p.vchCollateralSig = sig; });
+    };
+    BOOST_CHECK_EQUAL(with_s("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0"), "");
+    BOOST_CHECK_EQUAL(with_s("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a1"), "bad-protx-pq-withdrawal-consent");
+    BOOST_CHECK_EQUAL(with_s("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364140"), "bad-protx-pq-withdrawal-consent");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.pqAuth = {}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.pqAuth = operator_auth; }), "bad-protx-pq-auth");
@@ -451,10 +534,10 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = owner_auth; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING)}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR)}; }), "bad-protx-pq-auth");
-    BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) {
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) {
         p.lockOp = 1;
         p.scriptLock = P2PKH(1);
-        p.vchCollateralSig.assign(65, 1);
+        p.vchCollateralSig = consent_of_form();
     }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
 

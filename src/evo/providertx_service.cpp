@@ -1412,13 +1412,16 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
                                         "pass the signature as collateralSig",
                                         details.sign_message, EncodeDestination(details.collateral_address))};
         if (!request.collateral_sig.empty()) {
-            if (std::string verify_error; !CMessageSigner::VerifyMessage(ToKeyID(collateral_key), request.collateral_sig,
+            // A signer may hand out any of the encodings that recover the key; a transaction carries the one that is valid
+            std::vector<uint8_t> signature{request.collateral_sig};
+            pqmn::CanonicalizeConsentSignature(signature);
+            if (std::string verify_error; !CMessageSigner::VerifyMessage(ToKeyID(collateral_key), signature,
                                                                          details.sign_message, verify_error)) {
                 return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                              strprintf("collateralSig is not a signature of the key of %s over the message \"%s\"",
                                        EncodeDestination(details.collateral_address), details.sign_message));
             }
-            payload.vchCollateralSig = request.collateral_sig;
+            payload.vchCollateralSig = std::move(signature);
         } else if (!request.wallet_may_consent) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                          "a withdrawal address needs the consent of the collateral's key, and this wallet does not sign it "
@@ -1433,6 +1436,7 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
             auto decoded_signature{DecodeBase64(signature)};
             if (!decoded_signature) return Error(ProviderTxErrorCode::INTERNAL_ERROR, "failed to decode the consent signature");
             payload.vchCollateralSig = std::move(*decoded_signature);
+            pqmn::CanonicalizeConsentSignature(payload.vchCollateralSig);
         }
     }
 
