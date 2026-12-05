@@ -101,6 +101,10 @@ RPCHelpMan pqkeypoolrefill()
     EnsureWalletIsUnlocked(*pwallet);
     bilingual_str error;
     PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
+    // (no key is made, and so none is named to the node, where there is nothing to pay to it)
+    if (!pwallet->GetPQChainState().active) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum outputs are not active on this chain");
+    }
     // A wallet whose keys are of an earlier derivation is told so also when none is missing
     if (!man.TopUpType(type, static_cast<unsigned int>(count), error) || !man.MayMakeAddresses(error)) {
         throw JSONRPCError(RPC_WALLET_ERROR, error.empty() ? "Failed to generate post-quantum keys" : error.original);
@@ -150,6 +154,9 @@ RPCHelpMan pqsetstateful()
     LOCK(pwallet->cs_wallet);
     PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
     if (request.params[0].get_bool()) {
+        if (!pwallet->GetPQChainState().active) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum outputs are not active on this chain");
+        }
         const bool was_allowed{man.IsStatefulAllowed()};
         const auto enabled{man.EnableStateful(request.params[1].isNull() ? "" : request.params[1].get_str())};
         if (!enabled) throw JSONRPCError(RPC_WALLET_ERROR, util::ErrorString(enabled).original);
