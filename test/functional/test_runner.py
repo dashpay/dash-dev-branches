@@ -123,6 +123,7 @@ BASE_SCRIPTS = [
     'feature_pq_downgrade.py --descriptors',
     'wallet_pq_stateful.py --descriptors',
     'rpc_pq_addresses.py --descriptors',
+    'rpc_pq_bech32_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
