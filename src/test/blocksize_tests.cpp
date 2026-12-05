@@ -10,6 +10,7 @@
 #include <consensus/validation.h>
 #include <evo/cbtx.h>
 #include <net.h>
+#include <protocol.h>
 #include <random.h>
 #include <streams.h>
 #include <test/util/json.h>
@@ -23,6 +24,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <limits>
+#include <optional>
 #include <string>
 
 using Consensus::AdaptiveBlockSizeParams;
@@ -210,6 +212,21 @@ BOOST_AUTO_TEST_CASE(parameter_validity)
     BOOST_CHECK(invalid([](auto& p) { p.ceiling = ((AdaptiveBlockSizeParams::MAX_CEILING_BYTES + 1) << FRAC_BITS); }));
     BOOST_CHECK(!invalid([](auto& p) { p.ceiling = AdaptiveBlockSizeParams::MAX_CEILING_BYTES << FRAC_BITS; }));
     BOOST_CHECK(!invalid([](auto& p) { p.ceiling = p.control_floor + p.buffer_floor; }));
+    // A reciprocal so large that the value it divides could never move
+    BOOST_CHECK(!invalid([](auto& p) { p.gamma_reciprocal = 128'000'000; }));
+    BOOST_CHECK(invalid([](auto& p) { p.gamma_reciprocal = 128'000'001; }));
+    BOOST_CHECK(!invalid([](auto& p) { p.theta_reciprocal = 256'000'000; }));
+    BOOST_CHECK(invalid([](auto& p) { p.theta_reciprocal = 256'000'001; }));
+    {
+        AdaptiveBlockSizeParams slowest;
+        slowest.gamma_reciprocal = 128'000'000;
+        slowest.theta_reciprocal = 256'000'000;
+        const BlockSizeState initial{InitialBlockSizeState(slowest)};
+        const BlockSizeState risen{NextBlockSizeState(slowest, initial, BlockSizeLimit(initial))};
+        BOOST_CHECK_GT(risen.control, initial.control);
+        const BlockSizeState fallen{NextBlockSizeState(slowest, risen, 0)};
+        BOOST_CHECK_LT(fallen.buffer, risen.buffer);
+    }
 
     using Options = CChainParams::AdaptiveBlockSizeOptions;
     BOOST_CHECK((Options{.activation_height = 1}).IsValid());
@@ -221,6 +238,28 @@ BOOST_AUTO_TEST_CASE(parameter_validity)
     BOOST_CHECK(!(Options{.activation_height = 5, .ceiling_bytes = 1'999'999}).IsValid());
     BOOST_CHECK(!(Options{.activation_height = 5, .gamma_reciprocal = 0}).IsValid());
     BOOST_CHECK(!(Options{.activation_height = 5, .theta_reciprocal = 0}).IsValid());
+}
+
+//! A transport takes no message above 3 MiB until it is told to, which the peer manager does when
+//! the handshake is complete
+BOOST_AUTO_TEST_CASE(message_limit_before_and_after_the_handshake)
+{
+    const auto accepts = [](unsigned int message_size, std::optional<unsigned int> raised_to) {
+        V1Transport transport{NodeId{0}};
+        if (raised_to) transport.SetMaxMessageLength(*raised_to);
+        DataStream stream{};
+        stream << CMessageHeader{Params().MessageStart(), "block", message_size};
+        Span<const uint8_t> bytes{MakeUCharSpan(stream)};
+        return transport.ReceivedBytes(bytes);
+    };
+    BOOST_CHECK(accepts(MAX_PROTOCOL_MESSAGE_LENGTH, std::nullopt));
+    BOOST_CHECK(!accepts(MAX_PROTOCOL_MESSAGE_LENGTH + 1, std::nullopt));
+    BOOST_CHECK(!accepts(8'000'100, std::nullopt));
+    const unsigned int raised{MaxProtocolMessageLength(8'000'000)};
+    BOOST_CHECK_EQUAL(raised, 12'000'000U);
+    BOOST_CHECK(accepts(MAX_PROTOCOL_MESSAGE_LENGTH + 1, raised));
+    BOOST_CHECK(accepts(raised, raised));
+    BOOST_CHECK(!accepts(raised + 1, raised));
 }
 
 //! Where the deployment cannot activate, every bound is the constant it was

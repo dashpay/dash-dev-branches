@@ -2806,6 +2806,37 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnap
     BOOST_CHECK_THROW(seeded->special_tx->GetBlockSizeState(base->pprev, rules), BlockDataUnavailableError);
     auto& normal{m_node.chainman->ActiveEvo()};
     BOOST_CHECK_THROW(normal.special_tx->GetBlockSizeState(base, rules), BlockDataUnavailableError);
+
+    // A block file that gives back a coinbase its header does not commit to is damage as well,
+    // also when the state in it could be a state: an error of this node, never the fault of the
+    // next block.
+    CBlockIndex* later{m_node.chainman->ActiveChain()[160]};
+    CBlock later_block;
+    BOOST_REQUIRE(m_node.chainman->m_blockman.ReadBlockFromDisk(later_block, *later));
+    const FlatFilePos original{later->GetBlockPos()};
+    for (const auto& damage : std::vector<std::function<void(CCbTx&)>>{[](CCbTx& cbtx) { cbtx.blockSizeControl += 256; },
+                                                                       [](CCbTx& cbtx) { cbtx.blockSizeBuffer += 1; },
+                                                                       [](CCbTx& cbtx) { cbtx.blockSizeCounted += 1; }}) {
+        CBlock damaged{later_block};
+        auto cbtx{*Assert(DecodeCbTxPayload(*damaged.vtx[0]))};
+        damage(cbtx);
+        BOOST_REQUIRE(Consensus::IsBlockSizeStateInRange(params, {cbtx.blockSizeControl, cbtx.blockSizeBuffer}));
+        CMutableTransaction coinbase{*damaged.vtx[0]};
+        SetTxPayload(coinbase, cbtx);
+        damaged.vtx[0] = MakeTransactionRef(coinbase);
+        BOOST_REQUIRE(damaged.GetHash() == later_block.GetHash());
+        const FlatFilePos pos{m_node.chainman->m_blockman.SaveBlockToDisk(damaged, later->nHeight, nullptr)};
+        BOOST_REQUIRE(!pos.IsNull());
+        later->nFile = pos.nFile;
+        later->nDataPos = pos.nPos;
+        BOOST_CHECK_THROW(seeded->special_tx->GetBlockSizeState(later, rules), BlockDataReadError);
+        later->nFile = original.nFile;
+        later->nDataPos = original.nPos;
+    }
+    const auto undamaged{seeded->special_tx->GetBlockSizeState(later, rules)};
+    BOOST_REQUIRE(undamaged.has_value());
+    BOOST_CHECK(*undamaged == Consensus::InitialBlockSizeState(params));
+    BOOST_CHECK(undamaged == normal.special_tx->GetBlockSizeState(later, rules));
 }
 
 
