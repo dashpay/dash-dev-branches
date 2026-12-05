@@ -607,7 +607,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
                 // pending withdrawals spendable, and ChainLocks do not wait for it. It is still
                 // tracked so a lock binding its withdrawal index to another txid is detected.
                 if (m_signer && !tx->vin.empty()) {
-                    m_signer->ProcessTx(*tx, true, Params().GetConsensus());
+                    m_signer->ProcessTx(*tx, true, Params().GetConsensus(), /*mined_in=*/pindex);
                 }
                 // TX is not locked, so make sure it is tracked
                 m_is_manager.AddNonLockedTx(tx, pindex);

@@ -86,11 +86,14 @@ public:
 
     void ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
-    void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
+    //! `mined_in`: the block that contains the transaction, if the caller has just connected it
+    void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params,
+                   const CBlockIndex* mined_in = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
 
 private:
-    [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
+    [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params,
+                                    const CBlockIndex* mined_in = nullptr) const;
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;
     /** Whether an asset unlock may be locked: a version 2 instance that is minable in the next

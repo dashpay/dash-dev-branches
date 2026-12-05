@@ -303,12 +303,13 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("A reorganisation takes the block with the address away: the coin has no address, and a lock on its payment "
                       "holds against that block as against any block that sets one")
         undone = self.new_masternode(22004)
+        # (made before the block: its fee coin must not be one that the block to be taken away made)
+        undone_pay = spend_collaterals(bank, [undone], {merchant: 1000})
         assert_equal(node.submitblock(block_with(node, owner_update_raw(node, bank, undone, undone.owner_key, lock_address=withdrawal,
                                                                          consent=undone.sign_consent(withdrawal)))), None)
         self.sync_blocks()
         setting_block = node.getbestblockhash()
         before = node.getblockheader(setting_block)["previousblockhash"]
-        undone_pay = spend_collaterals(bank, [undone], {merchant: 1000})
         for n in self.nodes:
             assert_raises_rpc_error(-26, "bad-collateral-withdrawal-address", n.sendrawtransaction, undone_pay)
             n.invalidateblock(setting_block)
@@ -343,6 +344,18 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
                 assert_equal(kept.state(n)["pq"]["withdrawalAddress"], withdrawal)
 
         nothing_frees_it()
+
+        self.log.info("... also when it is spent to its address: a transaction that is in a block is asked for a lock again, and by then "
+                      "its masternode has left the list. A node a block behind would hold that lock against the block that set the address")
+        spent = self.new_masternode(22006, withdrawal)
+        spent_txid = node.sendrawtransaction(spend_collaterals(bank, [spent], {withdrawal: 1000}))
+        self.bury_tx(node, spent_txid)
+        assert not spent.listed(node)
+        assert not self.wait_until(lambda: any(self.locked_on(n, spent_txid) for n in self.nodes), timeout=8, do_assert=False)
+        self.bump_mocktime(1)
+        self.generate(node, 2)
+        assert not self.wait_until(lambda: any(self.locked_on(n, spent_txid) for n in self.nodes), timeout=4, do_assert=False)
+
         self.generate(node, 8)  # a lock is kept for six blocks: the block that set the address is older than any lock a node weighs
         nothing_frees_it()
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
@@ -386,10 +399,11 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.generate(node, 1)
         for n in self.nodes:
             assert_equal(n.getrawtransaction(to_second_txid, 1)["confirmations"], 1)
-            assert not self.locked_on(n, to_second_txid)
             assert not kept.listed(n)
             assert_equal(n.getbestblockhash(), node.getbestblockhash())
         assert_equal(node.gettxout(to_second_txid, 0)["scriptPubKey"]["address"], second)
+
+        assert not self.wait_until(lambda: any(self.locked_on(n, to_second_txid) for n in self.nodes), timeout=8, do_assert=False)
 
 
 if __name__ == '__main__':
