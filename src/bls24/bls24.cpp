@@ -53,6 +53,8 @@ constexpr size_t SIM_CHUNK{8};
 struct Contexts {
     std::mutex mutex;
     std::vector<ctx_t*> free;
+    //! How many there are, held or not: `free` has room for all of them, so giving one back allocates nothing
+    size_t made{0};
 };
 
 Contexts& AllContexts()
@@ -69,7 +71,7 @@ class Scope
 public:
     Scope()
     {
-        if (t_scopes++ == 0) {
+        if (t_scopes == 0) {
             ctx_t* ctx{nullptr};
             {
                 Contexts& contexts{AllContexts()};
@@ -77,6 +79,9 @@ public:
                 if (!contexts.free.empty()) {
                     ctx = contexts.free.back();
                     contexts.free.pop_back();
+                } else {
+                    contexts.free.reserve(contexts.made + 1);
+                    ++contexts.made;
                 }
             }
             if (ctx != nullptr) {
@@ -91,6 +96,8 @@ public:
                 (void)made.release();
             }
         }
+        // Counted once the thread has its context: what throws above leaves the thread without a scope
+        ++t_scopes;
         // An error that an earlier call left is not this one's
         (void)err_get_code();
     }
