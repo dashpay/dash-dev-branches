@@ -373,12 +373,10 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
 
     // A mined transaction is still locked, so that ChainLocks do not wait ten minutes for it; a retry of a mined
     // transaction comes with fRetroactive unset, so membership of the mempool is what tells them apart
-    if (m_mempool.exists(tx.GetHash())) {
-        if (const auto withheld{m_mempool.GetWithheldReason(tx)}) {
-            LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked from the mempool (%s)\n", __func__,
-                     tx.GetHash().ToString(), *withheld);
-            return;
-        }
+    if (const auto withheld{m_mempool.GetWithheldReason(tx)}; withheld && m_mempool.exists(tx.GetHash())) {
+        LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked from the mempool (%s)\n", __func__,
+                 tx.GetHash().ToString(), *withheld);
+        return;
     }
 
     auto conflictingLock = m_isman.GetConflictingLock(tx);

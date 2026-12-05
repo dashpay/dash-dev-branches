@@ -8,6 +8,6 @@ Updated settings
   unconfirmed. Once it is in a block it is locked as before, so ChainLocks do not wait for it. An
   InstantSend-locked transaction is relayed and mined as usual. `sendrawtransaction` and
   `testmempoolaccept` refuse such a transaction submitted to the node itself (reject reason
-  `bare-multisig`) unless it is InstantSend-locked. Before, `-permitbaremultisig=0` made the mempool
-  refuse such transactions; it no longer does. Spending existing bare multisig outputs is not affected.
-  `-permitbaremultisig=1` restores the old behaviour.
+  `bare-multisig`). Before, `-permitbaremultisig=0` made the mempool refuse such transactions; it no
+  longer does. Spending existing bare multisig outputs is not affected. `-permitbaremultisig=1` restores
+  the old behaviour.

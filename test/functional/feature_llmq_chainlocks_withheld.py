@@ -93,8 +93,6 @@ class ChainLocksWithheldTest(DashTestFramework):
             self.wait_until(lambda: int(txid, 16) in control.tx_invs, timeout=30)
             # Inventory is trickled at random intervals of five seconds on average
             self.bump_mocktime(60)
-            # Invs a node sends in the same round as a pong arrive after it
-            recorder.sync_with_ping()
             recorder.sync_with_ping()
             with p2p_lock:
                 assert int(txid, 16) not in recorder.tx_invs
