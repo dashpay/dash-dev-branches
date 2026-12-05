@@ -84,6 +84,20 @@ def stripped(tx):
     return tx_from_hex(tx.serialize_without_witness().hex())
 
 
+def witness_bytes(tx):
+    """How many bytes the witnesses add to the serialization of a transaction."""
+    return len(tx.serialize()) - len(tx.serialize_without_witness())
+
+
+def witness_stack(vin):
+    """The witness of a decoded input, as bytes."""
+    return [bytes.fromhex(item) for item in vin["txinwitness"]]
+
+
+def witness_files(node):
+    return sorted(f for f in os.listdir(node.blocks_path) if f.startswith("wit"))
+
+
 class TxAndBlockCollector(P2PInterface):
     def __init__(self):
         super().__init__()
@@ -229,7 +243,7 @@ class PQWitnessTest(BitcoinTestFramework):
             tx_hex = self.spend_pq_utxo(node, txid, vout, Decimal(10), dest)
             decoded = node.decoderawtransaction(tx_hex)
             vin = decoded["vin"][0]
-            stack = [bytes.fromhex(item) for item in vin["txinwitness"]]
+            stack = witness_stack(vin)
             # The scriptSig is OP_RETURN and the hash of the witness, which is all it is
             assert_equal(vin["scriptSig"]["hex"], witness_commitment_script(stack).hex())
             assert_equal(len(vin["scriptSig"]["hex"]), 2 * 34)
@@ -297,7 +311,7 @@ class PQWitnessTest(BitcoinTestFramework):
         for n in self.net():
             block = n.getblock(block_hash, 2)
             in_block = next(tx for tx in block["tx"] if tx["txid"] == whole.hash)
-            assert_equal([bytes.fromhex(item) for item in in_block["vin"][0]["txinwitness"]], whole.vin[0].scriptWitness.stack)
+            assert_equal(witness_stack(in_block["vin"][0]), whole.vin[0].scriptWitness.stack)
             assert_equal(block["witnesses"], True)
             assert_equal(block["weight"], 3 * block["strippedsize"] + block["size"])
             assert_greater_than(block["size"], block["strippedsize"] + 5777 + 7856)
@@ -306,9 +320,8 @@ class PQWitnessTest(BitcoinTestFramework):
             assert_equal(len(raw_block.serialize()), block["size"])
             assert_equal(len(raw_block.serialize(with_witness=False)), block["strippedsize"])
         # On disk the block is in the block file without them, and they are in a file of their own
-        blocks_dir = os.path.join(keeper.datadir_path, self.chain, "blocks")
-        assert os.path.isfile(os.path.join(blocks_dir, "wit00000.dat"))
-        with open(os.path.join(blocks_dir, "blk00000.dat"), "rb") as block_file:
+        assert os.path.isfile(keeper.blocks_path / "wit00000.dat")
+        with open(keeper.blocks_path / "blk00000.dat", "rb") as block_file:
             stored = block_file.read()
         assert whole.serialize_without_witness() in stored
         assert whole.vin[0].scriptWitness.stack[0][:64] not in stored
@@ -398,7 +411,7 @@ class PQWitnessTest(BitcoinTestFramework):
         coins = self.drop_coins(48, 1)
         item = 8000
         txs = [self.drop_spend(coins[i:i + 4], item, 1) for i in range(0, 40, 4)]
-        per_tx = len(txs[0].serialize()) - len(txs[0].serialize_without_witness())
+        per_tx = witness_bytes(txs[0])
         assert_greater_than(400000, txs[0].get_weight_units())
         assert_greater_than(txs[0].get_weight_units(), 380000)
 
@@ -423,10 +436,10 @@ class PQWitnessTest(BitcoinTestFramework):
         fitted = None
         for size in range(item, 0, -1):
             candidate = self.drop_spend(coins[40:44], size, 1)
-            if len(candidate.serialize()) - len(candidate.serialize_without_witness()) <= room:
+            if witness_bytes(candidate) <= room:
                 fitted = candidate
                 break
-        used = 10 * per_tx + len(fitted.serialize()) - len(fitted.serialize_without_witness())
+        used = 10 * per_tx + witness_bytes(fitted)
         self.log.info(f"  a block with {used} bytes of witnesses")
         big_hash = self.generateblock(node, node.getnewaddress(), [tx.serialize().hex() for tx in txs + [fitted]], sync_fun=lambda: self.sync_all(self.net()))["hash"]
         big = keeper.getblock(big_hash, 1)
@@ -456,12 +469,13 @@ class PQWitnessTest(BitcoinTestFramework):
             # "data" has the witnesses, "hash" is the txid
             assert_equal(t["hash"], tx.rehash())
             assert_equal(t["weight"], tx.get_weight_units())
-        template_witness = sum(len(tx.serialize()) - len(tx.serialize_without_witness()) for tx in in_template)
+        template_witness = sum(witness_bytes(tx) for tx in in_template)
         assert_greater_than(MAX_BLOCK_WITNESS_SIZE + 1, template_witness)
         assert_greater_than(template_witness, MAX_BLOCK_WITNESS_SIZE - per_tx)
         assert_greater_than(len(node.getrawmempool()), len(in_template))
         mined = self.mine()[0]
-        assert_greater_than(MAX_BLOCK_WITNESS_SIZE + 1, node.getblock(mined, 1)["size"] - node.getblock(mined, 1)["strippedsize"])
+        mined_block = node.getblock(mined, 1)
+        assert_greater_than(MAX_BLOCK_WITNESS_SIZE + 1, mined_block["size"] - mined_block["strippedsize"])
         self.mine()
         assert_equal(node.getrawmempool(), [])
 
@@ -486,11 +500,11 @@ class PQWitnessTest(BitcoinTestFramework):
         # The decoded forms have the witness, beside the same hex
         verbose = keeper.getrawtransaction(whole.hash, True)
         assert_equal((verbose["hex"], verbose["txid"]), (base, whole.hash))
-        assert_equal([bytes.fromhex(item) for item in verbose["vin"][0]["txinwitness"]], whole.vin[0].scriptWitness.stack)
+        assert_equal(witness_stack(verbose["vin"][0]), whole.vin[0].scriptWitness.stack)
         assert_equal((verbose["size"], verbose["vsize"], verbose["weight"]), (len(whole.serialize()), whole.get_vsize(), whole.get_weight_units()))
         in_block = next(tx for tx in keeper.getblock(block_hash, 2)["tx"] if tx["txid"] == whole.hash)
         assert_equal(in_block["hex"], base)
-        assert_equal([bytes.fromhex(item) for item in in_block["vin"][0]["txinwitness"]], whole.vin[0].scriptWitness.stack)
+        assert_equal(witness_stack(in_block["vin"][0]), whole.vin[0].scriptWitness.stack)
         # What is given back to a node in that form is not the transaction or the block
         assert_equal(keeper.testmempoolaccept([base])[0]["reject-reason"], "bad-witness-missing")
         # A wallet shows what it holds as it holds it
@@ -533,13 +547,10 @@ class PQWitnessTest(BitcoinTestFramework):
     def old_witnesses_are_dropped(self):
         node, keeper, pruner, _ = self.nodes
         self.log.info("A node that was told to drops the witnesses of old blocks, and nothing else")
-        blocks_dir = os.path.join(pruner.datadir_path, self.chain, "blocks")
-        witness_files = lambda: sorted(f for f in os.listdir(blocks_dir) if f.startswith("wit"))
-        before = witness_files()
-        assert "wit00000.dat" in before
+        assert "wit00000.dat" in witness_files(pruner)
         self.mine(KEEP + 5)
-        self.wait_until(lambda: "wit00000.dat" not in witness_files())
-        assert "wit00000.dat" in os.listdir(os.path.join(keeper.datadir_path, self.chain, "blocks"))
+        self.wait_until(lambda: "wit00000.dat" not in witness_files(pruner))
+        assert "wit00000.dat" in witness_files(keeper)
         old_hash = self.first_witness_block
         whole = self.whole
 
@@ -606,8 +617,8 @@ class PQWitnessTest(BitcoinTestFramework):
         self.connect_nodes(3, 1)
         self.sync_blocks([node, keeper, late])
         assert_equal(late.getblock(self.first_witness_block, 1)["witnesses"], True)
-        found = late.getrawtransaction(self.whole.hash, True)["vin"][0]["txinwitness"]
-        assert_equal([bytes.fromhex(item) for item in found], self.whole.vin[0].scriptWitness.stack)
+        found = late.getrawtransaction(self.whole.hash, True)["vin"][0]
+        assert_equal(witness_stack(found), self.whole.vin[0].scriptWitness.stack)
 
     def an_index_built_again(self):
         node, keeper, pruner, late = self.nodes
@@ -618,8 +629,7 @@ class PQWitnessTest(BitcoinTestFramework):
         node.sendrawtransaction(recent.serialize().hex())
         self.mine()
         tip = node.getbestblockhash()
-        blocks_dir = os.path.join(pruner.datadir_path, self.chain, "blocks")
-        kept = sorted(f for f in os.listdir(blocks_dir) if f.startswith("wit"))
+        kept = witness_files(pruner)
         assert "wit00000.dat" not in kept and len(kept) > 0
         heights = range(self.active_height, node.getblockcount() + 1)
         without = [h for h in heights if not pruner.getblock(node.getblockhash(h), 1)["witnesses"]]

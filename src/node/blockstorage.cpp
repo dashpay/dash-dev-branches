@@ -1522,6 +1522,16 @@ bool BlockManager::ReadBlockFromDisk(CBlock& block, const CBlockIndex& index) co
     return true;
 }
 
+/** A copy of tx whose inputs have the given witnesses, one stack per input. */
+static CTransactionRef WithWitnessStacks(const CTransaction& tx, const std::vector<BlockWitnesses::Stack>& stacks)
+{
+    CMutableTransaction mtx{tx};
+    for (size_t i = 0; i < stacks.size(); ++i) {
+        mtx.vin[i].scriptWitness.stack = stacks[i];
+    }
+    return MakeTransactionRef(std::move(mtx));
+}
+
 BlockWitnesses::BlockWitnesses(const CBlock& block, const uint256& hash) : block_hash{hash}
 {
     for (size_t i = 0; i < block.vtx.size(); ++i) {
@@ -1542,11 +1552,7 @@ bool BlockWitnesses::AttachTo(CBlock& block) const
         if (index >= block.vtx.size() || stacks.size() != block.vtx[index]->vin.size()) return false;
     }
     for (const auto& [index, stacks] : txs) {
-        CMutableTransaction mtx{*block.vtx[index]};
-        for (size_t i = 0; i < stacks.size(); ++i) {
-            mtx.vin[i].scriptWitness.stack = stacks[i];
-        }
-        block.vtx[index] = MakeTransactionRef(std::move(mtx));
+        block.vtx[index] = WithWitnessStacks(*block.vtx[index], stacks);
     }
     return true;
 }
@@ -1668,11 +1674,7 @@ CTransactionRef BlockManager::AttachTxWitnesses(const CTransactionRef& tx, const
     // the one whose witnesses the inputs commit to.
     for (const auto& [_, stacks] : witnesses.txs) {
         if (stacks.size() != tx->vin.size()) continue;
-        CMutableTransaction mtx{*tx};
-        for (size_t i = 0; i < stacks.size(); ++i) {
-            mtx.vin[i].scriptWitness.stack = stacks[i];
-        }
-        CTransactionRef with_witnesses{MakeTransactionRef(std::move(mtx))};
+        CTransactionRef with_witnesses{WithWitnessStacks(*tx, stacks)};
         if (GetWitnessForm(*with_witnesses) == WitnessForm::COMPLETE) return with_witnesses;
     }
     return tx;
@@ -1725,11 +1727,12 @@ void BlockManager::ScanWitnessFiles()
     }
     m_witfile_info.resize(last_file + 1);
     for (int file = 0; file <= last_file; ++file) {
-        if (!fs::exists(WitnessFileSeq().FileName(FlatFilePos(file, 0)))) continue;
+        const fs::path path{WitnessFileSeq().FileName(FlatFilePos(file, 0))};
+        if (!fs::exists(path)) continue;
         AutoFile filein{OpenWitnessFile(FlatFilePos(file, 0), true)};
         if (filein.IsNull()) continue;
         CBlockFileInfo& info{m_witfile_info[file]};
-        const int64_t file_size{static_cast<int64_t>(fs::file_size(WitnessFileSeq().FileName(FlatFilePos(file, 0))))};
+        const int64_t file_size{static_cast<int64_t>(fs::file_size(path))};
         int64_t offset{0};
         try {
             while (offset + static_cast<int64_t>(BLOCK_SERIALIZATION_HEADER_SIZE + uint256::size()) <= file_size) {

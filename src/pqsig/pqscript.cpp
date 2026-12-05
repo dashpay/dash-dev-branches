@@ -12,26 +12,18 @@
 
 namespace pqsig {
 
-TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey)
+namespace {
+TypedPubKey PrefixKeyType(uint8_t key_type, Span<const uint8_t> pubkey)
 {
-    TypedPubKey out{KEY_TYPE_SHRINCS};
+    TypedPubKey out{key_type};
     out.insert(out.end(), pubkey.begin(), pubkey.end());
     return out;
 }
+} // namespace
 
-TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey)
-{
-    TypedPubKey out{KEY_TYPE_SLHDSA_SHA2_128S};
-    out.insert(out.end(), pubkey.begin(), pubkey.end());
-    return out;
-}
-
-TypedPubKey TypedMlDsa44PubKey(const MlDsa44PubKey& pubkey)
-{
-    TypedPubKey out{KEY_TYPE_MLDSA44};
-    out.insert(out.end(), pubkey.begin(), pubkey.end());
-    return out;
-}
+TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_SHRINCS, pubkey); }
+TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey) { return PrefixKeyType(KEY_TYPE_SLHDSA_SHA2_128S, pubkey); }
+TypedPubKey TypedMlDsa44PubKey(const MlDsa44PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_MLDSA44, pubkey); }
 
 TypedPubKey TypedEcdsaPubKey(const CPubKey& pubkey)
 {

@@ -199,8 +199,9 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
     entry.pushKV("type", tx.nType);
     entry.pushKV("size", tx.GetTotalSize());
     if (IsTxWitnessKnown()) {
-        entry.pushKV("vsize", (GetTransactionWeight(tx) + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR);
-        entry.pushKV("weight", GetTransactionWeight(tx));
+        const int32_t weight{GetTransactionWeight(tx)};
+        entry.pushKV("vsize", (weight + WITNESS_SCALE_FACTOR - 1) / WITNESS_SCALE_FACTOR);
+        entry.pushKV("weight", weight);
     }
     entry.pushKV("locktime", (int64_t)tx.nLockTime);
 
@@ -224,9 +225,9 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
             o.pushKV("asm", ScriptToAsmStr(txin.scriptSig, true));
             o.pushKV("hex", HexStr(txin.scriptSig));
             in.pushKV("scriptSig", o);
-            if (!tx.vin[i].scriptWitness.IsNull()) {
+            if (!txin.scriptWitness.IsNull()) {
                 UniValue txinwitness(UniValue::VARR);
-                for (const auto& item : tx.vin[i].scriptWitness.stack) {
+                for (const auto& item : txin.scriptWitness.stack) {
                     txinwitness.push_back(HexStr(item));
                 }
                 in.pushKV("txinwitness", txinwitness);

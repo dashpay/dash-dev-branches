@@ -43,12 +43,17 @@ uint256 Sha(const std::string& data)
     return out;
 }
 
+valtype Bytes(const DataStream& ss)
+{
+    return valtype{UCharCast(ss.data()), UCharCast(ss.data()) + ss.size()};
+}
+
 template <typename T>
 valtype Ser(const T& obj)
 {
     DataStream ss;
     ss << obj;
-    return valtype{UCharCast(ss.data()), UCharCast(ss.data()) + ss.size()};
+    return Bytes(ss);
 }
 
 void SetWitness(CTxIn& in, const std::vector<valtype>& stack)
@@ -95,7 +100,7 @@ BOOST_AUTO_TEST_CASE(a_transaction_without_witnesses_is_serialized_as_before)
     // What every version before this one writes
     DataStream expected;
     expected << int32_t{3 | (1 << 16)} << tx.vin << tx.vout << tx.nLockTime << tx.vExtraPayload;
-    const valtype expected_bytes{UCharCast(expected.data()), UCharCast(expected.data()) + expected.size()};
+    const valtype expected_bytes{Bytes(expected)};
 
     BOOST_CHECK(Ser(tx) == expected_bytes);
     BOOST_CHECK(Ser(TX_WITH_WITNESS(tx)) == expected_bytes);
@@ -145,7 +150,7 @@ BOOST_AUTO_TEST_CASE(the_extended_serialization_is_bip_144_with_the_payload_behi
     expected << int32_t{3} << uint8_t{0} << uint8_t{1} << tx.vin << tx.vout;
     for (const CTxIn& in : tx.vin) expected << in.scriptWitness.stack;
     expected << tx.nLockTime;
-    const valtype extended{UCharCast(expected.data()), UCharCast(expected.data()) + expected.size()};
+    const valtype extended{Bytes(expected)};
     BOOST_CHECK(Ser(tx) == extended);
     BOOST_CHECK(Ser(TX_WITH_WITNESS(tx)) == extended);
     BOOST_CHECK(Ser(mtx) == extended);
@@ -198,7 +203,7 @@ BOOST_AUTO_TEST_CASE(the_extended_serialization_is_bip_144_with_the_payload_behi
     expected_special << int32_t{3 | (2 << 16)} << uint8_t{0} << uint8_t{1} << special.vin << special.vout;
     for (const CTxIn& in : special.vin) expected_special << in.scriptWitness.stack;
     expected_special << special.nLockTime << special.vExtraPayload;
-    BOOST_CHECK(Ser(special) == valtype(UCharCast(expected_special.data()), UCharCast(expected_special.data()) + expected_special.size()));
+    BOOST_CHECK(Ser(special) == Bytes(expected_special));
     {
         const valtype bytes{Ser(special)};
         DataStream ss{bytes};

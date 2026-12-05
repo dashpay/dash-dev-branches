@@ -1621,8 +1621,9 @@ RPCHelpMan getblockchaininfo()
     obj.pushKV("size_on_disk", chainman.m_blockman.CalculateCurrentUsage());
     obj.pushKV("pruned", chainman.m_blockman.IsPruneMode());
     if (IsTxWitnessKnown()) {
-        obj.pushKV("keepwitnesses", chainman.m_blockman.GetWitnessPruneDepth());
-        obj.pushKV("allwitnesses", chainman.m_blockman.GetWitnessPruneDepth() == 0 && !chainman.m_blockman.m_have_pruned_witnesses);
+        const int keep_witnesses{chainman.m_blockman.GetWitnessPruneDepth()};
+        obj.pushKV("keepwitnesses", keep_witnesses);
+        obj.pushKV("allwitnesses", keep_witnesses == 0 && !chainman.m_blockman.m_have_pruned_witnesses);
     }
     if (chainman.m_blockman.IsPruneMode()) {
         bool has_tip_data = tip.nStatus & BLOCK_HAVE_DATA;
