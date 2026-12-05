@@ -406,6 +406,31 @@ void CommitmentSignatures(benchmark::Bench& bench, BLSCurve curve, size_t size, 
         assert(!members_ok);
     });
 }
+
+//! The operator keys of a quorum's members as a node has them after a restart, or after it read its masternode list
+//! from disk: bytes, decoded when they are first used. What the first commitment of that quorum which the node
+//! verifies pays before its signatures, on the thread that verifies it.
+void MemberKeysFirstUse(benchmark::Bench& bench, BLSCurve curve, size_t size, size_t /*threshold*/)
+{
+    const BLSScheme scheme{BLSSchemeOf(curve)};
+    DataStream encoded{};
+    for (size_t i{0}; i < size; i++) {
+        CBLSSecretKey member;
+        member.MakeNewKey(curve);
+        CBLSLazyPublicKey key;
+        key.Set(member.GetPublicKey());
+        key.Serialize(encoded, scheme);
+    }
+    bench.minEpochIterations(1).run([&] {
+        DataStream stream{encoded};
+        for (size_t i{0}; i < size; i++) {
+            CBLSLazyPublicKey key;
+            key.Unserialize(stream, scheme);
+            const bool valid{key.Get().IsValid()};
+            assert(valid);
+        }
+    });
+}
 } // namespace
 
 #define BLS_CURVE_BENCH(name, ...)                                                                               \
@@ -455,6 +480,7 @@ BLS_QUORUM_SHAPES(DkgDecodeContribution, DkgDecodeContribution)
 BLS_QUORUM_SHAPES(DkgAuthenticateContribution, DkgAuthenticateContribution)
 BLS_QUORUM_SHAPES(CommitmentSignatures, CommitmentSignatures)
 BLS_QUORUM_SHAPES(CommitmentInBlock, CommitmentInBlock)
+BLS_QUORUM_SHAPES(MemberKeysFirstUse, MemberKeysFirstUse)
 BLS_QUORUM_SHAPES(DkgAggregateMembersSig, DkgAggregateMembersSig)
 BLS_QUORUM_SHAPES(DkgCheckCommitmentsSerial, DkgCheckCommitmentsSerial)
 BLS_QUORUM_SHAPES(DkgCheckCommitmentsOnPool, DkgCheckCommitmentsOnPool)
