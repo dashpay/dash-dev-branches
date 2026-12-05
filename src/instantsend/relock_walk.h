@@ -67,10 +67,17 @@ namespace instantsend {
  *    behind from then on as well. So a member is at the same transactions for one basis at most, whatever its
  *    list is made of: with every basis it either has a lock or leaves behind what it held. One lock is enough
  *    to leave everything where it is, since the others may only be slow, and a member that gave up what slower
- *    members are on their way to would be past them when they come.
+ *    members are on their way to would be past them when they come. The lock has to be of a transaction that
+ *    waited when the basis began: one that came since and was locked says nothing of the list.
  *  - The transactions with a lock of BLS12-381, which were shown as final, come before those with no lock. Of
- *    those with no lock, the ones that were in the member's mempool before anyone could know the basis come
- *    before the others (BeforeBasis): a transaction that was made to stand first under a basis was made after it.
+ *    those with no lock, the ones of which the network has shown another spend of an input come last. Two
+ *    transactions that spend the same input, each sent to a part of the members, are what a payer can make at
+ *    will that members sign for and never lock, and can make for the first places of an order once its basis
+ *    is known. Every node that has one of the two is offered the other by those that have it, so the members
+ *    know both for what they are whenever each of them got its own. (When a member got a transaction is not in
+ *    here: the height at which it entered the member's mempool was, and members whose mempools took the same
+ *    transactions at different heights were at different transactions for it.) A member that signed for such
+ *    a transaction before it saw the other gives the place to one that has none as soon as one needs it.
  */
 class RelockWalk
 {
@@ -102,25 +109,19 @@ public:
     {
         return tip_height < BASIS_BLOCKS ? 0 : (tip_height - BASIS_BLOCKS) / BASIS_BLOCKS * BASIS_BLOCKS;
     }
-    //! Whether a transaction that entered a mempool when its chain had this height was there before the basis
-    //! could be known, with BASIS_BLOCKS to spare for a mempool whose chain was behind
-    [[nodiscard]] static bool BeforeBasis(int entry_height, int basis_height)
-    {
-        return entry_height < basis_height - BASIS_BLOCKS;
-    }
-
     //! The place of a transaction in the list under a basis
     [[nodiscard]] static uint256 Place(const uint256& basis, const uint256& txid)
     {
         return ::SerializeHash(std::make_pair(basis, txid));
     }
 
-    /** The list anew: the transactions that wait with a lock of BLS12-381, those with no lock that were there
-     *  before the basis, and those with no lock that came since. */
-    void SetList(const uint256& basis, const std::vector<uint256>& locked, const std::vector<uint256>& unlocked_before,
-                 const std::vector<uint256>& unlocked_since)
+    /** The list anew: the transactions that wait with a lock of BLS12-381, those with no lock, and those with no
+     *  lock of which the network has shown another spend of one of their inputs. */
+    void SetList(const uint256& basis, const std::vector<uint256>& locked, const std::vector<uint256>& unlocked,
+                 const std::vector<uint256>& contested)
     {
-        if (basis != m_basis) {
+        const bool new_basis{basis != m_basis};
+        if (new_basis) {
             // Nothing that the member signed for under the basis that ends was locked: what it has had a place
             // for since STALE_SECONDS before its last step, the others did not sign for
             if (!m_lock_of_this_basis) {
@@ -142,9 +143,10 @@ public:
         m_queue.clear();
         m_rank.clear();
         m_counted.clear();
-        m_queue.reserve(locked.size() + unlocked_before.size() + unlocked_since.size());
+        m_queue.reserve(locked.size() + unlocked.size() + contested.size());
+        m_contested = {contested.begin(), contested.end()};
         std::set<uint256> left_behind;
-        for (const auto* part : {&locked, &unlocked_before, &unlocked_since}) {
+        for (const auto* part : {&locked, &unlocked, &contested}) {
             //! Whether the others have left it behind before, its place, the transaction
             std::vector<std::tuple<bool, uint256, uint256>> placed;
             placed.reserve(part->size());
@@ -161,6 +163,11 @@ public:
         for (size_t rank{0}; rank < m_queue.size(); rank++)
             m_rank.emplace_back(m_queue[rank], rank);
         std::sort(m_rank.begin(), m_rank.end());
+        if (new_basis) {
+            // What waited when the basis began: a lock of one of these says that the others are at this list
+            m_at_basis = m_queue;
+            std::sort(m_at_basis.begin(), m_at_basis.end());
+        }
         // Only what is listed is remembered, and has a place
         m_left_behind = std::move(left_behind);
         std::erase_if(m_passed, [&](const uint256& txid) { return !Rank(txid); });
@@ -193,7 +200,7 @@ public:
         m_passed.erase(txid);
         m_left_behind.erase(txid);
         Wake(txid);
-        m_lock_of_this_basis |= of_this_order;
+        m_lock_of_this_basis |= of_this_order && std::binary_search(m_at_basis.begin(), m_at_basis.end(), txid);
         const auto rank{Rank(txid)};
         if (!of_this_order || !rank || !m_counted.insert(txid).second) return;
         // The members have locked one that stands behind these
@@ -299,7 +306,7 @@ public:
                 if (entry.Recent(now)) recent += entry.sessions;
             }
         }
-        const auto pass_one_over = [&] {
+        const auto pass_one_over = [&](const uint256& for_txid) {
             // The one that the others have most evidently been past
             auto most{m_placed.end()};
             for (auto it = m_placed.begin(); it != m_placed.end(); ++it) {
@@ -307,6 +314,12 @@ public:
                     (most == m_placed.end() || it->second.locks_behind > most->second.locks_behind)) {
                     most = it;
                 }
+            }
+            if (most == m_placed.end() && m_contested.count(for_txid) == 0) {
+                // Or one that the member signed for before it saw another spend of its input, for one that has
+                // none
+                most = std::find_if(m_placed.begin(), m_placed.end(),
+                                    [&](const auto& placed) { return m_contested.count(placed.first) != 0; });
             }
             if (most == m_placed.end()) return false;
             if (most->second.Recent(now)) recent -= most->second.sessions;
@@ -321,7 +334,7 @@ public:
         while (taken < m_ready.size()) {
             if (room()) {
                 sign_for(m_ready[taken++]);
-            } else if (!pass_one_over()) {
+            } else if (!pass_one_over(m_ready[taken])) {
                 break;
             }
         }
@@ -333,7 +346,7 @@ public:
             } else if (room()) {
                 sign_for(txid);
                 ++m_next;
-            } else if (!pass_one_over()) {
+            } else if (!pass_one_over(txid)) {
                 break;
             }
         }
@@ -396,8 +409,13 @@ private:
     bool m_listed{false};
     //! The time of the last step
     int64_t m_stepped_at{0};
-    //! A transaction that the member signed for under the basis it has now was locked
+    //! A transaction that the member signed for under the basis it has now, and that waited when the basis began,
+    //! was locked
     bool m_lock_of_this_basis{false};
+    //! What was listed when the basis began, sorted
+    std::vector<uint256> m_at_basis;
+    //! The listed transactions of which another spend of an input was seen
+    std::set<uint256> m_contested;
     //! The transactions that the member signs for
     std::map<uint256, Entry> m_placed;
     //! Signed for, then passed over or of another basis, and neither locked nor run out since

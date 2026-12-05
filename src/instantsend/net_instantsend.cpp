@@ -857,21 +857,21 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     // The order in which the members sign comes from a block that all of them have, some blocks below the tip,
     // and not from the tip, which they have at different times (instantsend::RelockWalk).
     m_listed_waiting_at = RelockSeconds();
-    std::vector<uint256> relock_locked, relock_before, relock_since;
+    std::vector<uint256> relock_locked, relock_unlocked, relock_contested;
     std::vector<uint256> fetch;
     const int basis_height{instantsend::RelockWalk::BasisHeight(pindex->nHeight)};
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
     if (switch_height != 0 && pindex->nHeight + 1 < switch_height + Params().GetConsensus().nBls24SwitchWindow) {
         const bool signs{m_signer != nullptr && pindex->nHeight + 1 < switch_height};
-        //! The transactions of the mempool, each with the height of this node's chain when it came
-        std::vector<std::pair<CTransactionRef, int>> entries;
+        //! The transactions of the mempool, and whether another spend of one of their inputs was seen
+        std::vector<std::pair<CTransactionRef, bool>> entries;
         {
             LOCK(m_mempool.cs);
             entries.reserve(m_mempool.mapTx.size());
             for (const CTxMemPoolEntry& entry : m_mempool.mapTx)
-                entries.emplace_back(entry.GetSharedTx(), static_cast<int>(entry.GetHeight()));
+                entries.emplace_back(entry.GetSharedTx(), m_mempool.IsContested(entry.GetTx().GetHash()));
         }
-        for (const auto& [tx, entry_height] : entries) {
+        for (const auto& [tx, contested] : entries) {
             const uint256& txid{tx->GetHash()};
             const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
             if (islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) continue;
@@ -880,10 +880,10 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
             if (!signs) continue;
             if (islock != nullptr) {
                 relock_locked.push_back(txid);
-            } else if (instantsend::RelockWalk::BeforeBasis(entry_height, basis_height)) {
-                relock_before.push_back(txid);
+            } else if (contested) {
+                relock_contested.push_back(txid);
             } else {
-                relock_since.push_back(txid);
+                relock_unlocked.push_back(txid);
             }
         }
     }
@@ -900,8 +900,12 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
     std::erase_if(m_fetch_answered,
                   [&](const auto& entry) { return !std::binary_search(fetch.begin(), fetch.end(), entry.first); });
-    m_relock.SetList(Assert(pindex->GetAncestor(basis_height))->GetBlockHash(), relock_locked, relock_before,
-                     relock_since);
+    if (!relock_locked.empty() || !relock_unlocked.empty() || !relock_contested.empty()) {
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- to lock again: %d with a lock of BLS12-381, %d without a lock, %d of those contested\n",
+                 __func__, relock_locked.size(), relock_unlocked.size() + relock_contested.size(), relock_contested.size());
+    }
+    m_relock.SetList(Assert(pindex->GetAncestor(basis_height))->GetBlockHash(), relock_locked, relock_unlocked,
+                     relock_contested);
     m_fetch_queue = std::move(fetch);
     // On from where the last list was left: a list that is made anew every minute is longer than a minute's requests
     m_fetch_next = std::upper_bound(m_fetch_queue.begin(), m_fetch_queue.end(), m_fetch_cursor) - m_fetch_queue.begin();
