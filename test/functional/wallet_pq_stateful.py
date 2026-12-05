@@ -1799,6 +1799,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         own = self.stateful_wallet(other, "scansitself")
         birth = other.getblockcount()
         self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
+        # (the wallet has seen that block: a key made while it has not is made at the block
+        # before, and needs no scan, because the wallet reads the block afterwards)
+        other.syncwithvalidationinterfacequeue()
         addresses = [own.pqgetnewaddress() for _ in range(4 * ready)]
         # (as many keys wait as addresses were handed out: a key is made for each to keep the
         # pool full. The wallet is not asked how many wait, here and below: on a slow machine
@@ -1824,6 +1827,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
 
         self.log.info("The next time it looks for the addresses made since, and not again for the ones before: the blocks that pay those are not read")
         self.generate(node, 3, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
+        other.syncwithvalidationinterfacequeue()
         more = [own.pqgetnewaddress() for _ in range(ready)]
         made_at = other.getblockcount()
         self.filters_synced(other)
@@ -1875,6 +1879,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
                 break
         assert_greater_than(pruned.pruneblockchain(pruned.getblockcount() - 288), paid_at)
         assert_raises_rpc_error(-1, "Block not available (pruned data)", pruned.getblock, pruned.getblockhash(paid_at))
+        pruned.syncwithvalidationinterfacequeue()
         made = [kept.pqgetnewaddress() for _ in range(9)]
         assert_equal(made[-1], far)
         made_at = pruned.getblockcount()
@@ -1898,6 +1903,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         assert_equal(state_of(shrincs_signature(pruned, self.spend(kept, own_coin, 4))), None)
         # The wallet does not try again for that address. For the ones it makes after, it
         # looks, and the pruned block does not stop them: its filter does not match them
+        pruned.syncwithvalidationinterfacequeue()
         later = [kept.pqgetnewaddress() for _ in range(ready)]
         later_at = pruned.getblockcount()
         self.filters_synced(pruned)
