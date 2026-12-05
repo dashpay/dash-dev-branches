@@ -41,6 +41,7 @@
 #include <net.h>
 #include <node/context.h>
 #include <pow.h>
+#include <pqmn/keys.h>
 #include <rpc/protocol.h>
 #include <rpc/request.h>
 #include <rpc/server.h>
@@ -3513,6 +3514,106 @@ BOOST_FIXTURE_TEST_CASE(constant_ehf_deployments_never_read_signals, MnhfSnapsho
     testdummy.nStartTime = 0;
     cache.Clear();
     BOOST_CHECK_THROW(cache.State(tip, consensus, Consensus::DEPLOYMENT_TESTDUMMY), EvoDbMissingStateError);
+}
+
+BOOST_FIXTURE_TEST_CASE(lattice_keys_of_the_base_list_travel_with_the_section, BasicTestingSetup)
+{
+    // A list that names no lattice key is written as it always was
+    auto snapshot{SyntheticSnapshot()};
+    // the historical lists are diffs from the base list, which changes below
+    snapshot.historical_mn_list_diffs.clear();
+    snapshot.quorums.clear();
+    snapshot.quorum_modifiers.clear();
+    snapshot.Validate();
+    const auto plain_bytes{SerializeSnapshot(snapshot)};
+    BOOST_CHECK_EQUAL(snapshot.WireVersion(), evo::EVO_SNAPSHOT_VERSION);
+
+    std::vector<CDeterministicMNCPtr> mns;
+    snapshot.mn_list.ForEachMNShared(/*onlyValid=*/false, [&](const auto& dmn) { mns.push_back(dmn); });
+    BOOST_REQUIRE_GE(mns.size(), 2U);
+    const auto operator_key{pqmn::CSecretKey::FromSeed(pqmn::Role::OPERATOR, std::vector<uint8_t>(32, 7))};
+    const auto owner_key{pqmn::CSecretKey::FromSeed(pqmn::Role::OWNER, std::vector<uint8_t>(32, 8))};
+    BOOST_REQUIRE(operator_key && owner_key);
+    for (const auto& dmn : {mns[0], mns[1]}) {
+        // two masternodes with one operator key: the key travels once
+        auto state{std::make_shared<CDeterministicMNState>(*dmn->pdmnState)};
+        state->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 400);
+        if (dmn == mns[0]) state->pq.SetKeyId(pqmn::Role::OWNER, owner_key->GetKeyId(), 400);
+        snapshot.mn_list.UpdateMN(*dmn, state);
+    }
+    // A list that names keys which the section does not bring leaves a node unable to judge
+    // what they sign: it is no valid section
+    CheckInvalid(snapshot);
+    snapshot.lattice_keys.push_back({static_cast<uint8_t>(pqmn::Role::OWNER), owner_key->PubKey()});
+    CheckInvalid(snapshot);
+    snapshot.lattice_keys.push_back({static_cast<uint8_t>(pqmn::Role::OPERATOR), operator_key->PubKey()});
+    snapshot.version = evo::EVO_SNAPSHOT_VERSION;
+    CheckInvalid(snapshot); // the version says whether keys follow
+    snapshot.version = snapshot.WireVersion();
+    BOOST_CHECK_EQUAL(snapshot.version, evo::EVO_SNAPSHOT_VERSION_LATTICE);
+    snapshot.Validate();
+
+    const auto bytes{SerializeSnapshot(snapshot)};
+    DataStream input{bytes};
+    evo::EvoSnapshot decoded;
+    input >> decoded;
+    BOOST_CHECK(input.empty());
+    BOOST_CHECK_EQUAL(decoded.lattice_keys.size(), 2U);
+    const auto decoded_bytes{SerializeSnapshot(decoded)};
+    BOOST_CHECK_EQUAL_COLLECTIONS(bytes.begin(), bytes.end(), decoded_bytes.begin(), decoded_bytes.end());
+    BOOST_CHECK(GetEvoSnapshotHash(decoded) == GetEvoSnapshotHash(snapshot));
+    // the order they are given in is not the order they are written in
+    auto reordered{snapshot};
+    std::swap(reordered.lattice_keys[0], reordered.lattice_keys[1]);
+    const auto reordered_bytes{SerializeSnapshot(reordered)};
+    BOOST_CHECK_EQUAL_COLLECTIONS(bytes.begin(), bytes.end(), reordered_bytes.begin(), reordered_bytes.end());
+
+    // a key of another role (another algorithm, another identifier), a key the list does not
+    // name, a key twice
+    auto wrong_key{snapshot};
+    wrong_key.lattice_keys[1].pubkey[0] ^= 1;
+    CheckInvalid(wrong_key);
+    auto extra_key{snapshot};
+    extra_key.lattice_keys.push_back(
+        {static_cast<uint8_t>(pqmn::Role::VOTING),
+         pqmn::CSecretKey::FromSeed(pqmn::Role::VOTING, std::vector<uint8_t>(32, 9))->PubKey()});
+    CheckInvalid(extra_key);
+    auto twice{snapshot};
+    twice.lattice_keys.push_back(twice.lattice_keys[0]);
+    CheckInvalid(twice);
+    auto wrong_size{snapshot};
+    wrong_size.lattice_keys[0].pubkey.pop_back();
+    CheckInvalid(wrong_size);
+
+    // on the wire: the lattice version without keys, and the old version with trailing keys
+    DataStream truncated{plain_bytes};
+    std::vector<std::byte> as_lattice{plain_bytes.begin(), plain_bytes.end()};
+    as_lattice[0] = std::byte{static_cast<uint8_t>(evo::EVO_SNAPSHOT_VERSION_LATTICE)};
+    DataStream lattice_without_keys{as_lattice};
+    evo::EvoSnapshot rejected;
+    BOOST_CHECK_THROW(lattice_without_keys >> rejected, std::ios_base::failure);
+}
+
+BOOST_FIXTURE_TEST_CASE(a_seeded_lattice_key_is_found_by_its_identifier, TestingSetup)
+{
+    auto& dmnman{*Assert(m_node.chainman)->ActiveEvo().dmnman};
+    auto& evodb{*Assert(m_node.chainman)->ActiveEvo().evodb};
+    const auto key{pqmn::CSecretKey::FromSeed(pqmn::Role::VOTING, std::vector<uint8_t>(32, 3))};
+    BOOST_REQUIRE(key);
+    BOOST_CHECK(dmnman.GetPqKey(key->GetKeyId()) == nullptr);
+    BOOST_CHECK(!dmnman.PqmnMark());
+    {
+        LOCK(::cs_main);
+        auto transaction{evodb.BeginTransaction()};
+        BOOST_CHECK(dmnman.SeedPqKey(pqmn::Role::VOTING, key->PubKey()));
+        dmnman.MarkPqmnActive(123);
+        dmnman.MarkPqmnActive(456); // the first mark stays
+        transaction->Commit();
+    }
+    const auto found{dmnman.GetPqKey(key->GetKeyId())};
+    BOOST_REQUIRE(found != nullptr);
+    BOOST_CHECK(*found == key->PubKey());
+    BOOST_CHECK_EQUAL(*dmnman.PqmnMark(), 123);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

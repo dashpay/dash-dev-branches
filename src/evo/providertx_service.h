@@ -48,7 +48,12 @@ interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateRegistrar(
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> Revoke(node::NodeContext& node, interfaces::Wallet& wallet,
                                                                       const interfaces::ProviderRevokeRequest& request);
 
-//! Lattice keys and the collateral lock of a masternode (ProUpPqTx)
+//! The message the key of a masternode's collateral signs so that `owner_key_id` may set the
+//! masternode's withdrawal address, and the address of that key
+interfaces::ProviderTxResult<interfaces::WithdrawalConsent> GetWithdrawalConsent(node::NodeContext& node,
+                                                                                 const uint256& pro_tx_hash,
+                                                                                 const uint256& owner_key_id);
+//! Lattice keys and the withdrawal address of a masternode (ProUpPqTx)
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdatePq(node::NodeContext& node, interfaces::Wallet& wallet,
                                                                         const interfaces::ProviderPqUpdateRequest& request);
 

@@ -44,6 +44,14 @@ static void ReadPQMNArgs(const ArgsManager& args, CChainParams::PQMNOptions& opt
     read_height("-pqmnactivationheight", options.activation_height);
     read_height("-pqmnregheight", options.registration_height);
     read_height("-pqmndeadlineheight", options.deadline_height);
+    if (args.IsArgSet("-pqmnmnauthgrace")) {
+        int32_t parsed;
+        if (!ParseInt32(args.GetArg("-pqmnmnauthgrace", ""), &parsed) || parsed < 0) {
+            throw std::runtime_error(strprintf("Invalid -pqmnmnauthgrace (%s): expecting a number of blocks",
+                                               args.GetArg("-pqmnmnauthgrace", "")));
+        }
+        options.mnauth_grace_blocks = parsed;
+    }
 }
 
 static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::RegTestOptions& options)
@@ -371,7 +379,15 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-minimumdifficultyblocks=<n>", "The number of blocks that can be mined with the minimum difficulty at the start of a chain (default: 0, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqmnactivationheight=<n>", "Activate the pqmn deployment (lattice masternode keys and the predefined withdrawal address of a collateral) at this block height instead of by its version bit (default: -1, never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqmnregheight=<n>", "The block height from which a masternode registration must carry lattice keys (default: -1, never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqmndeadlineheight=<n>", "The block height at which masternodes without lattice keys are banned (default: -1, never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmndeadlineheight=<n>",
+                   "The block height at which masternodes without lattice keys are banned. From one life of the "
+                   "chain's longest-lived quorum before it they are selected for no new quorum, and the registration "
+                   "height must not lie after that (default: -1, never; devnet and regtest only)",
+                   ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmnmnauthgrace=<n>",
+                   "The number of blocks after a masternode's operator lattice key is mined for which the masternode "
+                   "still authenticates to its peers with its BLS key alone (default: 576; devnet and regtest only)",
+                   ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-powtargetspacing=<n>", "Override the default PowTargetSpacing value in seconds (default: 2.5 minutes, devnet-only)", ArgsManager::ALLOW_ANY | ArgsManager::DISALLOW_NEGATION, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-testactivationheight=name@height.", "Set the activation height of 'name' (bip147, bip34, dersig, cltv, csv, brr, dip0001, dip0008, dip0024, v19, v20, mn_rr, ipv4_optional). (regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-vbparams=<deployment>:<start>:<end>(:min_activation_height(:<window>:<threshold/thresholdstart>(:<thresholdmin>:<falloffcoeff>:<mnactivation>)))",

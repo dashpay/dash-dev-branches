@@ -124,6 +124,8 @@ public:
 
     bool IsLocked(const uint256& txHash) const;
     bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    //! The lock, if any, on a transaction that spends this outpoint
+    instantsend::InstantSendLockPtr GetLockSpending(const COutPoint& outpoint) const;
     //! `exempt`: inputs for which a lock decides nothing (locked masternode collaterals)
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx,
                                                        const std::function<bool(const COutPoint&)>& exempt = {}) const;

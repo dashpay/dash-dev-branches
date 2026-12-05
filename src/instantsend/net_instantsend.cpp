@@ -522,9 +522,15 @@ void NetInstantSend::RemoveMempoolConflictsForLock(const uint256& hash, const in
     Uint256HashMap<CTransactionRef> toDelete;
     // A lock holds nothing back on an input that is a locked masternode collateral
     const auto exempt{LockedCollateralFilter()};
+    // ... and it holds back what would give a collateral it spends a withdrawal address
+    const std::vector<uint256> spent_collaterals_of{WITH_LOCK(::cs_main, {
+        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        return chainstate.m_special_tx.MasternodesOnCollaterals(islock.inputs, chainstate.m_chain.Tip());
+    })};
 
     {
         LOCK(m_mempool.cs);
+        m_mempool.removeWithdrawalAddressSetters(spent_collaterals_of);
 
         for (const auto& in : islock.inputs) {
             if (exempt && exempt(in)) continue;
@@ -632,6 +638,47 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock, LockedCollateralFilter());
+
+    // A block that gave a collateral this lock spends a withdrawal address conflicts with the
+    // lock as a block with a second spend does. (Once the locked transaction is in the chain
+    // the collateral is spent and its masternode is gone, with the address.) The search goes back to the last block a
+    // ChainLock covers, or as far as a lock is kept: an address that is older stands, and the
+    // lock gives way to it as to any ChainLocked conflict.
+    bool address_stands{false};
+    {
+        LOCK(::cs_main);
+        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        const CBlockIndex* tip{chainstate.m_chain.Tip()};
+        if (tip != nullptr) {
+            int floor_height{std::max(0, tip->nHeight - Params().GetConsensus().nInstantSendKeepLock)};
+            for (const CBlockIndex* index{tip}; index != nullptr && index->nHeight > floor_height; index = index->pprev) {
+                if (m_chainlocks.HasChainLock(index->nHeight, index->GetBlockHash())) {
+                    floor_height = index->nHeight;
+                    break;
+                }
+            }
+            for (const COutPoint& outpoint : islock.inputs) {
+                bool set_below_floor{false};
+                const CBlockIndex* set_block{
+                    chainstate.m_special_tx.FindWithdrawalAddressSetBlock(outpoint, tip, floor_height, set_below_floor)};
+                address_stands |= set_below_floor;
+                if (set_block != nullptr) {
+                    LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: block %s gave collateral %s a withdrawal "
+                              "address\n",
+                              __func__, islock.txid.ToString(), islockHash.ToString(),
+                              set_block->GetBlockHash().ToString(), outpoint.ToStringShort());
+                    conflicts.try_emplace(set_block);
+                }
+            }
+        }
+    }
+    if (address_stands) {
+        LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: spends a collateral whose withdrawal address a ChainLock "
+                  "covers\n",
+                  __func__, islock.txid.ToString(), islockHash.ToString());
+        m_is_manager.RemoveConflictingLock(islockHash, islock);
+        return;
+    }
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block
     bool hasChainLockedConflict = false;

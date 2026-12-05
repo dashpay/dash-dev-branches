@@ -18,6 +18,7 @@
 #include <evo/specialtxman.h>
 #include <interfaces/wallet.h>
 #include <key_io.h>
+#include <messagesigner.h>
 #include <node/context.h>
 #include <node/transaction.h>
 #include <policy/policy.h>
@@ -1273,6 +1274,28 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
     return Finish(node, wallet, tx, request.submit);
 }
 
+ProviderTxResult<interfaces::WithdrawalConsent> GetWithdrawalConsent(node::NodeContext& node, const uint256& pro_tx_hash,
+                                                                     const uint256& owner_key_id)
+{
+    const ChainSnapshot mn_snapshot{SnapshotChain(node, pro_tx_hash, std::nullopt)};
+    if (!mn_snapshot.dmn) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER, strprintf("masternode %s not found", pro_tx_hash.ToString()));
+    }
+    const ChainSnapshot coin_snapshot{SnapshotChain(node, std::nullopt, mn_snapshot.dmn->collateralOutpoint)};
+    CTxDestination collateral_destination;
+    if (!coin_snapshot.collateral_coin || mn_snapshot.dmn->pdmnState->IsShared() ||
+        !ExtractDestination(coin_snapshot.collateral_coin->out.scriptPubKey, collateral_destination) ||
+        !std::holds_alternative<PKHash>(collateral_destination)) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "the collateral of this masternode is not at the address of one key, which a withdrawal address "
+                     "needs the consent of");
+    }
+    return interfaces::WithdrawalConsent{collateral_destination,
+                                         pqmn::WithdrawalConsentMessage(pqmn::ChainId(Params().GetConsensus()),
+                                                                        pro_tx_hash, mn_snapshot.dmn->collateralOutpoint,
+                                                                        owner_key_id)};
+}
+
 ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet& wallet, const ProviderPqUpdateRequest& request)
 {
     if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
@@ -1301,6 +1324,40 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
         payload.scriptLock = GetScriptForDestination(*request.lock_destination);
     } else if (request.clear_lock) {
         payload.lockOp = static_cast<uint8_t>(pqmn::LockOp::CLEAR);
+    }
+    if (request.lock_destination && !pq.IsLocked()) {
+        // The masternode's first withdrawal address: the key of the collateral consents, by a
+        // message signature that names the lattice owner key the masternode has from here on
+        const pqmn::CKeyEntry* new_owner{pqmn::FindKeyEntry(payload.keys, pqmn::Role::OWNER)};
+        const auto consent{
+            GetWithdrawalConsent(node, request.pro_tx_hash, new_owner ? new_owner->GetKeyId() : pq.ownerKeyId)};
+        if (const auto* error{std::get_if<ProviderTxError>(&consent)}) return *error;
+        const auto& [collateral_address, sign_message]{std::get<interfaces::WithdrawalConsent>(consent)};
+        const PKHash collateral_key{std::get<PKHash>(collateral_address)};
+        if (!request.collateral_sig.empty()) {
+            if (std::string verify_error; !CMessageSigner::VerifyMessage(ToKeyID(collateral_key), request.collateral_sig,
+                                                                         sign_message, verify_error)) {
+                return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                             strprintf("collateralSig is not a signature of the key of %s over the message \"%s\"",
+                                       EncodeDestination(collateral_address), sign_message));
+            }
+            payload.vchCollateralSig = request.collateral_sig;
+        } else {
+            std::string signature;
+            if (wallet.signMessage(sign_message, collateral_key, signature) != SigningResult::OK) {
+                return Error(
+                    ProviderTxErrorCode::INVALID_PARAMETER,
+                    strprintf("the first withdrawal address of a masternode needs the consent of its collateral's "
+                              "key, which this wallet does not have. Sign the message \"%s\" with the key of %s "
+                              "(signmessage, or the message signing of the hardware wallet that holds it; protx "
+                              "pq_withdrawal_consent prints the message) and pass the signature as collateralSig",
+                              sign_message, EncodeDestination(collateral_address)));
+            }
+            auto decoded_signature{DecodeBase64(signature)};
+            if (!decoded_signature)
+                return Error(ProviderTxErrorCode::INTERNAL_ERROR, "failed to decode the consent signature");
+            payload.vchCollateralSig = std::move(*decoded_signature);
+        }
     }
 
     CTxDestination fund_destination;
@@ -1375,7 +1432,36 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
         break;
     }
     SetTxPayload(tx, payload);
-    return Finish(node, wallet, tx, request.submit);
+    auto result{Finish(node, wallet, tx, request.submit)};
+    if (auto* submission{std::get_if<ProviderTxSubmission>(&result)}) {
+        // what the masternode still rests on an elliptic curve key for, once this is mined
+        const bool bootstrap{payload.nAuth == CProUpPqTx::AUTH_ECDSA_OWNER};
+        const auto sets = [&](pqmn::Role role) { return pqmn::FindKeyEntry(payload.keys, role) != nullptr; };
+        if (bootstrap && pq.HasOperatorKey() && !sets(pqmn::Role::OPERATOR)) {
+            submission->warnings.push_back(
+                strprintf("this removes the operator lattice key %s, which the operator registered with its BLS key "
+                          "alone: name it "
+                          "under \"operator\" with its proof of possession (protx pq_pop) to keep it",
+                          pq.operatorKeyId.ToString()));
+        }
+        if (payload.nAuth != CProUpPqTx::AUTH_OPERATOR) {
+            if (!sets(pqmn::Role::OPERATOR) && (bootstrap || !pq.HasOperatorKey())) {
+                submission->warnings.emplace_back(
+                    "the masternode has no operator lattice key: its BLS operator key alone "
+                    "still changes its service and operator payout and revokes it");
+            }
+            if (!sets(pqmn::Role::VOTING) && !pq.HasVotingKey()) {
+                submission->warnings.emplace_back(
+                    "the masternode has no lattice voting key: its ECDSA voting key still votes for it");
+            }
+            if (!(request.lock_destination || (pq.IsLocked() && !request.clear_lock))) {
+                submission->warnings.emplace_back(
+                    "the masternode has no predefined withdrawal address: the key of its "
+                    "collateral alone spends the collateral and replaces the registration");
+            }
+        }
+    }
+    return result;
 }
 
 ProviderTxResult<PreparedSharedRegistration> PrepareSharedRegistration(node::NodeContext& node,

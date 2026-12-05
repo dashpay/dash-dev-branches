@@ -166,6 +166,17 @@ public:
      *  a quorum's signature must not be able to hold it back. Empty (no outpoint is) where
      *  DEPLOYMENT_PQMN is not active. */
     [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
+    //! ::RestrictedCollateral() against the list of pindexPrev; nullopt where the rules are not active
+    [[nodiscard]] std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CBlockIndex* pindexPrev) const;
+    //! The masternodes of the list of pindexPrev whose collateral is one of these outpoints
+    [[nodiscard]] std::vector<uint256> MasternodesOnCollaterals(const std::vector<COutPoint>& outpoints,
+                                                                const CBlockIndex* pindexPrev) const;
+    //! The block of the active chain, at or below `tip`, that gave the collateral the withdrawal
+    //! address it has in the list of `tip`, searched down to `floor_height` (exclusive).
+    //! nullptr with `set_below_floor` false: the collateral has no address at `tip`. nullptr
+    //! with it true: it had one at the floor already.
+    [[nodiscard]] const CBlockIndex* FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* tip,
+                                                                   int floor_height, bool& set_below_floor) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
     bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
 

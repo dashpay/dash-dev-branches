@@ -2412,12 +2412,9 @@ static pqmn::Role ParsePqRole(const UniValue& value)
 
 static pqmn::CSecretKey ParsePqSeed(const UniValue& value, pqmn::Role role, const std::string& name)
 {
-    const std::string& hex{value.get_str()};
-    if (hex.size() != 2 * pqmn::MLDSA_SEED_SIZE || !IsHex(hex)) {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s must be a 32-byte seed in hex", name));
-    }
-    const auto key{pqmn::CSecretKey::FromSeed(role, ParseHex(hex))};
-    if (!key) throw JSONRPCError(RPC_INTERNAL_ERROR, "failed to expand the seed");
+    std::string error;
+    const auto key{pqmn::SecretKeyFromSpec(role, value.get_str(), error)};
+    if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s: %s", name, error));
     return *key;
 }
 
@@ -2521,23 +2518,100 @@ static RPCHelpMan protx_pq_sign()
 {
     return RPCHelpMan{
         "protx pq_sign",
-        "\nSigns a 32-byte message with a lattice masternode key, with the context string of its role.\n"
-        "For tools that build provider transactions, votes or proofs themselves.\n",
+        "\nSigns one of the messages a lattice masternode key signs, for tools that build provider transactions,\n"
+        "votes or proofs themselves. The message is made here from the fields given, for this network and the\n"
+        "key's role, and the result says what was signed: a seed never signs bytes it is handed.\n",
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner, voting or operator"},
-            {"seed", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The key's 32-byte seed in hex"},
-            {"message", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The 32-byte message in hex, as the hash is serialized"},
+            {"seed", RPCArg::Type::STR, RPCArg::Optional::NO,
+             "The key's 32-byte seed in hex, or file:<path> of a file that holds it"},
+            {"purpose", RPCArg::Type::STR, RPCArg::Optional::NO,
+             "What is signed: \"protx\" (a provider transaction), \"pop\" (a proof of possession), \"vote\" (a "
+             "governance vote),\n"
+             "\"gobject\" (a governance object) or \"mnauth\" (the authentication of a masternode connection)"},
+            {"fields",
+             RPCArg::Type::OBJ,
+             RPCArg::Optional::NO,
+             "The fields of the message",
+             {
+                 {"proTxHash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The masternode (protx, vote, gobject, mnauth)"},
+                 {"txType", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "The special transaction type (protx)"},
+                 {"sigHash", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED,
+                  "The hash of what the transaction, vote, object or connection signs (protx, vote, gobject, mnauth)"},
+                 {"anchorType", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "1: a masternode, 2: a registration (pop)"},
+                 {"anchor", RPCArg::Type::STR_HEX, RPCArg::Optional::OMITTED, "The ProTx hash or the registration anchor (pop)"},
+             }},
         },
-        RPCResult{RPCResult::Type::STR_HEX, "signature", "The signature"},
-        RPCExamples{HelpExampleCli("protx", "pq_sign operator \"seed\" \"message\"")},
+        RPCResult{
+            RPCResult::Type::OBJ,
+            "",
+            "",
+            {
+                {RPCResult::Type::STR, "purpose", "What was signed"},
+                {RPCResult::Type::STR, "role", "The role of the key"},
+                {RPCResult::Type::STR_HEX, "keyId", "The identifier of the key"},
+                {RPCResult::Type::STR_HEX, "chainId", "The network the signature is for"},
+                {RPCResult::Type::OBJ_DYN, "fields", "The fields, as they were understood", {{RPCResult::Type::ANY, "", ""}}},
+                {RPCResult::Type::STR_HEX, "message", "The 32-byte message that was signed, as the hash is serialized"},
+                {RPCResult::Type::STR_HEX, "signature", "The signature"},
+            }},
+        RPCExamples{HelpExampleCli("protx",
+                                   "pq_sign operator \"seed\" mnauth '{\"proTxHash\":\"hash\",\"sigHash\":\"hash\"}'")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             const pqmn::Role role{ParsePqRole(request.params[0])};
             const pqmn::CSecretKey key{ParsePqSeed(request.params[1], role, "seed")};
-            const std::vector<unsigned char> message{ParseHexV(request.params[2], "message")};
-            if (message.size() != uint256::size()) throw JSONRPCError(RPC_INVALID_PARAMETER, "message must be 32 bytes");
+            const std::string purpose{request.params[2].get_str()};
+            const UniValue& fields{request.params[3].get_obj()};
+            const uint256 chain_id{pqmn::ChainId(Params().GetConsensus())};
+            UniValue understood(UniValue::VOBJ);
+            const auto hash_field = [&](const std::string& name) {
+                const uint256 value{ParseHashV(fields.find_value(name), name)};
+                understood.pushKV(name, value.ToString());
+                return value;
+            };
+            const auto int_field = [&](const std::string& name) {
+                const int value{fields.find_value(name).getInt<int>()};
+                understood.pushKV(name, value);
+                return value;
+            };
+            uint256 message;
+            if (purpose == "protx") {
+                const int tx_type{int_field("txType")};
+                if (tx_type < 0 || tx_type > std::numeric_limits<uint16_t>::max())
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "txType out of range");
+                const uint256 pro_tx_hash{hash_field("proTxHash")};
+                message = pqmn::ProTxMessage(chain_id, role, static_cast<uint16_t>(tx_type), pro_tx_hash,
+                                             hash_field("sigHash"));
+            } else if (purpose == "pop") {
+                const int anchor_type{int_field("anchorType")};
+                if (anchor_type != 1 && anchor_type != 2)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "anchorType must be 1 or 2");
+                message = pqmn::PopMessage(chain_id, role, static_cast<pqmn::Anchor>(anchor_type), hash_field("anchor"),
+                                           key.GetKeyId());
+            } else if (purpose == "vote") {
+                const uint256 pro_tx_hash{hash_field("proTxHash")};
+                message = pqmn::VoteMessage(chain_id, role, pro_tx_hash, hash_field("sigHash"));
+            } else if (purpose == "gobject" || purpose == "mnauth") {
+                if (role != pqmn::Role::OPERATOR)
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "only the operator's key signs this");
+                const uint256 pro_tx_hash{hash_field("proTxHash")};
+                const uint256 sig_hash{hash_field("sigHash")};
+                message = purpose == "gobject" ? pqmn::GovernanceObjectMessage(chain_id, pro_tx_hash, sig_hash)
+                                               : pqmn::MnAuthMessage(chain_id, pro_tx_hash, sig_hash);
+            } else {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "purpose must be protx, pop, vote, gobject or mnauth");
+            }
             std::vector<uint8_t> sig;
-            if (!key.Sign(uint256{message}, sig)) throw JSONRPCError(RPC_INTERNAL_ERROR, "signing failed");
-            return HexStr(sig);
+            if (!key.Sign(message, sig)) throw JSONRPCError(RPC_INTERNAL_ERROR, "signing failed");
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("purpose", purpose);
+            result.pushKV("role", std::string{pqmn::RoleName(role)});
+            result.pushKV("keyId", key.GetKeyId().ToString());
+            result.pushKV("chainId", chain_id.ToString());
+            result.pushKV("fields", understood);
+            result.pushKV("message", HexStr(message));
+            result.pushKV("signature", HexStr(sig));
+            return result;
         },
     };
 }
@@ -2727,6 +2801,60 @@ static RPCHelpMan protx_pq_status()
 }
 
 #ifdef ENABLE_WALLET
+static RPCArg PqCollateralSigArg()
+{
+    return {"collateralSig", RPCArg::Type::STR, RPCArg::Default{""},
+            "For the first withdrawal address of a masternode: the signature of the collateral's key over the message "
+            "of\n"
+            "\"protx pq_withdrawal_consent\", as \"signmessage\" or a hardware wallet returns it. Not needed if the "
+            "wallet\n"
+            "has that key."};
+}
+
+static std::vector<unsigned char> ParsePqCollateralSig(const UniValue& value)
+{
+    if (value.isNull() || value.get_str().empty()) return {};
+    auto decoded{DecodeBase64(value.get_str())};
+    if (!decoded || decoded->size() != CPubKey::COMPACT_SIGNATURE_SIZE) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "collateralSig must be a message signature in base64");
+    }
+    return *decoded;
+}
+
+static RPCHelpMan protx_pq_withdrawal_consent()
+{
+    return RPCHelpMan{
+        "protx pq_withdrawal_consent",
+        "\nReturns the message that the key of a masternode's collateral signs to let a lattice owner key set the\n"
+        "masternode's predefined withdrawal address, and the address whose key signs it. A masternode's first\n"
+        "withdrawal address needs this consent: from then on that owner key decides where the collateral may be\n"
+        "sent, and changes or removes the address without the collateral's key.\n",
+        {
+            GetRpcArg("proTxHash"),
+            {"ownerKeyId", RPCArg::Type::STR_HEX, RPCArg::Optional::NO,
+             "The identifier of the lattice owner key that is to decide (\"keyId\" of \"protx pq_keygen owner\")"},
+        },
+        RPCResult{RPCResult::Type::OBJ,
+                  "",
+                  "",
+                  {
+                      {RPCResult::Type::STR, "collateralAddress", "The address whose key signs"},
+                      {RPCResult::Type::STR, "signMessage", "The message to sign"},
+                  }},
+        RPCExamples{HelpExampleCli("protx", "pq_withdrawal_consent \"proTxHash\" \"ownerKeyId\"")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            NodeContext& node{EnsureAnyNodeContext(request.context)};
+            const auto consent{
+                UnwrapOrThrow(evo::provider::GetWithdrawalConsent(node, ParseHashV(request.params[0], "proTxHash"),
+                                                                  ParseHashV(request.params[1], "ownerKeyId")))};
+            UniValue result(UniValue::VOBJ);
+            result.pushKV("collateralAddress", EncodeDestination(consent.collateral_address));
+            result.pushKV("signMessage", consent.sign_message);
+            return result;
+        },
+    };
+}
+
 static RPCResult PqSubmitResult()
 {
     return RPCResult{RPCResult::Type::STR_HEX, "txid|hex", "The transaction id, or with \"submit\" false the serialized signed transaction"};
@@ -2736,7 +2864,8 @@ static RPCHelpMan protx_pq_register()
 {
     return RPCHelpMan{
         "protx pq_register",
-        "\nCreates and sends a ProUpPqTx that sets or replaces lattice keys of the masternode specified by \"proTxHash\"\n"
+        "\nCreates and sends a ProUpPqTx that sets or replaces lattice keys of the masternode specified by "
+        "\"proTxHash\"\n"
         "and can set its predefined withdrawal address.\n"
         "For a masternode without a lattice owner key, the keys must include an owner key and the transaction is\n"
         "signed with the masternode's ECDSA owner key, which must be known to your wallet and which signs nothing\n"
@@ -2749,12 +2878,26 @@ static RPCHelpMan protx_pq_register()
              "If set, the predefined withdrawal address of the masternode: the one address its collateral can be\n"
              "sent to from then on. A spend of the collateral must pay its full value there.\n"
              "Use an address whose key has never been published."},
-            {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Default{""}, "The seed of the masternode's lattice owner key, if it has one"},
+            {"ownerSeed", RPCArg::Type::STR_HEX, RPCArg::Default{""},
+             "The seed of the masternode's lattice owner key, if it has one"},
             GetRpcArg("feeSourceAddress"),
             GetRpcArg("submit"),
+            PqCollateralSigArg(),
         },
-        PqSubmitResult(),
-        RPCExamples{HelpExampleCli("protx", "pq_register \"proTxHash\" '{\"owner\":\"seed\",\"voting\":\"seed\"}' \"withdrawalAddress\"")},
+        RPCResult{RPCResult::Type::OBJ,
+                  "",
+                  "",
+                  {
+                      {RPCResult::Type::STR_HEX, "txid", /*optional=*/true, "The transaction id"},
+                      {RPCResult::Type::STR_HEX, "hex", /*optional=*/true,
+                       "With \"submit\" false, the serialized signed transaction instead"},
+                      {RPCResult::Type::ARR,
+                       "warnings",
+                       "What the masternode still rests on an elliptic curve key for once this is mined",
+                       {{RPCResult::Type::STR, "", ""}}},
+                  }},
+        RPCExamples{HelpExampleCli("protx", "pq_register \"proTxHash\" '{\"owner\":\"seed\",\"voting\":\"seed\"}' "
+                                            "\"withdrawalAddress\"")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             NodeContext& node{EnsureAnyNodeContext(request.context)};
             std::shared_ptr<CWallet> const wallet{GetWalletForJSONRPCRequest(request)};
@@ -2775,9 +2918,17 @@ static RPCHelpMan protx_pq_register()
                                            ? std::nullopt
                                            : ParseFeeSource(request.params[4]);
             if (!request.params[5].isNull()) typed_request.submit = ParseBoolV(request.params[5], "submit");
+            typed_request.collateral_sig = ParsePqCollateralSig(request.params[6]);
 
             auto wallet_interface{MakeWalletInterface(node, wallet)};
-            return SubmissionToString(UnwrapOrThrow(evo::provider::UpdatePq(node, *wallet_interface, typed_request)));
+            const auto submission{UnwrapOrThrow(evo::provider::UpdatePq(node, *wallet_interface, typed_request))};
+            UniValue result(UniValue::VOBJ);
+            result.pushKV(submission.submitted ? "txid" : "hex", SubmissionToString(submission));
+            UniValue warnings(UniValue::VARR);
+            for (const std::string& warning : submission.warnings)
+                warnings.push_back(warning);
+            result.pushKV("warnings", warnings);
+            return result;
         },
     };
 }
@@ -2837,6 +2988,7 @@ static RPCHelpMan protx_pq_withdrawal_address_wrapper(const bool lock)
     }
     args.push_back(GetRpcArg("feeSourceAddress"));
     args.push_back(GetRpcArg("submit"));
+    if (lock) args.push_back(PqCollateralSigArg());
     return RPCHelpMan{
         lock ? "protx pq_set_withdrawal_address" : "protx pq_clear_withdrawal_address",
         std::string{lock ? "\nCreates and sends a ProUpPqTx that sets the predefined withdrawal address of the masternode specified by\n"
@@ -2871,6 +3023,7 @@ static RPCHelpMan protx_pq_withdrawal_address_wrapper(const bool lock)
                                            ? std::nullopt
                                            : ParseFeeSource(request.params[idx]);
             if (!request.params[idx + 1].isNull()) typed_request.submit = ParseBoolV(request.params[idx + 1], "submit");
+            if (lock) typed_request.collateral_sig = ParsePqCollateralSig(request.params[idx + 2]);
 
             auto wallet_interface{MakeWalletInterface(node, wallet)};
             return SubmissionToString(UnwrapOrThrow(evo::provider::UpdatePq(node, *wallet_interface, typed_request)));
@@ -2950,6 +3103,11 @@ static RPCHelpMan protx_pq_move()
                                                 pqmn::RegistrationAnchor(typed_request.owner_key,
                                                                          typed_request.operator_key.ToBytes(BLSScheme::Basic),
                                                                          typed_request.voting_key));
+            if (pqmn::FindKeyEntry(typed_request.pq_keys, pqmn::Role::OWNER) == nullptr) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "the new masternode needs a lattice owner key of its own "
+                                                          "(pqKeys.owner): without one "
+                                                          "its ECDSA owner key would sign for it");
+            }
             typed_request.fee_source = request.params[10].isNull() || request.params[10].get_str().empty()
                                            ? std::nullopt
                                            : ParseFeeSource(request.params[10]);
@@ -3317,6 +3475,7 @@ void RegisterEvoRPCCommands(CRPCTable& t)
         {"evo", &protx_pq_pop},
         {"evo", &protx_pq_pop_registration},
         {"evo", &protx_pq_sign},
+        {"evo", &protx_pq_withdrawal_consent},
         {"evo", &protx_pq_key},
         {"evo", &protx_pq_status},
         {"hidden", &evodb_verify},

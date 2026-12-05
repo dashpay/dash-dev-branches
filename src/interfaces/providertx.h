@@ -51,6 +51,14 @@ using ProviderTxResult = std::variant<T, ProviderTxError>;
 struct ProviderTxSubmission {
     CTransactionRef tx;
     bool submitted{false};
+    //! What the transaction leaves as it is that its sender may not have meant to
+    std::vector<std::string> warnings{};
+};
+
+//! What the key of a collateral signs to let a lattice owner key set its withdrawal address
+struct WithdrawalConsent {
+    CTxDestination collateral_address;
+    std::string sign_message;
 };
 
 struct PreparedProviderRegistration {
@@ -172,6 +180,9 @@ struct ProviderPqUpdateRequest {
     std::optional<CTxDestination> lock_destination;
     //! Remove the commitment
     bool clear_lock{false};
+    //! The consent of the collateral's key to a first withdrawal address (a message signature
+    //! over WithdrawalConsent::sign_message). Without it the wallet signs, if it has the key.
+    std::vector<unsigned char> collateral_sig;
     //! The masternode's lattice owner key. Without it, and without an operator key, the wallet
     //! signs with the ECDSA owner key, which can give the masternode its first lattice owner key.
     std::optional<pqmn::CSecretKey> owner_key;

@@ -192,8 +192,22 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
         // signature has a say in it: a spend of one is confirmed by a block
         LOCK(::cs_main);
         const Chainstate& chainstate{m_chainman.ActiveChainstate()};
-        if (const auto locked{chainstate.m_special_tx.LockedCollateralFilter(chainstate.m_chain.Tip())};
-            locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); })) {
+        // The same for a collateral that had an address at the last block a reorganisation
+        // cannot undo (ChainLocked, or as deep as an input must be): the block that removed the
+        // address since may go, and the address would be back under a lock on this spend
+        const CBlockIndex* const tip{chainstate.m_chain.Tip()};
+        const CBlockIndex* settled{tip};
+        for (int depth{0}; settled != nullptr && settled->pprev != nullptr &&
+                           depth < Params().GetConsensus().nInstantSendConfirmationsRequired &&
+                           !m_chainlocks.HasChainLock(settled->nHeight, settled->GetBlockHash());
+             ++depth) {
+            settled = settled->pprev;
+        }
+        const auto spends_addressed_collateral = [&](const CBlockIndex* index) {
+            const auto locked{chainstate.m_special_tx.LockedCollateralFilter(index)};
+            return locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); });
+        };
+        if (spends_addressed_collateral(tip) || (settled != tip && spends_addressed_collateral(settled))) {
             if (printDebug) {
                 LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: spends a masternode collateral that has a predefined withdrawal address\n", __func__,
                          tx.GetHash().ToString());

@@ -6,6 +6,7 @@
 #define BITCOIN_PQMN_KEYS_H
 
 #include <pqmn/mldsa.h>
+#include <primitives/transaction.h>
 #include <script/script.h>
 #include <serialize.h>
 #include <span.h>
@@ -114,6 +115,11 @@ public:
     [[nodiscard]] bool Sign(const uint256& message, std::vector<uint8_t>& sig) const;
 };
 
+/** A secret key from what a user gives for its seed: 64 hex characters, or `file:<path>` for a
+ *  file that holds them (so that the seed is in no argument list, shell history or console
+ *  history). What is read is wiped. nullopt and `error` if it is neither. */
+[[nodiscard]] std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, std::string& error);
+
 /** A key as it is registered: role, public key, proof of possession. */
 class CKeyEntry
 {
@@ -211,22 +217,38 @@ public:
     //! What relies on these keys alone (a set of signers that is fixed at some height) follows
     //! a masternode's operator key only while this height is not above its own.
     int32_t classicalAuthHeight{-1};
+    //! The height of the block that set operatorKeyId to the value it has, or -1 without one.
+    //! The operator's node is given time from this height to hold the key before its peers
+    //! ask for the key's signature (see CMNAuth).
+    int32_t operatorKeyHeight{-1};
+    //! Set from the selection height on for a masternode that lacks a key it needs at the
+    //! deadline: it is selected for no new quorum, and the simplified masternode list shows it
+    //! as not valid, so that a light client selects the members a node selects. It is paid, it
+    //! authenticates and it signs in the quorums it is in, until the deadline bans it.
+    bool quorumExcluded{false};
 
     SERIALIZE_METHODS(CMnState, obj)
     {
-        READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight);
+        READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight,
+                  obj.operatorKeyHeight, obj.quorumExcluded);
     }
 
     [[nodiscard]] bool IsNull() const
     {
         return ownerKeyId.IsNull() && votingKeyId.IsNull() && operatorKeyId.IsNull() && scriptLock.empty() &&
-               classicalAuthHeight == -1;
+               classicalAuthHeight == -1 && operatorKeyHeight == -1 && !quorumExcluded;
     }
     [[nodiscard]] bool HasOwnerKey() const { return !ownerKeyId.IsNull(); }
     [[nodiscard]] bool HasVotingKey() const { return !votingKeyId.IsNull(); }
     [[nodiscard]] bool HasOperatorKey() const { return !operatorKeyId.IsNull(); }
     [[nodiscard]] const uint256& KeyIdOf(Role role) const;
-    void SetKeyId(Role role, const uint256& key_id);
+    //! `height`: of the block that sets the key (kept for the operator's key)
+    void SetKeyId(Role role, const uint256& key_id, int32_t height);
+    void ClearOperatorKey()
+    {
+        operatorKeyId.SetNull();
+        operatorKeyHeight = -1;
+    }
     //! Every key a masternode must have at the deadline: all three, or the operator key alone
     //! for a shared masternode, which has no owner key of any kind
     [[nodiscard]] bool HasFullSet(bool shared) const
@@ -246,10 +268,23 @@ public:
     friend bool operator==(const CMnState& a, const CMnState& b) = default;
 };
 
+/** Whether transactions are shown with what they carry of lattice keys (JSON of a payload).
+ *  False until the validation code says the deployment is active at the tip: a node on which
+ *  it is not shows such a payload as the bytes it is, as a node without this code does. */
+[[nodiscard]] bool ShowsLatticePayloads();
+void SetShowsLatticePayloads(bool shows);
+
 /** Whether a script may be the destination a collateral is locked to: pay to public key hash
  *  or pay to script hash. Scripts that state their keys (pay to public key, bare multisig)
  *  are not: an address that is to outlast the collateral's key must not publish its own. */
 [[nodiscard]] bool IsLockDestination(const CScript& script);
+
+/** The text the key of a collateral signs, as a message, to let a lattice owner key decide
+ *  where the collateral may be paid: the consent a first withdrawal address needs. It names
+ *  the network, the masternode, the coins and the key, and not the address: the key it names
+ *  may change the address without the collateral's key from then on. */
+[[nodiscard]] std::string WithdrawalConsentMessage(const uint256& chain_id, const uint256& pro_tx_hash,
+                                                   const COutPoint& collateral, const uint256& owner_key_id);
 
 } // namespace pqmn
 

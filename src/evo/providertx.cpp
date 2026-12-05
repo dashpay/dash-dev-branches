@@ -562,6 +562,10 @@ bool CProUpPqTx::IsTriviallyValid(TxValidationState& state) const
     if (lock_op == pqmn::LockOp::SET && !pqmn::IsLockDestination(scriptLock)) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-address");
     }
+    if (!vchCollateralSig.empty() &&
+        (lock_op != pqmn::LockOp::SET || vchCollateralSig.size() != CPubKey::COMPACT_SIGNATURE_SIZE)) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal-consent");
+    }
     // Each way to authorise has its signatures and nothing else, so that a transaction has one
     // encoding per meaning
     const auto has_sizes_of = [this](pqmn::Role role) {
@@ -600,8 +604,9 @@ std::string CProUpPqTx::ToString() const
         if (!roles.empty()) roles += ",";
         roles += pqmn::IsValidRole(key.role) ? std::string{pqmn::RoleName(key.GetRole())} : "?";
     }
-    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], withdrawalOp=%d, withdrawalScript=%s)", nVersion,
-                     proTxHash.ToString(), nAuth, roles, lockOp, HexStr(scriptLock));
+    return strprintf("CProUpPqTx(nVersion=%d, proTxHash=%s, nAuth=%d, keys=[%s], withdrawalOp=%d, withdrawalScript=%s, "
+                     "collateralConsent=%d)",
+                     nVersion, proTxHash.ToString(), nAuth, roles, lockOp, HexStr(scriptLock), !vchCollateralSig.empty());
 }
 
 uint256 CProDisTx::MakeSignHash(const CTransaction& tx, uint8_t sig_count) const

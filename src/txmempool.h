@@ -535,11 +535,25 @@ public:
      *  allows: to another script than the one committed, or as a registration that the
      *  masternode's lattice owner key did not sign for. */
     void removeLockedCollateralSpends(const CDeterministicMNList& tip_list) EXCLUSIVE_LOCKS_REQUIRED(cs);
-    /** Whether tx and a transaction in the mempool are about one masternode in a way that makes
+    /** What tx and the mempool disagree about under the lattice key rules. */
+    struct PqmnConflicts {
+        bool conflict{false};  //!< tx cannot be in a block with something that is here
+        bool evictable{false}; //!< ... all of which was signed by a lesser key and gives way to tx
+        setEntries entries;    //!< what gives way, with its descendants (only if evictable)
+        CAmount fees{0};       //!< the fees of `entries`
+    };
+    /** Whether tx and transactions in the mempool are about one masternode in a way that makes
      *  one of them invalid behind the other in a block: a ProUpPqTx next to any other provider
      *  transaction of its masternode, or a provider transaction of a masternode next to the
-     *  registration that takes its collateral over (CProRegTx::pqMoveAuth). */
-    bool existsPqmnConflict(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+     *  registration that takes its collateral over (CProRegTx::pqMoveAuth). The mempool holds
+     *  one side of such a pair. What a key of the owner signed takes the place of what the
+     *  operator signed, so that the operator's key (after a break of its curve, anybody's) does
+     *  not keep the owner's registration of lattice keys waiting; between equals the first
+     *  stays. */
+    [[nodiscard]] PqmnConflicts GetPqmnConflicts(const CTransaction& tx) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Remove what sets a withdrawal address for one of these masternodes: an InstantSend lock
+     *  on a spend of their collateral was learnt, and the address would make that spend invalid. */
+    void removeWithdrawalAddressSetters(const std::vector<uint256>& pro_tx_hashes) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that

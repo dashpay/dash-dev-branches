@@ -105,7 +105,7 @@ public:
         platformHTTPPort(proTx.platformHTTPPort)
     {
         for (const auto& key : proTx.pqKeys) {
-            pq.SetKeyId(key.GetRole(), key.GetKeyId());
+            pq.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/-1); // the block that registers it sets the height
         }
     }
     template <typename Stream>
@@ -158,7 +158,7 @@ public:
     {
         nVersion = ProTxVersion::LegacyBLS;
         pubKeyOperator = CBLSLazyPublicKey();
-        pq.operatorKeyId.SetNull();
+        pq.ClearOperatorKey();
         netInfo = NetInfoInterface::MakeNetInfo(nVersion);
         scriptOperatorPayout = CScript();
         nRevocationReason = CProUpRevTx::REASON_NOT_SPECIFIED;
@@ -178,6 +178,8 @@ public:
     {
         return nPoSeBanHeight != -1;
     }
+    //! Whether the masternode is selected for new quorums, and is valid in the simplified list
+    bool IsQuorumSelectable() const { return !IsBanned() && !pq.quorumExcluded; }
     void Revive(int nRevivedHeight)
     {
         nPoSePenalty = 0;

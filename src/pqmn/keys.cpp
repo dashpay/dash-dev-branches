@@ -10,10 +10,16 @@
 #include <key_io.h>
 #include <random.h>
 #include <script/solver.h>
+#include <support/cleanse.h>
 #include <tinyformat.h>
 #include <util/strencodings.h>
 
 #include <univalue.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <fstream>
 
 namespace pqmn {
 namespace {
@@ -220,7 +226,7 @@ const uint256& CMnState::KeyIdOf(Role role) const
     return ownerKeyId;
 }
 
-void CMnState::SetKeyId(Role role, const uint256& key_id)
+void CMnState::SetKeyId(Role role, const uint256& key_id, int32_t height)
 {
     switch (role) {
     case Role::OWNER:
@@ -231,15 +237,17 @@ void CMnState::SetKeyId(Role role, const uint256& key_id)
         return;
     case Role::OPERATOR:
         operatorKeyId = key_id;
+        operatorKeyHeight = height;
         return;
     }
 }
 
 std::string CMnState::ToString() const
 {
-    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s, classicalAuthHeight=%d)",
+    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s, classicalAuthHeight=%d, "
+                     "operatorKeyHeight=%d)",
                      ownerKeyId.ToString(), votingKeyId.ToString(), operatorKeyId.ToString(), HexStr(scriptLock),
-                     classicalAuthHeight);
+                     classicalAuthHeight, operatorKeyHeight);
 }
 
 UniValue CMnState::ToJson() const
@@ -247,8 +255,12 @@ UniValue CMnState::ToJson() const
     UniValue obj(UniValue::VOBJ);
     if (HasOwnerKey()) obj.pushKV("ownerKeyId", ownerKeyId.ToString());
     if (HasVotingKey()) obj.pushKV("votingKeyId", votingKeyId.ToString());
-    if (HasOperatorKey()) obj.pushKV("operatorKeyId", operatorKeyId.ToString());
+    if (HasOperatorKey()) {
+        obj.pushKV("operatorKeyId", operatorKeyId.ToString());
+        obj.pushKV("operatorKeyHeight", operatorKeyHeight);
+    }
     obj.pushKV("classicalAuthHeight", classicalAuthHeight);
+    if (quorumExcluded) obj.pushKV("quorumExcluded", true);
     obj.pushKV("withdrawalAddressSet", IsLocked());
     if (IsLocked()) {
         obj.pushKV("withdrawalScript", HexStr(scriptLock));
@@ -257,6 +269,55 @@ UniValue CMnState::ToJson() const
         }
     }
     return obj;
+}
+
+std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, std::string& error)
+{
+    static constexpr std::string_view FILE_PREFIX{"file:"};
+    std::array<char, 2 * MLDSA_SEED_SIZE> hex{};
+    std::string_view hex_view;
+    if (spec.starts_with(FILE_PREFIX)) {
+        const std::string path{spec.substr(FILE_PREFIX.size())};
+        std::ifstream file{path, std::ios::binary};
+        std::array<char, 2 * MLDSA_SEED_SIZE + 2> buffer{};
+        file.read(buffer.data(), buffer.size());
+        size_t size{static_cast<size_t>(file.gcount())};
+        while (size > 0 && (buffer[size - 1] == '\n' || buffer[size - 1] == '\r'))
+            --size;
+        const bool whole{file.eof() && size == hex.size()};
+        if (whole) std::copy_n(buffer.begin(), hex.size(), hex.begin());
+        memory_cleanse(buffer.data(), buffer.size());
+        if (!whole) {
+            error = strprintf("%s does not hold a 32-byte seed in hex and nothing else", path);
+            return std::nullopt;
+        }
+        hex_view = std::string_view{hex.data(), hex.size()};
+    } else {
+        hex_view = spec;
+    }
+    std::optional<CSecretKey> key;
+    if (hex_view.size() == hex.size() && IsHex(hex_view)) {
+        std::vector<uint8_t, secure_allocator<uint8_t>> seed(MLDSA_SEED_SIZE);
+        for (size_t i{0}; i < seed.size(); ++i) {
+            seed[i] = static_cast<uint8_t>((HexDigit(hex_view[2 * i]) << 4) | HexDigit(hex_view[2 * i + 1]));
+        }
+        key = CSecretKey::FromSeed(role, seed);
+    }
+    memory_cleanse(hex.data(), hex.size());
+    if (!key) error = "a 32-byte seed in hex, or file:<path> of a file that holds one, is expected";
+    return key;
+}
+
+static std::atomic<bool> g_shows_lattice_payloads{false};
+bool ShowsLatticePayloads() { return g_shows_lattice_payloads.load(std::memory_order_relaxed); }
+void SetShowsLatticePayloads(bool shows) { g_shows_lattice_payloads.store(shows, std::memory_order_relaxed); }
+
+std::string WithdrawalConsentMessage(const uint256& chain_id, const uint256& pro_tx_hash, const COutPoint& collateral,
+                                     const uint256& owner_key_id)
+{
+    return strprintf("DashPQMN withdrawal address delegation v1|chain=%s|masternode=%s|collateral=%s:%u|ownerkey=%s",
+                     chain_id.ToString(), pro_tx_hash.ToString(), collateral.hash.ToString(), collateral.n,
+                     owner_key_id.ToString());
 }
 
 bool IsLockDestination(const CScript& script)

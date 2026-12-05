@@ -238,6 +238,35 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
         }
     }
 
+    // A database that holds state made under the lattice key rules (DEPLOYMENT_PQMN) is not for a
+    // node that does not have them, or has them from another height: it would serve that state
+    // and enforce none of the rules. The reverse as well: a chain that was validated past the
+    // activation height without the rules has not got their state.
+    for (Chainstate* chainstate : chainman.GetAll()) {
+        const Consensus::Params& consensus{chainman.GetConsensus()};
+        const auto mark{chainstate->Evo().dmnman->PqmnMark()};
+        const int height{consensus.pqmn.activationHeight};
+        // (A chain that activated by its version bit has no height in its mark, and a later
+        // release may name the height it activated at.)
+        if (mark && (!consensus.PqmnCanActivate() || (*mark != height && *mark != Consensus::PQMNParams::NEVER))) {
+            return {ChainstateLoadStatus::FAILURE, strprintf(_("The block database was written with the pqmn "
+                                                               "deployment active (activation height %d) and this "
+                                                               "node is started without it or with another height. "
+                                                               "Start it with the parameters the chain "
+                                                               "was made with, or rebuild the database with -reindex."),
+                                                             *mark)};
+        }
+        const CBlockIndex* tip{chainstate->m_chain.Tip()};
+        if (!mark && height != Consensus::PQMNParams::NEVER && tip != nullptr && tip->nHeight >= height &&
+            !chainstate->m_from_snapshot_blockhash) {
+            return {ChainstateLoadStatus::FAILURE,
+                    strprintf(_("The block database was written without the pqmn deployment past the height %d at "
+                                "which "
+                                "this node is started to activate it. Rebuild the database with -reindex."),
+                              height)};
+        }
+    }
+
     // A snapshot chainstate's Evo state starts at its base, in the current
     // format, and has no history to rebuild from.
     for (Chainstate* chainstate : chainman.GetAll()) {

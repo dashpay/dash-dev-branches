@@ -22,10 +22,12 @@
 #include <test/util/setup_common.h>
 #include <uint256.h>
 #include <util/chaintype.h>
+#include <util/fs.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <array>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -248,7 +250,7 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     const std::vector<uint8_t> state_with_keys{Bytes(state)};
     BOOST_CHECK_EQUAL(ReadLE32(plain_state.data()) & CDeterministicMNState::PQMN_STATE_FLAG, 0U);
     BOOST_CHECK_EQUAL(ReadLE32(state_with_keys.data()), static_cast<uint32_t>(ProTxVersion::BasicBLS) | CDeterministicMNState::PQMN_STATE_FLAG);
-    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 101);
+    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 106);
     BOOST_CHECK(std::equal(plain_state.begin() + 4, plain_state.end(), state_with_keys.begin() + 4));
     CDeterministicMNState decoded_state;
     BOOST_CHECK(Decodes(state_with_keys, decoded_state));
@@ -264,6 +266,64 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     BOOST_CHECK_EQUAL(decoded_state.pq.classicalAuthHeight, 0);
     BOOST_CHECK(Decodes(plain_state, decoded_state));
     BOOST_CHECK(decoded_state.pq.IsNull());
+    // the height of the operator's key, and the exclusion from new quorums, are state as well
+    pqmn::CMnState with_operator;
+    with_operator.SetKeyId(pqmn::Role::OPERATOR, uint256S("05"), 77);
+    BOOST_CHECK_EQUAL(with_operator.operatorKeyHeight, 77);
+    with_operator.ClearOperatorKey();
+    BOOST_CHECK(with_operator.IsNull());
+    pqmn::CMnState excluded;
+    excluded.quorumExcluded = true;
+    BOOST_CHECK(!excluded.IsNull());
+    state.pq = excluded;
+    BOOST_CHECK(Decodes(Bytes(state), decoded_state));
+    BOOST_CHECK(decoded_state.pq.quorumExcluded);
+    BOOST_CHECK(!decoded_state.IsBanned() && !decoded_state.IsQuorumSelectable());
+}
+
+BOOST_AUTO_TEST_CASE(the_consent_of_a_collateral_names_network_masternode_coins_and_key)
+{
+    const std::string message{
+        pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("0c"), 3}, uint256S("0d"))};
+    BOOST_CHECK_EQUAL(message, "DashPQMN withdrawal address delegation v1"
+                               "|chain=000000000000000000000000000000000000000000000000000000000000000a"
+                               "|masternode=000000000000000000000000000000000000000000000000000000000000000b"
+                               "|collateral=000000000000000000000000000000000000000000000000000000000000000c:3"
+                               "|ownerkey=000000000000000000000000000000000000000000000000000000000000000d");
+    for (const auto& other :
+         {pqmn::WithdrawalConsentMessage(uint256S("1a"), uint256S("0b"), COutPoint{uint256S("0c"), 3}, uint256S("0d")),
+          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("1b"), COutPoint{uint256S("0c"), 3}, uint256S("0d")),
+          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("1c"), 3}, uint256S("0d")),
+          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("0c"), 4}, uint256S("0d")),
+          pqmn::WithdrawalConsentMessage(uint256S("0a"), uint256S("0b"), COutPoint{uint256S("0c"), 3}, uint256S("1d"))}) {
+        BOOST_CHECK(other != message);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file)
+{
+    const std::string hex(64, '7');
+    std::string error;
+    const auto from_hex{pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, hex, error)};
+    BOOST_REQUIRE(from_hex);
+    BOOST_CHECK(from_hex->GetKeyId() == KeyFromByte(pqmn::Role::OPERATOR, 0x77).GetKeyId());
+    const fs::path path{m_args.GetDataDirBase() / "seed.txt"};
+    {
+        std::ofstream file{path};
+        file << hex << "\n";
+    }
+    const auto from_file{pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, "file:" + fs::PathToString(path), error)};
+    BOOST_REQUIRE(from_file);
+    BOOST_CHECK(from_file->GetKeyId() == from_hex->GetKeyId());
+    {
+        std::ofstream file{path};
+        file << hex << "00\n";
+    }
+    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, "file:" + fs::PathToString(path), error));
+    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, "file:" + fs::PathToString(path) + ".none", error));
+    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, std::string(63, '7'), error));
+    BOOST_CHECK(!pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, std::string(64, 'g'), error));
+    BOOST_CHECK(!error.empty());
 }
 
 BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternode_list)
@@ -284,9 +344,20 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     by_owner.scriptLock = P2PKH(1);
     by_owner.pqAuth = owner_auth;
     BOOST_CHECK_EQUAL(TrivialReason(by_owner), "");
-    // The largest payload there is
-    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23554U);
-    BOOST_CHECK_LE(Bytes(by_owner).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
+    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23555U);
+    // The largest payload there is: with the consent of the collateral's key to a first address
+    {
+        CProUpPqTx with_consent{by_owner};
+        with_consent.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 1);
+        BOOST_CHECK_EQUAL(TrivialReason(with_consent), "");
+        BOOST_CHECK_EQUAL(Bytes(with_consent).size(), 23620U);
+        BOOST_CHECK_LE(Bytes(with_consent).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
+        CProUpPqTx decoded_consent;
+        BOOST_CHECK(Decodes(Bytes(with_consent), decoded_consent));
+        BOOST_CHECK(decoded_consent.vchCollateralSig == with_consent.vchCollateralSig);
+        // the consent is part of what the owner's key signs
+        BOOST_CHECK(::SerializeSigHash(with_consent) != ::SerializeSigHash(by_owner));
+    }
     CProUpPqTx decoded;
     BOOST_CHECK(Decodes(Bytes(by_owner), decoded));
     BOOST_CHECK(decoded.keys == by_owner.keys && decoded.scriptLock == by_owner.scriptLock && decoded.pqAuth == by_owner.pqAuth);
@@ -303,6 +374,25 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.lockOp = 2; p.scriptLock.clear(); }), "");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.scriptLock = CScript{} << OP_RETURN; }), "bad-protx-pq-withdrawal-address");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.scriptLock.clear(); }), "bad-protx-pq-withdrawal-address");
+    // a consent is a compact signature, and comes with an address that is set
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchCollateralSig.assign(64, 1); }),
+                      "bad-protx-pq-withdrawal-consent");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchCollateralSig.assign(66, 1); }),
+                      "bad-protx-pq-withdrawal-consent");
+    BOOST_CHECK_EQUAL(with(by_owner,
+                           [](auto& p) {
+                               p.lockOp = 2;
+                               p.scriptLock.clear();
+                               p.vchCollateralSig.assign(65, 1);
+                           }),
+                      "bad-protx-pq-withdrawal-consent");
+    BOOST_CHECK_EQUAL(with(by_owner,
+                           [](auto& p) {
+                               p.lockOp = 0;
+                               p.scriptLock.clear();
+                               p.vchCollateralSig.assign(65, 1);
+                           }),
+                      "bad-protx-pq-withdrawal-consent");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.pqAuth = {}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.pqAuth = operator_auth; }), "bad-protx-pq-auth");
@@ -447,10 +537,22 @@ BOOST_AUTO_TEST_CASE(the_version_bit_is_an_unknown_bit_where_the_deployment_cann
     // A deadline needs the two heights before it
     args.ForceSetArg("-pqmndeadlineheight", "200");
     BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    // ... and lies a life of the chain's longest-lived quorum above the registration height, so that
+    // the height from which a masternode without keys is no longer selected is not before it
     args.ForceSetArg("-pqmnregheight", "150");
-    BOOST_CHECK_NO_THROW(CreateChainParams(args, ChainType::REGTEST));
-    args.ForceSetArg("-pqmnregheight", "250");
     BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    args.ForceSetArg("-pqmndeadlineheight", "293");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    args.ForceSetArg("-pqmndeadlineheight", "294");
+    const auto with_deadline{CreateChainParams(args, ChainType::REGTEST)};
+    BOOST_CHECK_EQUAL(with_deadline->GetConsensus().PqmnQuorumLifeBlocks(), 144);
+    BOOST_CHECK_EQUAL(with_deadline->GetConsensus().PqmnSelectionHeight(), 150);
+    args.ForceSetArg("-pqmnregheight", "151");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+
+    // On mainnet the longest life is that of the 400-member quorums: 576 blocks a cycle, signingActiveQuorumCount of them in use and two to spare
+    BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, ChainType::MAIN)->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
+    BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, ChainType::TESTNET)->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
 }
 
 BOOST_AUTO_TEST_CASE(votes_with_lattice_signatures_are_read_only_where_masternodes_can_have_lattice_keys)

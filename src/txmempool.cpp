@@ -1802,44 +1802,107 @@ static bool IsCollateralMove(const CTransaction& tx)
     return payload && !payload->pqMoveAuth.IsNull();
 }
 
-bool CTxMemPool::existsPqmnConflict(const CTransaction& tx) const
+//! Whose key signs a provider transaction, as far as the mempool orders them: 2 for a key of
+//! the masternode's owner (its ECDSA or lattice owner key, its share owners, the move of its
+//! collateral), 1 for its operator. The operator serves at the owner's pleasure, so what the
+//! owner sends takes the place of what the operator sent and not the other way round.
+static int ProviderAuthority(const CTransaction& tx)
+{
+    switch (tx.nType) {
+    case TRANSACTION_PROVIDER_UPDATE_SERVICE:
+    case TRANSACTION_PROVIDER_UPDATE_REVOKE:
+        return 1;
+    case TRANSACTION_PROVIDER_UPDATE_PQ: {
+        const auto payload{GetTxPayload<CProUpPqTx>(tx)};
+        return payload && payload->nAuth != CProUpPqTx::AUTH_OPERATOR ? 2 : 1;
+    }
+    default:
+        return 2;
+    }
+}
+
+CTxMemPool::PqmnConflicts CTxMemPool::GetPqmnConflicts(const CTransaction& tx) const
 {
     AssertLockHeld(cs);
+    PqmnConflicts result;
+    const int authority{ProviderAuthority(tx)};
+    bool fixed{false}; // a conflict that does not give way
+    const auto conflict_with = [&](const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs) {
+        const auto txit{mapTx.find(txid)};
+        if (txit == mapTx.end() || txid == tx.GetHash()) return;
+        if (ProviderAuthority(txit->GetTx()) >= authority) fixed = true;
+        result.entries.insert(txit);
+    };
     if (IsCollateralMove(tx)) {
         // The masternode a registration takes the collateral from leaves the list with it: what
         // waits for that masternode would follow it in a block and find none
         const auto tip_list{DMNManager().GetListAtChainTip()};
         for (const auto& in : tx.vin) {
-            if (const auto dmn{tip_list.GetMNByCollateral(in.prevout)}; dmn && mapProTxRefs.count(dmn->proTxHash)) return true;
+            const auto dmn{tip_list.GetMNByCollateral(in.prevout)};
+            if (!dmn) continue;
+            for (auto its = mapProTxRefs.equal_range(dmn->proTxHash); its.first != its.second; ++its.first) {
+                conflict_with(its.first->second);
+            }
         }
-        return false;
+    } else if (const auto target{ProviderUpdateTarget(tx)}) {
+        // A ProUpPqTx changes which keys sign for a masternode. It is alone in the mempool for
+        // its masternode, so that a block built from the mempool never has a transaction behind
+        // it that was signed for the masternode as it was.
+        const bool is_pq_update{tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ};
+        for (auto its = mapProTxRefs.equal_range(*target); its.first != its.second; ++its.first) {
+            const auto txit{mapTx.find(its.first->second)};
+            if (txit == mapTx.end()) continue;
+            if (is_pq_update || txit->GetTx().nType == TRANSACTION_PROVIDER_UPDATE_PQ) conflict_with(its.first->second);
+        }
+        if (is_pq_update || !mapNextTx.empty()) {
+            const auto dmn{DMNManager().GetListAtChainTip().GetMN(*target)};
+            if (!dmn) {
+                fixed = is_pq_update; // no validated ProTx to update
+            } else {
+                // A registration that replaces the masternode on its collateral, or takes the collateral
+                if (is_pq_update && mapProTxCollaterals.count(dmn->collateralOutpoint)) fixed = true;
+                const auto spender{mapNextTx.find(dmn->collateralOutpoint)};
+                if (spender != mapNextTx.end() && IsCollateralMove(*spender->second)) fixed = true;
+            }
+        }
     }
-    const auto target{ProviderUpdateTarget(tx)};
-    if (!target) return false;
-    // A ProUpPqTx changes which keys sign for a masternode. It is alone in the mempool for its
-    // masternode, so that a block built from the mempool never has a transaction behind it that
-    // was signed for the masternode as it was.
-    const bool is_pq_update{tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ};
-    bool has_pq_update{false};
-    bool has_other{false};
-    for (auto its = mapProTxRefs.equal_range(*target); its.first != its.second; ++its.first) {
-        const auto txit{mapTx.find(its.first->second)};
-        if (txit == mapTx.end() || txit->GetTx().GetHash() == tx.GetHash()) continue;
-        (txit->GetTx().nType == TRANSACTION_PROVIDER_UPDATE_PQ ? has_pq_update : has_other) = true;
+    result.conflict = fixed || !result.entries.empty();
+    result.evictable = !fixed && !result.entries.empty();
+    if (result.evictable) {
+        // what gives way takes what was built on it with it
+        setEntries with_descendants;
+        for (const txiter it : result.entries)
+            CalculateDescendants(it, with_descendants);
+        result.entries = std::move(with_descendants);
+        for (const txiter it : result.entries)
+            result.fees += it->GetModifiedFee();
     }
-    if (has_pq_update || (is_pq_update && has_other)) return true;
-    if (!is_pq_update && mapNextTx.empty()) return false;
-    const auto dmn{DMNManager().GetListAtChainTip().GetMN(*target)};
-    if (!dmn) return is_pq_update; // i.e. failed to find validated ProTx == conflict
-    // A registration that replaces the masternode on its collateral, or takes the collateral
-    if (is_pq_update && mapProTxCollaterals.count(dmn->collateralOutpoint)) return true;
-    const auto spender{mapNextTx.find(dmn->collateralOutpoint)};
-    return spender != mapNextTx.end() && IsCollateralMove(*spender->second);
+    return result;
+}
+
+void CTxMemPool::removeWithdrawalAddressSetters(const std::vector<uint256>& pro_tx_hashes)
+{
+    AssertLockHeld(cs);
+    std::vector<CTransactionRef> setters;
+    for (const uint256& pro_tx_hash : pro_tx_hashes) {
+        for (auto its = mapProTxRefs.equal_range(pro_tx_hash); its.first != its.second; ++its.first) {
+            const auto txit{mapTx.find(its.first->second)};
+            if (txit == mapTx.end() || txit->GetTx().nType != TRANSACTION_PROVIDER_UPDATE_PQ) continue;
+            if (const auto payload{GetTxPayload<CProUpPqTx>(txit->GetTx())};
+                payload && payload->lockOp == static_cast<uint8_t>(pqmn::LockOp::SET)) {
+                setters.push_back(txit->GetSharedTx());
+            }
+        }
+    }
+    for (const auto& tx : setters) {
+        LogPrint(BCLog::MEMPOOL, "%s: removing %s: an InstantSend lock holds its masternode's collateral\n", __func__,
+                 tx->GetHash().ToString());
+        removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+    }
 }
 
 bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {
     LOCK(cs);
-    if (existsPqmnConflict(tx)) return true;
 
     auto hasKeyChangeInMempool = [&](const uint256& proTxHash) EXCLUSIVE_LOCKS_REQUIRED(cs) {
         AssertLockHeld(cs);

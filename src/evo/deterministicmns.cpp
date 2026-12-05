@@ -35,6 +35,7 @@ static const std::string DB_LIST_SNAPSHOT = "dmn_S3";
 static const std::string DB_LIST_DIFF = "dmn_D4";        // Bumped for nVersion-first format
 static const std::string DB_LIST_DIFF_LEGACY = "dmn_D3"; // Legacy format key
 static const std::string DB_PQ_KEY = "dmn_PQ";        // lattice masternode key by identifier
+static const std::string DB_PQ_MARK = "dmn_PQm";      // the database was written with DEPLOYMENT_PQMN active
 static const std::string DB_LIST_REPAIRED = "dmn_R1";
 
 uint64_t CDeterministicMN::GetInternalId() const
@@ -48,8 +49,8 @@ CSimplifiedMNListEntry CDeterministicMN::to_sml_entry() const
 {
     const CDeterministicMNState& state{*pdmnState};
     return CSimplifiedMNListEntry(proTxHash, state.confirmedHash, state.netInfo, state.pubKeyOperator,
-                                  state.keyIDVoting, !state.IsBanned(), state.platformHTTPPort, state.platformNodeID,
-                                  state.scriptPayout, GetOwnerPayouts(state), state.shares,
+                                  state.keyIDVoting, state.IsQuorumSelectable(), state.platformHTTPPort,
+                                  state.platformNodeID, state.scriptPayout, GetOwnerPayouts(state), state.shares,
                                   state.scriptOperatorPayout, state.nVersion, nType);
 }
 
@@ -1725,6 +1726,25 @@ void CDeterministicMNManager::StorePqKeys(const CTransaction& tx)
     }
 }
 
+void CDeterministicMNManager::MarkPqmnActive(int activation_height)
+{
+    if (!m_evoDb.Exists(DB_PQ_MARK)) m_evoDb.Write(DB_PQ_MARK, activation_height);
+}
+
+std::optional<int> CDeterministicMNManager::PqmnMark() const
+{
+    int activation_height;
+    if (!m_evoDb.Read(DB_PQ_MARK, activation_height)) return std::nullopt;
+    return activation_height;
+}
+
+bool CDeterministicMNManager::SeedPqKey(pqmn::Role role, const std::vector<uint8_t>& pubkey)
+{
+    if (!Assume(m_evoDb.HasActiveTransaction())) return false;
+    m_evoDb.Write(std::make_pair(DB_PQ_KEY, pqmn::KeyId(role, pubkey)), pubkey);
+    return true;
+}
+
 std::shared_ptr<const std::vector<uint8_t>> CDeterministicMNManager::GetPqKey(const uint256& key_id)
 {
     if (key_id.IsNull()) return nullptr;
@@ -1770,6 +1790,15 @@ bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& 
         if (dmn && dmn->pdmnState->pq.IsLocked()) return true;
     }
     return false;
+}
+
+std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list)
+{
+    if (!tx.IsSpecialTxVersion() || tx.nType != TRANSACTION_PROVIDER_UPDATE_PQ) return std::nullopt;
+    const auto payload{GetTxPayload<CProUpPqTx>(tx)};
+    if (!payload || payload->lockOp != static_cast<uint8_t>(pqmn::LockOp::SET)) return std::nullopt;
+    const auto dmn{mn_list.GetMN(payload->proTxHash)};
+    return dmn ? std::make_optional(dmn->collateralOutpoint) : std::nullopt;
 }
 
 std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list)

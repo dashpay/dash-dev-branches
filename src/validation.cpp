@@ -39,6 +39,7 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <pow.h>
+#include <pqmn/keys.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -308,8 +309,8 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
 
-    // CheckBlock() cannot know whether the deployment is active and lets the larger payload
-    // through on a chain where it can ever be
+    // CheckBlock() is told whether the deployment is active for the block. The limit is here
+    // as well for the callers that have no block (the mempool)
     if (!pqmn_active && tx.vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
     }
@@ -704,6 +705,9 @@ private:
         const CTransactionRef& m_ptx;
         /** Txid. */
         const Txid& m_hash;
+        /** Pending provider transactions of the same masternode that give way to this one
+         * (CTxMemPool::GetPqmnConflicts). */
+        std::vector<CTransactionRef> m_pqmn_replaced;
         TxValidationState m_state;
         /** A temporary cache containing serialized transaction data for signature verification.
          * Reused across PolicyScriptChecks and ConsensusScriptChecks. */
@@ -897,6 +901,20 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
+    // A transaction that gives a collateral a withdrawal address spends nothing of a transaction
+    // that spends the collateral, and makes it invalid all the same: it conflicts with the lock
+    // that such a spend has, as a second spend of the coins would
+    if (m_isman != nullptr) {
+        if (const auto restricted{m_special_tx.RestrictedCollateral(tx, m_active_chainstate.m_chain.Tip())}) {
+            if (const auto islock{m_isman->GetLockSpending(*restricted)}) {
+                LogPrintf("ERROR: AcceptToMemoryPool : Transaction %s sets a withdrawal address for collateral %s, "
+                          "which locked TX %s spends\n",
+                          hash.ToString(), restricted->ToStringShort(), islock->txid.ToString());
+                return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
+            }
+        }
+    }
+
     // ... and a lock that waits for this transaction takes nothing out of the mempool for it
     // if it spends one: which spend of such a collateral is valid is the block's to say
     if (m_isman && m_isman->IsWaitingForTx(hash) && !spends_locked_collateral) {
@@ -1020,9 +1038,13 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // So does the collateral lock: a locked collateral goes to the destination its masternode
     // committed in the list of the tip, whatever kind of transaction spends it
-    if (pqmn_active &&
-        !m_special_tx.CheckCollateralLockSpends(tx, gsl::not_null{m_active_chainstate.m_chain.Tip()}, state)) {
-        return false; // state filled in by CheckCollateralLockSpends
+    if (pqmn_active) {
+        TxValidationState lock_state;
+        if (!m_special_tx.CheckCollateralLockSpends(tx, gsl::not_null{m_active_chainstate.m_chain.Tip()}, lock_state)) {
+            // Whether a collateral has an address depends on the tip: a peer that is one block
+            // behind relays such a spend in good faith and is not to be punished for it
+            return state.Invalid(TxValidationResult::TX_CONFLICT, lock_state.GetRejectReason());
+        }
     }
 
     if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view)) {
@@ -1112,6 +1134,23 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
     if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
+    if (const auto pq_conflicts{m_pool.GetPqmnConflicts(tx)}; pq_conflicts.conflict) {
+        // tx is valid and signed by a key of the masternode's owner; what it would follow in a
+        // block was signed by the operator
+        if (!pq_conflicts.evictable || std::ranges::any_of(*ancestors, [&](const auto& ancestor) {
+                return pq_conflicts.entries.count(ancestor) > 0;
+            })) {
+            return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
+        }
+        // It pays for what it sends away and for itself, so that nothing is relayed for free
+        if (const CAmount required{pq_conflicts.fees + m_pool.m_min_relay_feerate.GetFee(ws.m_vsize)};
+            ws.m_modified_fees < required) {
+            return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "protx-replacement-fee",
+                                 strprintf("%d < %d", ws.m_modified_fees, required));
+        }
+        for (const auto& it : pq_conflicts.entries)
+            ws.m_pqmn_replaced.push_back(it->GetSharedTx());
+    }
     if (m_pool.existsProviderTxConflict(tx) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
         return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
     }
@@ -1258,6 +1297,12 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     // PreChecks admits an asset unlock alongside another claimant of its withdrawal index only
     // when this one is fresher; the held claimant and its descendants give way now.
     m_pool.removeAssetUnlockConflicts(tx);
+    // ... and so do the operator's pending transactions of a masternode to what its owner sends
+    for (const auto& replaced : ws.m_pqmn_replaced) {
+        LogPrint(BCLog::MEMPOOL, "replacing provider tx %s with %s of the same masternode\n",
+                 replaced->GetHash().ToString(), hash.ToString());
+        m_pool.removeRecursive(*replaced, MemPoolRemovalReason::CONFLICT);
+    }
 
     // Store transaction in memory
     m_pool.addUnchecked(*entry, ws.m_ancestors, validForFeeEstimation);
@@ -2696,7 +2741,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // Also, currently the rule against blocks more than 2 hours in the future
     // is enforced in ContextualCheckBlockHeader(); we wouldn't want to
     // re-enforce that rule here.
-    if (!CheckBlock(block, state, params.GetConsensus(), !fJustCheck, !fJustCheck)) {
+    if (!CheckBlock(block, state, params.GetConsensus(), !fJustCheck, !fJustCheck, nullptr,
+                    IsPqmnActiveAfter(pindex->pprev, m_chainman))) {
         if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
             // We don't write down blocks to disk if they may have been
             // corrupted, so this should be impossible unless we're having hardware
@@ -3001,6 +3047,30 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                     // The node which relayed this should switch to correct chain.
                     // TODO: relay instantsend data/proof.
                     LogPrintf("ERROR: ConnectBlock(DASH): transaction %s conflicts with transaction lock %s\n", tx->GetHash().ToString(), conflict_txid.ToString());
+                    return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "conflict-tx-lock");
+                }
+            }
+        }
+        // A withdrawal address that this block sets makes every spend of the collateral that
+        // does not pay it invalid from the next block on. A lock on such a spend holds against
+        // the address as it holds against a second spend, unless the spend is in this block.
+        if (special_tx_rules.pqmn) {
+            for (const auto& tx : block.vtx) {
+                const auto restricted{RestrictedCollateral(*tx, mnlist_updates.old_list)};
+                if (!restricted) continue;
+                const auto islock{m_isman->GetLockSpending(*restricted)};
+                if (!islock ||
+                    std::ranges::any_of(block.vtx, [&](const auto& other) { return other->GetHash() == islock->txid; })) {
+                    continue;
+                }
+                if (has_chainlock) {
+                    LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock on %s\n",
+                             tx->GetHash().ToString(), islock->txid.ToString());
+                    m_isman->RemoveConflictingLock(::SerializeHash(*islock), *islock);
+                } else {
+                    LogPrintf("ERROR: ConnectBlock(DASH): transaction %s sets a withdrawal address for a collateral "
+                              "that locked transaction %s spends\n",
+                              tx->GetHash().ToString(), islock->txid.ToString());
                     return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "conflict-tx-lock");
                 }
             }
@@ -3370,6 +3440,7 @@ void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
         }
         return;
     }
+    pqmn::SetShowsLatticePayloads(IsPqmnActiveAfter(pindexNew, m_chainman));
 
     // New best block
     if (m_mempool) {
@@ -4547,7 +4618,8 @@ static bool CheckMerkleRoot(const CBlock& block, BlockValidationState& state)
     return true;
 }
 
-bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW, bool fCheckMerkleRoot, const uint256* known_hash)
+bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams,
+                bool fCheckPOW, bool fCheckMerkleRoot, const uint256* known_hash, bool pqmn_payload)
 {
     // These are checks that are independent of context.
 
@@ -4586,10 +4658,9 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
 
     // Check transactions
     // Must check for duplicate inputs (see CVE-2018-17144)
-    // Without the chain there is no telling whether DEPLOYMENT_PQMN is active for this block:
-    // ContextualCheckBlock() applies the limit of its height. Where the deployment never can
-    // be active, no payload is larger than it ever was.
-    const bool pqmn_payload{consensusParams.PqmnCanActivate()};
+    // The caller says whether DEPLOYMENT_PQMN is active for this block. Where it is not, no
+    // payload is larger than it ever was, and a block that is invalid for two reasons is
+    // refused for the one it always was refused for.
     for (const auto& tx : block.vtx) {
         TxValidationState tx_state;
         if (!CheckTransaction(*tx, tx_state, pqmn_payload)) {
@@ -5006,7 +5077,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     const CChainParams& params{GetParams()};
 
-    if (!CheckBlock(block, state, params.GetConsensus(), true, true, &hash) ||
+    if (!CheckBlock(block, state, params.GetConsensus(), true, true, &hash, IsPqmnActiveAfter(pindex->pprev, *this)) ||
         !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
@@ -5072,7 +5143,9 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         // malleability that cause CheckBlock() to fail; see e.g. CVE-2012-2459 and
         // https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2019-February/016697.html.  Because CheckBlock() is
         // not very expensive, the anti-DoS benefits of caching failure (of a definitely-invalid block) are not substantial.
-        bool ret = CheckBlock(*block, state, GetConsensus());
+        const CBlockIndex* prev_index{m_blockman.LookupBlockIndex(block->hashPrevBlock)};
+        bool ret = CheckBlock(*block, state, GetConsensus(), true, true, nullptr,
+                              prev_index != nullptr && IsPqmnActiveAfter(prev_index, *this));
         if (ret) {
             // Store to disk
             ret = AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block);
@@ -5145,8 +5218,8 @@ try {
         LogError("%s: Consensus::ContextualCheckBlockHeader: %s\n", __func__, state.ToString());
         return false;
     }
-    if (!CheckBlock(block, state, chainparams.GetConsensus(), fCheckPOW, fCheckMerkleRoot))
-    {
+    if (!CheckBlock(block, state, chainparams.GetConsensus(), fCheckPOW, fCheckMerkleRoot, nullptr,
+                    IsPqmnActiveAfter(pindexPrev, chainstate.m_chainman))) {
         LogError("%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
@@ -5195,6 +5268,7 @@ bool Chainstate::LoadChainTip()
     PruneBlockIndexCandidates();
 
     tip = m_chain.Tip();
+    if (this == &m_chainman.ActiveChainstate()) pqmn::SetShowsLatticePayloads(IsPqmnActiveAfter(tip, m_chainman));
     LogPrintf("Loaded best chain: hashBestChain=%s height=%d date=%s progress=%f\n",
               tip->GetBlockHash().ToString(),
               m_chain.Height(),
@@ -5273,7 +5347,8 @@ VerifyDBResult CVerifyDB::VerifyDB(
             return VerifyDBResult::CORRUPTED_BLOCK_DB;
         }
         // check level 1: verify block validity
-        if (nCheckLevel >= 1 && !CheckBlock(block, state, consensus_params)) {
+        if (nCheckLevel >= 1 && !CheckBlock(block, state, consensus_params, true, true, nullptr,
+                                            IsPqmnActiveAfter(pindex->pprev, chainstate.m_chainman))) {
             LogError("Verification error: found bad block at %d, hash=%s (%s)\n",
                       pindex->nHeight, pindex->GetBlockHash().ToString(), state.ToString());
             return VerifyDBResult::CORRUPTED_BLOCK_DB;

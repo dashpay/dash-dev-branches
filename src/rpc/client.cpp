@@ -422,6 +422,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "protx register_prepare_evo", 13, "pqKeys" },
     { "protx pq_register", 2, "pqKeys" },
     { "protx pq_register", 6, "submit" },
+    { "protx pq_sign", 4, "fields" },
     { "protx pq_register_operator", 6, "submit" },
     { "protx pq_set_withdrawal_address", 5, "submit" },
     { "protx pq_clear_withdrawal_address", 4, "submit" },

@@ -899,6 +899,14 @@ public:
     //! The key with this identifier, or nullptr if the node does not have it
     [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> GetPqKey(const uint256& key_id)
         EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
+    //! A key that a snapshot of the Evo state carries for its masternode list
+    bool SeedPqKey(pqmn::Role role, const std::vector<uint8_t>& pubkey);
+    //! Record, once, that this database holds state made under DEPLOYMENT_PQMN, with the
+    //! activation height the chain was started with (PQMNParams::NEVER: by version bit).
+    //! Inside the EvoDB transaction of a block. A node that is later started without the
+    //! deployment, or with another height, must not run on this database.
+    void MarkPqmnActive(int activation_height);
+    [[nodiscard]] std::optional<int> PqmnMark() const;
 
     void SetListForBlockForTesting(const CDeterministicMNList& list) EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
@@ -969,5 +977,10 @@ bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNLis
 bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list);
 /** Which outpoints `mn_list` has as locked collaterals. */
 [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list);
+/** The masternode collateral whose spending tx restricts without spending it: that of the
+ *  masternode a ProUpPqTx sets a withdrawal address for, be it the first or another one. No
+ *  other transaction makes a spend of an outpoint invalid that was valid before it. An
+ *  InstantSend lock on a spend of that collateral conflicts with tx. */
+[[nodiscard]] std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list);
 
 #endif // BITCOIN_EVO_DETERMINISTICMNS_H

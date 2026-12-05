@@ -167,8 +167,10 @@ std::optional<Consensus::LLMQParams> CChainParams::GetLLMQ(Consensus::LLMQType l
     return std::nullopt;
 }
 
-static void ApplyPQMNOptions(Consensus::PQMNParams& pqmn, const CChainParams::PQMNOptions& opts)
+static void ApplyPQMNOptions(Consensus::Params& consensus, const CChainParams::PQMNOptions& opts)
 {
+    Consensus::PQMNParams& pqmn{consensus.pqmn};
+    if (opts.mnauth_grace_blocks) pqmn.mnauthGraceBlocks = *opts.mnauth_grace_blocks;
     if (opts.activation_height) pqmn.activationHeight = *opts.activation_height;
     if (opts.registration_height) pqmn.registrationHeight = *opts.registration_height;
     if (opts.deadline_height) pqmn.deadlineHeight = *opts.deadline_height;
@@ -193,6 +195,21 @@ static void ApplyPQMNOptions(Consensus::PQMNParams& pqmn, const CChainParams::PQ
     // activation whose height is known, or masternodes would be banned for what they could not do
     if (pqmn.deadlineHeight != NEVER && (pqmn.activationHeight == NEVER || pqmn.registrationHeight == NEVER)) {
         throw std::runtime_error("pqmn: a deadline height needs an activation height and a registration height");
+    }
+}
+
+//! Once the chain's quorum types are known. From one quorum life before the deadline a
+//! masternode without keys is selected for no new quorum. Registrations carry keys by then, so
+//! that the only masternodes without them are those that had the time since the registration
+//! height to get them.
+static void CheckPQMNSelectionHeight(const Consensus::Params& consensus)
+{
+    const Consensus::PQMNParams& pqmn{consensus.pqmn};
+    if (pqmn.deadlineHeight != Consensus::PQMNParams::NEVER && consensus.PqmnSelectionHeight() < pqmn.registrationHeight) {
+        throw std::runtime_error(
+            strprintf("pqmn: the deadline height must lie at least %d blocks (the life of this chain's "
+                      "longest-lived quorum) above the registration height",
+                      consensus.PqmnQuorumLifeBlocks()));
     }
 }
 
@@ -744,7 +761,8 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
-        ApplyPQMNOptions(consensus.pqmn, opts.pqmn);
+        ApplyPQMNOptions(consensus, opts.pqmn);
+        CheckPQMNSelectionHeight(consensus);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1078,6 +1096,7 @@ public:
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
         UpdateLLMQInstantSendDIP0024(opts);
+        CheckPQMNSelectionHeight(consensus);
         // V20 features for CbTx (credit pool, CL) have no meaning without masternodes
         assert(consensus.V20Height >= consensus.DIP0003Height);
         // MN_RR reallocate part of reward to CreditPool which exits since V20
@@ -1167,7 +1186,7 @@ private:
                 consensus.vDeployments[deployment_pos].useEHF = version_bits_params.use_ehf > 0;
             }
         }
-        ApplyPQMNOptions(consensus.pqmn, opts.pqmn);
+        ApplyPQMNOptions(consensus, opts.pqmn);
     }
 
     /**

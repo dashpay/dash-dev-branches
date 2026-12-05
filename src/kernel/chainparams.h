@@ -184,6 +184,7 @@ public:
         std::optional<int> activation_height{};
         std::optional<int> registration_height{};
         std::optional<int> deadline_height{};
+        std::optional<int> mnauth_grace_blocks{};
     };
 
     /**

@@ -457,6 +457,12 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(
     return nullptr;
 }
 
+instantsend::InstantSendLockPtr CInstantSendManager::GetLockSpending(const COutPoint& outpoint) const
+{
+    if (!IsInstantSendEnabled()) return nullptr;
+    return db.GetInstantSendLockByInput(outpoint);
+}
+
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
     const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt) const
 {
