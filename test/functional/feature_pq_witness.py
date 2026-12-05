@@ -403,6 +403,14 @@ class PQWitnessTest(BitcoinTestFramework):
         txid = node.sendrawtransaction(funded)
         return [(txid, i) for i, out in enumerate(tx_from_hex(funded).vout) if out.scriptPubKey == DROP_SCRIPT]
 
+    def ballast(self, node):
+        """A transaction of the wallet without a witness: 95 kB of data in its outputs."""
+        data = CTransaction()
+        data.nVersion = 2
+        data.vout = [CTxOut(0, bytes([0x6a, 0x4d]) + (9500).to_bytes(2, "little") + bytes(9500)) for _ in range(10)]
+        funded = node.fundrawtransaction(data.serialize().hex(), {"lockUnspents": True})["hex"]
+        return node.signrawtransactionwithwallet(funded)["hex"]
+
     def block_limits(self):
         node, keeper, pruner, _ = self.nodes
         self.log.info("The witnesses of a block may add up to 4,000,000 bytes, and its weight to 8,000,000")
@@ -441,11 +449,20 @@ class PQWitnessTest(BitcoinTestFramework):
                 break
         used = 10 * per_tx + witness_bytes(fitted)
         self.log.info(f"  a block with {used} bytes of witnesses")
-        big_hash = self.generateblock(node, node.getnewaddress(), [tx.serialize().hex() for tx in txs + [fitted]], sync_fun=lambda: self.sync_all(self.net()))["hash"]
+        with_witnesses = [tx.serialize().hex() for tx in txs + [fitted]]
+        # The weight: beside those witnesses a block has room for a megabyte of what is counted
+        # in full. Ten transactions of 95 kB without witnesses fit, an eleventh does not.
+        ballast = [self.ballast(node) for _ in range(11)]
+        node.lockunspent(True)
+        assert_greater_than(100000, len(ballast[0]) // 2)
+        assert_raises_rpc_error(-25, "bad-blk-weight", self.generateblock, node, node.getnewaddress(), with_witnesses + ballast)
+        big_hash = self.generateblock(node, node.getnewaddress(), with_witnesses + ballast[:10], sync_fun=lambda: self.sync_all(self.net()))["hash"]
         big = keeper.getblock(big_hash, 1)
+        self.log.info(f"  it is {big['size']} bytes, {big['strippedsize']} without the witnesses, and weighs {big['weight']}")
         # It went to the other nodes in a message larger than any message was allowed to be
-        assert_greater_than(big["size"], 3 * 1024 * 1024)
+        assert_greater_than(big["size"], 4900000)
         assert_greater_than(MAX_BLOCK_WEIGHT, big["weight"])
+        assert_greater_than(big["weight"] + 4 * len(ballast[10]) // 2, MAX_BLOCK_WEIGHT)
         assert_equal(big["size"] - big["strippedsize"], used)
         assert_equal(pruner.getblock(big_hash, 1)["witnesses"], True)
         self.big_block = big_hash
