@@ -61,9 +61,9 @@ What the holder of a collateral checks before signing a consent:
   - **Dash Core** (`signmessage`, `signmessagewithprivkey`) shows nothing and signs what it is
     given: read the text before you pass it.
 - **The signature has one valid encoding** (a header byte from 27 to 34 and the lower of the
-  two values of S; `bad-protx-pq-withdrawal-consent` otherwise). Dash Core and the devices
-  above sign in it, and `protx pq_set_withdrawal_address` and `pq_register` bring a
-  `collateralSig` in another encoding into it.
+  two values of S; `bad-protx-pq-withdrawal-consent` otherwise). Dash Core signs in it, and
+  `protx pq_set_withdrawal_address` and `pq_register` bring a `collateralSig` that a device
+  made in another encoding into it, so a holder has nothing to do for this.
 - **`protx pq_withdrawal_consent` refuses** when the masternode already has a lattice owner key
   and you do not give that key's seed (`ownerSeed`). It then names the key and the last block
   in which an elliptic curve key decided about the masternode's lattice keys. If you did not
