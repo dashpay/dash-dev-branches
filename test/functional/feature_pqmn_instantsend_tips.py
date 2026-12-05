@@ -9,15 +9,16 @@ collateral has no withdrawal address. Meanwhile the chain goes on elsewhere, one
 a new registration on the collateral, its first address, another address, a revocation (which
 bans the masternode), the collateral spent to its address or moved into a new registration,
 and a block after that. One node stands at each of those blocks, the third member of the quorum
-at the block that spent the collateral, and each is given the lock where it stands. Every one
-of them must give up the same block, the one that first gave the collateral an address,
-whatever came after it: also the nodes for which the collateral is spent and its masternode,
-with the address, gone from the list. Then they meet, the payment is mined, and its block gets
-its ChainLock on one chain."""
+at the block that spent the collateral, and each is given the payment and then the lock where
+it stands. Every one of them must give up the same block, the one that first gave the
+collateral an address, whatever came after it, and hold the lock on the payment against it:
+also the nodes for which the collateral is spent and its masternode, with the address, gone
+from the list, which were offered the payment when it could only be an orphan to them. Then
+they meet, the payment is mined, and its block gets its ChainLock on one chain."""
 
 import copy
 
-from test_framework.messages import COutPoint, msg_clsig, msg_isdlock, tx_from_hex
+from test_framework.messages import COutPoint, msg_isdlock, tx_from_hex
 from test_framework.pqmn import (
     LockHolder,
     NoClockJumpInFlight,
@@ -161,77 +162,54 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
             assert_equal(n.getbestblockhash(), start)
             n.setnetworkactive(False)
 
-        self.log.info("Each of the others is given the lock where it stands, and ends at the block before the first address")
+        self.log.info("Each of the others is given the payment and then the lock where it stands, and ends at the block before the first address")
         holders = []
         for i, height in heights.items():
             n = self.nodes[i]
             n.setnetworkactive(True)
             holder = self.holder_of(n, pay, lock)
             holders.append(holder)
-            # A node for which the collateral is spent keeps a payment from it that it is given
-            # as an orphan, and asks nobody for it again while it does (as for any spent coin).
-            # The quorum's member hears of the lock first; the miner of the payment first, and
-            # comes to the others' chain with the ChainLock below.
-            lock_first, has_payment = EVENTS[height - 1] == "spent", i != 0
-            if not lock_first:
-                self.give_tx(holder)
+            # Where the collateral is spent the payment is kept as an orphan, elsewhere above the
+            # setting block it is refused for the address: the node asks for it again once the
+            # lock has made it give those blocks up
+            self.give_tx(holder)
             assert_equal(n.getbestblockhash(), hashes[height - 1])
             with n.assert_debug_log([f"gave collateral {first.collateral_txid}-{first.collateral_vout} a withdrawal address",
                                      f"invalidating block {setting_block}"] if height > SETTING else [],
                                     unexpected_msgs=[f"invalidating block {h}" for h in hashes if h != setting_block]):
                 holder.announce_lock()
                 self.wait_until(lambda n=n: n.getbestblockhash() == before_address, timeout=60)
-                if lock_first:
-                    self.give_tx(holder)
-                if has_payment:
-                    self.wait_until(lambda n=n: self.locked_on(n, pay_txid), timeout=60)
+                self.wait_until(lambda n=n: self.locked_on(n, pay_txid), timeout=60)
+            assert pay_txid in n.getrawmempool()
             assert_equal(mn.state(n)["pq"]["withdrawalAddressSet"], False)
-            if has_payment:
-                self.wait_until(lambda n=n: pay_txid in n.getrawmempool(), timeout=60)
-                # the block stays out for as long as the node holds the lock, whatever asks for it again
-                if height > SETTING:
-                    n.reconsiderblock(setting_block)
-                else:
-                    assert_equal(n.submitblock(blocks[SETTING]), "conflict-tx-lock")
-                assert_equal(n.getbestblockhash(), before_address)
+            # the block stays out for as long as the node holds the lock, whatever asks for it again
+            if height > SETTING:
+                n.reconsiderblock(setting_block)
+            else:
+                assert_equal(n.submitblock(blocks[SETTING]), "conflict-tx-lock")
+            assert_equal(n.getbestblockhash(), before_address)
 
         self.log.info("They meet: one chain, on which the payment is mined and its block gets its ChainLock")
         for holder in holders:
             holder.peer_disconnect()
-        with_payment = self.nodes[1:]
-        for i in range(2, 6):
-            self.connect_nodes(i, 1)
+        for i in range(1, 6):
+            self.connect_nodes(i, 0)
         for i in (6, 7):
-            self.reconnect_isolated_node(i, 1)
-        self.sync_blocks(with_payment)
+            self.reconnect_isolated_node(i, 0)
+        self.sync_blocks()
         for n in signers:
             assert_equal(n.submitblock(blocks[SETTING]), "conflict-tx-lock")
         self.bump_mocktime(30)
-        self.sync_mempools(with_payment)
+        self.sync_mempools()
         self.bump_mocktime(1)
-        tip = self.generate(self.nodes[1], 1, sync_fun=lambda: self.sync_blocks(with_payment))[0]
+        tip = self.generate(node, 1)[0]
         # the members sign for a block once what is in the chain without a lock is ten minutes old to them
         self.bump_mocktime(10 * 60 + 1)
-        for n in with_payment:
-            self.wait_for_chainlocked_block(n, tip, timeout=60)
-        # The miner, which is back on the blocks it made or will be with the next block it
-        # hears of, is given the block and its ChainLock. (By a peer made here: a node that
-        # holds the lock disconnects a peer that offers it the headers of the other chain, as
-        # it does for any chain it holds a lock against, before or after it has passed the
-        # ChainLock on.)
-        node.submitblock(self.nodes[1].getblock(tip, 0))
-        chainlock = self.nodes[1].getbestchainlock()
-        assert_equal(chainlock["blockhash"], tip)
-        self.holder_of(node, pay, lock).give_chainlock(
-            msg_clsig(chainlock["height"], int(tip, 16), bytes.fromhex(chainlock["signature"])))
-        self.wait_for_chainlocked_block(node, tip, timeout=60)
-        node.disconnect_p2ps()
-        self.connect_nodes(0, 1)
+        self.wait_for_chainlocked_block_all_nodes(tip, timeout=60)
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), tip)
             assert_equal(n.getrawtransaction(pay_txid, 1)["confirmations"], 1)
             assert not mn.listed(n) and not first.listed(n)
-        self.sync_mempools()
 
     def run_test(self):
         node = self.nodes[0]
