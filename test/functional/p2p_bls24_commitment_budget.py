@@ -16,7 +16,7 @@ Before the deployment is active every announcement is asked for, as on develop.
 
 import random
 
-from test_framework.messages import CInv, msg_inv
+from test_framework.messages import CInv, msg_inv, msg_notfound
 from test_framework.p2p import NetworkThread, P2PInterface, P2P_SERVICES
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal
@@ -165,6 +165,24 @@ class CommitmentBudgetTest(BitcoinTestFramework):
         # What was kept for them is asked for at the next tip, of which nobody else needs anything
         self.new_tip(honest, *crowd)
         assert_equal(sum(peer.asked_of(hashes) for peer, hashes in zip(crowd, twice)), PER_TIP)
+
+        self.log.info("A peer that says it has none of what another peer was asked for says nothing of that peer")
+        node.disconnect_p2ps()
+        silent, accomplice = self.connect(40), self.connect(41)
+        self.new_tip(silent, accomplice)
+        asked = silent.announce(PER_PEER)
+        assert_equal(silent.asked_of(asked), PER_PEER)
+        accomplice.send_message(msg_notfound([CInv(MSG_QUORUM_FINAL_COMMITMENT, h) for h in asked]))
+        accomplice.sync_with_ping()
+        self.bump_mocktime(REQUEST_SECONDS + 1)
+        silent.sync_with_ping()
+        accomplice.sync_with_ping()
+        # The four requests that ran out are the first peer's: it comes last, and the other does not
+        self.new_tip(silent, accomplice)
+        more = silent.announce(PER_PEER)
+        wanted = accomplice.announce()
+        assert_equal(silent.asked_of(more), 0)
+        assert_equal(accomplice.asked_of(wanted), 1)
 
         self.log.info("A peer that the node chose is asked whatever the others have used up")
         outbound = node.add_outbound_p2p_connection(Announcer("127.0.0.1"), p2p_idx=5, connection_type="outbound-full-relay")

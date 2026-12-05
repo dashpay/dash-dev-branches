@@ -6052,20 +6052,26 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
+        //! The commitments that this peer was asked for and has not: a peer that names one it was not asked for
+        //! says nothing of the peer that was
+        std::vector<uint256> commitments_not_served;
         {
             LOCK(m_object_request_mutex);
             for (CInv& inv : vInv) {
                 if (inv.IsKnownType()) {
                     // If we receive a NOTFOUND message for an inv we requested, mark the announcement
                     // as completed, so a fallback peer can be tried.
-                    m_object_request.ReceivedResponse(pfrom.GetId(), inv);
+                    if (inv.type == MSG_QUORUM_FINAL_COMMITMENT &&
+                        m_object_request.ReceivedRequestedResponse(pfrom.GetId(), inv)) {
+                        commitments_not_served.push_back(inv.hash);
+                    } else {
+                        m_object_request.ReceivedResponse(pfrom.GetId(), inv);
+                    }
                 }
             }
         }
-        for (const CInv& inv : vInv) {
-            if (inv.type == MSG_QUORUM_FINAL_COMMITMENT) {
-                WITH_LOCK(::cs_main, CommitmentRequestEnded(pfrom.GetId(), inv.hash, /*served=*/false));
-            }
+        for (const uint256& hash : commitments_not_served) {
+            WITH_LOCK(::cs_main, CommitmentRequestEnded(pfrom.GetId(), hash, /*served=*/false));
         }
         for (const auto& handler : m_handlers) {
             handler->ProcessNotFound(pfrom.GetId(), vInv);
