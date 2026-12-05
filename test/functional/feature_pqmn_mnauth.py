@@ -103,15 +103,19 @@ class PqmnMnauthTest(DashTestFramework):
         with open(self.nodes[0].debug_log_path, encoding="utf-8") as log:
             return log.read().count(text)
 
-    def bls_only_mnauth(self, mn, imposter, p2p_idx):
+    def bls_only_mnauth(self, mn, imposter, p2p_idx, strip=False):
         """The mnauth that the masternode's node, which has no lattice key, signs for the
-        challenge the controller gave `imposter`"""
+        challenge the controller gave `imposter`; with `strip`, the node has the key and the
+        lattice signature is cut off, which is what a forger of the BLS key could send"""
         relay = Relay(imposter.last_message["version"].mnauth_challenge)
         self.nodes[mn.nodeIdx].add_outbound_p2p_connection(relay, p2p_idx=p2p_idx)
         relay.wait_until(lambda: "mnauth" in relay.last_message)
         with p2p_lock:
             data = relay.last_message["mnauth"].data
         relay.peer_disconnect()
+        if strip:
+            assert len(data) > 32 + 96
+            data = data[:32 + 96]
         assert_equal(len(data), 32 + 96)
         return data
 
@@ -217,6 +221,14 @@ class PqmnMnauthTest(DashTestFramework):
         imposter.wait_for_disconnect()
         self.wait_until(lambda: [p["id"] for p in self.verified_as(second)] not in ([], [imposter_id]))
         assert_equal(self.verified_as(second)[0]["verified_pq_operator_key"], True)
+
+        self.log.info("... and a connection with the BLS key alone does not take it back, though that key alone is still accepted")
+        holder_id, = (p["id"] for p in self.verified_as(second))
+        imposter = node.add_p2p_connection(Imposter(mn_version), services=SERVICES)
+        with node.assert_debug_log(["dropping the connection that came without it"]):
+            imposter.send_message(msg_mnauth_raw(self.bls_only_mnauth(second, imposter, p2p_idx=3, strip=True)))
+            imposter.wait_for_disconnect()
+        assert_equal([(p["id"], p["verified_pq_operator_key"]) for p in self.verified_as(second)], [(holder_id, True)])
 
         self.log.info("... and is lost at a random time within the grace period if the masternode does not come")
         assert_equal(len(self.verified_as(third)), 1)
