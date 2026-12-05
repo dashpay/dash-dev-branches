@@ -12,7 +12,7 @@ import struct
 
 from test_framework.governance import prepare_object
 from test_framework.messages import hash256, uint256_to_string
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, satoshi_round
 
@@ -22,7 +22,7 @@ ARGS = ["-budgetparams=10:10:10", f"-pqmnactivationheight={PQMN_HEIGHT}", "-pqmn
 SB_CYCLE = 20
 
 
-class PqmnGovernanceTest(DashTestFramework):
+class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

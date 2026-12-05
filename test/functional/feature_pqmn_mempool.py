@@ -11,6 +11,7 @@ transaction of the owner's authority sends away what waits with the operator's, 
 is itself not sent away by the operator's."""
 
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_PROTX,
     PqKey,
     PqMasternode,
@@ -27,7 +28,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 PQMN_HEIGHT = 130
 
 
-class PqmnMempoolTest(DashTestFramework):
+class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

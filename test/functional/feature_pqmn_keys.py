@@ -7,6 +7,7 @@ sign from then on, what the keys they stand next to still sign, and what a node 
 
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_PROTX,
     AUTH_PQ_OWNER,
     CProUpPqTx,
@@ -41,7 +42,7 @@ def without_payments(state):
     return {k: v for k, v in state.items() if k not in ("lastPaidHeight", "consecutivePayments")}
 
 
-class PqmnKeysTest(DashTestFramework):
+class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

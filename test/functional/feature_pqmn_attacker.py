@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_REGISTRATION,
     AUTH_PQ_OWNER,
     CProUpPqTx,
@@ -40,7 +41,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 PQMN_HEIGHT = 130
 
 
-class PqmnAttackerTest(DashTestFramework):
+class PqmnAttackerTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

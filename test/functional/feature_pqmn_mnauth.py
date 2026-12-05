@@ -19,7 +19,7 @@ import time
 
 from test_framework.messages import NODE_BLOOM, NODE_HEADERS_COMPRESSED, NODE_NETWORK
 from test_framework.p2p import MESSAGEMAP, P2PInterface, p2p_lock
-from test_framework.pqmn import PqKey, ROLE_OPERATOR
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
@@ -81,7 +81,7 @@ class Imposter(P2PInterface):
         pass
 
 
-class PqmnMnauthTest(DashTestFramework):
+class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

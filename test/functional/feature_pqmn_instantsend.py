@@ -19,6 +19,7 @@ from test_framework.key import ECKey
 from test_framework.messages import COutPoint, CInv, hash256, msg_inv, msg_isdlock, msg_tx, ser_string, tx_from_hex, uint256_from_str
 from test_framework.p2p import P2PInterface
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     PqKey,
     PqMasternode,
     ROLE_OWNER,
@@ -62,7 +63,7 @@ class LockHolder(P2PInterface):
         self.send_message(msg_inv([CInv(MSG_ISDLOCK, self.lock_hash)]))
 
 
-class PqmnInstantSendTest(DashTestFramework):
+class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

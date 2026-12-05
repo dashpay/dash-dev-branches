@@ -8,6 +8,7 @@ carries the keys; at the deadline masternodes without them are banned until they
 
 from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_REGISTRATION,
     PqKey,
     PqMasternode,
@@ -24,8 +25,8 @@ from test_framework.pqmn import (
 )
 from test_framework.address import address_to_scriptpubkey
 from test_framework.script import hash160
-from test_framework.test_framework import DashTestFramework
 from test_framework.test_node import ErrorMatch
+from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 ACTIVATION_HEIGHT = 140
@@ -37,7 +38,7 @@ SELECTION_HEIGHT = 170
 DEADLINE_HEIGHT = SELECTION_HEIGHT + QUORUM_LIFE
 
 
-class PqmnActivationTest(DashTestFramework):
+class PqmnActivationTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

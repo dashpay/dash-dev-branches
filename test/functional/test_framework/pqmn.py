@@ -14,6 +14,7 @@ from .address import address_to_scriptpubkey
 from .blocktools import create_block, create_coinbase
 from .messages import CTxOut, hash256, ser_string, tx_from_hex
 from .script import CScript
+from .util import p2p_port
 
 ROLE_OWNER = 1
 ROLE_VOTING = 2
@@ -86,6 +87,40 @@ def consent_message(pro_tx_hash, collateral_txid, collateral_vout, owner_key_id_
     chain = (chain_id or REGTEST_CHAIN_ID)[::-1].hex()
     return (f"DashPQMN withdrawal address delegation v1|chain={chain}|masternode={pro_tx_hash}"
             f"|collateral={collateral_txid}:{collateral_vout}|ownerkey={owner_key_id_hex}")
+
+
+class NoClockJumpInFlight:
+    """For a test class, in front of its framework class.
+
+    These tests hand a node blocks that it refuses. A peer that is told of such a block while
+    it is still busy with the block before it asks for the whole block, and the node, which has
+    found the block invalid by then, never sends it. In real time the peer waits out the
+    download timeout, disconnects and connects again. Here the clock jumps by ten minutes at a
+    time, the timeout has passed at once, and the next sync finds a node without a peer.
+
+    So before the clock jumps by a minute or more, a download that is still in flight is given a
+    moment to arrive, and a peer that still waits then is connected anew, which is what the
+    timeout would have done."""
+
+    def bump_mocktime(self, t, *args, **kwargs):
+        if t >= 60:
+            self.no_block_in_flight()
+        super().bump_mocktime(t, *args, **kwargs)
+
+    def no_block_in_flight(self):
+        def waiting():
+            return [(index, peer) for index, n in enumerate(self.nodes) if n.running and n.rpc_connected
+                    for peer in n.getpeerinfo() if peer.get("inflight")]
+
+        if not waiting():
+            return
+        self.wait_until(lambda: not waiting(), timeout=2, do_assert=False)
+        for index, peer in waiting():
+            # the peers that nodes of the framework ask for blocks are the ones they connected to
+            other = next((j for j in range(len(self.nodes)) if peer["addr"].endswith(f":{p2p_port(j)}")), None)
+            if other is not None:
+                self.disconnect_nodes(index, other)
+                self.connect_nodes(index, other)
 
 
 class PqKey:

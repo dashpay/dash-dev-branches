@@ -11,6 +11,7 @@ mempool, where two waiting transactions for one key could not be in one block. A
 be given the key it has, and a key is free again when its masternode gives it up."""
 
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_PROTX,
     PqKey,
     PqMasternode,
@@ -29,7 +30,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 PQMN_HEIGHT = 130
 
 
-class PqmnOperatorKeyUniqueTest(DashTestFramework):
+class PqmnOperatorKeyUniqueTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

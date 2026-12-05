@@ -15,6 +15,7 @@ import struct
 from test_framework.messages import COIN, CProRegTx, CTxOut, msg_generic, ser_string, tx_from_hex
 from test_framework.p2p import P2PInterface
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_REGISTRATION,
     PqKey,
     PqMasternode,
@@ -34,8 +35,8 @@ from test_framework.pqmn import (
 )
 from test_framework.address import address_to_scriptpubkey
 from test_framework.script import hash160
-from test_framework.test_framework import DashTestFramework
 from test_framework.test_node import ErrorMatch
+from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync, initialize_datadir
 
 FAR_AHEAD = 100000000
@@ -44,7 +45,7 @@ SCHEDULED = [f"-pqmnactivationheight={FAR_AHEAD}", f"-pqmnregheight={FAR_AHEAD}"
 SCHEDULED_BY_BIT = ["-vbparams=pqmn:4000000000:4100000000"]
 
 
-class PqmnDormancyTest(DashTestFramework):
+class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
         parser.add_argument("--develop", dest="develop", default=None,

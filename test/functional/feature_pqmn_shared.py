@@ -8,6 +8,7 @@ the key itself, and a change of operator by the share owners removes it."""
 
 from test_framework.messages import COIN, tx_from_hex
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_PROTX,
     ANCHOR_REGISTRATION,
     AUTH_ECDSA_OWNER,
@@ -30,7 +31,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error, p2p_port,
 PQMN_HEIGHT = 130
 
 
-class PqmnSharedTest(DashTestFramework):
+class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

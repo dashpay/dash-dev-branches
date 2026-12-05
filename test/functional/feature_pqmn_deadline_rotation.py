@@ -13,7 +13,7 @@ few with keys that the rotation has to take members again, every quarter that is
 found again, unchanged, in the three cycles after it, before the selection height, between the
 two heights and after the deadline."""
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
@@ -23,7 +23,7 @@ CYCLE = 24
 WORK_DIFF_DEPTH = 8
 
 
-class PqmnDeadlineRotationTest(DashTestFramework):
+class PqmnDeadlineRotationTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

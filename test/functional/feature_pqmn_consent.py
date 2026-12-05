@@ -15,6 +15,7 @@ from base64 import b64decode
 from types import SimpleNamespace
 
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     PqKey,
     PqMasternode,
     ROLE_OWNER,
@@ -33,7 +34,7 @@ PQMN_HEIGHT = 130
 NO_CONSENT = "bad-protx-pq-withdrawal-consent"
 
 
-class PqmnConsentTest(DashTestFramework):
+class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

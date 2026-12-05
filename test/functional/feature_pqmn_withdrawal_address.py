@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
+    NoClockJumpInFlight,
     ANCHOR_PROTX,
     PQ_AUTH_SIZE,
     PqKey,
@@ -38,7 +39,7 @@ def txid_of(raw_tx):
     return tx_from_hex(raw_tx).rehash()
 
 
-class PqmnWithdrawalAddressTest(DashTestFramework):
+class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

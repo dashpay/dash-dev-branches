@@ -11,7 +11,7 @@ status` and its log tell the operator what is missing and from which height it c
 
 import time
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
@@ -19,7 +19,7 @@ PQMN_HEIGHT = 150
 MNAUTH_GRACE = 576  # the default
 
 
-class PqmnDkgGraceTest(DashTestFramework):
+class PqmnDkgGraceTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 

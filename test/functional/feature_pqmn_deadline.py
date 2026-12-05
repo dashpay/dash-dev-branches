@@ -13,15 +13,17 @@ no quorum that signs has it as a member."""
 
 import random
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
 QUORUM_LIFE = 144  # of regtest: the rotated type, 24 blocks a cycle, four cycles in use and two to spare
+CYCLE = 24
+WORK_DIFF_DEPTH = 8
 QUORUM_TYPES = {"llmq_test": 100, "llmq_test_instantsend": 104, "llmq_test_platform": 106}
 
 
-class PqmnDeadlineTest(DashTestFramework):
+class PqmnDeadlineTest(NoClockJumpInFlight, DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
 
@@ -99,7 +101,11 @@ class PqmnDeadlineTest(DashTestFramework):
         for mn in self.registered:
             mn.pq_keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
         activation = node.getblockcount() + 3
-        selection = activation + 110
+        # A quorum's members are selected from the list of the block WORK_DIFF_DEPTH below the
+        # first block of its cycle. The selection height is such a block, so that the cycle
+        # that begins eight blocks later is the first without them and none is spent waiting.
+        selection = activation + 6 * CYCLE
+        selection -= selection % CYCLE + WORK_DIFF_DEPTH
         deadline = selection + QUORUM_LIFE
         heights = [f"-pqmnactivationheight={activation}", f"-pqmnregheight={activation + 1}", f"-pqmndeadlineheight={deadline}"]
         for i in range(len(self.nodes)):
@@ -140,7 +146,9 @@ class PqmnDeadlineTest(DashTestFramework):
             state = node.protx("info", mn.proTxHash)["state"]
             assert_equal((state["PoSeBanHeight"], state["pq"]["quorumExcluded"] if "pq" in state else None), (-1, True))
         self.services_work("at the selection height")
-        after_selection = dict(mninfos_valid=self.registered, mninfos_online=self.registered, expected_members=3,
+        # Every masternode is online, so the blocks are paced for the sessions of all three
+        # types (mine_quorum waits for one type only when it is told that some are offline)
+        after_selection = dict(mninfos_valid=self.registered, mninfos_online=self.mninfo, expected_members=3,
                                expected_contributions=3, expected_commitments=3, expected_connections=2)
         unregistered = {mn.proTxHash for mn in self.unregistered}
         while sum(self.unregistered_members().values()) > 0:
