@@ -1868,6 +1868,29 @@ std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const C
     return any_rests_on_ecdsa_alone;
 }
 
+std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock& block, const CBlockUndo& undo)
+{
+    std::vector<std::pair<COutPoint, CTxOut>> spent;
+    size_t bytes{0};
+    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
+        const CTransaction& tx{*block.vtx[i]};
+        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
+        if (coins.size() != tx.vin.size()) continue;
+        if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
+        for (size_t j = 0; j < coins.size(); ++j) {
+            bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coins[j].out.scriptPubKey.size();
+            // Before the output is copied: a script can be as long as a block has room for
+            if (bytes > MAX_BYTES_OF_A_BLOCK) {
+                LogPrintf("%s: the outputs that block %s spends next to post-quantum outputs take more than %u bytes: none is kept, and a spend of one of them again is not looked at\n",
+                          __func__, block.GetHash().ToString(), MAX_BYTES_OF_A_BLOCK);
+                return {};
+            }
+            spent.emplace_back(tx.vin[j].prevout, coins[j].out);
+        }
+    }
+    return spent;
+}
+
 void PQRecentlySpent::BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent)
 {
     std::vector<COutPoint> outpoints;
@@ -3482,15 +3505,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // END DASH
 
-    if (pq_spent) {
-        for (size_t i = 1; i < block.vtx.size() && i <= blockundo.vtxundo.size(); ++i) {
-            const CTransaction& tx{*block.vtx[i]};
-            const std::vector<Coin>& coins{blockundo.vtxundo[i - 1].vprevout};
-            if (coins.size() != tx.vin.size()) continue;
-            if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
-            for (size_t j = 0; j < coins.size(); ++j) pq_spent->emplace_back(tx.vin[j].prevout, coins[j].out);
-        }
-    }
+    if (pq_spent) *pq_spent = PQRecentlySpent::OfBlock(block, blockundo);
 
     if (fJustCheck)
         return true;

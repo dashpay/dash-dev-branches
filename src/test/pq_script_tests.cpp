@@ -454,6 +454,39 @@ BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
     BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), tenth->GetBlockTime()));
 }
 
+BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_bytes)
+{
+    const CScript post_quantum{CScript{} << OP_2 << std::vector<unsigned char>(32, 1)};
+    BOOST_REQUIRE(post_quantum.IsPayToMerkleRoot());
+    // A block of a coinbase and one transaction with `inputs` inputs: the first spends a
+    // post-quantum output if asked, the others an output with a script of `script_size`
+    const auto kept{[&](size_t inputs, size_t script_size, bool spends_pq) {
+        CBlock block;
+        block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
+        CMutableTransaction tx;
+        CBlockUndo undo;
+        undo.vtxundo.emplace_back();
+        for (size_t i = 0; i < inputs; ++i) {
+            tx.vin.emplace_back(COutPoint{uint256{7}, static_cast<uint32_t>(i)});
+            const std::vector<unsigned char> filler(script_size, OP_NOP);
+            const CScript script{i == 0 && spends_pq ? post_quantum : CScript(filler.begin(), filler.end())};
+            undo.vtxundo.back().vprevout.emplace_back(CTxOut{1, script}, 1, false);
+        }
+        block.vtx.push_back(MakeTransactionRef(tx));
+        return PQRecentlySpent::OfBlock(block, undo).size();
+    }};
+    // Every output of a transaction that spends a post-quantum output, and none of another
+    BOOST_CHECK_EQUAL(kept(3, 25, true), 3U);
+    BOOST_CHECK_EQUAL(kept(3, 25, false), 0U);
+    // Up to the bound, whatever the scripts are; over it nothing of the block
+    const size_t each{PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT};
+    const size_t room{PQRecentlySpent::MAX_BYTES_OF_A_BLOCK - (each + post_quantum.size()) - each};
+    BOOST_CHECK_EQUAL(kept(2, room, true), 2U);
+    BOOST_CHECK_EQUAL(kept(2, room + 1, true), 0U);
+    BOOST_CHECK_EQUAL(kept(1 + 200, 10'000, true), 0U);
+    BOOST_CHECK_EQUAL(kept(1 + 199, 10'000, true), 200U);
+}
+
 namespace {
 struct SignatureListener final : CValidationInterface {
     std::vector<uint256> told;
