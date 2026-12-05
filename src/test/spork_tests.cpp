@@ -4,9 +4,13 @@
 
 #include <addresstype.h>
 #include <key.h>
+#include <chainparams.h>
 #include <key_io.h>
+#include <messagesigner.h>
 #include <protocol.h>
+#include <streams.h>
 #include <spork.h>
+#include <util/chaintype.h>
 #include <util/time.h>
 
 #include <test/util/setup_common.h>
@@ -96,6 +100,43 @@ BOOST_AUTO_TEST_CASE(spork_signature_binds_value_and_time)
     reinterpreted.nValue = 11;
     reinterpreted.nTimeSigned = 791370200;
     BOOST_CHECK(!reinterpreted.CheckSignature(key.GetPubKey().GetID()));
+}
+
+//! The spork with the signature that v24.0 made for it on a devnet or on regtest
+static CSporkMessage SignedAsText(CSporkMessage spork, const CKey& key)
+{
+    std::vector<unsigned char> sig;
+    BOOST_REQUIRE(CMessageSigner::SignMessage(spork.LegacySignedText(), sig, key));
+    DataStream stream{};
+    stream << spork.nSporkID << spork.nValue << spork.nTimeSigned << sig;
+    stream >> spork;
+    return spork;
+}
+
+BOOST_AUTO_TEST_CASE(a_spork_signed_by_v24_0_is_valid_on_devnet_and_regtest_only)
+{
+    CKey key, other;
+    key.MakeNewKey(/*fCompressed=*/true);
+    other.MakeNewKey(/*fCompressed=*/true);
+    const CKeyID key_id{key.GetPubKey().GetID()};
+    CSporkMessage signed_now{SPORK_19_CHAINLOCKS_ENABLED, 0, NodeClock::time_point{1791370200s}};
+    BOOST_REQUIRE(signed_now.Sign(key));
+    const CSporkMessage signed_then{SignedAsText(signed_now, key)};
+    BOOST_CHECK(signed_then.GetHash() != signed_now.GetHash());
+
+    for (const ChainType chain : {ChainType::REGTEST, ChainType::DEVNET, ChainType::TESTNET, ChainType::MAIN}) {
+        SelectParams(chain);
+        const bool accepts_text{chain == ChainType::REGTEST || chain == ChainType::DEVNET};
+        BOOST_CHECK(signed_now.CheckSignature(key_id));
+        BOOST_CHECK_EQUAL(signed_then.CheckSignature(key_id), accepts_text);
+        // Of the key it names, and of nothing else than it says
+        BOOST_CHECK(!signed_then.CheckSignature(other.GetPubKey().GetID()));
+        CSporkMessage changed{signed_then};
+        changed.nValue = 1;
+        BOOST_CHECK(!changed.CheckSignature(key_id));
+        BOOST_CHECK(!SignedAsText(signed_now, other).CheckSignature(key_id));
+    }
+    SelectParams(ChainType::REGTEST);
 }
 
 BOOST_AUTO_TEST_CASE(rapid_updates_are_accepted_by_peers)

@@ -128,6 +128,9 @@ public:
      * key hash.
      */
     bool CheckSignature(const CKeyID& pubKeyId) const;
+
+    //! What v24.0 signed, as a text, on every network but testnet (see CheckSignature)
+    [[nodiscard]] std::string LegacySignedText() const;
 };
 
 class SporkStore

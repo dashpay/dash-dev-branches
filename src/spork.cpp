@@ -12,6 +12,7 @@
 #include <messagesigner.h>
 #include <protocol.h>
 #include <util/helpers.h>
+#include <util/string.h>
 #include <util/time.h>
 
 #include <string>
@@ -310,12 +311,23 @@ bool CSporkMessage::Sign(const CKey& key)
     return true;
 }
 
+std::string CSporkMessage::LegacySignedText() const
+{
+    return ToString(nSporkID) + ToString(nValue) + ToString(nTimeSigned);
+}
+
 bool CSporkMessage::CheckSignature(const CKeyID& pubKeyId) const
 {
-    if (std::string strError; !CHashSigner::VerifyHash(GetSignatureHash(), pubKeyId, vchSig, strError)) {
-        LogPrint(BCLog::SPORK, "CSporkMessage::CheckSignature -- VerifyHash() failed, error: %s\n", strError);
-        return false;
+    std::string strError;
+    if (CHashSigner::VerifyHash(GetSignatureHash(), pubKeyId, vchSig, strError)) return true;
+    // v24.0 signed a spork as a text on every network but testnet. A devnet or a regtest network
+    // that was started on it is upgraded node by node, and its sporks are those its nodes hold
+    // and relay meanwhile: they stay valid here. Nothing is signed in that form any more.
+    const ChainType chain{Params().GetChainType()};
+    if (std::string legacy_error; (chain == ChainType::DEVNET || chain == ChainType::REGTEST) &&
+                                  CMessageSigner::VerifyMessage(pubKeyId, vchSig, LegacySignedText(), legacy_error)) {
+        return true;
     }
-
-    return true;
+    LogPrint(BCLog::SPORK, "CSporkMessage::CheckSignature -- VerifyHash() failed, error: %s\n", strError);
+    return false;
 }
