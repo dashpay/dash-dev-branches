@@ -141,6 +141,8 @@ BASE_SCRIPTS = [
     'feature_bls24_dormant.py --configured', # NOTE: needs dash_hash to pass
     'feature_bls24_switch.py', # NOTE: needs dash_hash to pass
     'feature_bls24_switch.py --seats', # NOTE: needs dash_hash to pass
+    'feature_pq_combined.py', # NOTE: needs dash_hash to pass
+    'feature_pq_combined.py --register-before-switch', # NOTE: needs dash_hash to pass
     'feature_llmq_signing.py', # NOTE: needs dash_hash to pass
     'feature_llmq_is_retroactive.py', # NOTE: needs dash_hash to pass
     'feature_llmq_chainlocks.py', # NOTE: needs dash_hash to pass
