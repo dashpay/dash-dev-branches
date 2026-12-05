@@ -8,6 +8,7 @@
 #include <test/data/pqsig_mldsa44_acvp.json.h>
 #include <test/util/json.h>
 #include <test/util/setup_common.h>
+#include <uint256.h>
 #include <util/strencodings.h>
 
 #include <univalue.h>
@@ -168,6 +169,88 @@ BOOST_AUTO_TEST_CASE(sign_verify_and_malformed_input)
     BOOST_CHECK(typed_sig != direct_sig);
     BOOST_CHECK(!pqsig::SignTyped(pqsig::KEY_TYPE_MLDSA44, seckey, std::nullopt, Span{random}.first(16), msg, typed_sig));
     BOOST_CHECK(!pqsig::SignTyped(pqsig::KEY_TYPE_MLDSA44, Span{seckey}.first(100), std::nullopt, random, msg, typed_sig));
+}
+
+BOOST_AUTO_TEST_CASE(signatures_that_only_a_loose_decoder_takes)
+{
+    // A signature is its challenge (32 bytes), the response z (4 polynomials of 576 bytes) and
+    // the hint: 80 index bytes, then for each of the 4 polynomials the count of indices up to
+    // and with it. FIPS 204 reads the hint strictly: the indices of a polynomial go up, the
+    // index bytes that are not used are zero, and the counts do not go down or past 80. A
+    // verifier that reads it loosely takes the first two of the signatures below for the
+    // valid one they were made from, and a chain with both verifiers splits at such a spend.
+    constexpr size_t Z_OFFSET{32};
+    constexpr size_t HINT_OFFSET{32 + 4 * 576};
+    constexpr size_t OMEGA{80};
+    BOOST_REQUIRE_EQUAL(HINT_OFFSET + OMEGA + 4, pqsig::MLDSA44_SIG_SIZE);
+
+    std::vector<uint8_t> seed(pqsig::MLDSA44_SEED_SIZE);
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(i);
+    const std::vector<uint8_t> zero_rnd(pqsig::MLDSA44_RND_SIZE, 0);
+    pqsig::MlDsa44SecKey seckey;
+    pqsig::MlDsa44PubKey pubkey;
+    BOOST_REQUIRE(pqsig::MlDsa44KeyGen(seed, seckey, pubkey));
+
+    // The first message, counting up its first byte, whose signature has two indices in its
+    // first polynomial and an index byte to spare
+    std::vector<uint8_t> msg(32, 0x5a);
+    std::vector<uint8_t> sig;
+    for (int first = 0; first < 256; ++first) {
+        msg[0] = static_cast<uint8_t>(first);
+        BOOST_REQUIRE(pqsig::MlDsa44Sign(msg, seckey, zero_rnd, sig));
+        if (sig[HINT_OFFSET + OMEGA] >= 2 && sig[HINT_OFFSET + OMEGA + 3] < OMEGA) break;
+    }
+    const size_t in_first{sig[HINT_OFFSET + OMEGA]};
+    const size_t total{sig[HINT_OFFSET + OMEGA + 3]};
+    BOOST_REQUIRE(in_first >= 2 && total < OMEGA);
+    BOOST_REQUIRE(pqsig::MlDsa44Verify(msg, sig, pubkey));
+    const auto sha{[](const std::vector<uint8_t>& data) {
+        uint256 out;
+        CSHA256().Write(data.data(), data.size()).Finalize(out.begin());
+        return HexStr(out);
+    }};
+    BOOST_CHECK_EQUAL(HexStr(Span{msg}.first(1)), "00");
+    BOOST_CHECK_EQUAL(sha({pubkey.begin(), pubkey.end()}), "9f107644c1084526af3bc8098680b05499a2325a644e388fb4f970e058d19d46");
+    BOOST_CHECK_EQUAL(sha(sig), "a0e2b64c775000360d1e66bf441150d62edc77d8f0fdbda11db263861e9470f8");
+
+    const auto refused{[&](const std::vector<uint8_t>& changed, const std::string& expected_sha) {
+        BOOST_CHECK(changed != sig);
+        BOOST_CHECK(!pqsig::MlDsa44Verify(msg, changed, pubkey));
+        BOOST_CHECK_EQUAL(sha(changed), expected_sha);
+    }};
+    // 1. Two indices of the first polynomial change places: the same hint, read loosely
+    {
+        auto changed{sig};
+        std::swap(changed[HINT_OFFSET], changed[HINT_OFFSET + 1]);
+        refused(changed, "502792406974c63e15fb595395667c30b5ed274cd0bc5a734c78eaf39e41dc6c");
+    }
+    // 2. An index byte that is not used is not zero
+    {
+        auto changed{sig};
+        BOOST_REQUIRE_EQUAL(changed[HINT_OFFSET + total], 0);
+        changed[HINT_OFFSET + total] = 1;
+        refused(changed, "c71d8d31e44a1a4058ecc140c3d5e2f29166cd70bd7b7adf85d492e38402bf00");
+    }
+    // 3. More indices than a signature may have
+    {
+        auto changed{sig};
+        changed[HINT_OFFSET + OMEGA + 3] = OMEGA + 1;
+        refused(changed, "ecf9407d78e565b24270e919be2bbc63350cbcded70b978042145ba5f99d49a3");
+    }
+    // 4. A count that goes down
+    {
+        auto changed{sig};
+        changed[HINT_OFFSET + OMEGA + 1] = static_cast<uint8_t>(in_first - 1);
+        refused(changed, "b21976a4d1b58fa5d5965926a0944915150bb3236962a2865c22a08063e335d2");
+    }
+    // 5. A coefficient of z at its bound: the 18 bits of the first are all set
+    {
+        auto changed{sig};
+        changed[Z_OFFSET] = 0xff;
+        changed[Z_OFFSET + 1] = 0xff;
+        changed[Z_OFFSET + 2] |= 0x03;
+        refused(changed, "34ef3dfaecf4125ae4da0aeb2a262b45f71325323f3e01454b711376438dc928");
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
