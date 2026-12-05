@@ -356,7 +356,7 @@ public:
         if (!std::is_same_v<Stream, SigHashWriter>) {
             // The size of the signature says which key signed: the operator key on BLS24-509 of a
             // masternode that registered one, which is then operated with that key alone
-            SER_READ(obj, obj.fSigBls24 = BLSTailIsBls24(s));
+            SER_READ(obj, obj.fSigBls24 = BLSTailIsBls24(s, pqmn::AuthSerSizes(pqmn::Role::OPERATOR)));
             if (obj.fSigBls24) {
                 READWRITE(BLSEncoded(const_cast<CBLSLazySignature&>(obj.sigBls24), BLSScheme::Bls24));
             } else {
@@ -502,7 +502,7 @@ public:
         if (!std::is_same_v<Stream, SigHashWriter>) {
             // The size of the signature says which key signed: the operator key on BLS24-509 of a
             // masternode that registered one, which is then operated with that key alone
-            SER_READ(obj, obj.fSigBls24 = BLSTailIsBls24(s));
+            SER_READ(obj, obj.fSigBls24 = BLSTailIsBls24(s, pqmn::AuthSerSizes(pqmn::Role::OPERATOR)));
             if (obj.fSigBls24) {
                 READWRITE(BLSEncoded(const_cast<CBLSLazySignature&>(obj.sigBls24), BLSScheme::Bls24));
             } else {

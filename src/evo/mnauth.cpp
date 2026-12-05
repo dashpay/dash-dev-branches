@@ -159,9 +159,14 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
             pq_sig.clear();
         }
         const auto pq_key{pq_sig.empty() || pq_keys == nullptr ? nullptr : pq_keys->GetPqKey(pq.operatorKeyId)};
+        // The lattice key signs the challenge as the key of BLS12-381 does, whichever of the two
+        // BLS keys the entry is known by: its holder cannot know which one the receiver's tip asks for
+        const uint256 pq_sign_hash{bls24 ? ::SerializeHash(std::make_tuple(dmn->pdmnState->pubKeyOperator.Get(), peer.GetSentMNAuthChallenge(),
+                                                                           !peer.IsInboundConn(), peer.nVersion.load()))
+                                         : signHash};
         pq_verified = pq_key != nullptr &&
                       pqmn::Verify(pqmn::Role::OPERATOR, *pq_key,
-                                   pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, signHash),
+                                   pqmn::MnAuthMessage(pqmn::ChainId(Params().GetConsensus()), mnauth.proRegTxHash, pq_sign_hash),
                                    pq_sig);
         if (!pq_verified && required) {
             if (pq_key != nullptr) return MisbehavingError{10, "mnauth lattice signature verification failed"};
