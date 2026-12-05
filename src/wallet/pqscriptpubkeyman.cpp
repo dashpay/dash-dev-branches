@@ -1176,9 +1176,11 @@ bool PQScriptPubKeyMan::SignPQ(Span<const unsigned char> typed_pubkey, const uin
         if (failed) return false;
     }
 
-    unsigned char random[16];
+    unsigned char random[pqsig::SIGN_RANDOM_SIZE];
     GetStrongRandBytes(random);
-    if (!pqsig::SignTyped(key_type, seckey, state, random, sighash, sig)) return false;
+    const bool ok{pqsig::SignTyped(key_type, seckey, state, random, sighash, sig)};
+    memory_cleanse(random, sizeof(random));
+    if (!ok) return false;
     if (state) m_own_signature_ids[{id, *state}] = pqsig::SignatureId(sig);
     return true;
 }

@@ -153,10 +153,20 @@ BOOST_AUTO_TEST_CASE(sign_verify_and_malformed_input)
     BOOST_CHECK(!pqsig::MlDsa44Verify(msg, sig, pubkey, std::vector<uint8_t>(256, 0)));
 
     // SignTyped signs as post-quantum outputs verify: with an empty context
-    const std::vector<uint8_t> random(16, 7);
+    const std::vector<uint8_t> random(pqsig::SIGN_RANDOM_SIZE, 7);
     std::vector<uint8_t> typed_sig;
     BOOST_REQUIRE(pqsig::SignTyped(pqsig::KEY_TYPE_MLDSA44, seckey, std::nullopt, random, msg, typed_sig));
     BOOST_CHECK(pqsig::MlDsa44Verify(msg, typed_sig, pubkey));
+    // All 32 bytes reach the scheme as its rnd: the signature is the one it makes with them
+    std::array<uint8_t, pqsig::MLDSA44_RND_SIZE> rnd;
+    rnd.fill(7);
+    std::vector<uint8_t> direct_sig;
+    BOOST_REQUIRE(pqsig::MlDsa44Sign(msg, seckey, rnd, direct_sig));
+    BOOST_CHECK(typed_sig == direct_sig);
+    rnd[31] = 8;
+    BOOST_REQUIRE(pqsig::MlDsa44Sign(msg, seckey, rnd, direct_sig));
+    BOOST_CHECK(typed_sig != direct_sig);
+    BOOST_CHECK(!pqsig::SignTyped(pqsig::KEY_TYPE_MLDSA44, seckey, std::nullopt, Span{random}.first(16), msg, typed_sig));
     BOOST_CHECK(!pqsig::SignTyped(pqsig::KEY_TYPE_MLDSA44, Span{seckey}.first(100), std::nullopt, random, msg, typed_sig));
 }
 

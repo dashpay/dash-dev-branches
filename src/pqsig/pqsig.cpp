@@ -89,13 +89,14 @@ bool ShrincsVerify(Span<const uint8_t> message, Span<const uint8_t> signature, S
 bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint64_t> shrincs_state,
                Span<const uint8_t> random, Span<const uint8_t> message, std::vector<uint8_t>& signature)
 {
-    if (random.size() != 16) return false;
+    if (random.size() != SIGN_RANDOM_SIZE) return false;
+    const Span<const uint8_t> random16{random.first(16)};
     switch (key_type) {
     case KEY_TYPE_SHRINCS: {
         if (seckey.size() != shrincs::SECKEY_SIZE) return false;
         shrincs::SecKey key;
         std::copy(seckey.begin(), seckey.end(), key.begin());
-        auto sig = shrincs::Sign(message, {}, key, shrincs_state, random);
+        auto sig = shrincs::Sign(message, {}, key, shrincs_state, random16);
         memory_cleanse(key.data(), key.size());
         if (!sig) return false;
         signature = std::move(*sig);
@@ -105,7 +106,7 @@ bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint6
         if (seckey.size() != SLHDSA_SECKEY_SIZE) return false;
         SlhDsaSecKey key;
         std::copy(seckey.begin(), seckey.end(), key.begin());
-        const bool ok{SlhDsaSign(message, key, random, signature)};
+        const bool ok{SlhDsaSign(message, key, random16, signature)};
         memory_cleanse(key.data(), key.size());
         return ok;
     }
@@ -113,9 +114,9 @@ bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint6
         if (seckey.size() != MLDSA44_SECKEY_SIZE) return false;
         MlDsa44SecKey key;
         std::copy(seckey.begin(), seckey.end(), key.begin());
-        // The scheme takes 32 bytes; they are made of the 16 that the caller has
+        static_assert(SIGN_RANDOM_SIZE == MLDSA44_RND_SIZE);
         std::array<uint8_t, MLDSA44_RND_SIZE> rnd;
-        CSHA256().Write(random.data(), random.size()).Finalize(rnd.data());
+        std::copy(random.begin(), random.end(), rnd.begin());
         const bool ok{MlDsa44Sign(message, key, rnd, signature)};
         memory_cleanse(key.data(), key.size());
         memory_cleanse(rnd.data(), rnd.size());

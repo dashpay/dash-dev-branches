@@ -78,13 +78,18 @@ bool MlDsa44Verify(Span<const uint8_t> message, Span<const uint8_t> signature, S
 /** SHRINCS verification with an empty context, as post-quantum outputs use it. */
 bool ShrincsVerify(Span<const uint8_t> message, Span<const uint8_t> signature, Span<const uint8_t> pubkey);
 
+/** The fresh random bytes that SignTyped() takes: as many as the scheme that uses most of them, ML-DSA. */
+inline constexpr size_t SIGN_RANDOM_SIZE{32};
+
 /**
  * Sign message with the secret key of a SHRINCS, SLH-DSA or ML-DSA key, selected
  * by key_type, the way post-quantum outputs verify it.
  *
  * shrincs_state is the SHRINCS state counter to use, which the caller must
  * have recorded as used, or nullopt for the stateless path. It is ignored for
- * the other two. random is 16 fresh random bytes that hedge the stateless signatures.
+ * the other two. random is SIGN_RANDOM_SIZE fresh random bytes that hedge the signatures
+ * that are not a function of key, state and message: ML-DSA takes all of them, the
+ * other two the first 16. The caller cleanses them.
  */
 bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint64_t> shrincs_state,
                Span<const uint8_t> random, Span<const uint8_t> message, std::vector<uint8_t>& signature);

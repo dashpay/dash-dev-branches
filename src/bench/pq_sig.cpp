@@ -125,7 +125,7 @@ struct BenchSpend {
     {
         SignInputs(key.type, [&](const uint256& sighash, size_t) {
             std::vector<unsigned char> sig;
-            const std::array<unsigned char, 16> random{};
+            const std::array<unsigned char, pqsig::SIGN_RANDOM_SIZE> random{};
             const bool ok{pqsig::SignTyped(key.type, key.seckey, shrincs_state, random, sighash, sig)};
             assert(ok);
             return sig;
