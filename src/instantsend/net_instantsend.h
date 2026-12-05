@@ -125,8 +125,8 @@ private:
     CTxMemPool& m_mempool;
     const CMasternodeSync& m_mn_sync;
 
-    //! The highest block of the active chain known to be final by a ChainLock: it never moves back, and it is seeded
-    //! from the tip's coinbase ChainLock, so it exists from start-up on.
+    //! The highest block of the active chain known to be final by a ChainLock: it never moves back while the active
+    //! chain contains it, and until it exists it is seeded from the tip's coinbase ChainLock
     mutable Mutex m_cl_floor_mutex;
     mutable const CBlockIndex* m_cl_floor GUARDED_BY(m_cl_floor_mutex){nullptr};
     //! The tip whose coinbase ChainLock was last tried as the floor's seed: a seed is tried once per tip while there
