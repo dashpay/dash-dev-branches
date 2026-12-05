@@ -45,9 +45,9 @@ constexpr size_t SIM_CHUNK{8};
  * gives it back when the outermost of the thread's scopes ends.
  *
  * So nothing has to run when a thread ends. A context that belonged to its thread would have to be released
- * there by the destructor of a thread-local object, and those are not run on every platform this is built for,
- * nor in an order that other thread-local objects could rely on. What a thread keeps is a count, which has no
- * destructor. A thread that never gets here has no context, and there are as many contexts as threads were in
+ * there by the destructor of a thread-local object, which this project does not have (clang-tidy's
+ * bitcoin-nontrivial-threadlocal; util/threadnames.cpp names the platform defect behind the rule). What a thread
+ * keeps is a count, which has no destructor. A thread that never gets here has no context, and there are as many contexts as threads were in
  * here at one time. They are never released: a thread may be inside a call when the process ends.
  */
 struct Contexts {
