@@ -437,9 +437,11 @@ std::vector<InstantSendLockPtr> CInstantSendDb::GetBls12LocksAfter(const uint256
         if (read == max_read) return locks;
         ++read;
         last_read = hash;
-        // Not through the cache, which is for the locks that are asked for
-        const auto islock{GetInstantSendLockByHashInternal(hash, /*use_cache=*/false)};
-        if (islock != nullptr && islock->nVersion != InstantSendLock::BLS24_VERSION) locks.push_back(islock);
+        // From the iterator: one read for each, and nothing of it in the cache, which is for the locks that are
+        // asked for
+        auto islock{std::make_shared<InstantSendLock>()};
+        if (!it->GetValue(*islock) || ::SerializeHash(*islock) != hash) continue;
+        if (islock->nVersion != InstantSendLock::BLS24_VERSION) locks.push_back(std::move(islock));
     }
     last_read.SetNull();
     return locks;

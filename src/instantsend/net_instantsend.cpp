@@ -747,8 +747,14 @@ void NetInstantSend::SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, co
     m_is_manager.CacheTipHeight(pindexNew);
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindexNew)};
     const auto& consensus{Params().GetConsensus()};
-    m_is_manager.UpdateView(pindexNew, switch_height,
-                            ChainLockedBelowSwitch(m_chainman, m_chainlocks, pindexNew, switch_height),
+    // A ChainLock binds a block for good: once one binds the block below the switch, that holds while the block is
+    // in the chain, and nothing is looked up, and no block read, at the tips that follow
+    const CBlockIndex* const below_switch{switch_height > 0 ? pindexNew->GetAncestor(switch_height - 1) : nullptr};
+    const bool chainlocked{below_switch != nullptr &&
+                           (below_switch == m_chainlocked_below_switch.load() ||
+                            ChainLockedBelowSwitch(m_chainman, m_chainlocks, pindexNew, switch_height))};
+    m_chainlocked_below_switch = chainlocked ? below_switch : nullptr;
+    m_is_manager.UpdateView(pindexNew, switch_height, chainlocked,
                             consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
 }
 
@@ -1123,11 +1129,16 @@ void NetInstantSend::AskForLockedTxs()
             if (!peers.empty()) break;
         }
     }
-    LOCK(cs_relock);
-    m_missing_cursor = last_read;
-    if (peers.empty()) return;
+    size_t turn;
+    {
+        LOCK(cs_relock);
+        m_missing_cursor = last_read;
+        if (peers.empty()) return;
+        turn = m_missing_turn;
+        m_missing_turn += missing.size();
+    }
     for (const uint256& txid : missing) {
-        const NodeId peer{peers[m_missing_turn++ % peers.size()]};
+        const NodeId peer{peers[turn++ % peers.size()]};
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- asking peer=%d for %s, which has a lock of BLS12-381 and is not here\n",
                  __func__, peer, txid.ToString());
         m_peer_manager->PeerAskPeerForTransaction(peer, txid);

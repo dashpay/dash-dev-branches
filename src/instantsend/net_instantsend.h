@@ -187,6 +187,8 @@ private:
     static constexpr size_t MISSING_READ{2048};
     static constexpr size_t MISSING_ASK{16};
     static constexpr int64_t MISSING_SECONDS{30};
+    //! The block below the switch, once a ChainLock was found to bind it (SynchronousUpdatedBlockTip)
+    std::atomic<const CBlockIndex*> m_chainlocked_below_switch{nullptr};
     //! The last lock that it read, when it last asked, and whose turn it is among the peers
     uint256 m_missing_cursor GUARDED_BY(cs_relock);
     int64_t m_missing_asked_at GUARDED_BY(cs_relock){-MISSING_SECONDS};
