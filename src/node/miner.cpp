@@ -65,7 +65,7 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 
 static BlockAssembler::Options ClampOptions(BlockAssembler::Options options)
 {
-    options.nBlockMaxSize = std::clamp<size_t>(options.nBlockMaxSize, 1000, DEFAULT_BLOCK_MAX_SIZE);
+    options.nBlockMaxSize = std::clamp<size_t>(options.nBlockMaxSize, 1000, Consensus::AdaptiveBlockSizeParams::MAX_CEILING_BYTES);
     return options;
 }
 
@@ -86,6 +86,7 @@ void ApplyArgsManOptions(const ArgsManager& args, BlockAssembler::Options& optio
 {
     // Block resource limits
     options.nBlockMaxSize  = args.GetIntArg("-blockmaxsize", options.nBlockMaxSize);
+    options.block_max_size_set = options.block_max_size_set || args.IsArgSet("-blockmaxsize");
     if (const auto blockmintxfee{args.GetArg("-blockmintxfee")}) {
         if (const auto parsed{ParseMoney(*blockmintxfee)}) options.blockMinFeeRate = CFeeRate{*parsed};
     }
@@ -250,9 +251,15 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     const bool fV20Active_context{DeploymentActiveAfter(pindexPrev, chainparams.GetConsensus(), Consensus::DEPLOYMENT_V20)};
     const bool fV24Active_context{DeploymentActiveAfter(pindexPrev, m_chainstate.m_chainman, Consensus::DEPLOYMENT_V24)};
 
-    // Limit size to between 1K and MaxBlockSize()-1K for sanity:
-    m_options.nBlockMaxSize = std::max<unsigned int>(1000, std::min<unsigned int>(MaxBlockSize(fDIP0001Active_context) - 1000, m_options.nBlockMaxSize));
-    m_options.nBlockMaxSigOps = MaxBlockSigOps(fDIP0001Active_context);
+    const std::optional<Consensus::BlockSizeState> block_size_state{GetBlockSizeState(pindexPrev, m_chainstate)};
+    const uint64_t max_block_size{block_size_state ? Consensus::BlockSizeLimit(*block_size_state)
+                                                   : MaxBlockSize(fDIP0001Active_context)};
+    const uint64_t own_max_block_size{block_size_state && !m_options.block_max_size_set ? max_block_size
+                                                                                         : m_options.nBlockMaxSize};
+    // Limit size to between 1K and the block size limit-1K for sanity:
+    m_options.nBlockMaxSize = std::max<uint64_t>(1000, std::min<uint64_t>(max_block_size - 1000, own_max_block_size));
+    m_options.nBlockMaxSigOps = block_size_state ? Consensus::BlockSigOpsLimit(max_block_size)
+                                                 : MaxBlockSigOps(fDIP0001Active_context);
 
     pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
     // Non-mainnet only: allow overriding block.nVersion with
@@ -332,7 +339,14 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
         CCbTx cbTx;
 
-        if (fV24Active_context && fV20Active_context) {
+        if (block_size_state) {
+            cbTx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
+            cbTx.blockSizeControl = block_size_state->control;
+            cbTx.blockSizeBuffer = block_size_state->buffer;
+            for (size_t i{1}; i < pblock->vtx.size(); ++i) {
+                cbTx.blockSizeCounted += pblock->vtx[i]->GetTotalSize();
+            }
+        } else if (fV24Active_context && fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS;
         } else if (fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::CLSIG_AND_BALANCE;
