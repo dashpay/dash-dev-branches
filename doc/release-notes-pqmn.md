@@ -21,7 +21,9 @@ Once active:
   chain and the lattice owner key that may choose addresses from then on. A hardware wallet
   gives it as it signs any message (`protx pq_withdrawal_consent` prints the message; a wallet
   that holds the collateral's key signs by itself). After that only the lattice owner key
-  changes or removes the address. The consent publishes the collateral's public key: from then
+  changes or removes the address, and after a removal it can set one again with the same
+  consent: removing the address does not take the consent back. The consent publishes the
+  collateral's public key: from then
   on the collateral is protected by the rule and not by the hash of its key. The collateral
   must be an ordinary key address (P2PKH); a shared masternode has no address.
 - Governance votes and triggers of a masternode with lattice keys carry lattice signatures, as
@@ -53,7 +55,8 @@ For operators:
   masternode list that light clients select quorum members from). At the deadline it is
   banned. Register before the selection height.
 - A node refuses to start on a data directory that was written with these rules active if it
-  is started without them or with another activation height, and the reverse.
+  is started without them or with another activation height, and the reverse. A devnet data
+  directory written by an earlier build of this code with lattice keys in it needs `-reindex`.
 
 Mempool: a provider transaction signed with the authority of a masternode's owner replaces
 transactions of that masternode signed with the operator's, if it pays their fees and its own
