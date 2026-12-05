@@ -186,6 +186,7 @@ BASE_SCRIPTS = [
     'wallet_dash_rpcs.py --descriptors',
     'p2p_tx_download.py',
     'p2p_conflicting_spend.py',
+    'p2p_bls24_commitment_budget.py',
     'wallet_avoidreuse.py --legacy-wallet',
     'wallet_avoidreuse.py --descriptors',
     'feature_abortnode.py',

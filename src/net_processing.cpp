@@ -611,7 +611,7 @@ public:
     void BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_recent_confirmed_transactions_mutex);
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex, !m_object_request_mutex);
     void BlockChecked(const CBlock& block, const BlockValidationState& state) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void NewPoWValidBlock(const CBlockIndex *pindex, const std::shared_ptr<const CBlock>& pblock) override
@@ -912,24 +912,62 @@ private:
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
-    /** Whether a final commitment that this peer announces is asked for, where the deployment of the quorums on
-     *  BLS24-509 is active. A commitment from a peer costs two verifications of that curve before it is known to
-     *  be of use. One that fails costs its sender the connection, which is nothing to a sender with addresses to
-     *  spare, so nothing that is held against a source bounds it. What bounds it is held against nobody: between
-     *  one tip and the next this node asks the peers that connected to it for COMMITMENTS_OF_INBOUND_PER_TIP
-     *  commitments that nobody has announced to it before, which is more than DKGs finish at one block. An
-     *  inbound peer at an address that is discouraged is not asked at all, and takes nothing of that number.
+    /** Whether a final commitment that this peer announces is asked for now, where the deployment of the quorums
+     *  on BLS24-509 is active. A commitment from a peer costs two verifications of that curve before it is known
+     *  to be of use. One that fails costs its sender the connection, which is nothing to a sender with addresses
+     *  to spare, so nothing that is held against a source bounds it. What bounds it is held against nobody:
+     *  between one tip and the next this node asks the peers that connected to it for
+     *  COMMITMENTS_OF_INBOUND_PER_TIP commitments that nobody has announced to it before, which is more than
+     *  DKGs finish at one block.
+     *  - An announcement costs its sender nothing, so that number is shared out. One such peer is asked for
+     *    COMMITMENTS_OF_A_PEER_PER_TIP at a tip. What it announces beyond that, or when the tip's number is used
+     *    up, is kept for it (COMMITMENTS_KEPT_FOR_A_PEER, the oldest go first) and asked for at the tips that
+     *    follow, one of each peer in turn (AskForKeptCommitments). So an announcement that is passed over at
+     *    one tip is asked for at the next, or one tip later for every sixteen peers that have one kept.
+     *  - A request to such a peer that brings nothing, because its time ran out or the peer said it has none,
+     *    is counted against the peer's address, once for a commitment however many peers were asked for it.
+     *    An honest peer has such requests: a commitment that was mined since, or that a better one of the same
+     *    quorum replaced. So an address counts as one that does not send after COMMITMENT_MISSES_IN_A_ROW of
+     *    them with no commitment in between that this node took for mining, which sets the count to nothing
+     *    (COMMITMENT_ADDRESSES_KEPT addresses are remembered). The peers at such an address are asked only for
+     *    what the others leave of a tip's number, and at the tip after the announcement at the earliest.
+     *  - A commitment that this node took is not asked for again when it is announced after it was mined.
+     *  - An inbound peer at an address that is discouraged is not asked at all, and nothing is kept for it.
      *  Announcements of the peers this node chose, and of those its operator named or exempted, are not counted
      *  and are always taken: a commitment that the node does not ask an inbound peer for comes from them, and
      *  it is in the block that mines it. Before the deployment is active every announcement is taken. */
-    bool TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_object_request_mutex);
+    //! At a tip at which this was not called before: the tip's number anew, and what was kept is asked for
+    void AskForKeptCommitments() EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_object_request_mutex);
+    //! A peer that was asked for this commitment sent none, or `served` it and this node holds it for mining
+    void CommitmentRequestEnded(NodeId peer, const uint256& hash, bool served) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    //! What is known of a commitment that was announced and taken
+    enum class CommitmentSeen : uint8_t { ASKED, MISSED, TAKEN };
+    void CommitmentAnnounced(const uint256& hash, CommitmentSeen seen) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    bool CommitmentAddressComesLast(const CNetAddr& addr) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     static constexpr int COMMITMENTS_OF_INBOUND_PER_TIP{16};
+    static constexpr int COMMITMENTS_OF_A_PEER_PER_TIP{4};
+    static constexpr size_t COMMITMENTS_KEPT_FOR_A_PEER{64};
+    static constexpr size_t COMMITMENT_ADDRESSES_KEPT{1024};
+    static constexpr int COMMITMENT_MISSES_IN_A_ROW{4};
     //! Commitments that were announced and taken, the last of them: another announcement of one is another
     //! source of it, not another commitment
     static constexpr size_t COMMITMENTS_ANNOUNCED_KEPT{256};
     const CBlockIndex* m_commitment_budget_tip GUARDED_BY(::cs_main){nullptr};
     int m_commitment_budget GUARDED_BY(::cs_main){COMMITMENTS_OF_INBOUND_PER_TIP};
-    Uint256HashSet m_commitments_announced GUARDED_BY(::cs_main);
+    //! What an inbound peer announced and was not asked for, and how much it was asked for at this tip
+    struct KeptCommitments {
+        CNetAddr addr;
+        std::deque<uint256> hashes;
+        int asked_at_tip{0};
+    };
+    std::map<NodeId, KeptCommitments> m_commitments_kept GUARDED_BY(::cs_main);
+    //! The peer that had the last turn
+    NodeId m_commitment_turn GUARDED_BY(::cs_main){-1};
+    //! Requests in a row that brought nothing, by the address of the peer that was asked
+    std::map<CNetAddr, int> m_commitment_misses GUARDED_BY(::cs_main);
+    Uint256HashMap<CommitmentSeen> m_commitments_announced GUARDED_BY(::cs_main);
     std::deque<uint256> m_commitments_announced_order GUARDED_BY(::cs_main);
 
     /** Whether we've completed initial sync yet, for determining when to turn
@@ -1902,6 +1940,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node) {
     }
     CNodeState *state = State(nodeid);
     assert(state != nullptr);
+    m_commitments_kept.erase(nodeid);
 
     if (state->fSyncStarted)
         nSyncStarted--;
@@ -2415,6 +2454,13 @@ void PeerManagerImpl::NewPoWValidBlock(const CBlockIndex *pindex, const std::sha
 void PeerManagerImpl::UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload)
 {
     SetBestBlock(pindexNew->nHeight, std::chrono::seconds{pindexNew->GetBlockTime()});
+
+    {
+        // What the peers that connected to this node announced of commitments and were not asked for at the tip
+        // before (TakesCommitmentAnnouncement). Nothing is kept while the deployment is inactive
+        LOCK(::cs_main);
+        if (!m_commitments_kept.empty()) AskForKeptCommitments();
+    }
 
     // Don't relay inventory during initial block download.
     if (fInitialDownload) return;
@@ -4785,7 +4831,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                         return;
                     }
                     if (inv.type == MSG_QUORUM_FINAL_COMMITMENT && !TakesCommitmentAnnouncement(pfrom, inv.hash)) {
-                        LogPrint(BCLog::NET, "not asking inbound peer=%d for commitment %s\n", pfrom.GetId(), inv.hash.ToString());
+                        LogPrint(BCLog::NET, "not asking inbound peer=%d for commitment %s at this tip\n", pfrom.GetId(), inv.hash.ToString());
                         continue;
                     }
                     bool allowWhileInIBD = allowWhileInIBDObjs.count(inv.type);
@@ -6005,6 +6051,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                 }
             }
         }
+        for (const CInv& inv : vInv) {
+            if (inv.type == MSG_QUORUM_FINAL_COMMITMENT) {
+                WITH_LOCK(::cs_main, CommitmentRequestEnded(pfrom.GetId(), inv.hash, /*served=*/false));
+            }
+        }
         for (const auto& handler : m_handlers) {
             handler->ProcessNotFound(pfrom.GetId(), vInv);
         }
@@ -6032,11 +6083,19 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             msg_type == NetMsgType::QFCOMMITMENT && bls24::Enabled() && vRecv.size() > 2 &&
             Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2]))) &&
             llmq::GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
+        std::optional<uint256> commitment_hash;
         auto commitment_result{m_chainman.ActiveEvo().quorum_block_processor->ProcessMessage(
-            pfrom, msg_type, vRecv, [this, &pfrom](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(!::cs_main) {
+            pfrom, msg_type, vRecv, [this, &pfrom, &commitment_hash](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(!::cs_main) {
+                commitment_hash = inv.hash;
                 return WITH_LOCK(::cs_main, return PeerConsumeGetDataResponse(pfrom.GetId(), inv)) !=
                        GetDataResponse::UNREQUESTED;
             })};
+        if (commitment_hash && !commitment_result.m_error &&
+            m_chainman.ActiveEvo().quorum_block_processor->HasMineableCommitment(*commitment_hash)) {
+            // One that is of no use and no fault (of a quorum that is mined, or with fewer signers than the one
+            // this node holds) is neither held against the peer nor for it
+            WITH_LOCK(::cs_main, CommitmentRequestEnded(pfrom.GetId(), *commitment_hash, /*served=*/true));
+        }
         if (bls24_commitment && pfrom.IsManualConn() && !pfrom.HasPermission(NetPermissionFlags::NoBan) &&
             commitment_result.m_error && commitment_result.m_error->score >= DISCOURAGEMENT_THRESHOLD) {
             // A peer that was added by hand is not punished for a score (MaybeDiscourageAndDisconnect), so it had a
@@ -6540,28 +6599,128 @@ public:
 };
 } // namespace
 
-bool PeerManagerImpl::TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash)
+void PeerManagerImpl::CommitmentAnnounced(const uint256& hash, CommitmentSeen seen)
 {
-    AssertLockHeld(::cs_main);
-    const CBlockIndex* const tip{m_chainman.ActiveTip()};
-    if (!llmq::GetBls24State(m_chainman, tip).enabled) return true;
-    if (m_commitments_announced.count(hash) != 0) return true;
-    if (peer.IsInboundConn() && !peer.HasPermission(NetPermissionFlags::NoBan)) {
-        if (m_banman && m_banman->IsDiscouraged(peer.addr)) return false;
-        if (tip != m_commitment_budget_tip) {
-            m_commitment_budget_tip = tip;
-            m_commitment_budget = COMMITMENTS_OF_INBOUND_PER_TIP;
-        }
-        if (m_commitment_budget == 0) return false;
-        --m_commitment_budget;
+    const auto [it, inserted]{m_commitments_announced.try_emplace(hash, seen)};
+    if (!inserted) {
+        if (seen != CommitmentSeen::ASKED) it->second = seen;
+        return;
     }
-    m_commitments_announced.insert(hash);
     m_commitments_announced_order.push_back(hash);
     if (m_commitments_announced_order.size() > COMMITMENTS_ANNOUNCED_KEPT) {
         m_commitments_announced.erase(m_commitments_announced_order.front());
         m_commitments_announced_order.pop_front();
     }
+}
+
+bool PeerManagerImpl::CommitmentAddressComesLast(const CNetAddr& addr) const
+{
+    const auto it{m_commitment_misses.find(addr)};
+    return it != m_commitment_misses.end() && it->second >= COMMITMENT_MISSES_IN_A_ROW;
+}
+
+bool PeerManagerImpl::TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash)
+{
+    AssertLockHeld(::cs_main);
+    if (!llmq::GetBls24State(m_chainman, m_chainman.ActiveTip()).enabled) return true;
+    AskForKeptCommitments();
+    if (const auto it{m_commitments_announced.find(hash)}; it != m_commitments_announced.end()) {
+        // Another source of one that a peer was asked for; of one that this node took there is no need
+        return it->second != CommitmentSeen::TAKEN;
+    }
+    if (peer.IsInboundConn() && !peer.HasPermission(NetPermissionFlags::NoBan)) {
+        if (m_banman && m_banman->IsDiscouraged(peer.addr)) return false;
+        KeptCommitments& kept{m_commitments_kept[peer.GetId()]};
+        kept.addr = peer.addr;
+        if (m_commitment_budget == 0 || kept.asked_at_tip >= COMMITMENTS_OF_A_PEER_PER_TIP ||
+            CommitmentAddressComesLast(kept.addr)) {
+            if (std::find(kept.hashes.begin(), kept.hashes.end(), hash) == kept.hashes.end()) {
+                if (kept.hashes.size() >= COMMITMENTS_KEPT_FOR_A_PEER) kept.hashes.pop_front();
+                kept.hashes.push_back(hash);
+            }
+            return false;
+        }
+        --m_commitment_budget;
+        ++kept.asked_at_tip;
+    }
+    CommitmentAnnounced(hash, CommitmentSeen::ASKED);
     return true;
+}
+
+void PeerManagerImpl::AskForKeptCommitments()
+{
+    AssertLockHeld(::cs_main);
+    const CBlockIndex* const tip{m_chainman.ActiveTip()};
+    if (tip == m_commitment_budget_tip) return;
+    m_commitment_budget_tip = tip;
+    m_commitment_budget = COMMITMENTS_OF_INBOUND_PER_TIP;
+    for (auto& [_, kept] : m_commitments_kept)
+        kept.asked_at_tip = 0;
+    const auto now{GetTime<std::chrono::microseconds>()};
+    // The peers at addresses that have sent what they were asked for, one commitment of each in turn from the
+    // peer after the one that had the last turn; then the others
+    for (const bool unserved : {false, true}) {
+        bool asked{true};
+        while (asked && m_commitment_budget > 0) {
+            asked = false;
+            auto it{m_commitments_kept.upper_bound(m_commitment_turn)};
+            for (size_t n{0}; n < m_commitments_kept.size() && m_commitment_budget > 0; ++n, ++it) {
+                if (it == m_commitments_kept.end()) it = m_commitments_kept.begin();
+                KeptCommitments& kept{it->second};
+                if (CommitmentAddressComesLast(kept.addr) != unserved) continue;
+                if (kept.asked_at_tip >= COMMITMENTS_OF_A_PEER_PER_TIP) continue;
+                const CNodeState* const state{State(it->first)};
+                const auto& commitments{*m_chainman.ActiveEvo().quorum_block_processor};
+                while (!kept.hashes.empty() && state != nullptr) {
+                    if (WITH_LOCK(m_object_request_mutex, return m_object_request.Count(it->first)) >=
+                        MAX_PEER_OBJECT_ANNOUNCEMENTS) {
+                        break;
+                    }
+                    const uint256 hash{kept.hashes.front()};
+                    kept.hashes.pop_front();
+                    const auto seen{m_commitments_announced.find(hash)};
+                    //! One that another peer was asked for since: this peer is another source of it
+                    const bool known{seen != m_commitments_announced.end()};
+                    // What this node has got since, or took and saw mined, is not asked for
+                    if ((known && seen->second == CommitmentSeen::TAKEN) || commitments.HasMineableCommitment(hash) ||
+                        commitments.IsRefusedCommitment(hash)) {
+                        continue;
+                    }
+                    WITH_LOCK(m_object_request_mutex,
+                              m_object_request.ReceivedInv(it->first, CInv{MSG_QUORUM_FINAL_COMMITMENT, hash},
+                                                           state->fPreferredDownload, now));
+                    if (known) continue;
+                    CommitmentAnnounced(hash, CommitmentSeen::ASKED);
+                    --m_commitment_budget;
+                    ++kept.asked_at_tip;
+                    m_commitment_turn = it->first;
+                    asked = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void PeerManagerImpl::CommitmentRequestEnded(NodeId peer, const uint256& hash, bool served)
+{
+    AssertLockHeld(::cs_main);
+    const auto it{m_commitments_kept.find(peer)};
+    if (served) {
+        CommitmentAnnounced(hash, CommitmentSeen::TAKEN);
+        if (it != m_commitments_kept.end()) m_commitment_misses.erase(it->second.addr);
+        return;
+    }
+    // Only a commitment that was asked for by this rule, and once: the peers that are asked for it after the
+    // first had none are one miss, and nothing is a miss of what this node took from another peer
+    const auto seen{m_commitments_announced.find(hash)};
+    if (seen == m_commitments_announced.end() || seen->second != CommitmentSeen::ASKED) return;
+    seen->second = CommitmentSeen::MISSED;
+    if (it == m_commitments_kept.end()) return;
+    if (m_commitment_misses.size() >= COMMITMENT_ADDRESSES_KEPT && m_commitment_misses.count(it->second.addr) == 0) {
+        m_commitment_misses.erase(m_commitment_misses.begin());
+    }
+    ++m_commitment_misses[it->second.addr];
 }
 
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const
@@ -7167,6 +7326,9 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                                  return m_object_request.GetRequestable(pto->GetId(), current_time, &expired));
     for (const auto& entry : expired) {
         LogPrint(BCLog::NET, "timeout of inflight object %s from peer=%d\n", entry.second.ToString(), entry.first);
+        if (entry.second.type == MSG_QUORUM_FINAL_COMMITMENT) {
+            WITH_LOCK(::cs_main, CommitmentRequestEnded(entry.first, entry.second.hash, /*served=*/false));
+        }
     }
     // Availability checks need cs_main, tracker updates need m_object_request_mutex. Take each
     // once for the whole batch rather than once per inventory.

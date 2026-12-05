@@ -1188,19 +1188,21 @@ class Bls24QuorumsTest(DashTestFramework):
         force_finish_mnsync(miner)
 
         # What a node asks the peers that connected to it for is bounded for the node, not for a source: sixteen
-        # commitments that nobody announced to it before, at one tip. The three above were of them
+        # commitments that nobody announced to it before, at one tip, and four of them from one peer. What a peer
+        # announces beyond that is kept for it until the next tip (p2p_bls24_commitment_budget.py)
         announcer = miner.add_p2p_connection(AnnouncingPeer())
         announcer.announce(20)
         announcer.sync_with_ping()
         self.bump_mocktime(5)
         announcer.sync_with_ping()
-        assert_equal(len(announcer.asked), 16 - 3)
+        assert_equal(len(announcer.asked), 4)
         miner.disconnect_p2ps()
 
         # The masternodes run the DKG, and the controller has the commitment from them. The miner takes it from
         # the controller, the peer it chose, while a peer that connected to it announces twenty commitments at
         # every tip: the miner mines the blocks that bring the DKG's last phase, so at that tip it has been
         # announced those twenty before any member has made the quorum's commitment
+        connected_at = miner.getblockcount()
         announcer = miner.add_p2p_connection(AnnouncingPeer(at_every_tip=20))
         with miner.assert_debug_log([f"received commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24}",
                                      "not asking inbound peer="], timeout=60):
@@ -1209,12 +1211,13 @@ class Bls24QuorumsTest(DashTestFramework):
         announcer.sync_with_ping()
         self.bump_mocktime(5)
         announcer.sync_with_ping()
-        # Ten blocks since the base, which reached the miner one or two at a time
+        # Ten blocks since the base, which reached the miner one or two at a time: four of this peer's at each tip
+        # of the miner, of what it announced then or of what was kept for it from the tips before
         assert_greater_than(len(announcer.rounds), 4)
-        assert_greater_than(16 * len(announcer.rounds) + 1, len(announcer.asked))
+        assert_greater_than(4 * (miner.getblockcount() - connected_at + 1) + 1, len(announcer.asked))
         assert_greater_than(len(announcer.asked), 15)
-        # At the tip that brought the last phase, the miner had refused four of the twenty before the quorum's
-        # commitment came from the controller
+        # At the tip that brought the last phase, the miner had put off more than three of the twenty before the
+        # quorum's commitment came from the controller
         with open(miner.debug_log_path, encoding="utf-8", errors="replace") as log:
             lines = log.read().splitlines()
         last_tip = max(i for i, line in enumerate(lines) if f"UpdateTip: new best={miner.getbestblockhash()}" in line)
@@ -1227,6 +1230,20 @@ class Bls24QuorumsTest(DashTestFramework):
             self.generate(miner, 1, sync_fun=self.no_op)
         self.sync_blocks(everyone)
         assert quorum_hash in node.quorum("list")["llmq_test_bls24"]
+        # A commitment that the miner took is not asked for again when a peer announces it after it was mined: the
+        # peer that has it no longer would be asked for nothing, and that is held against a peer (four in a row)
+        mined_block = node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["minedBlock"]
+        mined = [tx_from_hex(tx["hex"]) for tx in miner.getblock(mined_block, 2)["tx"] if tx["type"] == 6]
+        # After the payload's version and height: the commitment, whose version and type come first
+        mined = [tx.vExtraPayload[6:] for tx in mined if tx.vExtraPayload[8] == LLMQ_TEST_BLS24]
+        assert_equal(len(mined), 1)
+        late = miner.add_p2p_connection(AnnouncingPeer())
+        late.send_message(msg_inv([CInv(MSG_QUORUM_FINAL_COMMITMENT, uint256_from_str(hash256(mined[0])))]))
+        late.sync_with_ping()
+        self.bump_mocktime(5)
+        late.sync_with_ping()
+        assert_equal(late.asked, set())
+        miner.disconnect_p2ps()
         self.disconnect_nodes(index, 0)
         self.stop_node(index)
         self.nodes.pop()

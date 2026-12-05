@@ -45,6 +45,7 @@
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 #include <util/time.h>
+#include <validationinterface.h>
 #include <versionbits.h>
 
 #include <univalue.h>
@@ -2436,13 +2437,17 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
     // sender a connection, which is free to whoever has addresses. What a node asks the peers that connected to it
     // for is therefore bounded for the node and not for a source: so many commitments that nobody has announced
     // before, between one tip and the next, from however many addresses. The peers the node chose, and those its
-    // operator named or exempted, are always asked: an honest commitment comes from them.
+    // operator named or exempted, are always asked: an honest commitment comes from them. What a peer announces
+    // beyond the tip's number is kept for it and asked for at the next tip (p2p_bls24_commitment_budget.py has
+    // the shares of the peers and the peers that send nothing).
     LOCK(NetEventsInterface::g_msgproc_mutex);
     BOOST_REQUIRE(llmq::GetBls24State(*m_node.chainman, WITH_LOCK(::cs_main, return m_node.chainman->ActiveTip())).enabled);
 
     BanMan* const banman{Assert(m_node.banman.get())};
     auto* const connman{static_cast<ConnmanTestMsg*>(m_node.connman.get())};
     PeerManager* const peerman{m_node.peerman.get()};
+    // A new tip is what gives the node the next sixteen, and the fixture's peer manager does not hear of one
+    RegisterValidationInterface(peerman);
     //! Every peer at an address of its own
     uint32_t addresses{0};
     const auto fresh_address = [&] {
@@ -2485,6 +2490,13 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
         BOOST_CHECK(!node->fDisconnect);
         return got_request;
     };
+    //! Whether a peer that was not asked when it announced has been asked since
+    const auto asked_since = [&](NodeId peer) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        CNode* const node{connman->TestNodes().at(peer)};
+        peerman->SendMessages(node);
+        LOCK(node->cs_vSend);
+        return std::ranges::any_of(node->vSendMsg, [](const CSerializedNetMsg& msg) { return msg.m_type == NetMsgType::GETDATA; });
+    };
     SetMockTime(GetTime());
 
     // Sixteen commitments from sixteen addresses are asked for, and the seventeenth from no address
@@ -2494,6 +2506,7 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
         if (i == 0) first = hash;
         BOOST_CHECK(asked(hash, ConnectionType::INBOUND, fresh_address()));
     }
+    std::vector<NodeId> passed_over{id, id + 1};
     BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
     BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
     // A peer that the node chose is asked, and one that the operator named or exempted
@@ -2502,19 +2515,25 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
     BOOST_CHECK(asked(new_commitment(), ConnectionType::MANUAL, fresh_address()));
     BOOST_CHECK(asked(new_commitment(), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::NoBan));
     // What they are asked for takes nothing of what the others may be asked for, and gives them nothing
+    passed_over.push_back(id);
     BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
     // An inbound peer that announces a commitment that was announced before is one more source of it: it is asked
     // when the peer that announced it first has not answered
     BOOST_CHECK(asked(first, ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
     BOOST_CHECK(asked(from_chosen, ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
 
-    // The next tip: sixteen more
+    // The next tip: sixteen more, of which the first are what was passed over at the tip before
+    for (const NodeId peer : passed_over)
+        BOOST_CHECK(!asked_since(peer));
     CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    SyncWithValidationInterfaceQueue();
+    for (const NodeId peer : passed_over)
+        BOOST_CHECK(asked_since(peer));
     // An inbound peer at a discouraged address is not asked, and takes nothing of the sixteen
     const CAddress discouraged{fresh_address()};
     banman->Discourage(discouraged);
     BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, discouraged));
-    for (int i{0}; i < 16; i++) {
+    for (size_t i{passed_over.size()}; i < 16; i++) {
         BOOST_CHECK(asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
     }
     BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
@@ -2522,6 +2541,7 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
     BOOST_CHECK(asked(new_commitment(), ConnectionType::MANUAL, discouraged));
     SetMockTime(0);
 
+    UnregisterValidationInterface(peerman);
     for (CNode* node : connman->TestNodes()) {
         peerman->FinalizeNode(*node);
     }
