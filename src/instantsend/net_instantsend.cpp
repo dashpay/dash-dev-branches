@@ -478,6 +478,14 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             return;
         }
     } else {
+        if (ecdsa_retired && NamesOnlyWhatTheChainHasSpent(*islock)) {
+            // Anyone has a copy of the lock of a payment that is long in the chain, and a node
+            // without an index of transactions does not find that payment. Such a lock takes
+            // no place among those that wait: the places are for locks that can still matter.
+            LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: every output it names is spent under a ChainLock: not kept, peer=%d\n",
+                     __func__, islock->txid.ToString(), hash.ToString(), from);
+            return;
+        }
         m_is_manager.AddPendingISLock(hash, islock, from);
         if (ecdsa_retired) m_is_manager.NoteSpentBeforeItCame(hash, *islock);
     }
@@ -600,6 +608,14 @@ llmq::CInstantSendManager::LockedOutput NetInstantSend::ChainOutputAtTip(const C
     // Without the transaction the node cannot say, and holds no block against the lock
     if (made == nullptr || block_hash.IsNull() || outpoint.n >= made->vout.size()) return llmq::CInstantSendManager::LockedOutput::OTHER;
     return llmq::CInstantSendManager::KindOfLockedOutput(made->vout[outpoint.n].scriptPubKey);
+}
+
+bool NetInstantSend::NamesOnlyWhatTheChainHasSpent(const instantsend::InstantSendLock& islock) const
+{
+    return !islock.inputs.empty() && std::ranges::all_of(islock.inputs, [&](const COutPoint& outpoint) {
+        return ChainOutputAtTip(outpoint) == llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN &&
+               !m_mempool.exists(outpoint.hash) && !m_is_manager.HoldsLockFor(outpoint.hash) && !m_is_manager.UnlockedTxSpends(outpoint);
+    });
 }
 
 bool NetInstantSend::IsEcdsaRetiredFor(const CBlockIndex& block) const

@@ -145,6 +145,8 @@ public:
      * @param txid The txid which is being searched for
      * @return Returns the hash the IS Lock of the specified txid, returns uint256() if it doesn't exist
      */
+    /** Whether a lock for the transaction is stored: not one whose transaction is in a block that is fully confirmed, which is only remembered. */
+    bool HoldsLockOfUnconfirmedTx(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     uint256 GetInstantSendLockHashByTxid(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db)
     {
         LOCK(cs_db);

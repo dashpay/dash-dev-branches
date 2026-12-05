@@ -162,6 +162,11 @@ public:
     std::optional<std::pair<const CBlockIndex*, CTransactionRef>> UnlockedBlockTxSpending(const COutPoint& outpoint, const uint256& txid) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
 
+    /** Whether a transaction that this node tracks as unlocked, in its mempool or in a block without a ChainLock, spends the outpoint. */
+    bool UnlockedTxSpends(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
+    /** Whether this node holds a lock for a transaction that is not in a fully confirmed block: stored, or waiting for the transaction, in the queue or set aside. */
+    bool HoldsLockFor(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+
     bool IsLocked(const uint256& txHash) const;
     /** Whether a lock waits for this transaction. in_queue: only one of the queue, not one that was set aside. */
     bool IsWaitingForTx(const uint256& txHash, bool in_queue = false) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);

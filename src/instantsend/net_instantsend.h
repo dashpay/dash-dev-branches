@@ -112,6 +112,16 @@ protected:
      * signed no lock for a transaction that the retirement makes invalid.
      */
     bool SignedSinceRetirementWasSet(const instantsend::InstantSendLock& islock) const;
+    /**
+     * Whether a lock that came without its transaction is of the past: every output it names
+     * is gone from the chain, and nothing this node has says why but that a block under a
+     * ChainLock spent it. No transaction that could have made the output is in the mempool or
+     * has a lock here, and no transaction that this node tracks as unlocked, in the mempool or
+     * in a block without a ChainLock, spends it. The lock's own transaction is long in the
+     * chain, or another one is: nothing the lock could still do. A node finds this without an
+     * index of transactions.
+     */
+    bool NamesOnlyWhatTheChainHasSpent(const instantsend::InstantSendLock& islock) const;
     //! Whether ECDSA is retired for this block: the rule the block was judged by when it was connected
     bool IsEcdsaRetiredFor(const CBlockIndex& block) const;
     /**

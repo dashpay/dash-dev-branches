@@ -307,6 +307,14 @@ void CInstantSendDb::RemoveBlockInstantSendLocks(const gsl::not_null<std::shared
     }
 }
 
+bool CInstantSendDb::HoldsLockOfUnconfirmedTx(const uint256& txid) const
+{
+    LOCK(cs_db);
+    // (asked of the database: what is remembered of a removed lock for a while says the same as a stored one)
+    const uint256 hash{GetInstantSendLockHashByTxidInternal(txid)};
+    return !hash.IsNull() && db->Exists(std::make_tuple(DB_ISLOCK_BY_HASH, hash));
+}
+
 bool CInstantSendDb::KnownInstantSendLock(const uint256& islockHash) const
 {
     LOCK(cs_db);

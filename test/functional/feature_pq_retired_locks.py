@@ -668,6 +668,25 @@ class PQRetiredLocksTest(DashTestFramework):
         assert_equal([self.has_lock(n, parked) for n in self.nodes], [False] * len(self.nodes))
         sent_again(rounds[1], by_peer_of=3, with_block_from=4, label="150 blocks later")
 
+        self.log.info("A node that gets such a lock only after the ChainLock that decided against it does not keep it either")
+        # Nothing it names is left in the chain, and nothing says that it could come back: the
+        # lock takes no place among those that wait, however often it is sent
+        # (every node here was sent the lock before that ChainLock, by relay: one that restarts has forgotten it)
+        late, waiting, payment = self.nodes[REBUILT], rounds[1]["locks"][1], rounds[1]["payments"][1]
+        self.restart_node(REBUILT, extra_args=self.pq_args + ["-syncmempool=0"])
+        self.reconnect(REBUILT)
+        force_finish_mnsync(late)
+        self.mine(node)
+        self.one_chain()
+        late.syncwithvalidationinterfacequeue()
+        for sent in (1, 2):
+            self.send_lock(late, waiting, payment)
+            self.bump_mocktime(1)
+            time.sleep(1)
+            log = late.debug_log_path.read_text(encoding="utf-8")
+            assert_equal(sum(1 for line in log.splitlines() if f"txid={payment}" in line and "every output it names is spent under a ChainLock: not kept" in line), sent)
+            assert_equal((self.serves_lock(late, waiting), self.has_lock(late, payment)), (False, False))
+
     def a_package_with_a_payment_that_a_lock_waits_for(self, coins):
         node, target = self.nodes[0], self.nodes[2]
         others = [n for n in self.nodes if n is not target]
@@ -1162,6 +1181,53 @@ class PQRetiredLocksTest(DashTestFramework):
         for depth in (1, 2):
             block_then_lock(True, True, depth)
         restarted_after_the_block()
+
+        self.log.info("Locks of payments that are long in the chain are sent to a node that has no index of transactions: they take no place among the locks that wait")
+        for index in apart:
+            self.cut_off(index)
+        old = [self.locked_payment(next(pq_coins), holders) for _ in range(3)]
+        for pay, _, _, _ in old:
+            node.prioritisetransaction(pay, COIN)
+        self.bump_mocktime(1)
+        mined_in = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(holders))[0]
+        assert all(pay in node.getblock(mined_in)["tx"] for pay, _, _, _ in old)
+        self.wait_for_chainlocked_block(node, mined_in, timeout=60)
+        for index in apart:
+            self.reconnect(index)
+        self.sync_blocks()
+        # (a node that was apart hears of a ChainLock with the next one)
+        self.mine(node)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash(), timeout=60)
+        without_index, with_index = self.nodes[PRUNED], self.nodes[wire]
+        for n in (without_index, with_index):
+            n.syncwithvalidationinterfacequeue()
+        assert_raises_rpc_error(-5, "No such mempool transaction", without_index.getrawtransaction, old[0][0])
+        not_kept = "every output it names is spent under a ChainLock: not kept"
+        for sent in (1, 2):
+            for n in (without_index, with_index):
+                peer = n.add_p2p_connection(P2PInterface())
+                for pay, _, _, lock_hex in old:
+                    peer.send_and_ping(from_hex(msg_isdlock(), lock_hex))
+                # Neither node remembers such a lock: it is taken up each time it is sent, and decided as fast each time
+                self.wait_until(lambda: all(self.lock_processed(n, pay) == sent for pay, _, _, _ in old), timeout=30)
+                self.bump_mocktime(1)
+                n.syncwithvalidationinterfacequeue()
+                n.disconnect_p2ps()
+            time.sleep(1)
+            log = without_index.debug_log_path.read_text(encoding="utf-8")
+            assert_equal([sum(1 for line in log.splitlines() if f"txid={pay}" in line and not_kept in line) for pay, _, _, _ in old], [sent] * 3)
+            # The node with an index finds the payment in its ChainLocked block, as the base version does
+            log = with_index.debug_log_path.read_text(encoding="utf-8")
+            assert_equal([sum(1 for line in log.splitlines() if f"txlock={pay}" in line and "already got a ChainLock" in line) for pay, _, _, _ in old], [sent] * 3)
+            for n in (without_index, with_index):
+                assert_equal([self.serves_lock(n, lock_hex) for _, _, _, lock_hex in old], [False] * 3)
+                assert_equal([self.has_lock(n, pay) for pay, _, _, _ in old], [False] * 3)
+        # Nothing of them is set aside 24 blocks later either
+        self.mine(node, LOCK_WAITS + 2)
+        self.sync_blocks()
+        without_index.syncwithvalidationinterfacequeue()
+        log = without_index.debug_log_path.read_text(encoding="utf-8")
+        assert not any(f"txid={pay}" in line and "set aside" in line for pay, _, _, _ in old for line in log.splitlines())
 
         # One chain, ChainLocked
         self.mine(node)

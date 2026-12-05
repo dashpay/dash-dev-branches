@@ -506,6 +506,20 @@ std::optional<std::pair<const CBlockIndex*, CTransactionRef>> CInstantSendManage
     return std::pair{jt->second.pindexMined, jt->second.tx};
 }
 
+bool CInstantSendManager::UnlockedTxSpends(const COutPoint& outpoint) const
+{
+    LOCK(cs_nonLocked);
+    return nonLockedTxsByOutpoints.count(outpoint) != 0;
+}
+
+bool CInstantSendManager::HoldsLockFor(const uint256& txid) const
+{
+    if (db.HoldsLockOfUnconfirmedTx(txid)) return true;
+    LOCK(cs_pendingLocks);
+    return m_set_aside_by_txid.count(txid) != 0 ||
+           std::ranges::any_of(pendingNoTxInstantSendLocks, [&](const auto& waiting) { return waiting.second.islock->txid == txid; });
+}
+
 bool CInstantSendManager::HasTxForLock(const uint256& islockHash) const
 {
     LOCK(cs_pendingLocks);
