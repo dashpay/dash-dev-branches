@@ -20,6 +20,14 @@ uint64_t SignatureLedger::Tag(Span<const uint8_t> pubkey) const
     return tag | static_cast<uint64_t>(tag == 0);
 }
 
+//! 1 for zero and 0 for anything else, without a branch and without arithmetic that wraps around
+static constexpr uint64_t IsZero(uint64_t value)
+{
+    const uint64_t folded{(value | (value >> 32)) & 0xffffffff};
+    return ((folded + 0xffffffff) >> 32) ^ 1;
+}
+static_assert(IsZero(0) == 1 && IsZero(1) == 0 && IsZero(uint64_t{1} << 32) == 0 && IsZero(uint64_t{1} << 63) == 0 && IsZero(~uint64_t{0}) == 0);
+
 bool SignatureLedger::TagMatches(uint64_t tag) const
 {
     // The same work whatever the table holds and whatever the answer: both buckets, every slot
@@ -30,9 +38,7 @@ bool SignatureLedger::TagMatches(uint64_t tag) const
     for (size_t i = 0; i < SLOTS_IN_A_BUCKET; ++i) {
         const uint64_t a{first[i] ^ tag};
         const uint64_t b{second[i] ^ tag};
-        // 1 where the slot holds the tag
-        match |= ((a | (uint64_t{0} - a)) >> 63) ^ 1;
-        match |= ((b | (uint64_t{0} - b)) >> 63) ^ 1;
+        match |= IsZero(a) | IsZero(b);
     }
     return match != 0;
 }
