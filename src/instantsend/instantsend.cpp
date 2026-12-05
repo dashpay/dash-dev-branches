@@ -162,8 +162,7 @@ size_t CInstantSendManager::SetAsideLocksThatWaitedSince(int height, int tip_hei
         ++set_aside;
     }
     // When there are too many of them, the oldest go
-    while (m_set_aside.size() > MAX_SET_ASIDE) {
-        if (!Assume(!m_set_aside_order.empty())) break;
+    while (m_set_aside_order.size() > MAX_SET_ASIDE) {
         const uint256 oldest{m_set_aside_order.front()};
         if (!Assume(m_set_aside.count(oldest) > 0)) {
             m_set_aside_order.pop_front();
@@ -238,7 +237,11 @@ size_t CInstantSendManager::ForgetWaitingLocksSpentUnder(const CBlockIndex* pind
                  __func__, m_set_aside.at(hash).txid.ToString(), hash.ToString());
         ForgetSetAside(hash, /*order_is_tidied_later=*/true);
     }
-    if (!spent.empty()) std::erase_if(m_set_aside_order, [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks) { return m_set_aside.count(hash) == 0; });
+    if (!spent.empty()) {
+        const auto forgotten{[&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks) { return m_set_aside.count(hash) == 0; }};
+        std::erase_if(m_set_aside_order, forgotten);
+        std::erase_if(m_set_aside_unseen_order, forgotten);
+    }
     for (const uint256& hash : decided_against) {
         if (!m_decided_against.insert(hash).second) continue;
         m_decided_against_order.push_back(hash);
@@ -261,11 +264,10 @@ void CInstantSendManager::ForgetSetAside(const uint256& hash, bool order_is_tidi
             break;
         }
     }
+    std::deque<uint256>& order{it->second.unseen ? m_set_aside_unseen_order : m_set_aside_order};
     m_set_aside.erase(it);
     if (!order_is_tidied_later) {
-        if (const auto in_order{std::find(m_set_aside_order.begin(), m_set_aside_order.end(), hash)}; in_order != m_set_aside_order.end()) {
-            m_set_aside_order.erase(in_order);
-        }
+        if (const auto in_order{std::find(order.begin(), order.end(), hash)}; in_order != order.end()) order.erase(in_order);
     }
 }
 
@@ -512,12 +514,34 @@ bool CInstantSendManager::UnlockedTxSpends(const COutPoint& outpoint) const
     return nonLockedTxsByOutpoints.count(outpoint) != 0;
 }
 
-bool CInstantSendManager::HoldsLockFor(const uint256& txid) const
+bool CInstantSendManager::HoldsSeenLockForAny(const Uint256HashSet& txids) const
 {
-    if (db.HoldsLockOfUnconfirmedTx(txid)) return true;
+    if (std::ranges::any_of(txids, [&](const uint256& txid) { return db.HoldsLockOfUnconfirmedTx(txid); })) return true;
     LOCK(cs_pendingLocks);
-    return m_set_aside_by_txid.count(txid) != 0 ||
-           std::ranges::any_of(pendingNoTxInstantSendLocks, [&](const auto& waiting) { return waiting.second.islock->txid == txid; });
+    for (const uint256& txid : txids) {
+        const auto [first, last]{m_set_aside_by_txid.equal_range(txid)};
+        for (auto by_txid{first}; by_txid != last; ++by_txid) {
+            if (!m_set_aside.at(by_txid->second).unseen) return true;
+        }
+    }
+    return std::ranges::any_of(pendingNoTxInstantSendLocks, [&](const auto& waiting) { return txids.count(waiting.second.islock->txid) != 0; });
+}
+
+void CInstantSendManager::SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock)
+{
+    LOCK(cs_pendingLocks);
+    const auto first_inputs{Span{islock.inputs}.first(std::min(islock.inputs.size(), WAITING_INPUTS_LOOKED_AT))};
+    if (!m_set_aside.emplace(hash, SetAside{islock.nVersion, islock.txid, islock.cycleHash, islock.sig, {first_inputs.begin(), first_inputs.end()}, nullptr, /*unseen=*/true}).second) return;
+    m_set_aside_by_txid.emplace(islock.txid, hash);
+    m_set_aside_unseen_order.push_back(hash);
+    while (m_set_aside_unseen_order.size() > MAX_SET_ASIDE_UNSEEN) {
+        const uint256 oldest{m_set_aside_unseen_order.front()};
+        if (!Assume(m_set_aside.count(oldest) > 0)) {
+            m_set_aside_unseen_order.pop_front();
+            continue;
+        }
+        ForgetSetAside(oldest);
+    }
 }
 
 bool CInstantSendManager::HasTxForLock(const uint256& islockHash) const

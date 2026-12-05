@@ -908,6 +908,111 @@ BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside
     BOOST_CHECK(joined(mined_itself));
 }
 
+BOOST_FIXTURE_TEST_CASE(locks_that_name_nothing_the_node_sees_are_a_class_of_their_own, TestChain100Setup)
+{
+    // Anyone has copies of the locks of payments that are long in the chain. A node without an
+    // index of transactions sees of such a lock that nothing it names is there, which is what
+    // it sees of a lock whose payment and the payments before it are still to come. Both are
+    // set aside at once, among the last 256 of their kind: whoever sends such locks pushes
+    // out nothing but such locks, and a lock that names something the node sees keeps its place.
+    constexpr const char* REGTEST_SPORK_PRIVKEY{"cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"};
+    BOOST_REQUIRE(m_node.sporkman->SetSporkAddress(Params().SporkAddress()));
+    BOOST_REQUIRE(m_node.sporkman->SetPrivKey(REGTEST_SPORK_PRIVKEY));
+    BOOST_REQUIRE(m_node.sporkman->UpdateSpork(SPORK_2_INSTANTSEND_ENABLED, 0).has_value());
+    auto& isman{*m_node.isman};
+
+    uint32_t made{0};
+    struct Waiting {
+        CTransactionRef tx;
+        instantsend::InstantSendLockPtr islock;
+        uint256 hash;
+    };
+    const auto lock_for{[&](size_t inputs) {
+        CMutableTransaction tx;
+        ++made;
+        for (size_t i = 0; i < inputs; ++i) tx.vin.emplace_back(COutPoint{uint256{1}, made * 4096 + static_cast<uint32_t>(i)});
+        Waiting waiting;
+        waiting.tx = MakeTransactionRef(tx);
+        auto islock{std::make_shared<instantsend::InstantSendLock>()};
+        islock->txid = waiting.tx->GetHash();
+        for (const CTxIn& txin : tx.vin) islock->inputs.push_back(txin.prevout);
+        waiting.islock = islock;
+        waiting.hash = ::SerializeHash(*islock);
+        return waiting;
+    }};
+    const auto unseen{[&](size_t inputs) {
+        const Waiting waiting{lock_for(inputs)};
+        isman.SetAsideUnseen(waiting.hash, *waiting.islock);
+        return waiting;
+    }};
+    const auto in_the_queue{[&](size_t inputs) {
+        const Waiting waiting{lock_for(inputs)};
+        isman.AddPendingISLock(waiting.hash, waiting.islock, /*from=*/0);
+        return waiting;
+    }};
+    const auto known{[&](const Waiting& waiting) { return isman.AlreadyHave(CInv{MSG_ISDLOCK, waiting.hash}); }};
+    const auto set_aside{[&] { return isman.SetAsideLocksThatWaitedSince(/*height=*/1000, /*tip_height=*/1000); }};
+    const auto joined{[&](const Waiting& waiting) {
+        const auto islock{isman.AttachISLockToTx(waiting.tx)};
+        return islock != nullptr && ::SerializeHash(*islock) == waiting.hash && islock->inputs == waiting.islock->inputs;
+    }};
+
+    // Such a lock is known, waits for its transaction without making the node fetch one it has
+    // refused, and is joined to its transaction when that comes
+    const Waiting first{unseen(40)};
+    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()) && !isman.IsWaitingForTx(first.tx->GetHash(), /*in_queue=*/true));
+    BOOST_CHECK(joined(first));
+    // (it is with the locks that are to be verified now)
+    BOOST_CHECK(known(first) && !isman.IsWaitingForTx(first.tx->GetHash()));
+
+    // The last 256 are kept, and a lock that waited out the queue is not pushed out by any number of them
+    const Waiting waited{in_the_queue(1)};
+    BOOST_CHECK_EQUAL(set_aside(), 1U);
+    std::vector<Waiting> many;
+    for (int i = 0; i < 600; ++i) many.push_back(unseen(1));
+    BOOST_CHECK_EQUAL(llmq::CInstantSendManager::MAX_SET_ASIDE_UNSEEN, 256U);
+    BOOST_CHECK(std::none_of(many.begin(), many.begin() + 344, known));
+    BOOST_CHECK(std::all_of(many.begin() + 344, many.end(), known));
+    BOOST_CHECK(known(waited) && isman.IsWaitingForTx(waited.tx->GetHash()));
+    // Nor is one of them pushed out by the locks that wait out the queue, of which 4096 are kept
+    for (int round = 0; round < 5; ++round) {
+        for (int i = 0; i < 1024; ++i) in_the_queue(1);
+        BOOST_CHECK_EQUAL(set_aside(), 1024U);
+    }
+    BOOST_CHECK(!known(waited));
+    BOOST_CHECK(std::all_of(many.begin() + 344, many.end(), known));
+    BOOST_CHECK(joined(many.back()) && joined(many[344]));
+    BOOST_CHECK(isman.AttachISLockToTx(many[343].tx) == nullptr);
+
+    // A lock in the queue, or one that waited it out, says that the transaction it is for is
+    // on its way, and so explains why an output of that transaction is not in the chain yet.
+    // One of these does not: a chain of them would vouch for itself.
+    const Waiting queued{in_the_queue(1)};
+    BOOST_CHECK(isman.HoldsSeenLockForAny({queued.tx->GetHash()}));
+    BOOST_CHECK(isman.HoldsSeenLockForAny({uint256{77}, queued.tx->GetHash()}));
+    BOOST_CHECK_EQUAL(set_aside(), 1U);
+    BOOST_CHECK(isman.HoldsSeenLockForAny({queued.tx->GetHash()}));
+    BOOST_CHECK(!isman.HoldsSeenLockForAny({many[400].tx->GetHash()}));
+    BOOST_CHECK(!isman.HoldsSeenLockForAny({uint256{77}}));
+    BOOST_CHECK(!isman.HoldsSeenLockForAny({}));
+
+    // It is forgotten like any lock that waits when a block under a ChainLock has spent what it names
+    CBlockIndex spending;
+    spending.nHeight = 1001;
+    CBlock block;
+    block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
+    CMutableTransaction other;
+    other.vin.emplace_back(many[500].islock->inputs[0]);
+    other.vout.emplace_back(1, CScript{} << OP_TRUE);
+    block.vtx.push_back(MakeTransactionRef(other));
+    isman.NoteSpentByBlock(block, &spending);
+    BOOST_CHECK_EQUAL(isman.ForgetWaitingLocksSpentUnder(&spending), 1U);
+    BOOST_CHECK(known(many[500]) && !isman.IsWaitingForTx(many[500].tx->GetHash()));
+    // (and the place it had is free: 256 are kept again when one more comes)
+    const Waiting one_more{unseen(1)};
+    BOOST_CHECK(known(one_more) && known(many[345]));
+}
+
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)
 {
     // Where the outputs are not scheduled, the block index is what a version without this code

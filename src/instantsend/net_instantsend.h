@@ -113,21 +113,21 @@ protected:
      */
     bool SignedSinceRetirementWasSet(const instantsend::InstantSendLock& islock) const;
     /**
-     * Whether a lock that came without its transaction is of the past: every output it names
-     * is gone from the chain, and nothing this node has says why but that a block under a
-     * ChainLock spent it. No transaction that could have made the output is in the mempool or
-     * has a lock here, and no transaction that this node tracks as unlocked, in the mempool or
-     * in a block without a ChainLock, spends it. The lock's own transaction is long in the
-     * chain, or another one is: nothing the lock could still do. A node finds this without an
-     * index of transactions.
+     * Whether a lock that came without its transaction names nothing this node sees: every
+     * output it names is gone from the chain, no transaction that could make one is in the
+     * mempool or has a lock here that itself names something the node sees, and no
+     * transaction that the node tracks as unlocked, in the mempool or in a block without a
+     * ChainLock, spends one. Then the outputs are spent under a ChainLock, by the lock's own
+     * transaction, long mined, or by another; or they are not made yet. A node tells this
+     * without an index of transactions.
      */
-    bool NamesOnlyWhatTheChainHasSpent(const instantsend::InstantSendLock& islock) const;
+    bool NamesNothingThisNodeSees(const instantsend::InstantSendLock& islock) const;
     //! Whether ECDSA is retired for this block: the rule the block was judged by when it was connected
     bool IsEcdsaRetiredFor(const CBlockIndex& block) const;
     /**
-     * Whether a block from before the retirement, without a ChainLock, holds another spend of
-     * an output that the lock names. Such a block was judged by the rule of before the
-     * retirement, and is held against the lock by that rule whenever the lock comes.
+     * Whether a block of the chain from before the retirement, without a ChainLock, holds
+     * another spend of an output that the lock names. Such a block was judged by the rule of
+     * before the retirement, and is held against the lock by that rule whenever the lock comes.
      */
     bool SpentInBlockBeforeRetirement(const instantsend::InstantSendLock& islock) const;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
@@ -159,7 +159,7 @@ private:
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
         const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock, bool without_record = false);
+    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock, bool without_record, bool holds_no_block_after);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 

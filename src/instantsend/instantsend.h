@@ -94,10 +94,17 @@ private:
         std::vector<COutPoint> first_inputs;
         //! A block of the chain that spent one of those for another transaction
         const CBlockIndex* spent_in{nullptr};
+        //! It named nothing this node saw when it came (SetAsideUnseen)
+        bool unseen{false};
     };
     Uint256HashMap<SetAside> m_set_aside GUARDED_BY(cs_pendingLocks);
     std::unordered_multimap<uint256, uint256, StaticSaltedHasher> m_set_aside_by_txid GUARDED_BY(cs_pendingLocks);
+    //! The locks that waited in the queue, oldest first: the last MAX_SET_ASIDE are kept
     std::deque<uint256> m_set_aside_order GUARDED_BY(cs_pendingLocks);
+    //! The locks that named nothing this node saw, oldest first: the last MAX_SET_ASIDE_UNSEEN
+    //! are kept. They are a class of their own, so that whoever sends such locks, which
+    //! anyone can, pushes out nothing but such locks.
+    std::deque<uint256> m_set_aside_unseen_order GUARDED_BY(cs_pendingLocks);
     static constexpr size_t MAX_SET_ASIDE{4 * MAX_PENDING_INSTANTSEND_LOCKS};
     static constexpr size_t WAITING_INPUTS_LOOKED_AT{16};
     //! order_is_tidied_later: the caller forgets many, and takes them out of m_set_aside_order in one pass
@@ -164,8 +171,23 @@ public:
 
     /** Whether a transaction that this node tracks as unlocked, in its mempool or in a block without a ChainLock, spends the outpoint. */
     bool UnlockedTxSpends(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
-    /** Whether this node holds a lock for a transaction that is not in a fully confirmed block: stored, or waiting for the transaction, in the queue or set aside. */
-    bool HoldsLockFor(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /**
+     * Whether this node holds, for one of these transactions that is not in a fully confirmed
+     * block, a lock that names something the node sees: stored, or waiting for the transaction
+     * in the queue or set aside from it. (Not one that was set aside as naming nothing the
+     * node saw: a chain of such locks would vouch for itself.)
+     */
+    bool HoldsSeenLockForAny(const Uint256HashSet& txids) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    //! How many locks that named nothing this node saw are kept
+    static constexpr size_t MAX_SET_ASIDE_UNSEEN{256};
+    /**
+     * A lock that came without its transaction and names nothing this node sees
+     * (NetInstantSend::NamesNothingThisNodeSees) is set aside at once, in the short form of
+     * every lock that is set aside and among the last MAX_SET_ASIDE_UNSEEN of its kind. It
+     * counts as known and is joined to its transaction when that comes, as a lock that waited
+     * out the queue is.
+     */
+    void SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool IsLocked(const uint256& txHash) const;
     /** Whether a lock waits for this transaction. in_queue: only one of the queue, not one that was set aside. */

@@ -187,6 +187,16 @@ std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const C
     std::vector<CTxOut> spent_outputs;
     spent_outputs.reserve(tx.vin.size());
     for (const CTxIn& txin : tx.vin) {
+        // Of a block that was connected a moment ago the node has kept what its transactions
+        // spent, if they spend a post-quantum output (PQRecentlySpent): no index is asked,
+        // which may not have the block yet, and no file is read
+        if (const auto recent{WITH_LOCK(::cs_main, {
+                const CTxOut* const found{chainman.ActiveChainstate().m_pq_recently_spent.Find(txin.prevout)};
+                return found != nullptr ? std::optional{*found} : std::nullopt;
+            })}) {
+            spent_outputs.push_back(*recent);
+            continue;
+        }
         uint256 block_hash;
         const CTransactionRef spent{GetTransaction(nullptr, &mempool, txin.prevout.hash, block_hash, chainman.m_blockman)};
         if (spent == nullptr || txin.prevout.n >= spent->vout.size()) return std::nullopt;
@@ -206,8 +216,16 @@ bool InstantSendSigner::IsLostToEcdsaRetirement(const CTransaction& tx) const
     // the block may leave the chain again, and its transaction with it if that is after the
     // retirement. Its lock would then bind nothing, signed by a quorum of which every node
     // takes a lock at its word. What it spends from is in a block too, so the answer is in its
-    // own scripts; where they cannot be run, no lock is made.
-    return RestsOnEcdsaAlone(m_chainman, m_mempool, m_isman, tx, /*in_mempool=*/false).value_or(true);
+    // own scripts; where they cannot be run, no lock is made. (The mempool's record also says
+    // whether it spends an output that is not post-quantum without resting on ECDSA: a lock
+    // of that names such an output, which every node sees in the chain and takes for void.)
+    const uint256 txid{tx.GetHash()};
+    if (const auto known{m_mined.Get(txid)}) return *known;
+    const auto rests_on_ecdsa_alone{RestsOnEcdsaAlone(m_chainman, m_mempool, m_isman, tx, /*in_mempool=*/false)};
+    // (asked again for every signature of an input that comes in, and each time the
+    // transaction is tried again: the scripts are run once)
+    if (rests_on_ecdsa_alone) m_mined.Put(txid, *rests_on_ecdsa_alone);
+    return rests_on_ecdsa_alone.value_or(true);
 }
 
 bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const
@@ -501,9 +519,6 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
 void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
 {
     if (IsProviderTx(tx)) return;
-    // The signatures for the inputs may have been asked for before the block that made a
-    // retirement foreseeable. The lock is not signed after it.
-    if (IsLostToEcdsaRetirement(tx)) return;
 
     const auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
 
@@ -517,6 +532,10 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
             return;
         }
     }
+    // The signatures for the inputs may have been asked for before the block that made a
+    // retirement foreseeable. The lock is not signed after it. (Asked when the signatures of
+    // all the inputs are here, once, and not for each as it comes in.)
+    if (IsLostToEcdsaRetirement(tx)) return;
 
     LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: got all recovered sigs, creating InstantSendLock\n", __func__,
              tx.GetHash().ToString());

@@ -163,11 +163,13 @@ public:
     /**
      * The shortest grace period before ECDSA is retired that this chain's InstantSend quorums
      * allow: two of their DKG cycles, the mining window of a cycle and the signing offset.
-     * The quorums of the first cycle that begins after the event can sign from the end of its
-     * mining window, and are chosen that many blocks later. With this much between the event
-     * and the retirement, wherever in a cycle the event falls, the quorums of two cycles that
-     * began after it can sign before the retirement, so one failed DKG does not leave a
-     * quorum from before the event signing locks when ECDSA is retired.
+     * The quorums of a cycle are in the chain by the end of its mining window, and a quorum is
+     * chosen for a signature by the chain as it was that many blocks before the tip. With this
+     * much between the event and the retirement, wherever in a cycle the event falls, the
+     * quorums of two cycles that began at or after the event can be chosen at the last tip
+     * before the first block for which ECDSA is retired, and no later than that: one failed
+     * DKG does not leave a quorum from before the event signing locks when ECDSA is retired.
+     * The number is exact, with nothing to spare.
      */
     [[nodiscard]] int MinPQRetirementGrace() const;
 
