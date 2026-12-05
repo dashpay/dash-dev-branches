@@ -123,10 +123,14 @@ static bool PqAuthMatchesState(const pqmn::CAuth& auth, pqmn::Role role, const u
  *  masternode an operator lattice key asks here, against the list of the previous block and
  *  against the list the block has built so far.
  *
- *  Interface for the branch that also has the ChainLock certificates: a departed attester (a
- *  record that left the list and keeps its seat) holds its seat key as a listed masternode
- *  holds its operator key. That set is not in this branch. Its lookup is added in this
- *  function and nowhere else. */
+ *  Interface for the branch that also has the ChainLock certificates, where a record has a seat
+ *  key next to its operator key. The set this function must then answer for is every
+ *  operatorKeyId and every seat key, of listed masternodes and of departed attesters (records
+ *  that left the list and keep their seat). A listed masternode's seat key differs from its
+ *  operatorKeyId once an elliptic curve key has changed the operator key after the seats were
+ *  fixed, and the seat stayed with the key before: that key is still held. Seat keys are not
+ *  in this branch. Their lookup is added in this function and nowhere else, with `self`
+ *  exempt for its own seat key as for its own operator key. */
 static bool IsOperatorPqKeyHeld(const CDeterministicMNList& mn_list, const uint256& key_id, const uint256& self)
 {
     const auto holder{mn_list.GetUniquePropertyMN(PqOperatorKeySlot{key_id})};
