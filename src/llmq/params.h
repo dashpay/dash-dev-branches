@@ -712,10 +712,13 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .minSize = 40,
         .threshold = 30,
 
+        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
+        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
+        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
         .dkgInterval = 24, // one DKG per hour
-        .dkgPhaseBlocks = 2,
-        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 18,
+        .dkgPhaseBlocks = 3,
+        .dkgMiningWindowStart = 15, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 23,
         .dkgBadVotesThreshold = 40,
 
         .signingActiveQuorumCount = 24, // a full day worth of LLMQs
@@ -737,10 +740,13 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .minSize = 50,
         .threshold = 45,
 
+        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
+        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
+        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
         .dkgInterval = 24 * 12, // DKG cycle every 12 hours
-        .dkgPhaseBlocks = 2,
-        .dkgMiningWindowStart = 42, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 50,
+        .dkgPhaseBlocks = 3,
+        .dkgMiningWindowStart = 47, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 55,
         .dkgBadVotesThreshold = 48,
 
         .signingActiveQuorumCount = 32,
@@ -788,10 +794,13 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .minSize = 300,
         .threshold = 240,
 
+        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
+        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
+        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
         .dkgInterval = 24 * 12, // one DKG every 12 hours
-        .dkgPhaseBlocks = 4,
-        .dkgMiningWindowStart = 20, // dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 28,
+        .dkgPhaseBlocks = 20,
+        .dkgMiningWindowStart = 100, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 108,
         .dkgBadVotesThreshold = 300,
 
         .signingActiveQuorumCount = 4, // two days worth of LLMQs
@@ -814,10 +823,13 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .minSize = 350,
         .threshold = 340,
 
+        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
+        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
+        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
         .dkgInterval = 24 * 24, // one DKG every 24 hours
-        .dkgPhaseBlocks = 4,
-        .dkgMiningWindowStart = 20, // dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 48,   // give it a larger mining window to make sure it is mined
+        .dkgPhaseBlocks = 26,
+        .dkgMiningWindowStart = 130, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 158,   // give it a larger mining window to make sure it is mined
         .dkgBadVotesThreshold = 300,
 
         .signingActiveQuorumCount = 4, // four days worth of LLMQs
@@ -840,16 +852,22 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .minSize = 80,
         .threshold = 67,
 
-        .dkgInterval = 24, // one DKG per hour
-        .dkgPhaseBlocks = 2,
-        .dkgMiningWindowStart = 10, // dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 18,
+        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
+        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
+        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
+        // Six phases of five blocks and the blocks in which the commitment is mined do not fit the 24 blocks
+        // between two DKGs of LLMQ_100_67: this type runs one DKG every two hours, and half as many quorums are
+        // a day's worth. Whether Platform takes that is Platform's to say; until it has, this is a placeholder.
+        .dkgInterval = 48, // one DKG every two hours
+        .dkgPhaseBlocks = 5,
+        .dkgMiningWindowStart = 25, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 33,
         .dkgBadVotesThreshold = 80,
 
-        .signingActiveQuorumCount = 24, // a full day worth of LLMQs
+        .signingActiveQuorumCount = 12, // a full day worth of LLMQs
 
-        .keepOldConnections = 25,
-        .keepOldKeys = 24 * 30 * 2, // 2 months of quorums
+        .keepOldConnections = 13,
+        .keepOldKeys = 12 * 30 * 2, // 2 months of quorums
         .recoveryMembers = 50,
         .bls24 = true,
         .dkgPoSePenalty = false,

@@ -166,11 +166,27 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK_EQUAL(base->size, params.size);
         BOOST_CHECK_EQUAL(base->minSize, params.minSize);
         BOOST_CHECK_EQUAL(base->threshold, params.threshold);
-        BOOST_CHECK_EQUAL(base->dkgInterval, params.dkgInterval);
-        BOOST_CHECK_EQUAL(base->dkgPhaseBlocks, params.dkgPhaseBlocks);
-        BOOST_CHECK_EQUAL(base->signingActiveQuorumCount, params.signingActiveQuorumCount);
         BOOST_CHECK_EQUAL(base->useRotation, params.useRotation);
-    }
+        // The phases of a DKG are as long as a member of the shape needs on this curve: those of the type on
+        // BLS12-381 for the shapes of regtest and devnets and for 25 members, longer for 50 and more. A DKG is
+        // six phases and the blocks in which its commitment is mined, and all of it lies between two DKGs.
+        const int phase_blocks{params.size >= 400   ? (params.threshold > 300 ? 26 : 20)
+                               : params.size >= 100 ? 5
+                               : params.size >= 50  ? 3
+                                                    : 2};
+        BOOST_CHECK_EQUAL(params.dkgPhaseBlocks, phase_blocks);
+        BOOST_CHECK(params.dkgPhaseBlocks >= base->dkgPhaseBlocks);
+        BOOST_CHECK_EQUAL(params.dkgMiningWindowStart,
+                          5 * params.dkgPhaseBlocks + (params.useRotation ? params.signingActiveQuorumCount : 0));
+        BOOST_CHECK_EQUAL(params.dkgMiningWindowEnd - params.dkgMiningWindowStart,
+                          base->dkgMiningWindowEnd - base->dkgMiningWindowStart);
+        BOOST_CHECK(params.dkgMiningWindowEnd < params.dkgInterval);
+        // One shape does not fit the time between two DKGs of its type on BLS12-381 and has twice that, with half
+        // as many quorums for the same time
+        const int stretch{params.type == Consensus::LLMQType::LLMQ_100_67_BLS24 ? 2 : 1};
+        BOOST_CHECK_EQUAL(params.dkgInterval, stretch * base->dkgInterval);
+        BOOST_CHECK_EQUAL(params.signingActiveQuorumCount * stretch, base->signingActiveQuorumCount);
+}
     BOOST_CHECK_EQUAL(count, 12U);
     BOOST_CHECK(!Consensus::IsBls24LLMQ(Consensus::LLMQType::LLMQ_NONE));
 }
