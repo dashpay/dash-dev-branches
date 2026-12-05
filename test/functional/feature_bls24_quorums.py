@@ -1052,6 +1052,9 @@ class Bls24QuorumsTest(DashTestFramework):
         node.disconnect_p2ps()
 
         self.log.info("Every commitment that fails its verification ends the connection it came on, as one of BLS12-381 does: nothing is counted")
+        # Every peer of this test connects from the one address, which is asked for four commitments at a tip: a new
+        # tip before the next three, and one more before the last
+        self.generate(node, 1, sync_fun=self.sync_blocks)
         # The verification is two signatures whatever the number of signers. A commitment that differs in a byte
         # costs its sender a signature and a connection
         for secret in (0x5678, 0x9abc, 0xdef0):
@@ -1069,6 +1072,7 @@ class Bls24QuorumsTest(DashTestFramework):
         assert again in peer.commitments
         node.disconnect_p2ps()
         # One that ends inside its signatures is refused by its length, before a key or a signature is read
+        self.generate(node, 1, sync_fun=self.sync_blocks)
         peer = node.add_p2p_connection(CommitmentPeer())
         with node.assert_debug_log(["bytes after its members", "malformed quorum commitment"], unexpected_msgs=["is not valid"]):
             peer.announce(commitment(LLMQ_TEST_BLS24, 0x4444, 0x4444)[:-1])
@@ -1217,14 +1221,15 @@ class Bls24QuorumsTest(DashTestFramework):
         force_finish_mnsync(miner)
 
         # What a node asks the peers that connected to it for is bounded for the node, not for a source: sixteen
-        # commitments that nobody announced to it before, at one tip, and four of them from one peer. What a peer
+        # commitments that nobody announced to it before, at one tip, and four of them from one address. The three
+        # connections above came from this peer's address at this tip: one is left of its four. What a peer
         # announces beyond that is kept for it until the next tip (p2p_bls24_commitment_budget.py)
         announcer = miner.add_p2p_connection(AnnouncingPeer())
         announcer.announce(20)
         announcer.sync_with_ping()
         self.bump_mocktime(5)
         announcer.sync_with_ping()
-        assert_equal(len(announcer.asked), 4)
+        assert_equal(len(announcer.asked), 1)
         miner.disconnect_p2ps()
 
         # The masternodes run the DKG, and the controller has the commitment from them. The miner takes it from
