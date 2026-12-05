@@ -12,6 +12,7 @@
 #include <chainparams.h>
 #include <consensus/validation.h>
 #include <dbwrapper.h>
+#include <deploymentstatus.h>
 #include <evo/assetlocktx.h>
 #include <evo/bls24keytx.h>
 #include <evo/cbtx.h>
@@ -46,6 +47,7 @@
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 #include <util/time.h>
+#include <util/translation.h>
 #include <validationinterface.h>
 #include <versionbits.h>
 
@@ -2623,6 +2625,15 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
     // the shares of the peers and the peers that send nothing).
     LOCK(NetEventsInterface::g_msgproc_mutex);
     BOOST_REQUIRE(llmq::GetBls24State(*m_node.chainman, WITH_LOCK(::cs_main, return m_node.chainman->ActiveTip())).enabled);
+    {
+        // What a node compares when it starts: the switch that the tip's coinbase names with its record. This
+        // tip is from before DIP3, its coinbase has no payload and names none.
+        LOCK(::cs_main);
+        const CBlockIndex* const tip{m_node.chainman->ActiveTip()};
+        BOOST_REQUIRE(!DeploymentActiveAt(*tip, *m_node.chainman, Consensus::DEPLOYMENT_DIP0003));
+        bilingual_str error;
+        BOOST_CHECK(m_node.chainman->CheckBls24Decisions(m_node.chainman->ActiveChainstate(), error));
+    }
 
     BanMan* const banman{Assert(m_node.banman.get())};
     auto* const connman{static_cast<ConnmanTestMsg*>(m_node.connman.get())};

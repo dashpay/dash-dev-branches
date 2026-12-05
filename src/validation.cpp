@@ -7182,7 +7182,8 @@ bool ChainstateManager::CheckBls24Decisions(const Chainstate& chainstate, biling
     CBlock block;
     // Without the block of the tip there is nothing to compare with
     if (!(tip->nStatus & BLOCK_HAVE_DATA) || !m_blockman.ReadBlockFromDisk(block, *tip) || block.vtx.empty()) return true;
-    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    // A coinbase from before DIP3 has no payload, and names no switch
+    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0], /*assert_type=*/false)};
     const int named{cbtx && cbtx->nVersion >= CCbTx::Version::CLSIG_SCHEME ? static_cast<int>(cbtx->bls24SwitchHeight) : 0};
     const int recorded{Bls24SwitchHeight(tip)};
     if (named == recorded) return true;
