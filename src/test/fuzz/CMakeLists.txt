@@ -78,6 +78,7 @@ add_executable(fuzz
   poolresource.cpp
   pow.cpp
   pq.cpp
+  pq_ledger.cpp
   prevector.cpp
   primitives_transaction.cpp
   process_message.cpp
