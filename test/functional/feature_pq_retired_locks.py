@@ -91,6 +91,8 @@ class PQRetiredLocksTest(DashTestFramework):
                             help="A fifth part: after the retirement a package holds a payment that a lock waits for, between what conflicts with it and what spends from both")
         parser.add_argument("--blockfirst", action="store_true",
                             help="A seventh part: a block spends an output, and the lock of another spend of it comes afterwards, in every order with its payment: with ECDSA retired a node does what it does before the retirement")
+        parser.add_argument("--retroactive", action="store_true",
+                            help="An eighth part: once a retirement is foreseen, masternodes make no lock for a payment through ECDSA alone that they find in a block, as they make none for it in the mempool")
         parser.add_argument("--waited", action="store_true",
                             help="A sixth part: a lock reaches two nodes at different heights, and its payment both of them later: what they hold does not depend on when each learned of the lock, before the retirement and after it")
 
@@ -189,6 +191,8 @@ class PQRetiredLocksTest(DashTestFramework):
             self.a_lock_that_waited_longer_at_one_node_than_at_another(coins)
         elif self.options.blockfirst:
             self.a_lock_that_comes_after_a_block_that_spent_its_output(coins)
+        elif self.options.retroactive:
+            self.payments_that_masternodes_find_in_a_block(coins)
         else:
             self.one_chain_after_the_retirement(coins)
 
@@ -1317,6 +1321,65 @@ class PQRetiredLocksTest(DashTestFramework):
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), tip)
             assert n.getrawtransaction(payment, True)["confirmations"] > 0
+
+    def payments_that_masternodes_find_in_a_block(self, coins):
+        """Masternodes sign a lock for every transaction of a block that has neither a lock nor a
+        ChainLock. Once a retirement is foreseen they sign none for a transaction that the
+        retirement makes invalid: the block may leave the chain again, and if that is after the
+        retirement the transaction can be in no block any more. Its lock would bind nothing, signed
+        by a quorum of which every node takes a lock at its word. In the mempool the record of the
+        transaction says so; of a transaction in a block the masternode asks the same, by what it
+        noted while the transaction was in its mempool, or by the scripts."""
+        node, miner = self.nodes[0], self.nodes[REBUILT]
+        holders = [n for n in self.nodes if n is not miner]
+        two_leaf = node.pqgetnewaddress("", "fallback")
+        prepared = [coin for pair in coins for coin in pair]
+        node.lockunspent(False, prepared)
+        two_leaf_coins = [self.coin_of(node.sendtoaddress(two_leaf, 3), two_leaf) for _ in range(2)]
+        node.lockunspent(True, prepared)
+        self.bump_mocktime(10 * 60 + 1)
+        self.mine(node)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash(), timeout=60)
+        # Signed while no retirement is in sight: the wallet spends that address through its ECDSA leaf
+        seen_in_mempools_hex, only_in_a_block_hex = [self.spend_again(coin) for coin in two_leaf_coins]
+        for raw in (seen_in_mempools_hex, only_in_a_block_hex):
+            assert len(node.decoderawtransaction(raw)["vin"][0]["scriptSig"]["hex"]) < 1000
+        post_quantum_hex = self.spend_again(coins[0][1])
+
+        self.spend_tripwire()
+        self.mine(node)
+        assert_equal((node.getpqinfo()["instantsend_cutoff"], node.getpqinfo()["ecdsa_retired"]), (True, False))
+        self.without_chainlocks(True)
+
+        self.log.info("A payment through an ECDSA leaf is in every mempool, without a lock; a miner that is apart mines it with another like it and a post-quantum payment that no masternode has seen")
+        seen_in_mempools = node.sendrawtransaction(seen_in_mempools_hex)
+        self.sync_mempools()
+        self.cut_off(REBUILT)
+        only_in_a_block = miner.sendrawtransaction(only_in_a_block_hex)
+        post_quantum = miner.sendrawtransaction(post_quantum_hex)
+        # A miner takes a payment without a lock when it has had it for ten minutes
+        self.bump_mocktime(10 * 60 + 1)
+        assert_equal([self.has_lock(n, seen_in_mempools) for n in holders], [False] * len(holders))
+        block = self.generate(miner, 1, sync_fun=self.no_op)[0]
+        assert_equal(sorted(miner.getblock(block)["tx"][1:]), sorted([seen_in_mempools, only_in_a_block, post_quantum]))
+        assert miner.getblockcount() < node.getpqinfo()["retirement_height"] - 1
+        self.reconnect(REBUILT)
+        self.sync_blocks()
+
+        self.log.info("The masternodes lock the post-quantum payment they found in the block, and neither of the other two")
+        self.wait_for_lock_on(self.nodes, post_quantum)
+        for _ in range(5):
+            self.bump_mocktime(1)
+            time.sleep(1)
+        for n in self.nodes:
+            n.syncwithvalidationinterfacequeue()
+            assert_equal([self.has_lock(n, txid) for txid in (seen_in_mempools, only_in_a_block, post_quantum)], [False, False, True])
+
+        self.without_chainlocks(False)
+        # Masternodes sign a ChainLock over a transaction without a lock when they have known it for ten minutes
+        self.bump_mocktime(10 * 60 + 1)
+        self.mine(node)
+        self.one_chain()
 
     def a_reorganisation_across_the_retirement(self, coins):
         node, late = self.nodes[0], self.nodes[REBUILT]

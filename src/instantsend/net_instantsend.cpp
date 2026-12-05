@@ -560,23 +560,7 @@ void NetInstantSend::NoteRestsOnEcdsaAlone(const uint256& txid)
 
 std::optional<bool> NetInstantSend::RestsOnEcdsaAlone(const CTransaction& tx, bool in_mempool) const
 {
-    if (in_mempool) {
-        if (const auto fact{WITH_LOCK(m_mempool.cs, return m_mempool.RestsOnEcdsaAlone(tx.GetHash()))}) return fact;
-    }
-    // What the mempool said of it while it was there, if this node had it there
-    if (const auto fact{m_is_manager.NotedRestsOnEcdsaAlone(tx.GetHash())}) return fact;
-    // A transaction that this node has only in a block: the same fact is in the transaction
-    // itself, in what each of its inputs reveals, and the node reads it by running the scripts
-    // against the outputs the transaction spends
-    std::vector<CTxOut> spent_outputs;
-    spent_outputs.reserve(tx.vin.size());
-    for (const CTxIn& txin : tx.vin) {
-        uint256 block_hash;
-        const CTransactionRef spent{GetTransaction(nullptr, &m_mempool, txin.prevout.hash, block_hash, m_chainman.m_blockman)};
-        if (spent == nullptr || txin.prevout.n >= spent->vout.size()) return std::nullopt;
-        spent_outputs.push_back(spent->vout[txin.prevout.n]);
-    }
-    return ::RestsOnEcdsaAlone(m_chainman, tx, std::move(spent_outputs));
+    return instantsend::RestsOnEcdsaAlone(m_chainman, m_mempool, m_is_manager, tx, in_mempool);
 }
 
 llmq::CInstantSendManager::LockedOutput NetInstantSend::ChainOutputAtTip(const COutPoint& outpoint, const instantsend::InstantSendLock* held_against) const

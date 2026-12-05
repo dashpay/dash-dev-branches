@@ -11,6 +11,8 @@
 #include <sync.h>
 #include <threadsafety.h>
 
+#include <optional>
+
 class CMasternodeSync;
 class ChainstateManager;
 class CSporkManager;
@@ -30,6 +32,15 @@ class CQuorumManager;
 } // namespace llmq
 
 namespace instantsend {
+/**
+ * Whether an input of the transaction rests on ECDSA signatures alone, as far as this node can
+ * tell: what its mempool recorded when it ran the scripts (in_mempool), what it noted of a
+ * transaction it tracks, or, for a transaction that the node has only in a block, what the
+ * scripts show when they are run now against the outputs it spends. Nothing if it cannot tell.
+ */
+std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTxMemPool& mempool, const llmq::CInstantSendManager& isman,
+                                      const CTransaction& tx, bool in_mempool);
+
 
 class InstantSendSigner final : public llmq::CRecoveredSigsListener
 {

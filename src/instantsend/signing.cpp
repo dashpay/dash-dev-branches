@@ -173,9 +173,41 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
     }
 }
 
+std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTxMemPool& mempool, const llmq::CInstantSendManager& isman,
+                                      const CTransaction& tx, bool in_mempool)
+{
+    if (in_mempool) {
+        if (const auto fact{WITH_LOCK(mempool.cs, return mempool.RestsOnEcdsaAlone(tx.GetHash()))}) return fact;
+    }
+    // What the mempool said of it while it was there, if this node had it there
+    if (const auto fact{isman.NotedRestsOnEcdsaAlone(tx.GetHash())}) return fact;
+    // A transaction that this node has only in a block: the same fact is in the transaction
+    // itself, in what each of its inputs reveals, and the node reads it by running the scripts
+    // against the outputs the transaction spends
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(tx.vin.size());
+    for (const CTxIn& txin : tx.vin) {
+        uint256 block_hash;
+        const CTransactionRef spent{GetTransaction(nullptr, &mempool, txin.prevout.hash, block_hash, chainman.m_blockman)};
+        if (spent == nullptr || txin.prevout.n >= spent->vout.size()) return std::nullopt;
+        spent_outputs.push_back(spent->vout[txin.prevout.n]);
+    }
+    return ::RestsOnEcdsaAlone(chainman, tx, std::move(spent_outputs));
+}
+
 bool InstantSendSigner::IsLostToEcdsaRetirement(const CTransaction& tx) const
 {
-    return pqsig::IsInstantSendCutoffAtTip() && WITH_LOCK(m_mempool.cs, return m_mempool.LockIsVoidAtEcdsaRetirement(tx.GetHash()));
+    if (!pqsig::IsInstantSendCutoffAtTip()) return false;
+    {
+        LOCK(m_mempool.cs);
+        if (m_mempool.exists(tx.GetHash())) return m_mempool.LockIsVoidAtEcdsaRetirement(tx.GetHash());
+    }
+    // A transaction that is in a block and no longer in the mempool is asked the same question:
+    // the block may leave the chain again, and its transaction with it if that is after the
+    // retirement. Its lock would then bind nothing, signed by a quorum of which every node
+    // takes a lock at its word. What it spends from is in a block too, so the answer is in its
+    // own scripts; where they cannot be run, no lock is made.
+    return RestsOnEcdsaAlone(m_chainman, m_mempool, m_isman, tx, /*in_mempool=*/false).value_or(true);
 }
 
 bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const
@@ -185,7 +217,7 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
     // spends from such a transaction in the mempool: if no block takes them before then, none
     // ever can, and whoever paid has every block until then to see to that. What was recorded
     // of each when the mempool accepted it says whether it is one; a transaction that is
-    // already in a block is not asked.
+    // already in a block is asked by its scripts.
     if (IsLostToEcdsaRetirement(tx)) {
         if (printDebug) {
             LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked, a retirement of ECDSA-only spending is foreseen\n", __func__,
