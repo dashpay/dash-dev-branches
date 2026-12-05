@@ -7,7 +7,9 @@
 
 #include <dbwrapper.h>
 #include <interfaces/chain.h>
+#include <serialize.h>
 #include <tinyformat.h>
+#include <uint256.h>
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
@@ -41,6 +43,15 @@ struct IndexSummary {
 class BaseIndex : public CValidationInterface
 {
 protected:
+    struct PQTip {
+        uint256 hash;
+        int32_t height{0};
+        //! The first height post-quantum outputs are active at on the chain of the block, or -1
+        int32_t active_since{-1};
+
+        SERIALIZE_METHODS(PQTip, obj) { READWRITE(obj.hash, obj.height, obj.active_since); }
+    };
+
     /**
      * The database stores a block locator of the chain the database is synced to
      * so that the index can efficiently determine the point it last stopped at.
@@ -65,9 +76,15 @@ protected:
         std::optional<uint256> ReadUncommittedTip() const;
         void WriteUncommittedTip(CDBBatch& batch, const uint256& block_hash);
         void EraseUncommittedTip(CDBBatch& batch);
+
+        /// See TracksPQTip().
+        std::optional<PQTip> ReadPQTip() const;
+        void WritePQTip(CDBBatch& batch, const PQTip& tip);
     };
 
 private:
+    [[nodiscard]] bool CheckPQTip(const CBlockIndex* resume) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     /// Whether the index has been initialized or not.
     std::atomic<bool> m_init{false};
     /// Whether the index is in sync with the main chain. The flag is flipped
@@ -158,6 +175,20 @@ protected:
     /// interrupted between blocks then never leaves the committed locator above erased entries.
     [[nodiscard]] bool RewindBlockByBlock(const CBlockIndex* current_tip, const CBlockIndex* new_tip,
                                           const std::function<bool(const CBlockIndex* pindex, CDBBatch& batch)>& rewind_block);
+
+    /// Whether the index files post-quantum outputs under their addresses. Such an index writes eagerly, and on a
+    /// chain that schedules those outputs it records, with every block's entries (PQTipAt() in the batch of
+    /// CustomAppend()) and with every block taken back (RewindBlockByBlock()), the block its entries now end at and
+    /// the height the outputs are active from there. Init() then resumes from that block or from one below it, under
+    /// the same schedule. Anything else means that something which knows no such outputs, or other ones, wrote to
+    /// the index in between: another version, or this one started without their schedule or with another. If the
+    /// outputs are active at either block the index does not hold what it should for their addresses, and Init()
+    /// fails and says how to rebuild it.
+    virtual bool TracksPQTip() const { return false; }
+
+    /// What a TracksPQTip() index records when its entries end at block. Nothing on a chain that does not schedule
+    /// post-quantum outputs.
+    std::optional<PQTip> PQTipAt(const CBlockIndex* block) const;
 
     virtual DB& GetDB() const = 0;
 

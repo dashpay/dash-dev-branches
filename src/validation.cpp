@@ -45,6 +45,7 @@
 #include <primitives/transaction.h>
 #include <script/script.h>
 #include <script/sigcache.h>
+#include <script/solver.h>
 #include <tinyformat.h>
 #include <txdb.h>
 #include <txmempool.h>
@@ -1380,11 +1381,15 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
         ::g_stats_client->count("transactions.sigOps", entry->GetSigOpCount(), 1.0f);
     }
 
+    const PQIndexHeight pq_height{m_pool.m_address_index_enabled || m_pool.m_spent_index_enabled ?
+                                      PQOutputsActiveSince(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman) :
+                                      std::nullopt};
+
     // Add memory address index
-    m_pool.addAddressIndex(*entry, m_view);
+    m_pool.addAddressIndex(*entry, m_view, pq_height);
 
     // Add memory spent index
-    m_pool.addSpentIndex(*entry, m_view);
+    m_pool.addSpentIndex(*entry, m_view, pq_height);
 
     // trim mempool and check if tx was trimmed
     // If we are validating a package, don't trim here because we could evict a previous transaction
@@ -4027,6 +4032,12 @@ public:
         return blocksConnected;
     }
 };
+
+std::optional<int> PQOutputsActiveSince(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    if (!ArePQOutputsKnown() || !DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQ)) return std::nullopt;
+    return chainman.VersionBitsCacheFor(pindexPrev).StateSinceHeight(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_PQ);
+}
 
 bool ChainstateManager::DropStalePQTripwireMarks(bilingual_str& error)
 {

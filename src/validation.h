@@ -1448,6 +1448,12 @@ bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::Re
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+/**
+ * The first height at which post-quantum outputs are active on the chain of pindexPrev, if they
+ * are active for the block built on it. The indexes ask from their own threads, without cs_main.
+ */
+std::optional<int> PQOutputsActiveSince(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
+
 template<typename DEP>
 bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)
 {

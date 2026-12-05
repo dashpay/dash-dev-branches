@@ -500,7 +500,7 @@ void CTxMemPool::addUnchecked(const CTxMemPoolEntry &entry, setEntries &setAnces
     );
 }
 
-void CTxMemPool::addAddressIndex(const CTxMemPoolEntry& entry, const CCoinsViewCache& view)
+void CTxMemPool::addAddressIndex(const CTxMemPoolEntry& entry, const CCoinsViewCache& view, const PQIndexHeight& pq_height)
 {
     if (!m_address_index_enabled) return;
 
@@ -515,9 +515,9 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry& entry, const CCoinsViewC
         const CTxOut &prevout = coin.out;
 
         AddressType address_type{AddressType::UNKNOWN};
-        uint160 address_bytes;
+        uint256 address_bytes;
 
-        if (!AddressBytesFromScript(prevout.scriptPubKey, address_type, address_bytes)) {
+        if (!AddressBytesFromScript(prevout.scriptPubKey, address_type, address_bytes, IsPQIndexed(pq_height, coin.nHeight))) {
             continue;
         }
 
@@ -531,9 +531,9 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry& entry, const CCoinsViewC
         const CTxOut &out = tx.vout[k];
 
         AddressType address_type{AddressType::UNKNOWN};
-        uint160 address_bytes;
+        uint256 address_bytes;
 
-        if (!AddressBytesFromScript(out.scriptPubKey, address_type, address_bytes)) {
+        if (!AddressBytesFromScript(out.scriptPubKey, address_type, address_bytes, pq_height.has_value())) {
             continue;
         }
 
@@ -570,7 +570,7 @@ void CTxMemPool::removeAddressIndex(const uint256 txhash)
     }
 }
 
-void CTxMemPool::addSpentIndex(const CTxMemPoolEntry& entry, const CCoinsViewCache& view)
+void CTxMemPool::addSpentIndex(const CTxMemPoolEntry& entry, const CCoinsViewCache& view, const PQIndexHeight& pq_height)
 {
     if (!m_spent_index_enabled) return;
 
@@ -586,9 +586,9 @@ void CTxMemPool::addSpentIndex(const CTxMemPoolEntry& entry, const CCoinsViewCac
         const CTxOut &prevout = coin.out;
 
         AddressType address_type{AddressType::UNKNOWN};
-        uint160 address_bytes;
+        uint256 address_bytes;
 
-        if (!AddressBytesFromScript(prevout.scriptPubKey, address_type, address_bytes)) {
+        if (!AddressBytesFromScript(prevout.scriptPubKey, address_type, address_bytes, IsPQIndexed(pq_height, coin.nHeight))) {
             continue;
         }
 

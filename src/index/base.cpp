@@ -14,6 +14,7 @@
 #include <node/context.h>
 #include <node/database_args.h>
 #include <node/interface_ui.h>
+#include <script/solver.h>
 #include <tinyformat.h>
 #include <util/thread.h>
 #include <util/translation.h>
@@ -27,6 +28,7 @@ using node::PruneLockInfo;
 
 constexpr uint8_t DB_BEST_BLOCK{'B'};
 constexpr uint8_t DB_UNCOMMITTED_TIP{'U'};
+constexpr uint8_t DB_PQ_TIP{'Q'};
 
 constexpr auto SYNC_LOG_INTERVAL{30s};
 constexpr auto SYNC_LOCATOR_WRITE_INTERVAL{30s};
@@ -91,6 +93,18 @@ void BaseIndex::DB::EraseUncommittedTip(CDBBatch& batch)
     batch.Erase(DB_UNCOMMITTED_TIP);
 }
 
+std::optional<BaseIndex::PQTip> BaseIndex::DB::ReadPQTip() const
+{
+    PQTip tip;
+    if (!Read(DB_PQ_TIP, tip)) return std::nullopt;
+    return tip;
+}
+
+void BaseIndex::DB::WritePQTip(CDBBatch& batch, const PQTip& tip)
+{
+    batch.Write(DB_PQ_TIP, tip);
+}
+
 BaseIndex::BaseIndex(std::unique_ptr<interfaces::Chain> chain, std::string name)
     : m_chain{std::move(chain)}, m_name{std::move(name)} {}
 
@@ -138,6 +152,8 @@ bool BaseIndex::Init()
     }
     SetBestBlockIndex(resume_block);
 
+    if (TracksPQTip() && !CheckPQTip(resume_block)) return false;
+
     // Child init
     const CBlockIndex* start_block = m_best_block_index.load();
     if (!CustomInit(start_block ? std::make_optional(interfaces::BlockKey{start_block->GetBlockHash(), start_block->nHeight}) : std::nullopt)) {
@@ -150,6 +166,37 @@ bool BaseIndex::Init()
     m_synced = start_block == active_chain.Tip();
     m_init = true;
     return true;
+}
+
+std::optional<BaseIndex::PQTip> BaseIndex::PQTipAt(const CBlockIndex* block) const
+{
+    if (!ArePQOutputsKnown()) return std::nullopt;
+    return PQTip{block->GetBlockHash(), block->nHeight, PQOutputsActiveSince(block->pprev, m_chainstate->m_chainman).value_or(-1)};
+}
+
+bool BaseIndex::CheckPQTip(const CBlockIndex* resume) const
+{
+    AssertLockHeld(::cs_main);
+    if (!ArePQOutputsKnown() || !resume) return true;
+
+    const auto recorded{GetDB().ReadPQTip()};
+    const CBlockIndex* const tip{recorded ? m_chainstate->m_blockman.LookupBlockIndex(recorded->hash) : nullptr};
+    // No index holds anything of the genesis block
+    const auto active_at{[&](const CBlockIndex* block) {
+        return block && block->nHeight > 0 && PQTipAt(block)->active_since >= 0;
+    }};
+    // The entries of a block are on disk before anything says the index is synced to it. A recorded block that
+    // the block index lost was never flushed, and is above everything that was.
+    const bool resumes_where_it_ended{tip ? tip->GetAncestor(resume->nHeight) == resume : recorded && resume->nHeight < recorded->height};
+    const bool same_schedule{!tip || PQTipAt(tip)->active_since == recorded->active_since};
+    if (resumes_where_it_ended && same_schedule) return true;
+    if (!active_at(resume) && !active_at(tip) && (!recorded || recorded->active_since < 0)) return true;
+
+    return InitError(strprintf(Untranslated("%s: this index was written, for blocks in which post-quantum outputs are active, by a version "
+                                            "that does not index them, or on a start without their schedule or with another. What "
+                                            "it holds for post-quantum addresses is not right. Rebuild it: delete the directory %s "
+                                            "and start again."),
+                               GetName(), fs::quoted(fs::PathToString(gArgs.GetDataDirNet() / "indexes" / fs::u8path(GetName())))));
 }
 
 static const CBlockIndex* NextSyncBlock(const CBlockIndex* pindex_prev, CChain& chain) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
@@ -317,6 +364,7 @@ bool BaseIndex::RewindBlockByBlock(const CBlockIndex* current_tip, const CBlockI
     for (const CBlockIndex* pindex = current_tip; pindex != new_tip; pindex = pindex->pprev) {
         CDBBatch batch(GetDB());
         if (!rewind_block(pindex, batch)) return false;
+        if (const auto pq_tip{TracksPQTip() ? PQTipAt(pindex->pprev) : std::nullopt}) GetDB().WritePQTip(batch, *pq_tip);
         WriteRewindLocator(batch, pindex->pprev);
         if (!GetDB().WriteBatch(batch)) return false;
     }

@@ -83,6 +83,7 @@ src/spork.*
 src/stacktraces.*
 src/stats/*.cpp
 src/stats/*.h
+src/test/addressindex_tests.cpp
 src/test/block_reward_reallocation_tests.cpp
 src/test/bls_*.cpp
 src/test/coinjoin_*.cpp

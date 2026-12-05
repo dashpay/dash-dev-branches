@@ -180,11 +180,12 @@ class PQAddressRPCTest(BitcoinTestFramework):
             assert_equal(results["decodescript"]["type"], "pqmerkleroot")
             assert_equal(results["decodescript"]["address"], PQ_ADDRESS)
             assert_equal(results["decoderawtransaction"]["vout"][0]["scriptPubKey"]["address"], PQ_ADDRESS)
-            # The address index holds key hashes and script hashes and nothing else
-            for name in ("getaddressbalance", "getaddressbalance#1", "getaddressutxos", "getaddressdeltas", "getaddresstxids"):
-                assert_equal(results[name].error, {"code": -5, "message": "Invalid address"})
-            # This one looks for the index before it looks at the address
-            assert_equal(results["getaddressmempool"].error["code"], -5 if node is indexed else -1)
+            # The address index takes it, where there is one
+            for name in ("getaddressbalance", "getaddressbalance#1", "getaddressutxos", "getaddressdeltas", "getaddresstxids", "getaddressmempool"):
+                if node is indexed:
+                    assert not isinstance(results[name], JSONRPCException), f"{name}: {results[name]}"
+                else:
+                    assert_equal(results[name].error, {"code": -1, "message": "Address index is not enabled. Start with -addressindex to enable."})
             # Paying it works by every route
             for name in ("createrawtransaction", "createpsbt", "walletcreatefundedpsbt", "fundrawtransaction", "fundrawtransaction#1",
                          "sendtoaddress", "sendmany", "send", "generatetoaddress", "generateblock", "getdescriptorinfo",
@@ -208,6 +209,10 @@ class PQAddressRPCTest(BitcoinTestFramework):
         scan = indexed.scantxoutset("start", [descriptor])
         assert scan["total_amount"] > Decimal(3)
         assert all(u["scriptPubKey"] == PQ_SCRIPT for u in scan["unspents"])
+        # and the address index has the same outputs
+        assert_equal({(u["txid"], u["outputIndex"], u["satoshis"]) for u in indexed.getaddressutxos(PQ_ADDRESS)},
+                     {(u["txid"], u["vout"], int(u["amount"] * COIN)) for u in scan["unspents"]})
+        assert_equal(indexed.getaddressbalance(PQ_ADDRESS)["balance"], int(scan["total_amount"] * COIN))
 
         self.log.info("The scan of a UTXO snapshot that a chain needs before it schedules the outputs finds the same")
         snapshot = indexed.datadir_path / "utxo.dat"
