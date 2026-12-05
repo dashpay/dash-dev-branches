@@ -186,6 +186,10 @@ public:
     {
         return nPoSeBanHeight != -1;
     }
+    //! Whether quorums may draw this masternode: what a simplified list entry says as isValid, what selection
+    //! takes, and what the share of keys on BLS24-509 is counted over, so that a light client counts what a node
+    //! counts. A rule that excludes more masternodes from quorums belongs here and nowhere else.
+    bool IsQuorumSelectable() const { return !IsBanned(); }
     void Revive(int nRevivedHeight)
     {
         nPoSePenalty = 0;

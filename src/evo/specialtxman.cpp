@@ -118,7 +118,8 @@ CSpecialTxProcessor::Bls24SwitchStatus CSpecialTxProcessor::GetBls24SwitchStatus
 
     const bool count_evo{m_consensus_params.llmqTypePlatformBls24 != Consensus::LLMQType::LLMQ_NONE};
     status.withdrawals_ready = !count_evo || llmq::CanSwitchPlatformToBls24(m_chainman, pindexPrev);
-    m_dmnman.GetListForBlock(pindexPrev).ForEachMN(/*onlyValid=*/true, [&](const auto& dmn) {
+    m_dmnman.GetListForBlock(pindexPrev).ForEachMN(/*onlyValid=*/false, [&](const auto& dmn) {
+        if (!dmn.pdmnState->IsQuorumSelectable()) return;
         const bool has_key{dmn.pdmnState->HasBls24OperatorKey()};
         ++status.valid;
         if (has_key) ++status.registered;
