@@ -7,7 +7,6 @@
 
 #include <bls/bls.h>
 #include <checkqueue.h>
-#include <common/bloom.h>
 #include <kernel/cs_main.h> // IWYU pragma: export
 #include <llmq/cache.h>
 #include <llmq/params.h>
@@ -117,9 +116,12 @@ private:
     //! Commitments of BLS24-509 from peers that failed their verification, by the hash of their bytes, so that
     //! the same bytes are not asked for and verified again with every connection that announces them
     //! (PeerManagerImpl::AlreadyHave). The bytes name the quorum, and a quorum's members and their keys do not
-    //! change: what failed fails again. The filter forgets its oldest entries, each of which cost its sender a
-    //! connection, and it knows nothing of a commitment that differs in a byte.
-    mutable CRollingBloomFilter m_refused_commitments GUARDED_BY(minableCommitmentsCs){2000, 0.000001};
+    //! change: what failed fails again. The last MAX_REFUSED_COMMITMENTS of them are kept, each of which cost its
+    //! sender a connection; a commitment that differs in a byte is another.
+    static constexpr size_t MAX_REFUSED_COMMITMENTS{2000};
+    Uint256HashSet m_refused_commitments GUARDED_BY(minableCommitmentsCs);
+    std::deque<uint256> m_refused_commitments_order GUARDED_BY(minableCommitmentsCs);
+    void RememberRefusedCommitment(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(!minableCommitmentsCs);
 
     // Cache the block in which a commitment was mined. Membership in a
     // particular chain is checked on every call so reorgs need no cache flush.
