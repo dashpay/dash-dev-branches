@@ -910,7 +910,7 @@ private:
         EXCLUSIVE_LOCKS_REQUIRED(cs_main, pool.cs);
     void SetAttestationUpdateAside(const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     /** Offers the mempool what was set aside, at the tip the node was on its way to. */
-    void ReofferAttestationUpdates() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    void ReofferAttestationUpdates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Removes from the mempool what a rule of the bls24 deployment no longer admits for the
      *  block after `tip`: EHF signals and asset unlocks of the other curve than the one that

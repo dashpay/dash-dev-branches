@@ -478,7 +478,9 @@ void Chainstate::SetAttestationUpdateAside(const CTransactionRef& tx)
 void Chainstate::ReofferAttestationUpdates()
 {
     AssertLockHeld(::cs_main);
-    AssertLockHeld(m_mempool->cs);
+    // Not asserted: a chainstate that completes a snapshot's validation in this step was given
+    // its mempool after the step's caller took the locks
+    LOCK(m_mempool->cs);
     if (m_attestation_updates_aside.empty()) return;
     // As in MaybeUpdateMempoolForReorg: the notification that moves the list comes after this
     m_special_tx.UpdatedMNListTip(m_chain.Tip());
@@ -573,10 +575,12 @@ void Chainstate::RemoveTxsConflictingWithLocks(const CBlockIndex& tip)
     // lock on another spend of its inputs did not bind must not wait where the lock does: a block
     // with it is invalid there.
     const int switch_height{m_chainman.InstantSendSwitchHeight(&tip)};
+    // As where a transaction enters the mempool: a lock decides nothing about a locked masternode collateral
+    const auto locked_collateral{m_special_tx.LockedCollateralFilter(&tip)};
     std::vector<CTransactionRef> to_remove;
     for (const auto& entry : m_mempool->mapTx) {
         if (instantsend::HasLockInputs(entry.GetTx()) &&
-            m_isman->ConflictingISLockIfAny(entry.GetTx(), switch_height, tip.nHeight + 1)) {
+            m_isman->ConflictingISLockIfAny(entry.GetTx(), switch_height, tip.nHeight + 1, /*disregard=*/{}, locked_collateral)) {
             to_remove.push_back(entry.GetSharedTx());
         }
     }
@@ -1241,7 +1245,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // that such a spend has, as a second spend of the coins would
     if (m_isman != nullptr) {
         if (const auto restricted{m_special_tx.RestrictedCollateral(tx, m_active_chainstate.m_chain.Tip())}) {
-            if (const auto islock{m_isman->GetLockSpending(*restricted)}) {
+            if (const auto islock{m_isman->GetLockSpending(*restricted, m_active_chainstate.m_chainman.InstantSendSwitchHeight(lock_tip),
+                                                           lock_tip ? lock_tip->nHeight + 1 : 0, disregard_lock)}) {
                 LogPrintf("ERROR: AcceptToMemoryPool : Transaction %s sets a withdrawal address for collateral %s, "
                           "which locked TX %s spends\n",
                           hash.ToString(), restricted->ToStringShort(), islock->txid.ToString());
@@ -3941,7 +3946,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
             for (const auto& tx : block.vtx) {
                 const auto restricted{RestrictedCollateral(*tx, mnlist_updates.old_list)};
                 if (!restricted) continue;
-                const auto islock{m_isman->GetLockSpending(*restricted)};
+                const auto islock{m_isman->GetLockSpending(*restricted, lock_switch_height, pindex->nHeight, disregard_lock)};
                 if (!islock ||
                     std::ranges::any_of(block.vtx, [&](const auto& other) { return other->GetHash() == islock->txid; })) {
                     continue;
@@ -8580,7 +8585,7 @@ bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlo
         block.vtx.empty() || block.vtx[0]->nType != TRANSACTION_COINBASE) {
         return true;
     }
-    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    const auto cbtx{DecodeCbTxPayload(*block.vtx[0])};
     if (!cbtx || !cbtx->HasChainLockScheme()) return true;
     if (cbtx->bls24SwitchHeight == static_cast<uint32_t>(index.nHeight + consensus.nBls24SwitchWindow)) {
         return RecordBls24Decision(index, static_cast<int>(cbtx->bls24SwitchHeight));
@@ -8619,7 +8624,8 @@ bool ChainstateManager::CheckBls24Decisions(const Chainstate& chainstate, biling
     CBlock block;
     // Without the block of the tip there is nothing to compare with
     if (!(tip->nStatus & BLOCK_HAVE_DATA) || !m_blockman.ReadBlockFromDisk(block, *tip) || block.vtx.empty()) return true;
-    const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
+    // The tip may be a block from before coinbases had a payload
+    const auto cbtx{DecodeCbTxPayload(*block.vtx[0])};
     const int named{cbtx && cbtx->HasChainLockScheme() ? static_cast<int>(cbtx->bls24SwitchHeight) : 0};
     const int recorded{Bls24SwitchHeight(tip)};
     if (named == recorded) return true;

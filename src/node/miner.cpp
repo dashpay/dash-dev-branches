@@ -552,7 +552,10 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
             if (auto* isman{m_chainstate.m_isman}; isman != nullptr) {
                 if (const auto restricted{
                         m_chainstate.m_special_tx.RestrictedCollateral(it->GetTx(), m_chainstate.m_chain.Tip())};
-                    restricted && isman->GetLockSpending(*restricted) != nullptr) {
+                    restricted &&
+                    isman->GetLockSpending(*restricted,
+                                           llmq::GetInstantSendSwitchHeight(m_chainstate.m_chainman, m_chainstate.m_chain.Tip()),
+                                           nHeight) != nullptr) {
                     return false;
                 }
             }

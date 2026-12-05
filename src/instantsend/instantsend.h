@@ -248,8 +248,10 @@ public:
     /** Inputs for which a lock decides nothing (locked masternode collaterals). Another type than
      *  DisregardLock, so that neither can be given in the place of the other. */
     using ExemptInput = std::function<bool(const COutPoint& outpoint)>;
-    //! The lock, if any, on a transaction that spends this outpoint
-    instantsend::InstantSendLockPtr GetLockSpending(const COutPoint& outpoint) const;
+    //! The lock, if any, on a transaction that spends this outpoint and binds a block of that height:
+    //! by the same rules as GetConflictingLock()
+    instantsend::InstantSendLockPtr GetLockSpending(const COutPoint& outpoint, int switch_height, int block_height,
+                                                    const DisregardLock& disregard = {}) const;
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {},
                                                        const ExemptInput& exempt = {}) const;
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, int switch_height, int block_height,

@@ -430,6 +430,7 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         if (ret == nullptr || (!IsFinalVersion(ret->nVersion) && IsFinalVersion(islock->nVersion))) ret = islock;
         if (!both_curves) break;
     }
+    if (ret != nullptr) return ret;
     // One that waited longer than the queue lets a lock wait with ECDSA retired
     std::vector<uint256> set_aside_for_it;
     const auto [first, last]{m_set_aside_by_txid.equal_range(tx->GetHash())};
@@ -449,9 +450,9 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         ForgetSetAside(hash);
         if (!as_it_came) continue;
         pendingInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{/*node_id=*/-1, islock}).first->second.verified = true;
-        if (ret == nullptr || (!IsFinalVersion(ret->nVersion) && IsFinalVersion(islock->nVersion))) ret = islock;
+        return islock;
     }
-    return ret;
+    return nullptr;
 }
 
 void CInstantSendManager::AddNonLockedTx(const CTransactionRef& tx, const CBlockIndex* pindexMined)
@@ -928,10 +929,20 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
     return nullptr;
 }
 
-instantsend::InstantSendLockPtr CInstantSendManager::GetLockSpending(const COutPoint& outpoint) const
+instantsend::InstantSendLockPtr CInstantSendManager::GetLockSpending(const COutPoint& outpoint, int switch_height,
+                                                                     int block_height, const DisregardLock& disregard) const
 {
     if (!IsInstantSendEnabled()) return nullptr;
-    return db.GetInstantSendLockByInput(outpoint);
+    if (const auto islock{db.GetInstantSendLockByInput(outpoint)};
+        islock != nullptr && Binds(islock->nVersion, switch_height, block_height) && !(disregard && disregard(outpoint, *islock))) {
+        return islock;
+    }
+    if (KeptLocksBind(switch_height, block_height)) {
+        if (const auto kept{db.GetKeptLockByInput(outpoint)}; kept != nullptr && !(disregard && disregard(outpoint, *kept))) {
+            return kept;
+        }
+    }
+    return nullptr;
 }
 
 CInstantSendManager::LockedOutput CInstantSendManager::KindOfLockedOutput(const CScript& script_pub_key)

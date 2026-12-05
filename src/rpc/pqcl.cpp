@@ -976,10 +976,13 @@ std::optional<pqattest::CChainLockCert> ResolveProof(const NodeContext& node, co
                                                      const std::string& proof_hex, bool& is_proof)
 {
     is_proof = false;
-    // A BLS signature is 96 bytes; anything else in its place is a certificate or the hash of one.
-    if (!IsHex(proof_hex) || proof_hex.size() == 2 * CBLSSignature::SerSize) return std::nullopt;
-    is_proof = true;
+    // A BLS signature is 96 bytes, or 64 of BLS24-509; in its place can stand a certificate or the hash of one.
+    if (!IsHex(proof_hex) || proof_hex.size() == 2 * CBLSSignature::SerSize ||
+        proof_hex.size() == 2 * CBLSSignature::Bls24SerSize) {
+        return std::nullopt;
+    }
     if (proof_hex.size() == 2 * uint256::size()) {
+        is_proof = true;
         const uint256 proof_hash{uint256S(proof_hex)};
         pqattest::Manager& manager{EnsureManager(node)};
         auto cert{manager.GetCertificate(proof_hash)};
@@ -987,7 +990,10 @@ std::optional<pqattest::CChainLockCert> ResolveProof(const NodeContext& node, co
         if (!cert || cert->GetHash() != proof_hash) return std::nullopt;
         return *cert;
     }
-    return DecodeHex<pqattest::CChainLockCert>(proof_hex);
+    // What is neither is no proof: it is refused as a malformed signature always was
+    auto cert{DecodeHex<pqattest::CChainLockCert>(proof_hex)};
+    is_proof = cert.has_value();
+    return cert;
 }
 
 const CRPCCommand COMMANDS[]{
