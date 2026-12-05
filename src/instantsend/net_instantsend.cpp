@@ -655,7 +655,7 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
             // A chainstate that began with a UTXO snapshot disconnects no block at or below
             // its base and has no list below it: what stood there stands
             if (const CBlockIndex* base{chainstate.SnapshotBase()}; base != nullptr) {
-                floor_height = std::max(floor_height, base->nHeight);
+                floor_height = std::min(tip->nHeight, std::max(floor_height, base->nHeight));
             }
             for (const CBlockIndex* index{tip}; index != nullptr && index->nHeight > floor_height; index = index->pprev) {
                 if (m_chainlocks.HasChainLock(index->nHeight, index->GetBlockHash())) {
@@ -667,10 +667,11 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
             const CCoinsViewCache& coins{chainstate.CoinsTip()};
             for (const COutPoint& outpoint : islock.inputs) {
                 // An address is never taken from a coin that is unspent: one that is there and
-                // has none at the tip had none below it either. That is every input of nearly
-                // every lock, and the lists below the tip are read for none of them.
+                // has none at the tip had none below it either. A collateral is a coin of the
+                // chain, so an output of a transaction that waits is none. The lists below the
+                // tip are read only for an input that the chain has spent.
                 const bool at_tip{has_address_at_tip && has_address_at_tip(outpoint)};
-                if (!at_tip && coins.HaveCoin(outpoint)) continue;
+                if (!at_tip && (coins.HaveCoin(outpoint) || m_mempool.exists(outpoint.hash))) continue;
                 bool set_below_floor{false};
                 const CBlockIndex* set_block{
                     chainstate.m_special_tx.FindWithdrawalAddressSetBlock(outpoint, tip, floor_height, set_below_floor)};

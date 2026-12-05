@@ -411,7 +411,8 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
     fs::create_symlink(outside, dir / "link");
     for (const std::string& name : {fs::PathToString(outside), std::string{"../outside.seed"}, std::string{"sub/inner"},
                                     std::string{"sub\\inner"}, std::string{"sub"}, std::string{"."}, std::string{".."},
-                                    std::string{""}, std::string{"link"}, std::string{"C:operator"}}) {
+                                    std::string{""}, std::string{"link"}, std::string{"C:operator"},
+                                    std::string{"operator\0x", 10}}) {
         error.clear();
         BOOST_CHECK_MESSAGE(!read("file:" + name), name);
         BOOST_CHECK(!error.empty());
@@ -441,7 +442,7 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
         fs::permissions(dir, more, fs::perm_options::add);
         error.clear();
         BOOST_CHECK(!read("file:operator"));
-        BOOST_CHECK(error.find("writable by its owner only") != std::string::npos);
+        BOOST_CHECK(error.find("must not be writable by its group or by others") != std::string::npos);
         fs::permissions(dir, more, fs::perm_options::remove);
     }
     BOOST_CHECK(read("file:operator"));

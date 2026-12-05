@@ -110,7 +110,7 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         (seed_dir / "second-name").unlink()
         for mode in (0o720, 0o702):
             seed_dir.chmod(mode)
-            refused("writable by its owner only")
+            refused("must not be writable by its group or by others")
         seed_dir.chmod(0o700)
         assert_equal(node.protx("pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)["publicKey"], owner_key.pubkey.hex())
 

@@ -304,7 +304,7 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         fs::path path{fs::PathFromString(name)};
         if (caller == SeedCaller::CONFIG && path.is_absolute()) {
             // the node's operator names any file
-        } else if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos) {
+        } else if (name.empty() || name == "." || name == ".." || name.find_first_of(std::string_view{"/\\:\0", 4}) != std::string::npos) {
             // (a colon: on Windows a drive letter in front of a name leaves the directory)
             error = strprintf("file:<name> names a file in %s, without a path", fs::PathToString(seed_dir));
             return std::nullopt;
@@ -337,7 +337,7 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
             if (dir_ok) fd = openat(dir_fd, name.c_str(), FLAGS | O_NOFOLLOW);
             if (dir_fd >= 0) close(dir_fd);
             if (!dir_ok) {
-                error = strprintf("the seed directory %s must exist and be writable by its owner only",
+                error = strprintf("the seed directory %s must exist and must not be writable by its group or by others",
                                   fs::PathToString(seed_dir));
                 return std::nullopt;
             }
