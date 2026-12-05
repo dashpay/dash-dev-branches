@@ -189,10 +189,9 @@ using Root = std::array<unsigned char, CHMAC_SHA512::OUTPUT_SIZE>;
  * HMAC-SHA512(key = "DashPQ/root", BIP39 seed | coin type). The BIP32 master key is another
  * HMAC of the same seed, under another key, so neither gives the other.
  */
-bool RootOf(const PQScriptPubKeyMan::SeedFn& seed_fn, uint32_t coin_type, Root& root)
+bool RootOfSeed(const SecureVector& seed, uint32_t coin_type, Root& root)
 {
-    SecureVector seed;
-    if (!seed_fn(seed) || seed.size() != BIP39_SEED_SIZE) return false;
+    if (seed.size() != BIP39_SEED_SIZE) return false;
     unsigned char coin[4];
     WriteBE32(coin, coin_type);
     CHMAC_SHA512(reinterpret_cast<const unsigned char*>(ROOT_DERIVATION_TAG.data()), ROOT_DERIVATION_TAG.size())
@@ -200,6 +199,12 @@ bool RootOf(const PQScriptPubKeyMan::SeedFn& seed_fn, uint32_t coin_type, Root& 
         .Write(coin, sizeof(coin))
         .Finalize(root.data());
     return true;
+}
+
+bool RootOf(const PQScriptPubKeyMan::SeedFn& seed_fn, uint32_t coin_type, Root& root)
+{
+    SecureVector seed;
+    return seed_fn(seed) && RootOfSeed(seed, coin_type, root);
 }
 
 uint256 SeedIdOfRoot(const Root& root)
@@ -216,12 +221,16 @@ uint256 SeedIdOfRoot(const Root& root)
 //! DIP-9 feature index of the branch the keys of PQKeyScheme::BIP32_BRANCH derive from: m/9'/coin'/64'/0'
 constexpr uint32_t LEGACY_DERIVATION_FEATURE{64};
 
-bool LegacyBranchOf(const PQScriptPubKeyMan::LegacyBranchFn& branch_fn, uint32_t coin_type, platformkeys::ExtKey256& branch)
+platformkeys::Path LegacyBranchPath(uint32_t coin_type)
 {
     using platformkeys::PathElement;
-    const platformkeys::Path path{PathElement::Hardened(platformkeys::FEATURE_PURPOSE), PathElement::Hardened(coin_type),
-                                  PathElement::Hardened(LEGACY_DERIVATION_FEATURE), PathElement::Hardened(0)};
-    return branch_fn && branch_fn(path, branch) && branch.key.IsValid();
+    return {PathElement::Hardened(platformkeys::FEATURE_PURPOSE), PathElement::Hardened(coin_type),
+            PathElement::Hardened(LEGACY_DERIVATION_FEATURE), PathElement::Hardened(0)};
+}
+
+bool LegacyBranchOf(const PQScriptPubKeyMan::LegacyBranchFn& branch_fn, uint32_t coin_type, platformkeys::ExtKey256& branch)
+{
+    return branch_fn && branch_fn(LegacyBranchPath(coin_type), branch) && branch.key.IsValid();
 }
 
 uint256 SeedIdOfLegacyBranch(const platformkeys::ExtKey256& branch)
@@ -230,6 +239,38 @@ uint256 SeedIdOfLegacyBranch(const platformkeys::ExtKey256& branch)
     return (HashWriter{} << SEED_ID_TAG << Span{pubkey}).GetSHA256();
 }
 } // namespace
+
+void PQScriptPubKeyMan::SetSeedSearch(SeedSearchFn seeds, LegacyBranchSearchFn legacy_branches)
+{
+    LOCK(m_wallet_mutex);
+    m_seed_search = std::move(seeds);
+    m_legacy_branch_search = std::move(legacy_branches);
+    m_cannot_sign.reset();
+}
+
+bool PQScriptPubKeyMan::OwnRoot(Root& root) const
+{
+    // A wallet without records makes its first key from the seed it uses for everything else
+    if (!m_meta) return RootOf(m_seed, m_coin_type, root);
+    if (RootOf(m_seed, m_coin_type, root) && SeedIdOfRoot(root) == m_meta->seed_id) return true;
+    // The records name another seed than the active one: it is looked for in every descriptor
+    const bool found{m_seed_search && m_seed_search([&](const SecureVector& seed) {
+        return RootOfSeed(seed, m_coin_type, root) && SeedIdOfRoot(root) == m_meta->seed_id;
+    })};
+    if (!found) memory_cleanse(root.data(), root.size());
+    return found;
+}
+
+bool PQScriptPubKeyMan::OwnLegacyBranch(platformkeys::ExtKey256& branch) const
+{
+    if (!m_meta) return false;
+    if (LegacyBranchOf(m_legacy_branch, m_coin_type, branch) && SeedIdOfLegacyBranch(branch) == m_meta->seed_id) return true;
+    return m_legacy_branch_search && m_legacy_branch_search(LegacyBranchPath(m_coin_type), [&](const platformkeys::ExtKey256& candidate) {
+        if (!candidate.key.IsValid() || SeedIdOfLegacyBranch(candidate) != m_meta->seed_id) return false;
+        branch = candidate;
+        return true;
+    });
+}
 
 std::optional<PQKeyScheme> PQScriptPubKeyMan::KeyScheme() const
 {
@@ -252,14 +293,17 @@ std::optional<PQKeyScheme> PQScriptPubKeyMan::KeyScheme() const
     }
     // Written by a version that had one scheme and no number for it. Which of the two it was
     // shows in the identifier of the seed, which each of them made its own way.
-    const auto current_id{ComputeSeedId(m_seed, m_coin_type)};
-    if (!current_id) return std::nullopt;
-    if (*current_id == m_meta->seed_id) {
+    if (Root root; OwnRoot(root)) {
+        memory_cleanse(root.data(), root.size());
         m_scheme = PQKeyScheme::BIP39_SEED;
-    } else if (platformkeys::ExtKey256 branch; LegacyBranchOf(m_legacy_branch, m_coin_type, branch) && SeedIdOfLegacyBranch(branch) == m_meta->seed_id) {
+    } else if (platformkeys::ExtKey256 branch; OwnLegacyBranch(branch)) {
         m_scheme = PQKeyScheme::BIP32_BRANCH;
+    } else if (m_storage.IsLocked(/*fForMixing=*/false)) {
+        // No seed can be read: it shows when the wallet is unlocked
+        return std::nullopt;
     } else {
-        // Neither: the records are of another seed, which EnsureMeta says
+        // Neither, in a wallet whose seeds can be read: the records are of a seed that the
+        // wallet does not hold, which EnsureMeta and MayMakeAddresses say
         return PQ_KEY_SCHEME_CURRENT;
     }
     return m_scheme;
@@ -287,7 +331,55 @@ std::optional<uint256> PQScriptPubKeyMan::ComputeSeedId(const SeedFn& seed, uint
 
 std::optional<uint256> PQScriptPubKeyMan::SeedId() const
 {
-    return ComputeSeedId(m_seed, m_coin_type);
+    LOCK(m_wallet_mutex);
+    Root root;
+    if (!OwnRoot(root)) return std::nullopt;
+    const uint256 id{SeedIdOfRoot(root)};
+    memory_cleanse(root.data(), root.size());
+    return id;
+}
+
+std::optional<uint8_t> PQScriptPubKeyMan::RecordedSchemeNumber() const
+{
+    LOCK(m_wallet_mutex);
+    if (!m_meta) return std::nullopt;
+    return m_meta->scheme;
+}
+
+void PQScriptPubKeyMan::SeedSourcesChanged()
+{
+    LOCK(m_wallet_mutex);
+    m_cannot_sign.reset();
+}
+
+std::optional<std::string> PQScriptPubKeyMan::CannotSignReason() const
+{
+    LOCK(m_wallet_mutex);
+    if (!m_meta) return std::nullopt;
+    if (m_cannot_sign) return *m_cannot_sign;
+    const auto scheme{KeyScheme()};
+    if (scheme == PQKeyScheme::UNKNOWN) {
+        m_cannot_sign = strprintf("its derivation scheme (%u) is of a later version than this one", m_meta->scheme);
+        return *m_cannot_sign;
+    }
+    bool own_seed{false};
+    if (scheme == PQKeyScheme::BIP32_BRANCH) {
+        platformkeys::ExtKey256 branch;
+        own_seed = OwnLegacyBranch(branch);
+    } else if (scheme) {
+        Root root;
+        own_seed = OwnRoot(root);
+        memory_cleanse(root.data(), root.size());
+    }
+    if (own_seed) {
+        m_cannot_sign = std::optional<std::string>{};
+        return std::nullopt;
+    }
+    // Not told apart while the wallet is locked: no seed can be read then, and the coins of a
+    // locked wallet are spendable once it is unlocked. Asked again at the next call.
+    if (m_storage.IsLocked(/*fForMixing=*/false)) return std::nullopt;
+    m_cannot_sign = std::string{"the wallet does not hold the seed it was made from"};
+    return *m_cannot_sign;
 }
 
 std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id) const
@@ -300,7 +392,7 @@ std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQA
     if (*scheme == PQKeyScheme::BIP32_BRANCH) {
         // HMAC-SHA512(branch key, tag | branch chain code | address type | index | role)
         platformkeys::ExtKey256 branch;
-        if (!LegacyBranchOf(m_legacy_branch, m_coin_type, branch)) return std::nullopt;
+        if (!OwnLegacyBranch(branch)) return std::nullopt;
         if (seed_id) *seed_id = SeedIdOfLegacyBranch(branch);
         CHMAC_SHA512(UCharCast(branch.key.begin()), branch.key.size())
             .Write(reinterpret_cast<const unsigned char*>(KEY_DERIVATION_TAG.data()), KEY_DERIVATION_TAG.size())
@@ -311,7 +403,7 @@ std::optional<std::array<unsigned char, 64>> PQScriptPubKeyMan::DeriveSecret(PQA
     }
 
     Root root;
-    if (!RootOf(m_seed, m_coin_type, root)) return std::nullopt;
+    if (!OwnRoot(root)) return std::nullopt;
 
     if (seed_id) *seed_id = SeedIdOfRoot(root);
 
@@ -333,7 +425,10 @@ bool PQScriptPubKeyMan::EnsureMeta(bilingual_str& error)
     uint256 seed_id;
     auto secret = DeriveSecret(PQAddressType::SHRINCS, 0, ROLE_SHRINCS, &seed_id);
     if (!secret) {
-        error = _("Post-quantum addresses derive from the wallet's mnemonic: the wallet must be unlocked, and must be a descriptor wallet that holds its mnemonic");
+        // With records, the seed they name was looked for in every descriptor of the wallet
+        error = m_meta && !m_storage.IsLocked(/*fForMixing=*/false)
+                    ? _("The post-quantum addresses of this wallet belong to another seed: the wallet does not hold the seed they were made from")
+                    : _("Post-quantum addresses derive from the wallet's mnemonic: the wallet must be unlocked, and must be a descriptor wallet that holds its mnemonic");
         return false;
     }
     memory_cleanse(secret->data(), secret->size());
@@ -356,11 +451,19 @@ bool PQScriptPubKeyMan::MayMakeAddresses(bilingual_str& error) const
     }
     switch (*scheme) {
     case PQ_KEY_SCHEME_CURRENT:
-        // Not when the wallet's seed was replaced since (importdescriptors): what is ready is
-        // of the seed that left, and cannot be signed for. Told as soon as the seed can be read.
-        if (const auto seed_id{m_meta ? ComputeSeedId(m_seed, m_coin_type) : std::nullopt}; seed_id && *seed_id != m_meta->seed_id) {
-            error = _("The post-quantum addresses of this wallet belong to another seed");
-            return false;
+        // Not when the wallet does not hold the seed its records name: what is ready cannot
+        // be signed for. The seed is looked for in every descriptor, so a wallet whose
+        // active descriptors were replaced (importdescriptors) still finds it. One that
+        // cannot be read in a wallet that is not locked is not there. A locked wallet
+        // cannot tell, and hands out what it has ready as any locked wallet does.
+        if (m_meta) {
+            Root root;
+            const bool own_seed{OwnRoot(root)};
+            memory_cleanse(root.data(), root.size());
+            if (!own_seed && !m_storage.IsLocked(/*fForMixing=*/false)) {
+                error = _("The post-quantum addresses of this wallet belong to another seed: the wallet does not hold the seed they were made from, cannot sign for coins at them, and hands out none");
+                return false;
+            }
         }
         return true;
     case PQKeyScheme::BIP32_BRANCH:
@@ -389,9 +492,8 @@ void PQScriptPubKeyMan::RecordScheme()
             }
         }
     }
-    if (*scheme != PQ_KEY_SCHEME_CURRENT && !std::exchange(m_scheme_warned, true)) {
-        bilingual_str why;
-        MayMakeAddresses(why);
+    // Told once in a session: an earlier or unknown scheme, and records of a seed the wallet does not hold
+    if (bilingual_str why; !MayMakeAddresses(why) && !std::exchange(m_scheme_warned, true)) {
         LogPrintf("PQScriptPubKeyMan: %s\n", why.original);
         m_alerts.push_back(why.original);
     }
@@ -748,7 +850,9 @@ bool PQScriptPubKeyMan::TopUp(unsigned int size)
     LOCK(m_wallet_mutex);
     // Not while the wallet file is being loaded: see TopUpType()
     if (!m_load_committed) return true;
-    // This is called when the wallet is unlocked: the scheme of old records can be told now
+    // This is called when the wallet is unlocked: the scheme of old records can be told now,
+    // and whether the wallet holds the seed of its keys
+    m_cannot_sign.reset();
     RecordScheme();
     bool ok{true};
     for (const PQAddressType type : PQ_ADDRESS_TYPES) {

@@ -1189,6 +1189,49 @@ class PQStatefulWalletTest(BitcoinTestFramework):
     def wallet_dir(self, node, name):
         return node.chain_path / name
 
+    def coins_the_wallet_cannot_sign_for(self, node):
+        self.log.info("Coins at keys of a derivation this version does not know are shown as not spendable, and no payment takes them")
+        node.createwallet("unknown")
+        wallet = node.get_wallet_rpc("unknown")
+        address = wallet.pqgetnewaddress()
+        (coin,) = self.fund(address, 1)
+        legacy_address = wallet.getnewaddress()
+        self.fund(legacy_address, 4, amount=1)
+        wallet.unloadwallet()
+        # What a later version would have written: the number of a derivation after this one's
+        database = sqlite3.connect(self.wallet_dir(node, "unknown") / "wallet.dat")
+        try:
+            rows = [(bytes(key), bytes(value)) for key, value in database.execute("SELECT key, value FROM main") if bytes(key)[1:] == b"pqmeta"]
+            assert_equal(len(rows), 1)
+            key, value = rows[0]
+            database.execute("UPDATE main SET value = ? WHERE key = ?", (value[:32] + bytes([9]) + value[33:], key))
+            database.commit()
+        finally:
+            database.close()
+        assert "derivation scheme (9) that this version does not know" in str(node.loadwallet("unknown"))
+        info = wallet.pqgetwalletinfo()
+        assert_equal((info["key_scheme"], info["key_scheme_makes_addresses"]), (9, False))
+        assert "(9)" in info["cannot_sign"]
+        assert_raises_rpc_error(-12, "derivation scheme (9)", wallet.pqgetnewaddress)
+        raw = wallet.createrawtransaction([coin], {self.dest: Decimal("1.99")})
+        assert_equal(wallet.signrawtransactionwithwallet(raw)["complete"], False)
+        unspent = {u["address"]: u for u in wallet.listunspent()}
+        assert_equal((unspent[address]["spendable"], unspent[legacy_address]["spendable"]), (False, True))
+        assert "(9)" in unspent[address]["not_spendable_reason"] and "not_spendable_reason" not in unspent[legacy_address]
+        # The balance counts the coin: it is the wallet's, and a version that knows the
+        # derivation spends it
+        assert_equal(wallet.getbalances()["mine"]["trusted"], 6)
+        # No payment takes it: every one of these would fail if it did
+        for i in range(6):
+            wallet.sendtoaddress(self.dest, Decimal("0.5") + Decimal(i) / 100)
+        self.generate(node, 1)
+        assert coin in [{"txid": u["txid"], "vout": u["vout"]} for u in wallet.listunspent()]
+        # And one that needs it is refused for what it is
+        assert_raises_rpc_error(-6, "Insufficient funds", wallet.sendtoaddress, self.dest, Decimal("1.5"))
+        # Named as an input by the user, it is in the transaction, which is not signed and not sent
+        assert_equal(wallet.send(outputs={self.dest: 1}, options={"inputs": [coin], "add_inputs": False})["complete"], False)
+        wallet.unloadwallet()
+
     def run_test(self):
         node, other, pruned = self.nodes
         while not node.getpqinfo()["active"]:
@@ -1373,23 +1416,33 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         # A wallet with those keys and no words makes no post-quantum address at all
         assert_raises_rpc_error(-12, "derive from the wallet's mnemonic", keys_only.pqgetnewaddress)
         assert_raises_rpc_error(-4, "", keys_only.pqsetstateful, True, PROMISE)
-        # A wallet that was told about its own seed and now has other keys in front of it gives out
-        # the addresses it had ready, which are its own, and never the giver's
-        ready = {taker.pqgetnewaddress() for _ in range(3)}
-        assert giver_address not in ready and not ready & {giver.pqgetnewaddress() for _ in range(3)}
-        # While the keys in front are not its own it signs for none of its post-quantum coins, so it
-        # uses no state; with its own keys in front again it goes on where it was
-        raw = taker.createrawtransaction([taker_coins[0]], {self.dest: Decimal("1.99")})
-        assert_equal(taker.signrawtransactionwithwallet(raw)["complete"], False)
+        # A wallet that was told about its own seed and now has other keys in front of it finds
+        # its seed by the identifier that its post-quantum records name, in the descriptors
+        # that are no longer active: it signs for its coins, and the addresses it hands out and
+        # the ones it makes are its own and never the giver's
+        assert_equal(state_of(shrincs_signature(node, self.spend(taker, taker_coins[0]))), 0)
+        handed_out = [taker.pqgetnewaddress() for _ in range(8)]
+        assert giver_address not in handed_out and not set(handed_out) & {giver.pqgetnewaddress() for _ in range(8)}
+        info = taker.pqgetwalletinfo()
+        assert_equal((info["key_scheme_makes_addresses"], info["stateful_allowed"], "cannot_sign" in info), (True, True, False))
+        assert not any("seed" in warning for warning in info["warnings"]), info["warnings"]
+        # (the last of them was made after the other keys came)
+        (made_after,) = self.fund(handed_out[-1], 1)
+        assert_equal(state_of(shrincs_signature(node, self.spend(taker, made_after))), None)
+        assert_equal([(u["spendable"], "not_spendable_reason" in u) for u in taker.listunspent() if u["address"] == taker_address], [(True, False)])
+        taker.unloadwallet()
+        node.loadwallet("taker")
+        assert_equal(state_of(shrincs_signature(node, self.spend(taker, taker_coins[0], fee=Decimal("0.02")))), 1)
         assert all(r["success"] for r in taker.importdescriptors(taker_own))
         assert_equal(taker.pqgetwalletinfo()["stateful_allowed"], True)
-        assert_equal(state_of(shrincs_signature(node, self.spend(taker, taker_coins[0]))), 0)
+        assert_equal(state_of(shrincs_signature(node, self.spend(taker, taker_coins[0], fee=Decimal("0.03")))), 2)
         assert_equal(state_of(shrincs_signature(node, self.spend(giver, giver_coins[0]))), 0)
         giver.unloadwallet()
         taker.unloadwallet()
         keys_only.unloadwallet()
 
         self.another_descriptor_of_the_same_seed(node)
+        self.coins_the_wallet_cannot_sign_for(node)
 
         self.log.info("Fees for many inputs from one address, also where its states run out")
         fees = self.stateful_wallet(node, "fees")

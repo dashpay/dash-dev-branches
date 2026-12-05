@@ -120,12 +120,35 @@ platformkeys::ExtKey256 TestBranch(uint8_t seed_byte, const platformkeys::Path& 
     return out;
 }
 
+/** What a key manager asks its wallet, of a wallet that is locked when the test says so. */
+struct LockableStorage final : WalletStorage {
+    WalletStorage& wallet;
+    const bool& unlocked;
+    LockableStorage(WalletStorage& wallet_in, const bool& unlocked_in) : wallet{wallet_in}, unlocked{unlocked_in} {}
+    std::string GetDisplayName() const override { return wallet.GetDisplayName(); }
+    WalletDatabase& GetDatabase() const override { return wallet.GetDatabase(); }
+    bool IsWalletFlagSet(uint64_t flag) const override { return wallet.IsWalletFlagSet(flag); }
+    void UnsetBlankWalletFlag(WalletBatch& batch) override { wallet.UnsetBlankWalletFlag(batch); }
+    bool CanSupportFeature(enum WalletFeature feature) const override { return wallet.CanSupportFeature(feature); }
+    void SetMinVersion(enum WalletFeature feature, WalletBatch* batch) override { wallet.SetMinVersion(feature, batch); }
+    bool WithEncryptionKey(std::function<bool(const CKeyingMaterial&)> cb) const override { return wallet.WithEncryptionKey(cb); }
+    bool HasEncryptionKeys() const override { return wallet.HasEncryptionKeys(); }
+    bool IsLocked(bool) const override { return !unlocked; }
+    void UpdateProgress(const std::string& title, int progress) override { wallet.UpdateProgress(title, progress); }
+    void NewKeyPoolCallback() override { wallet.NewKeyPoolCallback(); }
+    void KeepDestinationCallback(bool erased) override { wallet.KeepDestinationCallback(erased); }
+    void TopUpCallback(const std::set<CScript>& scripts, ScriptPubKeyMan* spk_man) override { wallet.TopUpCallback(scripts, spk_man); }
+};
+
 /** A wallet database with a post-quantum key manager on a seed that can be locked away. */
 struct TestWallet {
     CWallet wallet;
     bool unlocked{true};
+    LockableStorage storage{wallet, unlocked};
     //! What the wallet's seed is made of. Changing it is what importing other descriptors does.
     uint8_t seed_byte;
+    //! The seeds of the descriptors that are in the wallet and not active: the ones it had before such an import
+    std::vector<uint8_t> inactive_seeds;
     fs::path permit_dir;
     //! The block the wallet has gone through last
     std::optional<std::pair<int, uint256>> position{std::pair{100, uint256{100}}};
@@ -142,7 +165,7 @@ struct TestWallet {
         : wallet{chain, "", CreateMockableWalletDatabase(records)},
           seed_byte{seed_byte_in},
           permit_dir{permit_dir_in ? *permit_dir_in : NewPermitDir()},
-          man{wallet, wallet.cs_wallet,
+          man{storage, wallet.cs_wallet,
               [this](SecureVector& seed) {
                   if (!unlocked) return false;
                   seed.assign(64, seed_byte);
@@ -155,6 +178,27 @@ struct TestWallet {
               },
               /*coin_type=*/1, TEST_KEYPOOL, permit_dir}
     {
+        man.SetSeedSearch(
+            [this](const std::function<bool(const SecureVector&)>& take) {
+                if (!unlocked) return false;
+                std::vector<uint8_t> seeds{seed_byte};
+                seeds.insert(seeds.end(), inactive_seeds.begin(), inactive_seeds.end());
+                for (const uint8_t byte : seeds) {
+                    SecureVector seed;
+                    seed.assign(64, byte);
+                    if (take(seed)) return true;
+                }
+                return false;
+            },
+            [this](const platformkeys::Path& path, const std::function<bool(const platformkeys::ExtKey256&)>& take) {
+                if (!unlocked) return false;
+                std::vector<uint8_t> seeds{seed_byte};
+                seeds.insert(seeds.end(), inactive_seeds.begin(), inactive_seeds.end());
+                for (const uint8_t byte : seeds) {
+                    if (take(TestBranch(byte, path))) return true;
+                }
+                return false;
+            });
         man.SetChainPosition([this] { return position; });
         LoadRecords(records);
         man.FinishLoad(is_copy);
@@ -1849,6 +1893,58 @@ BOOST_AUTO_TEST_CASE(no_address_of_a_seed_that_left_the_wallet)
     BOOST_CHECK(w.man.GetNewPQDestination(PQAddressType::SHRINCS));
 }
 
+BOOST_AUTO_TEST_CASE(the_seed_of_the_keys_is_found_in_a_descriptor_that_is_not_active)
+{
+    // The usual import: the descriptors of another seed become the active ones, with their
+    // extended private key and without words. The descriptors the wallet was made with, and
+    // their words, are still in it.
+    TestWallet w{m_node.chain.get(), 46, false};
+    const CTxDestination address{w.NewAddress(PQAddressType::SHRINCS)};
+    const CTxDestination second{w.NewAddress(PQAddressType::SHRINCS)};
+    // What a wallet of that seed makes next
+    TestWallet twin{m_node.chain.get(), 46, false};
+    twin.NewAddress(PQAddressType::SHRINCS);
+    twin.NewAddress(PQAddressType::SHRINCS);
+    CTxDestination twin_next;
+    for (unsigned int i = 0; i <= TEST_KEYPOOL; ++i) twin_next = twin.NewAddress(PQAddressType::SHRINCS);
+
+    w.inactive_seeds = {46};
+    w.seed_byte = 47;
+    w.man.SeedSourcesChanged();
+    // The coins of the wallet's own seed are signed for
+    const Spend spend{w.man, address, 1};
+    BOOST_REQUIRE(spend.complete);
+    BOOST_CHECK(spend.Verifies());
+    BOOST_CHECK(!w.man.CannotSignReason());
+    bilingual_str why;
+    BOOST_CHECK(w.man.MayMakeAddresses(why));
+    BOOST_CHECK(w.man.Warnings().empty());
+    BOOST_CHECK(w.man.SeedId() == twin.man.SeedId());
+    // and what it makes from here on is of that seed too: a wallet has keys of one seed
+    CTxDestination next;
+    for (unsigned int i = 0; i <= TEST_KEYPOOL; ++i) next = w.NewAddress(PQAddressType::SHRINCS);
+    BOOST_CHECK(next == twin_next);
+    BOOST_CHECK(Spend(w.man, next, 1).complete);
+
+    // The seed is not in the wallet at all: no address, nothing signed, and it is said why
+    w.inactive_seeds.clear();
+    w.man.SeedSourcesChanged();
+    BOOST_CHECK(!Spend(w.man, second, 1).complete);
+    BOOST_REQUIRE(w.man.CannotSignReason());
+    BOOST_CHECK(w.man.CannotSignReason()->find("does not hold the seed") != std::string::npos);
+    BOOST_CHECK(!w.man.MayMakeAddresses(why));
+    BOOST_CHECK(why.original.find("belong to another seed") != std::string::npos);
+    BOOST_CHECK(!w.man.GetNewPQDestination(PQAddressType::SHRINCS));
+    BOOST_REQUIRE(!w.man.Warnings().empty());
+    BOOST_CHECK(w.man.Warnings().front().find("belong to another seed") != std::string::npos);
+    // A locked wallet cannot tell, and says nothing of it
+    w.unlocked = false;
+    w.man.SeedSourcesChanged();
+    BOOST_CHECK(!w.man.CannotSignReason());
+    w.unlocked = true;
+    BOOST_CHECK(w.man.CannotSignReason());
+}
+
 namespace {
 /** The records of a wallet whose one SHRINCS address was made by the earlier derivation, written out here as that version had it. */
 MockableData RecordsOfEarlierScheme(uint8_t seed_byte, std::optional<uint8_t> scheme, CTxDestination& address)
@@ -1960,6 +2056,22 @@ BOOST_AUTO_TEST_CASE(an_earlier_derivation_is_signed_for_and_makes_no_address)
     unknown.unlocked = true;
     BOOST_CHECK(unknown.man.KeyScheme() == PQKeyScheme::BIP32_BRANCH);
 
+    // The master key of the records is found under a descriptor that is not active any more,
+    // and a wallet that is not locked and holds no such key does not ask to be unlocked
+    TestWallet moved{m_node.chain.get(), 43, false, records, std::nullopt, /*is_copy=*/false, /*commit=*/false};
+    moved.inactive_seeds = {41};
+    moved.man.CommitLoad();
+    BOOST_CHECK(moved.man.KeyScheme() == PQKeyScheme::BIP32_BRANCH);
+    BOOST_CHECK(Spend(moved.man, address, 1).complete);
+    BOOST_CHECK(!moved.man.CannotSignReason());
+    TestWallet gone{m_node.chain.get(), 43, false, records, std::nullopt, /*is_copy=*/false, /*commit=*/false};
+    gone.man.CommitLoad();
+    bilingual_str why_gone;
+    BOOST_CHECK(!gone.man.MayMakeAddresses(why_gone));
+    BOOST_CHECK(why_gone.original.find("unlock") == std::string::npos);
+    BOOST_CHECK(why_gone.original.find("belong to another seed") != std::string::npos);
+    BOOST_REQUIRE(gone.man.CannotSignReason());
+
     // A wallet of this version records its scheme with its first key, and one whose records
     // came without a number and are of the current derivation gets the number written
     TestWallet current{m_node.chain.get(), 42, false};
@@ -1990,6 +2102,14 @@ BOOST_AUTO_TEST_CASE(an_earlier_derivation_is_signed_for_and_makes_no_address)
     BOOST_REQUIRE(!later.man.Warnings().empty());
     BOOST_CHECK(later.man.Warnings().front().find("does not know") != std::string::npos);
     BOOST_CHECK_EQUAL(later.Stored<PQMeta>(DBKeys::PQ_META)->scheme, 9);
+    // The coins at its addresses are the wallet's, and are not spendable by this version: it
+    // says the number it found and why
+    BOOST_CHECK_EQUAL(later.man.IsMine(later_address), ISMINE_SPENDABLE);
+    BOOST_REQUIRE(later.man.RecordedSchemeNumber());
+    BOOST_CHECK_EQUAL(*later.man.RecordedSchemeNumber(), 9);
+    BOOST_REQUIRE(later.man.CannotSignReason());
+    BOOST_CHECK(later.man.CannotSignReason()->find("(9)") != std::string::npos);
+    BOOST_CHECK(!upgraded.man.CannotSignReason());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

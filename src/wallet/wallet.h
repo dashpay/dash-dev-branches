@@ -944,6 +944,8 @@ public:
      * waits for a scan.
      */
     std::optional<int> PQStatefulScanStart() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /** For a script of one of this wallet's post-quantum addresses that this version cannot sign for: why not. */
+    std::optional<std::string> PQCannotSignReason(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Runs that scan, to the tip. False if there is nothing to scan, another scan runs, or it did not complete. */
     bool ScanForPQStatefulKeys();
     /** Set the next time this wallet should resend transactions to 1-3hours from now, ~2 hours on average. */

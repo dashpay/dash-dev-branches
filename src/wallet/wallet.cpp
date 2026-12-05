@@ -2539,6 +2539,13 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     return result;
 }
 
+std::optional<std::string> CWallet::PQCannotSignReason(const CScript& script) const
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_pq_spk_man || m_pq_spk_man->IsMine(script) == ISMINE_NO) return std::nullopt;
+    return m_pq_spk_man->CannotSignReason();
+}
+
 std::optional<int> CWallet::PQStatefulScanStart() const
 {
     AssertLockHeld(cs_wallet);
@@ -5315,6 +5322,9 @@ void CWallet::AddScriptPubKeyMan(const uint256& id, std::unique_ptr<ScriptPubKey
 
     // Update birth time if needed
     MaybeUpdateBirthTime(spkm->GetTimeFirstKey());
+    // The seed of the post-quantum keys is looked for in every descriptor
+    LOCK(cs_wallet);
+    if (m_pq_spk_man) m_pq_spk_man->SeedSourcesChanged();
 }
 
 void CWallet::SetupLegacyScriptPubKeyMan()
@@ -5360,6 +5370,40 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
     };
     m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, legacy_branch, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
+    // The keys a wallet has are of the seed its records name, which need not be the active one
+    // any more: importdescriptors can make the descriptors of another seed the active ones, and
+    // leaves the ones the wallet was made with, and their words, where they are. Every root key
+    // in the wallet is asked once, through whichever of its descriptors holds what is asked for.
+    // (nullopt: this descriptor does not have what is asked for; another of the same root key may)
+    const auto each_root = [this](const std::function<std::optional<bool>(const ScriptPubKeyMan&)>& ask) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
+        std::set<std::vector<unsigned char>> answered;
+        for (const ScriptPubKeyMan* spk_man : GetAllScriptPubKeyMans()) {
+            std::vector<unsigned char> root_id;
+            if (spk_man->GetPlatformKeySource(root_id) != PlatformKeyStatus::SUCCESS || answered.count(root_id) > 0) continue;
+            const auto taken{ask(*spk_man)};
+            if (!taken) continue;
+            if (*taken) return true;
+            answered.insert(std::move(root_id));
+        }
+        return false;
+    };
+    m_pq_spk_man->SetSeedSearch(
+        [this, each_root](const std::function<bool(const SecureVector&)>& take) {
+            LOCK(cs_wallet);
+            return each_root([&](const ScriptPubKeyMan& spk_man) -> std::optional<bool> {
+                SecureVector candidate;
+                if (spk_man.MnemonicSeed(candidate) != PlatformKeyStatus::SUCCESS) return std::nullopt;
+                return take(candidate);
+            });
+        },
+        [this, each_root](const platformkeys::Path& path, const std::function<bool(const platformkeys::ExtKey256&)>& take) {
+            LOCK(cs_wallet);
+            return each_root([&](const ScriptPubKeyMan& spk_man) -> std::optional<bool> {
+                platformkeys::ExtKey256 candidate;
+                if (spk_man.DerivePlatformKey(path, candidate) != PlatformKeyStatus::SUCCESS) return std::nullopt;
+                return take(candidate);
+            });
+        });
     m_pq_spk_man->SetChainPosition([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::optional<std::pair<int, uint256>> {
         if (!HaveChain() || m_last_block_processed_height < 0) return std::nullopt;
         return std::pair{m_last_block_processed_height, m_last_block_processed};

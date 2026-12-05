@@ -267,11 +267,38 @@ public:
     using SeedFn = std::function<bool(SecureVector&)>;
     /** Gives the BIP 32 key at a hardened path under the wallet's master key, for the keys of PQKeyScheme::BIP32_BRANCH. */
     using LegacyBranchFn = std::function<bool(const platformkeys::Path&, platformkeys::ExtKey256&)>;
+    /**
+     * Shows take the BIP39 seed of each descriptor of the wallet that holds its words, whether
+     * the descriptor is active or not, until take says that it is the one. False if none was.
+     */
+    using SeedSearchFn = std::function<bool(const std::function<bool(const SecureVector&)>& take)>;
+    /** The same for the BIP 32 key at a hardened path under each master key in the wallet. */
+    using LegacyBranchSearchFn = std::function<bool(const platformkeys::Path&, const std::function<bool(const platformkeys::ExtKey256&)>& take)>;
     using KeyId = std::pair<PQAddressType, uint32_t>;
 
     /** permit_dir is where the files that stateful signing needs outside the wallet file are kept. */
     PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, LegacyBranchFn legacy_branch, uint32_t coin_type,
                       unsigned int keypool_size, fs::path permit_dir);
+
+    /**
+     * The seed of the keys this wallet has is the one its records name, wherever in the wallet
+     * it is: a wallet whose active descriptors were replaced by those of another seed
+     * (importdescriptors) still holds the words its post-quantum keys were made from. seed and
+     * legacy_branch of the constructor give the active seed, which is where the keys of a
+     * wallet without records come from; these go through every descriptor.
+     */
+    void SetSeedSearch(SeedSearchFn seeds, LegacyBranchSearchFn legacy_branches);
+    /**
+     * Why this version cannot sign for the coins at this wallet's post-quantum addresses, or
+     * nullopt if it can, or cannot tell (a locked wallet whose seed has not been read yet):
+     * their derivation scheme is of a later version, or the wallet does not hold their seed.
+     * Such coins are not spendable, and are not chosen for a payment.
+     */
+    std::optional<std::string> CannotSignReason() const;
+    /** The descriptors of the wallet have changed, or it was unlocked: what CannotSignReason() found is asked again. */
+    void SeedSourcesChanged();
+    /** The scheme number in the wallet's records, also one this version does not know. Nullopt without records. */
+    std::optional<uint8_t> RecordedSchemeNumber() const;
 
     //! Loading from the wallet database
     void LoadKey(PQAddressType type, uint32_t index, const PQKeyRecord& record);
@@ -311,7 +338,11 @@ public:
      * cannot be given the permission to sign statefully.
      */
     void SetSeedGeneratedHere(const uint256& seed_id);
-    /** Identifies the seed the keys of the current scheme derive from now, or nullopt without the seed. */
+    /**
+     * Identifies the seed the keys of this wallet derive from by the current scheme: the one
+     * its records name, if the wallet holds it, and the active one for a wallet without
+     * records. Nullopt if that seed cannot be read.
+     */
     std::optional<uint256> SeedId() const;
     static std::optional<uint256> ComputeSeedId(const SeedFn& seed, uint32_t coin_type);
     /**
@@ -456,6 +487,15 @@ private:
     RecursiveMutex& m_wallet_mutex;
     const SeedFn m_seed;
     const LegacyBranchFn m_legacy_branch;
+    SeedSearchFn m_seed_search;
+    LegacyBranchSearchFn m_legacy_branch_search;
+    //! The 64 bytes the keys of PQKeyScheme::BIP39_SEED derive from: of the seed the records
+    //! name, or of the active seed for a wallet without records
+    bool OwnRoot(std::array<unsigned char, 64>& root) const;
+    //! The branch the keys of PQKeyScheme::BIP32_BRANCH derive from, under the master key the records name
+    bool OwnLegacyBranch(platformkeys::ExtKey256& branch) const;
+    //! What CannotSignReason() found last: nullopt if it has not been asked since the sources changed
+    mutable std::optional<std::optional<std::string>> m_cannot_sign;
     const uint32_t m_coin_type;
     const unsigned int m_keypool_size;
     const fs::path m_permit_dir;

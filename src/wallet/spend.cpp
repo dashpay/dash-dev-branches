@@ -325,6 +325,10 @@ CoinsResult AvailableCoins(const CWallet& wallet,
             int input_bytes = CalculateMaximumSignedInputSize(output, COutPoint(), provider.get(), can_grind_r, coinControl);
             bool solvable = provider ? InferDescriptor(output.scriptPubKey, *provider)->IsSolvable() : false;
             bool spendable = !frozen && (((mine & ISMINE_SPENDABLE) != ISMINE_NO) || (((mine & ISMINE_WATCH_ONLY) != ISMINE_NO) && (coinControl && coinControl->fAllowWatchOnly && solvable)));
+            // A coin at a post-quantum address that this version cannot sign for (a derivation of
+            // a later version, a seed the wallet does not hold) is not offered for a payment:
+            // one that chose it would fail, also when other coins could have paid.
+            if (spendable && wallet.PQCannotSignReason(output.scriptPubKey)) spendable = false;
 
             // Filter by spendable outputs only
             if (!spendable && params.only_spendable) continue;
