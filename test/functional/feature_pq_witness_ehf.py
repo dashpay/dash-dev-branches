@@ -167,12 +167,20 @@ class PQWitnessEhfTest(DashTestFramework):
                 assert_equal(other.getblock(big, 1)["size"], info["size"])
                 assert_equal(other.getblockcount(), left_at)
             # With the blocks under it the node connects it, by the rules it then knows
-            for block_hash in hashes:
-                if other.getblockcount() >= node.getblockheader(block_hash)["height"]:
-                    continue
-                result = other.submitblock(blocks_hex[block_hash])
-                assert result in (None, "duplicate", "inconclusive"), result
+            if restart:
+                # from a peer: the node decides what to ask for, and of whom, for blocks whose
+                # rules it does not know yet
+                self.connect_nodes(other.index, 0)
+                self.sync_blocks([node, other])
+            else:
+                for block_hash in hashes:
+                    if other.getblockcount() >= node.getblockheader(block_hash)["height"]:
+                        continue
+                    result = other.submitblock(blocks_hex[block_hash])
+                    assert result in (None, "duplicate", "inconclusive"), result
             assert_equal(other.getbestblockhash(), tip)
+            # The block that came first is the block, and was never anything else
+            assert_equal(other.submitblock(blocks_hex[big]), "duplicate")
             assert_equal([t["status"] for t in other.getchaintips()], ["active"])
             assert_equal(other.getpqinfo()["active"], True)
             assert_equal(other.getblock(big, 1)["witnesses"], True)

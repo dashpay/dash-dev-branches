@@ -402,31 +402,50 @@ WitnessRule GetWitnessRule(const CBlockIndex* pindexPrev, const ChainstateManage
 {
     AssertLockHeld(::cs_main);
     if (!IsTxWitnessKnown() || pindexPrev == nullptr) return WitnessRule::INACTIVE;
-    const auto rule_after = [&](const CBlockIndex* prev) {
-        return GetPQRetirementState(prev, chainman).pq_active ? WitnessRule::ACTIVE : WitnessRule::INACTIVE;
+    const Consensus::Params& params{chainman.GetConsensus()};
+    const Consensus::BIP9Deployment& deployment{params.vDeployments[Consensus::DEPLOYMENT_PQ]};
+    // Of this deployment alone: the state of the retirement of ECDSA has no part in it
+    const auto state_after = [&](const CBlockIndex* prev) {
+        return chainman.VersionBitsCacheFor(prev).State(prev, params, Consensus::DEPLOYMENT_PQ);
     };
-    const Consensus::BIP9Deployment& deployment{chainman.GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ]};
     // Without a signal of masternodes the state follows from headers alone
-    if (!deployment.useEHF) return rule_after(pindexPrev);
+    if (!deployment.useEHF) return state_after(pindexPrev) == ThresholdState::ACTIVE ? WitnessRule::ACTIVE : WitnessRule::INACTIVE;
 
-    const auto known_after = [&](const CBlockIndex* prev) -> std::optional<WitnessRule> {
+    const auto known_state_after = [&](const CBlockIndex* prev) -> std::optional<ThresholdState> {
         try {
-            return rule_after(prev);
+            return state_after(prev);
         } catch (const EvoDbMissingStateError&) {
-        } catch (const evo::LocalStateError&) {
+        } catch (const BlockDataUnavailableError&) {
         }
         return std::nullopt;
     };
-    if (const auto rule{known_after(pindexPrev)}) return *rule;
+    if (const auto state{known_state_after(pindexPrev)}) return *state == ThresholdState::ACTIVE ? WitnessRule::ACTIVE : WitnessRule::INACTIVE;
+
     // What headers do show: no deployment starts before its start time, or is active before
     // the height it may be active from
     if (pindexPrev->GetMedianTimePast() < deployment.nStartTime || pindexPrev->nHeight + 1 < deployment.min_activation_height) {
         return WitnessRule::INACTIVE;
     }
-    // and a deployment that is active stays active: for a block above one that the node has
-    // connected, if it was active there
-    if (const CBlockIndex* connected{chainman.ActiveChain().FindFork(pindexPrev)}) {
-        if (known_after(connected) == WitnessRule::ACTIVE) return WitnessRule::ACTIVE;
+    // and what follows from the state after a block that the node has connected, below this
+    // one. The state changes at the end of a window and by one step: started, locked in, active.
+    const CBlockIndex* const connected{chainman.ActiveChain().FindFork(pindexPrev)};
+    const auto connected_state{connected ? known_state_after(connected) : std::nullopt};
+    if (!connected_state) return WitnessRule::UNKNOWN;
+    const int period{deployment.nWindowSize ? static_cast<int>(deployment.nWindowSize) : static_cast<int>(params.nMinerConfirmationWindow)};
+    const auto window_end = [period](const CBlockIndex* prev) { return prev->nHeight - ((prev->nHeight + 1) % period); };
+    const int steps{(window_end(pindexPrev) - window_end(connected)) / period};
+    switch (*connected_state) {
+    case ThresholdState::ACTIVE:
+        return WitnessRule::ACTIVE;
+    case ThresholdState::FAILED:
+        return WitnessRule::INACTIVE;
+    case ThresholdState::LOCKED_IN:
+        // From here on headers decide: active from the first window that ends at the height it may be active from
+        return steps >= 1 && window_end(pindexPrev) + 1 >= deployment.min_activation_height ? WitnessRule::ACTIVE : WitnessRule::INACTIVE;
+    case ThresholdState::STARTED:
+        return steps < 2 ? WitnessRule::INACTIVE : WitnessRule::UNKNOWN;
+    case ThresholdState::DEFINED:
+        return steps < 3 ? WitnessRule::INACTIVE : WitnessRule::UNKNOWN;
     }
     return WitnessRule::UNKNOWN;
 }
@@ -3385,6 +3404,17 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     const bool fV24Active_context{DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_V24)};
     const bool pq_active{(flags & SCRIPT_VERIFY_PQ) != 0};
+    if (!pq_active && IsTxWitnessKnown()) {
+        // A block that was taken in with witnesses before the node knew whether they were
+        // active for it. Here they are not: what was stored is not the block, as for a node
+        // that is given these bytes when it knows.
+        for (const auto& tx : block.vtx) {
+            if (tx->HasWitness()) {
+                return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-witness-premature",
+                                     strprintf("%s has a witness before witnesses are active", tx->GetHash().ToString()));
+            }
+        }
+    }
     if (pq_active && fScriptChecks) {
         // The scripts cannot be run on a block that was stored without its witnesses, and they
         // must not be taken from the cache of scripts that ran: its entries are found by txid,
@@ -3460,7 +3490,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         // GetTransactionSigOpCount counts 3 types of sigops:
         // * legacy (always)
         // * p2sh (when P2SH enabled in flags and excludes coinbase)
-        // * the witnesses of post-quantum spends (when post-quantum outputs are active)
+        // * the witnesses of post-quantum spends (when post-quantum outputs are active). Where
+        //   a block is connected without its witnesses, which only happens below a block that
+        //   is assumed valid, that part of the count is assumed with the scripts.
         nSigOps += GetTransactionSigOpCount(tx, view, flags);
         if (nSigOps > MaxBlockSigOps(fDIP0001Active_context)) {
             LogPrintf("ERROR: ConnectBlock(): too many sigops\n");
