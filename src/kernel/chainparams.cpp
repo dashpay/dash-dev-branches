@@ -1031,7 +1031,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].bit = 17;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQCL].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.pqcl.scheme = 2;              // XMSS; -pqclparams
+        consensus.pqcl.scheme = 1;              // ML-DSA-65; -pqclparams can name xmss
         consensus.pqcl.registrationSchemes = 0x03; // ML-DSA-65 and XMSS; -pqclregschemes
         consensus.pqcl.chainlocks = Consensus::PQ_DEVNET;
         consensus.pqcl.platform = Consensus::PQ_DEVNET_EVO;
