@@ -21,6 +21,7 @@ import struct
 from test_framework.blocktools import create_block, create_coinbase
 from test_framework.key import TaggedHash
 from test_framework.messages import (
+    BlockTransactionsRequest,
     CInv,
     COIN,
     COutPoint,
@@ -28,12 +29,16 @@ from test_framework.messages import (
     CTxIn,
     CTxOut,
     MAX_PROTOCOL_MESSAGE_LENGTH,
+    MSG_BLOCK,
     MSG_DSTX,
     MSG_TX,
     MSG_WITNESS_FLAG,
     MSG_WITNESS_TX,
+    msg_filterload,
+    msg_getblocktxn,
     msg_getdata,
     msg_inv,
+    msg_mempool,
     msg_tx,
     ser_compact_size,
     tx_from_hex,
@@ -72,6 +77,10 @@ class Recorder(P2PInterface):
         super().__init__()
         self.requests = []
         self.txs = []
+        self.announced = set()
+        self.not_found = set()
+        self.blocks = []
+        self.blocktxns = []
 
     def on_getdata(self, message):
         self.requests.extend((inv.type, inv.hash) for inv in message.inv)
@@ -80,7 +89,16 @@ class Recorder(P2PInterface):
         self.txs.append(message.tx)
 
     def on_inv(self, message):
-        pass
+        self.announced.update(inv.hash for inv in message.inv)
+
+    def on_notfound(self, message):
+        self.not_found.update(inv.hash for inv in message.vec)
+
+    def on_block(self, message):
+        self.blocks.append(message.block)
+
+    def on_blocktxn(self, message):
+        self.blocktxns.append(message.block_transactions)
 
     def asked_for(self, tx):
         """The types with which the node asked this peer for the transaction."""
@@ -176,6 +194,7 @@ class PQWitnessRelayTest(BitcoinTestFramework):
         self.the_parent_of_an_orphan()
         self.a_copy_without_witnesses()
         self.orphans_as_large_as_standard_transactions()
+        self.a_peer_from_before_witnesses()
         self.what_is_read_of_a_message()
 
     def a_block_from_before_is_read_as_it_was(self):
@@ -281,6 +300,68 @@ class PQWitnessRelayTest(BitcoinTestFramework):
         assert_equal(sorted(other.getrawmempool()), sorted([lone.hash, left.hash]))
         self.sync_mempools()
         self.generate(node, 1)
+
+    def a_peer_from_before_witnesses(self):
+        node = self.nodes[0]
+        self.log.info("A peer from before witnesses is not told of a transaction with witnesses, and is not sent one")
+        coins = self.drop_coins(1)
+        old = node.add_p2p_connection(RecorderBeforeWitnesses())
+        # One that has set a filter checks no scripts. This filter matches everything
+        light = node.add_p2p_connection(RecorderBeforeWitnesses())
+        light.send_and_ping(msg_filterload(data=b"\xff", nHashFuncs=1))
+        new = node.add_p2p_connection(Recorder())
+        peers = (old, light, new)
+
+        plain = tx_from_hex(node.gettransaction(node.sendtoaddress(node.getnewaddress(), 1))["hex"])
+        plain.rehash()
+        spend = self.drop_spend(coins)
+        node.sendrawtransaction(spend.serialize().hex())
+
+        def announcements_went_out():
+            self.bump_mocktime(30)
+            for peer in peers:
+                peer.sync_with_ping()
+            return all(plain.sha256 in peer.announced for peer in peers) and all(spend.sha256 in peer.announced for peer in (light, new))
+
+        self.wait_until(announcements_went_out)
+        assert spend.sha256 not in old.announced
+        # nor when it asks for all that the node has
+        old.send_and_ping(msg_mempool())
+        self.bump_mocktime(30)
+        old.sync_with_ping()
+        assert spend.sha256 not in old.announced
+        # What it reads of the transaction has a hash where it looks for a signature: it would
+        # take it for invalid, and whoever sent it for a peer to leave. It is told that there is none
+        for inv_type in (MSG_TX, MSG_DSTX):
+            old.not_found.clear()
+            old.send_and_ping(msg_getdata([CInv(inv_type, spend.sha256)]))
+            old.wait_until(lambda: spend.sha256 in old.not_found)
+        assert_equal(old.txs, [])
+        assert_equal(old.answer_to(MSG_TX, plain).serialize(), plain.serialize())
+        assert_equal(light.answer_to(MSG_TX, spend).serialize(), spend.serialize_without_witness())
+        assert_equal(new.answer_to(MSG_WITNESS_TX, spend).serialize(), spend.serialize())
+        assert_equal(new.answer_to(MSG_TX, spend).serialize(), spend.serialize_without_witness())
+
+        # A block is another matter: the peer asked for it by its hash, and is given all that
+        # it can read of it
+        block_hash = int(self.generate(node, 1)[0], 16)
+        old.send_and_ping(msg_getdata([CInv(MSG_BLOCK, block_hash)]))
+        old.wait_until(lambda: old.blocks != [])
+        in_block = [n for n, tx in enumerate(old.blocks[-1].vtx) if tx.rehash() == spend.hash]
+        assert_equal([old.blocks[-1].vtx[n].serialize() for n in in_block], [spend.serialize_without_witness()])
+        # and so when it asks for that transaction of the block, as one does who was told of
+        # the block in the compact form: the answer to that has witnesses, which it would misread
+        request = msg_getblocktxn()
+        request.block_txn_request = BlockTransactionsRequest(block_hash, in_block)
+        old.send_and_ping(request)
+        old.wait_until(lambda: len(old.blocks) == 2)
+        assert_equal(old.blocks[1].serialize(), old.blocks[0].serialize())
+        assert_equal(old.blocktxns, [])
+        new.send_and_ping(request)
+        new.wait_until(lambda: new.blocktxns != [])
+        assert_equal([tx.serialize() for tx in new.blocktxns[-1].transactions], [spend.serialize()])
+        for peer in peers:
+            peer.peer_disconnect()
 
     def orphans_as_large_as_standard_transactions(self):
         node, other = self.nodes

@@ -2188,6 +2188,17 @@ static uint32_t GetFetchFlags(const CNode& node)
     return IsTxWitnessKnown() && node.GetCommonVersion() >= WITNESS_VERSION ? MSG_WITNESS_FLAG : 0;
 }
 
+/**
+ * Whether a transaction is of any use to the peer. One with witnesses is not, in the form that
+ * a peer from before them reads: such a peer finds a hash where it looks for a signature,
+ * takes the transaction for invalid and scores whoever sent it. A peer that has set a filter
+ * checks no scripts: it gets that form as it gets it in a merkleblock.
+ */
+static bool PeerTakesTx(const CNode& node, const CTransaction& tx, bool has_filter)
+{
+    return !tx.HasWitness() || GetFetchFlags(node) != 0 || has_filter;
+}
+
 /** An entry of a getdata message as the node serves it: the type that is asked for, and whether with witnesses. */
 static std::pair<CInv, bool> ReadFetchFlags(const CInv& requested)
 {
@@ -3165,6 +3176,10 @@ void PeerManagerImpl::ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic
         bool push = false;
         if (inv.IsGenTxMsg()) {
             CTransactionRef tx = FindTxForGetData(*tx_relay, inv.hash);
+            if (tx && !PeerTakesTx(pfrom, *tx, WITH_LOCK(tx_relay->m_bloom_filter_mutex, return tx_relay->m_bloom_filter != nullptr))) {
+                // Not found, as far as this peer can be told
+                tx = nullptr;
+            }
             if (tx) {
                 CCoinJoinBroadcastTx dstx;
                 if (inv.IsMsgDstx()) {
@@ -3286,6 +3301,12 @@ void PeerManagerImpl::SendBlockTransactions(CNode& pfrom, Peer& peer, const CBlo
             return;
         }
         resp.txn[i] = block.vtx[req.indexes[i]];
+    }
+    if (GetFetchFlags(pfrom) == 0 && std::any_of(resp.txn.begin(), resp.txn.end(), [](const CTransactionRef& tx) { return tx->HasWitness(); })) {
+        // This message has transactions with their witnesses, which a peer from before them
+        // misreads. It gets the block, as it would have got it had it asked for the block
+        MakeAndPushMessage(pfrom, NetMsgType::BLOCK, TX_NO_WITNESS(block));
+        return;
     }
     MakeAndPushMessage(pfrom, NetMsgType::BLOCKTXN, resp);
 }
@@ -6880,6 +6901,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 for (const auto& txinfo : vtxinfo) {
                     const uint256& hash = txinfo.tx->GetHash();
                     tx_relay->m_tx_inventory_to_send.erase(hash);
+                    if (!PeerTakesTx(*pto, *txinfo.tx, tx_relay->m_bloom_filter != nullptr)) continue;
                     if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(*txinfo.tx)) continue;
 
                     auto [nInvType, announce_hash] = GetTxAnnouncement(*txinfo.tx, pto->GetCommonVersion());
@@ -6949,6 +6971,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     if (tx_relay->m_tx_inventory_known_filter.contains(announce_hash)) {
                         continue;
                     }
+                    if (!PeerTakesTx(*pto, *txinfo.tx, tx_relay->m_bloom_filter != nullptr)) continue;
                     if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(*txinfo.tx)) continue;
                     // See the mempool-request path above: a DSTX this peer would reject as
                     // malformed is downgraded to a plain transaction announcement rather than
