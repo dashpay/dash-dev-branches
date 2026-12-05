@@ -4686,6 +4686,46 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     return true;
 }
 
+/**
+ * The size limit a block on pindexPrev is held to before it is connected. ConnectBlock enforces the
+ * block's own limit whatever this returns, so this decides only what is refused early: before it
+ * is stored and before it is announced.
+ *
+ * - Where the adaptive rules cannot come into force, or are known not to be in force for the
+ *   block, the limit of today.
+ * - Where they are in force and the parent was connected, the block's own limit: whether they are
+ *   in force and the state both follow from blocks up to the parent, which this node has then
+ *   checked. A block on the active tip, the only kind announced before it is connected, is always
+ *   of this kind.
+ * - Otherwise the largest limit any block can have. Which of the last two applies depends on the
+ *   order in which a block and its ancestors arrived, and so does whether a block over its limit
+ *   is stored; whether it is valid, and whether it is relayed, do not.
+ */
+static uint64_t BlockSizeLimitOnArrival(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, bool dip0001_active)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    AssertLockHeld(::cs_main);
+    const Consensus::Params& consensus{chainman.GetConsensus()};
+    const uint64_t limit_of_today{MaxBlockSize(dip0001_active)};
+    if (!consensus.AdaptiveBlockSizeCanActivate()) return limit_of_today;
+
+    // A height alone decides it where version bits cannot: below it no branch has the rules
+    const bool by_height_alone{consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime ==
+                               Consensus::BIP9Deployment::NEVER_ACTIVE};
+    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
+    if (by_height_alone && height < consensus.adaptive_blocksize.activation_height) return limit_of_today;
+
+    if (pindexPrev != nullptr && pindexPrev->IsValid(BLOCK_VALID_SCRIPTS)) {
+        if (!AdaptiveBlockSizeInForce(pindexPrev, chainman)) return limit_of_today;
+        try {
+            return GetBlockSizeLimit(pindexPrev, chainman.ActiveChainstate());
+        } catch (const evo::LocalStateError&) {
+            // The parent's coinbase is not here to read: ConnectBlock will say so if it matters
+        }
+    }
+    return consensus.MaxBlockSizeCeiling();
+}
+
 /** NOTE: This function is not currently invoked by ConnectBlock(), so we
  *  should consider upgrade issues if we change which consensus rules are
  *  enforced in this function (eg by adding a new consensus rule). See comment
@@ -4712,12 +4752,8 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
 
-    // Size limits. Where the adaptive block size deployment can activate, a block's limit follows
-    // from its parent's coinbase, which may not be here yet: the limit that any block can have
-    // applies, and ConnectBlock checks the block's own.
-    const bool adaptive_blocksize_possible{chainman.GetConsensus().AdaptiveBlockSizeCanActivate()};
-    const uint64_t nMaxBlockSize{adaptive_blocksize_possible ? chainman.GetConsensus().MaxBlockSizeCeiling()
-                                                             : MaxBlockSize(fDIP0001Active_context)};
+    // Size limits
+    const uint64_t nMaxBlockSize{BlockSizeLimitOnArrival(pindexPrev, chainman, fDIP0001Active_context)};
     if (block.vtx.empty() || block.vtx.size() > nMaxBlockSize || ::GetSerializeSize(block) > nMaxBlockSize)
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length", "size limits failed");
 
@@ -4740,8 +4776,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     }
 
     // Check sigops
-    if (nSigOps > (adaptive_blocksize_possible ? Consensus::BlockSigOpsLimit(nMaxBlockSize)
-                                               : MaxBlockSigOps(fDIP0001Active_context)))
+    if (nSigOps > Consensus::BlockSigOpsLimit(nMaxBlockSize))
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-sigops", "out-of-bounds SigOpCount");
 
     // Enforce rule that the coinbase starts with serialized block height
