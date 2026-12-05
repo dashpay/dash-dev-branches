@@ -932,18 +932,19 @@ void NetInstantSend::FetchStep()
                 m_fetch_answered.erase(it);
                 return true;
             };
-            // What a peer left unanswered first, then through the list from where the last request ended, and
-            // around once at most
+            // What a peer left unanswered first, then through the list from where the last request ended: a
+            // stretch of it in a step, so that a long list of which this peer has answered for most is not gone
+            // through whole every two seconds
             for (auto it = m_fetch_unanswered.rbegin(); it != m_fetch_unanswered.rend() && txids.size() < FETCH_BATCH;
                  ++it) {
                 if (asks(*it)) txids.push_back(*it);
             }
-            for (size_t looked{0}; looked < m_fetch_queue.size() && txids.size() < FETCH_BATCH; ++looked) {
+            const size_t look{std::min(m_fetch_queue.size(), FETCH_LOOK)};
+            for (size_t looked{0}; looked < look && txids.size() < FETCH_BATCH; ++looked) {
                 if (m_fetch_next >= m_fetch_queue.size()) m_fetch_next = 0;
                 const uint256& txid{m_fetch_queue[m_fetch_next++]};
-                if (!asks(txid)) continue;
-                txids.push_back(txid);
                 m_fetch_cursor = txid;
+                if (asks(txid)) txids.push_back(txid);
             }
             if (txids.empty()) return;
             peer = id;

@@ -131,6 +131,8 @@ private:
     //! that one peer, so a request asks for fewer than a peer may have waiting
     //! (CInstantSendManager::MAX_PENDING_BLS24_LOCKS_OF_SOURCE, 64), or the rest would be refused.
     static constexpr size_t FETCH_BATCH{48};
+    //! Entries of the list that one step looks at for a request: the next step goes on from there
+    static constexpr size_t FETCH_LOOK{1024};
     static constexpr int64_t FETCH_INTERVAL_SECONDS{2};
     //! The one list of what is asked for: transactions of this node's mempool, in the order of their hashes.
     //! Nothing is asked for, kept or queued under a transaction that only a peer has named.
