@@ -436,6 +436,28 @@ std::optional<CDKGComplaint> ActiveDKGSession::SendComplaint()
         }
     }
 
+    if (ShouldSimulateError(DKGError::type::COMPLAIN_LIE_MAX)) {
+        for (size_t step{1}; step < members.size() && static_cast<size_t>(complaintCount) < MaxComplaintsOfMember();
+             step++) {
+            const size_t i{(*myIdx + step) % members.size()};
+            if (members[i]->bad || qc.complainForMembers[i]) continue;
+            logger.Batch("lying/complaining for %s", members[i]->dmn->proTxHash.ToString());
+            qc.complainForMembers[i] = true;
+            complaintCount++;
+        }
+    }
+
+    if (params.bls24 && static_cast<size_t>(complaintCount) > MaxComplaintsOfMember() &&
+        !ShouldSimulateError(DKGError::type::COMPLAIN_LIE)) {
+        // More wrong shares than the quorum has members above its threshold: the dealers at fault can keep the
+        // quorum from signing whatever is done here, and peers take no complaint that names so many. Without it
+        // this member has no share of the quorum, if it forms, and signs no commitment of it.
+        logger.Batch("dealt %d wrong shares, more than the %d members a complaint may name: not complaining of any",
+                     complaintCount, MaxComplaintsOfMember());
+        qc.complainForMembers.assign(qc.complainForMembers.size(), false);
+        complaintCount = 0;
+    }
+
     if (badCount == 0 && complaintCount == 0) {
         return std::nullopt;
     }

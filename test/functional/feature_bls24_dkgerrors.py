@@ -132,6 +132,7 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
             self.generate(node, 10, sync_fun=self.sync_blocks)
         members = self.members_of_next_dkg()
         faulty, honest = members[0], members[1:]
+        self.honest_of_last_dkg = honest
         self.log.info(f"{' and '.join(errors)}: the member is {'left out' if left_out else 'kept'}")
         for error in errors:
             faulty.get_node(self).quorum("dkgsimerror", error, 100)
@@ -159,6 +160,14 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         for mn in self.mninfo:
             if mn not in members:
                 assert_greater_than(self.penalty(mn, before) + 1, self.penalty(mn, mined))
+        return quorum_hash
+
+    def commitment_of(self, quorum_hash):
+        node = self.nodes[0]
+        mined = node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["minedBlock"]
+        return [tx["qcTx"]["commitment"] for tx in node.getblock(mined, 2)["tx"]
+                if tx["type"] == 6 and tx["qcTx"]["commitment"]["llmqType"] == LLMQ_TEST_BLS24 and
+                tx["qcTx"]["commitment"]["quorumHash"] == quorum_hash][0]
 
     def run_test(self):
         node = self.nodes[0]
@@ -192,7 +201,23 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         self.faulty_dkg(["contribution-lie", "justify-omit"], left_out=True, expected_contributions=3, expected_complaints=2)
         self.faulty_dkg(["contribution-lie", "justify-lie"], left_out=True, expected_contributions=3, expected_complaints=2,
                         expected_justifications=1)
-        self.faulty_dkg(["complain-lie"], left_out=False, expected_contributions=3, expected_complaints=1, expected_justifications=2)
+        # A member that complains of members whose shares are right. Of one, which is as many as a quorum of three
+        # has above its threshold of two: that member reveals the share and stays, and nobody can tell who lied
+        self.faulty_dkg(["complain-lie-max"], left_out=False, expected_contributions=3, expected_complaints=1, expected_justifications=1)
+        # Of both: more than the quorum has above its threshold. No member takes that complaint, so
+        # nobody reveals a share for it and nobody checks one. The liar has thrown away the shares it was dealt
+        # and signs no commitment; it is a member all the same
+        log_sizes = {mn.proTxHash: mn.get_node(self).debug_log_size() for mn in self.mninfo}
+        quorum_hash = self.faulty_dkg(["complain-lie"], left_out=False, expected_contributions=3, expected_complaints=0,
+                                      expected_justifications=0, expected_commitments=2)
+        assert_equal(self.commitment_of(quorum_hash)["signersCount"], 2)
+        assert_equal(self.commitment_of(quorum_hash)["validMembersCount"], 3)
+        for mn in self.honest_of_last_dkg:
+            with open(mn.get_node(self).debug_log_path, encoding="utf-8", errors="replace") as log:
+                log.seek(log_sizes[mn.proTxHash])
+                text = log.read()
+            assert "complaint about more members than the quorum has above its threshold, rejecting" in text
+            assert "justified for" not in text
         self.faulty_dkg(["commit-omit"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,
                         expected_commitments=2)
         self.faulty_dkg(["commit-lie"], left_out=False, expected_contributions=3, expected_complaints=0, expected_justifications=0,

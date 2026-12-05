@@ -381,6 +381,14 @@ bool CDKGSession::PreVerifyMessage(const CDKGComplaint& qc, bool& retBan) const
         return false;
     }
 
+    // (A member that is made to lie for a test takes its own complaint, or the others would never see it.)
+    if (params.bls24 && static_cast<size_t>(std::ranges::count(qc.complainForMembers, true)) > MaxComplaintsOfMember() &&
+        !(qc.proTxHash == myProTxHash && ShouldSimulateError(DKGError::type::COMPLAIN_LIE))) {
+        logger.Batch("complaint about more members than the quorum has above its threshold, rejecting");
+        retBan = true;
+        return false;
+    }
+
     if (member->complaints.size() >= 2) {
         // don't do any further processing if we got more than 1 valid complaints already
         // this is a DoS protection against members sending multiple complaints with valid signatures to us

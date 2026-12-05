@@ -186,7 +186,17 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         const int stretch{params.type == Consensus::LLMQType::LLMQ_100_67_BLS24 ? 2 : 1};
         BOOST_CHECK_EQUAL(params.dkgInterval, stretch * base->dkgInterval);
         BOOST_CHECK_EQUAL(params.signingActiveQuorumCount * stretch, base->signingActiveQuorumCount);
-}
+        // A complaint may name as many members as the quorum has above its threshold. Not fewer: members too few
+        // to keep the quorum from signing could then deal a member wrong shares that it may not complain of.
+        const size_t names{llmq::CDKGSession::MaxComplaintsOfMember(params, params.size)};
+        BOOST_CHECK_EQUAL(names + params.threshold, static_cast<size_t>(params.size));
+        BOOST_CHECK(names >= 1 && names >= static_cast<size_t>(params.size - params.minSize));
+        BOOST_CHECK_EQUAL(llmq::CDKGSession::MaxComplaintsOfMember(params, params.minSize),
+                          names - (params.size - params.minSize));
+        BOOST_CHECK_EQUAL(llmq::CDKGSession::MaxComplaintsOfMember(params, params.threshold), 0U);
+        if (params.type == Consensus::LLMQType::LLMQ_400_60_BLS24) BOOST_CHECK_EQUAL(names, 160U);
+        if (params.type == Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24) BOOST_CHECK_EQUAL(names, 1U);
+    }
     BOOST_CHECK_EQUAL(count, 12U);
     BOOST_CHECK(!Consensus::IsBls24LLMQ(Consensus::LLMQType::LLMQ_NONE));
 }
