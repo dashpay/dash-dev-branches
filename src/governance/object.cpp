@@ -198,6 +198,12 @@ bool ValidatePaymentAddress(const UniValue& objJSON, bool fAllowScript, std::str
         strErrorMessages += "post-quantum payment_address before post-quantum outputs are active;";
         return false;
     }
+    // The hash of a proposal covers the text of its address, and a Bech32m address reads the
+    // same in upper case: one proposal has one text
+    if (std::holds_alternative<PQMerkleRoot>(dest) && EncodeDestination(dest) != strPaymentAddress) {
+        strErrorMessages += "post-quantum payment_address must be in lower case;";
+        return false;
+    }
 
     const ScriptHash *scriptID = std::get_if<ScriptHash>(&dest);
     if (!fAllowScript && scriptID) {

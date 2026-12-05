@@ -138,6 +138,9 @@ class PQMasternodesTest(DashTestFramework):
         payee_script = bytes.fromhex(node.getaddressinfo(payee)["scriptPubKey"])
         amount = satoshi_round("1.1")
         proposal_time = self.mocktime
+        # The hash of a proposal covers the text of its address: the address has one spelling there
+        assert_raises_rpc_error(-8, "post-quantum payment_address must be in lower case", prepare_object,
+                                node, 1, uint256_to_string(0), proposal_time, 1, "Proposal_PQ", amount, payee.upper())
         prepared = prepare_object(node, 1, uint256_to_string(0), proposal_time, 1, "Proposal_PQ", amount, payee)
         self.mine(6)
         proposal = node.gobject("submit", "0", 1, proposal_time, prepared["hex"], prepared["collateralHash"])
