@@ -14,6 +14,7 @@
 #include <primitives/transaction.h>
 #include <random.h>
 #include <scheduler.h>
+#include <util/check.h>
 
 #include <atomic>
 #include <future>
@@ -258,12 +259,12 @@ void CMainSignals::TransactionRemovedFromMempool(const CTransactionRef& tx, MemP
                           RemovalReasonToString(reason));
 }
 
-void CMainSignals::NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
-    if (m_internals) m_internals->m_pq_ledger.Name(pubkeys);
+bool CMainSignals::NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
+    return !m_internals || m_internals->m_pq_ledger.Name(pubkeys);
 }
 
-void CMainSignals::UnnamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
-    if (m_internals) m_internals->m_pq_ledger.Unname(pubkeys);
+std::optional<std::string> CMainSignals::KeepPQSignatureLedgerIn(const fs::path& path) {
+    return Assert(m_internals)->m_pq_ledger.KeepIn(path);
 }
 
 std::vector<pqsig::LedgerEntry> CMainSignals::PQSignatureLedgerSince(uint64_t sequence) {
@@ -271,23 +272,29 @@ std::vector<pqsig::LedgerEntry> CMainSignals::PQSignatureLedgerSince(uint64_t se
     return m_internals->m_pq_ledger.Since(sequence);
 }
 
-void CMainSignals::PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {
+bool CMainSignals::PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {
     // What a signature under a key that no wallet named makes the node do is the same on
     // every node: the ledger asks its table of tags, and that is all. Anyone can have valid
     // signatures of his own keys in any number; none of them is kept anywhere. A signature
     // under a named key was made by a holder of that key, and is recorded where it is new.
     // Nothing is queued for it: the listeners are told that the ledger has changed, once
     // however much has, and read it when they can. A listener that holds its lock for a
-    // minute reads a minute later, and finds everything.
+    // minute reads a minute later, and finds everything; a wallet that is not loaded reads
+    // when it is; and what was recorded is in the node's file before this returns, so that a
+    // wallet also finds it after the node has died (the ledger commits it to the disk in a
+    // thread of its own: this runs where a peer's message is handled).
     bool changed{false};
     for (const auto& signature : verified) changed |= m_internals->m_pq_ledger.Note(signature);
     LogPrint(BCLog::VALIDATION, "%s: %u signatures%s\n", __func__, verified.size(), changed ? ", of which some are new under keys that a wallet named" : "");
-    if (!changed || m_internals->m_pq_notice_waiting.exchange(true)) return;
+    if (!changed) return true;
+    const bool kept{!m_internals->m_pq_ledger.FailedToKeep()};
+    if (m_internals->m_pq_notice_waiting.exchange(true)) return kept;
     m_internals->m_pq_signatures_client.AddToProcessQueue([this] {
         // (before the listeners read: a change that comes while they do gets a notice of its own)
         m_internals->m_pq_notice_waiting = false;
         m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQSignatureLedgerChanged(); });
     });
+    return kept;
 }
 
 void CMainSignals::BlockConnected(const std::shared_ptr<const CBlock> &pblock, const CBlockIndex *pindex) {

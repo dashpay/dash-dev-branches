@@ -1601,6 +1601,12 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     }, std::chrono::minutes{5});
 
     GetMainSignals().RegisterBackgroundSignalScheduler(*node.scheduler);
+    // What this node verified of signatures under the keys of its wallets is kept in the data
+    // directory, so that a wallet which was not loaded, or a node that died, loses none of it.
+    // A node that never had a wallet with post-quantum keys has no such file and makes none.
+    if (const auto error{GetMainSignals().KeepPQSignatureLedgerIn(args.GetDataDirNet() / "pq_signature_ledger.dat")}) {
+        return InitError(Untranslated(*error));
+    }
 
     // Create client interfaces for wallets that are supposed to be loaded
     // according to -wallet and -disablewallet options. This only constructs

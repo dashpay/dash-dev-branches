@@ -2115,7 +2115,11 @@ static std::optional<TxValidationState> CheckRefusedPQSpend(Chainstate& active_c
              tx.GetHash().ToString(), scripts_run, MAX_SIGNATURE_CHECKS - shared.checks_left, shared.stateful.size(),
              shared.out_of_checks ? ", the rest left unlooked at" : "", failed ? ", a script failed" : "");
     // A signature that verified was made by a holder of its key, whatever else the transaction holds
-    if (!shared.stateful.empty()) GetMainSignals().PQStatefulSignaturesVerified(shared.stateful);
+    if (!shared.stateful.empty() && !GetMainSignals().PQStatefulSignaturesVerified(shared.stateful)) {
+        // A wallet that is not loaded now, or a node that dies before its wallet has read,
+        // would not learn of a second signer: the node stops rather than go on without it
+        active_chainstate.m_chainman.GetNotifications().fatalError("Failed to write the ledger of post-quantum signatures", _("Failed to write the ledger of post-quantum signatures."));
+    }
     return failed;
 }
 

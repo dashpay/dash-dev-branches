@@ -550,6 +550,12 @@ private:
     //! The keys this wallet has named and not taken back
     std::set<pqsig::TypedPubKey> m_named_keys;
     void NameKey(const KeyId& id, const pqsig::TypedPubKey& pubkey);
+    //! The keys that NameKey has taken up since the node was last told: those of a wallet
+    //! file while it is loaded (CommitLoad tells the node), and those of a top-up while it
+    //! makes them (m_names_held_back)
+    std::vector<pqsig::TypedPubKey> m_names_to_send;
+    bool m_names_held_back{false};
+    void SendNames();
     //! The scheme of the records, once it is known (KeyScheme)
     mutable std::optional<PQKeyScheme> m_scheme;
     //! Whether the user was told that this wallet's addresses are of an earlier scheme

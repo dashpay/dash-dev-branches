@@ -1645,11 +1645,10 @@ public:
     }
     void pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) override
     {
-        if (name) {
-            GetMainSignals().NamePQStatefulKeys(typed_pubkeys);
-        } else {
-            GetMainSignals().UnnamePQStatefulKeys(typed_pubkeys);
-        }
+        // A name is for good (pqsig::SignatureLedger): a wallet that takes its names back is
+        // still told, when it is loaded again, what was verified under its keys meanwhile
+        if (!name || GetMainSignals().NamePQStatefulKeys(typed_pubkeys)) return;
+        chainman().GetNotifications().fatalError("Failed to write the ledger of post-quantum signatures", _("Failed to write the ledger of post-quantum signatures."));
     }
     std::vector<pqsig::LedgerEntry> pqSignatureLedgerSince(uint64_t sequence) override
     {

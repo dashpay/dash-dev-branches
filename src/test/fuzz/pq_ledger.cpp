@@ -15,6 +15,7 @@
 #include <test/util/setup_common.h>
 #include <uint256.h>
 #include <undo.h>
+#include <util/fs.h>
 #include <validation.h>
 #include <validationinterface.h>
 
@@ -22,6 +23,7 @@
 #include <array>
 #include <cassert>
 #include <condition_variable>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -54,20 +56,13 @@ struct Model {
         uint8_t message;
         bool second;
     };
-    std::map<uint32_t, unsigned int> named;
+    std::set<uint32_t> named;
     //! For a key and state: the first message and, if there is one, the second
     std::map<std::pair<uint32_t, uint64_t>, std::pair<uint8_t, std::optional<uint8_t>>> states;
     std::vector<Change> changes;
 
-    void Name(uint32_t key) { ++named[key]; }
-    void Unname(uint32_t key)
-    {
-        const auto it{named.find(key)};
-        if (it == named.end() || --it->second > 0) return;
-        named.erase(it);
-        states.erase(states.lower_bound({key, 0}), states.upper_bound({key, ~uint64_t{0}}));
-        changes.erase(std::remove_if(changes.begin(), changes.end(), [&](const Change& change) { return change.key == key; }), changes.end());
-    }
+    //! A name is for good
+    void Name(uint32_t key) { named.insert(key); }
     bool Note(uint32_t key, size_t signature, uint8_t message)
     {
         if (named.count(key) == 0 || signature >= STATES) return false;
@@ -127,9 +122,12 @@ struct Reader final : CValidationInterface {
 };
 } // namespace
 
+const ChainTestingSetup* g_setup;
+
 void initialize_pq_ledger()
 {
     static const auto testing_setup = MakeNoLogFileContext<const ChainTestingSetup>();
+    g_setup = testing_setup.get();
     const std::vector<uint8_t> seed(shrincs::SEED_SIZE, 5);
     shrincs::SecKey seckey;
     shrincs::PubKey pubkey;
@@ -150,7 +148,13 @@ void initialize_pq_ledger()
 FUZZ_TARGET(pq_signature_ledger, .init = initialize_pq_ledger)
 {
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
-    pqsig::SignatureLedger ledger{provider.ConsumeIntegral<uint64_t>(), provider.ConsumeIntegral<uint64_t>()};
+    // Kept in a file or not: the ledger holds the same, also when the node that keeps it has
+    // stopped and started, with whatever a crash left at the end of the file
+    const fs::path file{g_setup->m_args.GetDataDirBase() / "fuzzed_pq_signature_ledger.dat"};
+    fs::remove(file);
+    const bool kept_in_a_file{provider.ConsumeBool()};
+    auto ledger{std::make_unique<pqsig::SignatureLedger>(provider.ConsumeIntegral<uint64_t>(), provider.ConsumeIntegral<uint64_t>())};
+    if (kept_in_a_file) assert(!ledger->KeepIn(file));
     Model model;
     //! Keys named in one go, to make the table of tags grow: [10000, 10000 + many)
     uint32_t many{0};
@@ -159,13 +163,25 @@ FUZZ_TARGET(pq_signature_ledger, .init = initialize_pq_ledger)
         const uint32_t key{provider.ConsumeIntegralInRange<uint32_t>(0, 23)};
         switch (provider.ConsumeIntegralInRange<int>(0, 5)) {
         case 0:
-            ledger.Name({KeyOf(key)});
+            assert(ledger->Name({KeyOf(key)}));
             model.Name(key);
             break;
-        case 1:
-            ledger.Unname({KeyOf(key)});
-            model.Unname(key);
+        case 1: {
+            if (!kept_in_a_file) break;
+            // The process ends, perhaps in the middle of a record, and another takes the file up
+            ledger.reset();
+            // (of a kind that is no record's, so that it cannot be one that was written whole)
+            std::vector<uint8_t> cut_short{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 300))};
+            if (!cut_short.empty()) cut_short[0] = 0xff;
+            if (!cut_short.empty() && fs::exists(file)) {
+                FILE* const appended{fsbridge::fopen(file, "ab")};
+                assert(appended != nullptr && fwrite(cut_short.data(), 1, cut_short.size(), appended) == cut_short.size());
+                fclose(appended);
+            }
+            ledger = std::make_unique<pqsig::SignatureLedger>(provider.ConsumeIntegral<uint64_t>(), provider.ConsumeIntegral<uint64_t>());
+            assert(!ledger->KeepIn(file));
             break;
+        }
         case 2: {
             if (many != 0) break;
             many = provider.ConsumeIntegralInRange<uint32_t>(1, 40000);
@@ -174,9 +190,9 @@ FUZZ_TARGET(pq_signature_ledger, .init = initialize_pq_ledger)
                 keys.push_back(KeyOf(10000 + i));
                 model.Name(10000 + i);
             }
-            ledger.Name(keys);
+            assert(ledger->Name(keys));
             // A table that is at most half full, and no smaller than every node's
-            assert(ledger.TagSlots() >= 2 * ledger.NamedKeys() && ledger.TagSlots() >= 4 * 8192);
+            assert(ledger->TagSlots() >= 2 * ledger->NamedKeys() && ledger->TagSlots() >= 4 * 8192);
             break;
         }
         case 3: {
@@ -184,26 +200,69 @@ FUZZ_TARGET(pq_signature_ledger, .init = initialize_pq_ledger)
             const uint32_t beyond{10000 + provider.ConsumeIntegralInRange<uint32_t>(0, 80000)};
             const size_t signature{provider.ConsumeIntegralInRange<size_t>(0, STATES)};
             const uint8_t message{provider.ConsumeIntegralInRange<uint8_t>(0, 3)};
-            assert(ledger.Note(Verified(beyond, signature, message, provider.ConsumeIntegral<uint8_t>())) == model.Note(beyond, signature, message));
+            assert(ledger->Note(Verified(beyond, signature, message, provider.ConsumeIntegral<uint8_t>())) == model.Note(beyond, signature, message));
             break;
         }
         default: {
             const size_t signature{provider.ConsumeIntegralInRange<size_t>(0, STATES)};
             const uint8_t message{provider.ConsumeIntegralInRange<uint8_t>(0, 3)};
-            assert(ledger.Note(Verified(key, signature, message, provider.ConsumeIntegral<uint8_t>())) == model.Note(key, signature, message));
+            assert(ledger->Note(Verified(key, signature, message, provider.ConsumeIntegral<uint8_t>())) == model.Note(key, signature, message));
             break;
         }
         }
-        assert(ledger.NamedKeys() == model.named.size());
-        assert(ledger.Entries() == model.changes.size());
+        assert(!ledger->FailedToKeep());
+        assert(ledger->NamedKeys() == model.named.size());
+        assert(ledger->Entries() == model.changes.size());
         // Whoever read up to some change reads from there exactly what came after it
-        const auto all{ledger.Since(0)};
+        const auto all{ledger->Since(0)};
         model.Check(all, 0);
         if (!all.empty()) {
             const size_t read{provider.ConsumeIntegralInRange<size_t>(1, all.size())};
-            model.Check(ledger.Since(all[read - 1].sequence), read);
+            model.Check(ledger->Since(all[read - 1].sequence), read);
         }
     }
+    ledger.reset();
+    fs::remove(file);
+}
+
+FUZZ_TARGET(pq_signature_ledger_file, .init = initialize_pq_ledger)
+{
+    // Whatever a file holds: it is taken up or refused, and a ledger that took it up keeps
+    // what it then records where a second one finds the same
+    FuzzedDataProvider provider{buffer.data(), buffer.size()};
+    const fs::path file{g_setup->m_args.GetDataDirBase() / "fuzzed_pq_signature_ledger_file.dat"};
+    {
+        const std::vector<uint8_t> content{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 4096))};
+        FILE* const written{fsbridge::fopen(file, "wb")};
+        assert(written != nullptr && fwrite(content.data(), 1, content.size(), written) == content.size());
+        fclose(written);
+    }
+    std::vector<pqsig::LedgerEntry> before;
+    size_t keys_before{0};
+    {
+        pqsig::SignatureLedger ledger{1, 2};
+        if (ledger.KeepIn(file)) {
+            // Refused: nothing of the file is in it, and nothing it records goes there
+            assert(ledger.NamedKeys() == 0 && ledger.Entries() == 0);
+            assert(ledger.Name({KeyOf(1)}) && ledger.Note(Verified(1, 0, 1, 1)) && !ledger.FailedToKeep());
+            fs::remove(file);
+            return;
+        }
+        assert(ledger.Name({KeyOf(1)}));
+        ledger.Note(Verified(1, provider.ConsumeIntegralInRange<size_t>(0, STATES), provider.ConsumeIntegralInRange<uint8_t>(0, 3), 1));
+        assert(!ledger.FailedToKeep());
+        before = ledger.Since(0);
+        keys_before = ledger.NamedKeys();
+    }
+    pqsig::SignatureLedger again{3, 4};
+    assert(!again.KeepIn(file));
+    const auto after{again.Since(0)};
+    assert(again.NamedKeys() == keys_before && after.size() == before.size());
+    for (size_t i = 0; i < after.size(); ++i) {
+        assert(after[i].pubkey == before[i].pubkey && after[i].state == before[i].state && after[i].message == before[i].message &&
+               after[i].signature_id == before[i].signature_id && after[i].second == before[i].second);
+    }
+    fs::remove(file);
 }
 
 FUZZ_TARGET(pq_signature_channel, .init = initialize_pq_ledger)
@@ -232,12 +291,9 @@ FUZZ_TARGET(pq_signature_channel, .init = initialize_pq_ledger)
         const uint32_t key{provider.ConsumeIntegralInRange<uint32_t>(0, 15)};
         switch (provider.ConsumeIntegralInRange<int>(0, 5)) {
         case 0:
-            GetMainSignals().NamePQStatefulKeys({KeyOf(key)});
-            model.Name(key);
-            break;
         case 1:
-            GetMainSignals().UnnamePQStatefulKeys({KeyOf(key)});
-            model.Unname(key);
+            assert(GetMainSignals().NamePQStatefulKeys({KeyOf(key)}));
+            model.Name(key);
             break;
         case 2:
             if (!held) {
@@ -259,21 +315,19 @@ FUZZ_TARGET(pq_signature_channel, .init = initialize_pq_ledger)
                 batch.push_back(Verified(of, signature, message, provider.ConsumeIntegral<uint8_t>()));
                 changes_since_drain += model.Note(of, signature, message);
             }
-            GetMainSignals().PQStatefulSignaturesVerified(batch);
+            assert(GetMainSignals().PQStatefulSignaturesVerified(batch));
             break;
         }
         }
     }
     drain();
-    // (the ledger is the node's: nothing of this run stays in it)
-    while (!model.named.empty()) {
-        const uint32_t key{model.named.begin()->first};
-        GetMainSignals().UnnamePQStatefulKeys({KeyOf(key)});
-        model.Unname(key);
-    }
-    assert(GetMainSignals().PQSignatureLedgerSince(0).empty());
     UnregisterSharedValidationInterface(reader);
     SyncWithValidationInterfaceQueue();
+    // (the ledger is the node's, and a name is for good: the next run gets a node that has none)
+    GetMainSignals().FlushBackgroundCallbacks();
+    GetMainSignals().UnregisterBackgroundSignalScheduler();
+    GetMainSignals().RegisterBackgroundSignalScheduler(*g_setup->m_node.scheduler);
+    assert(GetMainSignals().PQSignatureLedgerSince(0).empty());
 }
 
 FUZZ_TARGET(pq_recently_spent_of_block)

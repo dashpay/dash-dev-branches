@@ -9,10 +9,12 @@
 #include <kernel/cs_main.h>
 #include <primitives/transaction.h> // CTransaction(Ref)
 #include <sync.h>
+#include <util/fs.h>
 
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 class BlockValidationState;
@@ -272,14 +274,20 @@ public:
     void SynchronousUpdatedBlockTip(const CBlockIndex *, const CBlockIndex *, bool fInitialDownload);
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence);
     void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t mempool_sequence);
-    /** SHRINCS signatures made with a state that the node has verified, each under its key for its message. */
-    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified);
     /**
-     * A wallet names typed SHRINCS public keys, or takes names back that it gave. Only of
-     * signatures under named keys is anything recorded (pqsig::SignatureLedger).
+     * SHRINCS signatures made with a state that the node has verified, each under its key for
+     * its message. What is new under a named key is recorded, and is on the disk when this
+     * returns. Returns false if it could not be written there.
      */
-    void NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
-    void UnnamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
+    [[nodiscard]] bool PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified);
+    /**
+     * A wallet names typed SHRINCS public keys. Only of signatures under named keys is
+     * anything recorded (pqsig::SignatureLedger). A name stays when the wallet is unloaded and
+     * when the node is stopped. Returns false if a new name could not be written to the disk.
+     */
+    [[nodiscard]] bool NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
+    /** Where the names and the record are kept from now on, and taken up from (pqsig::SignatureLedger::KeepIn). */
+    std::optional<std::string> KeepPQSignatureLedgerIn(const fs::path& path);
     /** What was recorded after this sequence number, in its order. */
     std::vector<pqsig::LedgerEntry> PQSignatureLedgerSince(uint64_t sequence);
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);

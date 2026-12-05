@@ -30,6 +30,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <functional>
 #include <array>
 #include <fstream>
 #include <iterator>
@@ -171,7 +172,8 @@ struct TestWallet {
      * commit: the load went through and the wallet is going to be used.
      */
     TestWallet(interfaces::Chain* chain, uint8_t seed_byte_in, bool stateful, MockableData records = {},
-               std::optional<fs::path> permit_dir_in = std::nullopt, bool is_copy = false, bool commit = true)
+               std::optional<fs::path> permit_dir_in = std::nullopt, bool is_copy = false, bool commit = true,
+               std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> namer_from_the_start = {})
         : wallet{chain, "", CreateMockableWalletDatabase(records)},
           seed_byte{seed_byte_in},
           permit_dir{permit_dir_in ? *permit_dir_in : NewPermitDir()},
@@ -210,6 +212,8 @@ struct TestWallet {
                 return false;
             });
         man.SetChainPosition([this] { return position; });
+        // (a wallet gives its manager the way to the node before it reads its file)
+        if (namer_from_the_start) man.SetKeyNamer(std::move(namer_from_the_start));
         LoadRecords(records);
         man.FinishLoad(is_copy);
         if (commit) man.CommitLoad();
@@ -500,6 +504,26 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
         for (const auto& key : keys) BOOST_CHECK_EQUAL(name ? named_again.insert(key).second : named_again.erase(key) == 1, true);
     });
     BOOST_CHECK(named_again == named);
+    // In the order of a wallet that is loaded, which can name before it reads its file: the
+    // keys of the file are named in one call when the load has gone through, whether the
+    // wallet then makes a key or not, and not before
+    {
+        std::vector<size_t> calls;
+        std::set<pqsig::TypedPubKey> named_at_load;
+        const auto namer{[&](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
+            BOOST_CHECK(name);
+            calls.push_back(keys.size());
+            named_at_load.insert(keys.begin(), keys.end());
+        }};
+        TestWallet refused{m_node.chain.get(), 3, false, w.Records(), w.permit_dir, /*is_copy=*/false, /*commit=*/false, namer};
+        BOOST_CHECK(calls.empty());
+        TestWallet loaded{m_node.chain.get(), 3, false, w.Records(), w.permit_dir, /*is_copy=*/false, /*commit=*/true, namer};
+        BOOST_CHECK((calls == std::vector<size_t>{named.size()}));
+        BOOST_CHECK(named_at_load == named);
+        // (one that it makes afterwards is named when it is made)
+        loaded.NewAddress(PQAddressType::SHRINCS);
+        BOOST_CHECK((calls == std::vector<size_t>{named.size(), 1}));
+    }
     // And takes every name back when it is unloaded, each once
     again.man.UnnameKeys();
     BOOST_CHECK(named_again.empty());

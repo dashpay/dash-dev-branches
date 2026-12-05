@@ -112,6 +112,8 @@ LEFT_UNLOOKED_AT = "the rest left unlooked at"
 class PQStatefulWalletTest(BitcoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser, legacy=False)
+        parser.add_argument("--unloaded", action="store_true",
+                            help="Another part of this test: what a node keeps of a second signer for a wallet that is not loaded, and for one that had not read it when the node was killed")
 
     def set_test_params(self):
         self.num_nodes = 3
@@ -1337,6 +1339,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             self.generate(node, 1)
         self.generate(node, 110)
         self.dest = node.get_wallet_rpc(self.default_wallet_name).getnewaddress()
+        if self.options.unloaded:
+            self.a_wallet_that_was_not_there_is_told_of_a_second_signer(node, other)
+            return
 
         self.log.info("Only a wallet that has just made its seed can be told to sign statefully, and only with the promise")
         node.createwallet("loaded")
@@ -1685,6 +1690,78 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             n.stderr.truncate()
 
         self.a_wallet_looks_through_the_chain_by_itself(node, other)
+
+    def a_wallet_that_was_not_there_is_told_of_a_second_signer(self, node, other):
+        """The node keeps the keys a wallet named, and what it verified under them, when the wallet is
+        unloaded and when the node stops, and writes what it records to its disk before it answers
+        whoever sent the transaction. A wallet reads all of it when it is loaded."""
+        def told(wallet):
+            return (wallet.pqgetwalletinfo()["stateful_allowed"], self.reused(wallet))
+
+        def twins_apart(name):
+            wallet, copy, (address,), (coins,) = self.twins(name, 1, coins=2)
+            # (what the node has of the chain is on its disk)
+            node.gettxoutsetinfo()
+            self.disconnect_nodes(0, 1)
+            here, there = self.spend(wallet, coins[0]), self.spend(copy, coins[0], fee=Decimal("0.02"))
+            # The same state, for two messages
+            assert_equal((state_of(shrincs_signature(node, here)), state_of(shrincs_signature(node, there))), (0, 0))
+            node.sendrawtransaction(here)
+            assert_equal(told(wallet), (True, []))
+            return address, coins, there
+
+        def told_when_loaded(name, address, next_coin):
+            node.loadwallet(name)
+            wallet = node.get_wallet_rpc(name)
+            self.wait_until(lambda: told(wallet) == (False, [address]), timeout=30)
+            # Its next signature is made without a state: the other copy's next one is with state 1
+            assert_equal(state_of(shrincs_signature(node, self.spend(wallet, next_coin))), None)
+
+            # The user is told too, where a daemon can tell: on its standard error
+            def on_stderr():
+                node.stderr.seek(0)
+                return f'Wallet "{name}": Two different messages were signed with SHRINCS state 0 of {address}' in node.stderr.read().decode()
+            self.wait_until(on_stderr, timeout=30)
+            node.unloadwallet(name)
+            node.stderr.seek(0)
+            node.stderr.truncate()
+            # (the copy is not there when its node hears of the owner's payment: this part is about the owner)
+            other.unloadwallet(name)
+            self.connect_nodes(0, 1)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+
+        self.log.info("A wallet is unloaded when the other copy's payment of the same coin is refused: it is told when it is loaded")
+        address, coins, there = twins_apart("away")
+        node.unloadwallet("away")
+        assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, there)
+        told_when_loaded("away", address, coins[1])
+
+        self.log.info("The same, and the node is stopped and started before the wallet is loaded")
+        address, coins, there = twins_apart("away_and_stopped")
+        node.unloadwallet("away_and_stopped")
+        assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, there)
+        self.restart_node(0, PQ_ARGS)
+        assert "away_and_stopped" not in node.listwallets()
+        told_when_loaded("away_and_stopped", address, coins[1])
+
+        self.log.info("A wallet is busy when the payment is refused, and the node is killed before the wallet has read: it is told after the restart")
+        address, coins, there = twins_apart("busy")
+        busy = get_rpc_proxy(node.url + "/wallet/busy", 0, timeout=600, coveragedir=node.coverage_dir)
+
+        def refill():
+            try:
+                busy.keypoolrefill(400000)
+            except Exception:
+                # (the node goes away under it)
+                pass
+        held = threading.Thread(target=refill)
+        held.start()
+        time.sleep(3)
+        assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, there)
+        node.kill_process()
+        held.join()
+        self.start_node(0, PQ_ARGS)
+        told_when_loaded("busy", address, coins[1])
 
     def a_wallet_looks_through_the_chain_by_itself(self, node, other):
         self.log.info("With an index of block filters a wallet looks through the chain for its late addresses by itself, within a minute: no load and no call")

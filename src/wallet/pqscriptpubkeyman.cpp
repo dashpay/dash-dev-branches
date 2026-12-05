@@ -606,6 +606,9 @@ bool PQScriptPubKeyMan::CommitLoad()
 {
     LOCK(m_wallet_mutex);
     if (std::exchange(m_load_committed, true)) return true;
+    // The keys that the file held are named to the node now, in one call: until here the
+    // load could still be refused, and a wallet that is not loaded names nothing
+    SendNames();
     // (every descriptor of the wallet is loaded now)
     m_cannot_sign.reset();
     bool recorded{true};
@@ -842,13 +845,16 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
     if (!MayMakeAddresses(error)) return false;
     WalletBatch batch(m_storage.GetDatabase());
     const uint32_t next{m_next_index.count(type) ? m_next_index[type] : 0};
+    m_names_held_back = true;
     for (uint32_t index = next; ReadyCount(type) < count; ++index) {
         if (m_entries.count({type, index})) continue;
         if (!GenerateKey(batch, type, index, error)) {
             if (error.empty()) error = _("Failed to generate a post-quantum key");
+            SendNames();
             return false;
         }
     }
+    SendNames();
     return true;
 }
 
@@ -1593,13 +1599,27 @@ void PQScriptPubKeyMan::SetKeyNamer(std::function<void(const std::vector<pqsig::
     for (const auto& [id, entry] : m_entries) {
         if (!entry.record.shrincs.empty()) NameKey(id, entry.record.shrincs);
     }
+    SendNames();
 }
 
 void PQScriptPubKeyMan::NameKey(const KeyId& id, const pqsig::TypedPubKey& pubkey)
 {
     if (!m_key_namer) return;
     if (const auto state_it = m_states.find(id); state_it != m_states.end() && state_it->second.reused) return;
-    if (m_named_keys.insert(pubkey).second) m_key_namer({pubkey}, /*name=*/true);
+    if (!m_named_keys.insert(pubkey).second) return;
+    m_names_to_send.push_back(pubkey);
+    // The keys of a load and those of a top-up go to the node in one call (CommitLoad,
+    // TopUpType): it writes the names of a call to its disk together. Any other at once.
+    if (m_load_committed && !m_names_held_back) SendNames();
+}
+
+void PQScriptPubKeyMan::SendNames()
+{
+    // Before the call returns the node has the names on its disk, and so before a key that
+    // was made is handed out and before a key that was loaded signs
+    m_names_held_back = false;
+    if (m_key_namer && !m_names_to_send.empty()) m_key_namer(m_names_to_send, /*name=*/true);
+    m_names_to_send.clear();
 }
 
 void PQScriptPubKeyMan::UnnameKeys()
@@ -1607,6 +1627,7 @@ void PQScriptPubKeyMan::UnnameKeys()
     LOCK(m_wallet_mutex);
     if (m_key_namer && !m_named_keys.empty()) m_key_namer({m_named_keys.begin(), m_named_keys.end()}, /*name=*/false);
     m_named_keys.clear();
+    m_names_to_send.clear();
     m_key_namer = nullptr;
 }
 

@@ -669,25 +669,129 @@ BOOST_AUTO_TEST_CASE(what_a_node_records_of_signatures_under_named_keys)
     BOOST_CHECK_EQUAL(ledger.Entries(), 3U + (MANY + 996) / 997);
     BOOST_CHECK_EQUAL(ledger.Since(3).size(), (MANY + 996) / 997);
 
-    // A key that two wallets named stays until both have taken the name back; then what was
-    // recorded under it goes, and nothing is recorded under it any more
-    ledger.Name({named.typed});
-    ledger.Unname({named.typed});
+    // A name is for good: named again, a key has what was recorded under it, and nothing is recorded twice
+    BOOST_CHECK(ledger.Name({named.typed}));
+    BOOST_CHECK_EQUAL(ledger.NamedKeys(), MANY + 1U);
     BOOST_CHECK_EQUAL(ledger.Since(0).size(), 3U + (MANY + 996) / 997);
-    ledger.Unname({named.typed});
-    BOOST_CHECK_EQUAL(ledger.Since(0).size(), (MANY + 996) / 997);
-    BOOST_CHECK(!ledger.Note(first));
-    ledger.Unname({named.typed});
-    ledger.Unname(many);
-    BOOST_CHECK_EQUAL(ledger.NamedKeys(), 0U);
-    BOOST_CHECK_EQUAL(ledger.Entries(), 0U);
-    for (uint32_t i = 0; i < MANY; i += 997) BOOST_REQUIRE(!ledger.Note(Under(first, i)));
-    // Named again, a key starts with nothing
-    ledger.Name({named.typed});
-    BOOST_CHECK(ledger.Note(second));
-    entries = ledger.Since(0);
-    BOOST_REQUIRE_EQUAL(entries.size(), 1U);
-    BOOST_CHECK(!entries[0].second && entries[0].message == second.message);
+    BOOST_CHECK(!ledger.Note(first) && !ledger.Note(second));
+    BOOST_CHECK(!ledger.FailedToKeep());
+}
+
+BOOST_AUTO_TEST_CASE(what_a_node_recorded_is_there_after_the_node_has_stopped_or_died)
+{
+    // A wallet that is not loaded when a second signer's spend is refused, and a node that
+    // dies before its wallet has read: the names and the record are in a file, written
+    // before Name() and Note() return, and a node that starts takes them up.
+    const ShrincsKey owner{MakeShrincsKey(1)}, other{MakeShrincsKey(2)}, stranger{MakeShrincsKey(3)};
+    const fs::path file{m_args.GetDataDirBase() / "pq_signature_ledger.dat"};
+    const auto same{[](const std::vector<pqsig::LedgerEntry>& a, const std::vector<pqsig::LedgerEntry>& b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const pqsig::LedgerEntry& x, const pqsig::LedgerEntry& y) {
+            return x.pubkey == y.pubkey && x.state == y.state && x.message == y.message && x.signature_id == y.signature_id && x.second == y.second;
+        });
+    }};
+    std::vector<pqsig::LedgerEntry> recorded;
+    {
+        pqsig::SignatureLedger ledger{11, 12};
+        BOOST_CHECK(!ledger.KeepIn(file));
+        // A node that no wallet named a key to has no file
+        BOOST_CHECK(!ledger.Note(VerifiedUnder(owner, 0, 1)));
+        BOOST_CHECK(!fs::exists(file));
+        BOOST_CHECK(ledger.Name({owner.typed, other.typed}));
+        BOOST_CHECK(fs::exists(file));
+        BOOST_CHECK(ledger.Note(VerifiedUnder(owner, 0, 1)));
+        BOOST_CHECK(ledger.Note(VerifiedUnder(other, 2, 1)));
+        BOOST_CHECK(ledger.Note(VerifiedUnder(owner, 0, 2)));
+        BOOST_CHECK(!ledger.Note(VerifiedUnder(stranger, 0, 1)));
+        BOOST_CHECK(!ledger.FailedToKeep());
+        recorded = ledger.Since(0);
+        BOOST_REQUIRE_EQUAL(recorded.size(), 3U);
+        {
+            // What Note() returned from is in the file for whoever reads it, whether this
+            // ledger lives on or not: a process that is killed here has lost nothing
+            pqsig::SignatureLedger reader{13, 14};
+            BOOST_CHECK(!reader.KeepIn(file));
+            BOOST_CHECK(same(reader.Since(0), recorded));
+        }
+        // and is committed to the disk without anyone asking
+        ledger.WaitUntilCommitted();
+        BOOST_CHECK(!ledger.FailedToKeep());
+        // (the ledger goes without a word to the file, as with a process that is killed)
+    }
+    const auto size_of_file{fs::file_size(file)};
+    {
+        // Another process, with other random numbers for its table of tags: the same keys
+        // are named, the same is recorded in the same order, and it goes on from there
+        pqsig::SignatureLedger ledger{21, 22};
+        BOOST_CHECK(!ledger.KeepIn(file));
+        BOOST_CHECK_EQUAL(ledger.NamedKeys(), 2U);
+        BOOST_CHECK(same(ledger.Since(0), recorded));
+        // A wallet that is loaded now names its keys again: nothing new, nothing written
+        BOOST_CHECK(ledger.Name({owner.typed}));
+        BOOST_CHECK_EQUAL(fs::file_size(file), size_of_file);
+        // What was recorded is not recorded again, and a third message adds nothing
+        BOOST_CHECK(!ledger.Note(VerifiedUnder(owner, 0, 1)) && !ledger.Note(VerifiedUnder(owner, 0, 3)));
+        BOOST_CHECK_EQUAL(fs::file_size(file), size_of_file);
+        BOOST_CHECK(ledger.Note(VerifiedUnder(other, 3, 1)));
+        recorded = ledger.Since(0);
+        BOOST_REQUIRE_EQUAL(recorded.size(), 4U);
+    }
+    const auto whole{fs::file_size(file)};
+    const auto with_a_tail{[&](size_t bytes, uint8_t value) {
+        fs::resize_file(file, whole);
+        FILE* const appended{fsbridge::fopen(file, "ab")};
+        BOOST_REQUIRE(appended != nullptr);
+        const std::vector<uint8_t> tail(bytes, value);
+        BOOST_REQUIRE_EQUAL(fwrite(tail.data(), 1, tail.size(), appended), tail.size());
+        fclose(appended);
+    }};
+    // A record that a crash cut short, at any length, is dropped, and the file ends where the last whole one does
+    for (const size_t cut : {size_t{1}, size_t{3}, size_t{40}, size_t{110}}) {
+        // (the beginning of a record like the last one: the node died while it wrote it)
+        fs::resize_file(file, whole - cut);
+        pqsig::SignatureLedger ledger{31, 32};
+        BOOST_CHECK(!ledger.KeepIn(file));
+        BOOST_CHECK_EQUAL(ledger.Since(0).size(), 3U);
+        BOOST_CHECK(fs::file_size(file) < whole - cut);
+        BOOST_CHECK(ledger.Note(VerifiedUnder(other, 3, 1)));
+        BOOST_CHECK(same(ledger.Since(0), recorded));
+        BOOST_CHECK_EQUAL(fs::file_size(file), whole);
+    }
+    with_a_tail(200, 0xee);
+    {
+        pqsig::SignatureLedger ledger{41, 42};
+        BOOST_CHECK(!ledger.KeepIn(file));
+        BOOST_CHECK(same(ledger.Since(0), recorded));
+        BOOST_CHECK_EQUAL(fs::file_size(file), whole);
+    }
+    // A length that the file was given for bytes which never arrived, as a machine that
+    // stopped can leave it: dropped as well, however long
+    with_a_tail(4000, 0);
+    {
+        pqsig::SignatureLedger ledger{43, 44};
+        BOOST_CHECK(!ledger.KeepIn(file));
+        BOOST_CHECK(same(ledger.Since(0), recorded));
+        BOOST_CHECK_EQUAL(fs::file_size(file), whole);
+    }
+    // Anything else that is more than a record can be long is no record cut short: the node
+    // does not start on it, and does not write to it
+    with_a_tail(400, 0xee);
+    {
+        pqsig::SignatureLedger ledger{51, 52};
+        const auto error{ledger.KeepIn(file)};
+        BOOST_REQUIRE(error.has_value());
+        BOOST_CHECK(error->find("is damaged") != std::string::npos);
+        BOOST_CHECK_EQUAL(ledger.NamedKeys(), 0U);
+        BOOST_CHECK_EQUAL(fs::file_size(file), whole + 400);
+    }
+    // Neither on a file that is something else
+    fs::resize_file(file, 4);
+    {
+        pqsig::SignatureLedger ledger{61, 62};
+        const auto error{ledger.KeepIn(file)};
+        BOOST_REQUIRE(error.has_value());
+        BOOST_CHECK(error->find("is not a ledger of post-quantum signatures") != std::string::npos);
+    }
+    fs::remove(file);
 }
 
 namespace {
@@ -714,16 +818,16 @@ BOOST_FIXTURE_TEST_CASE(a_listener_reads_what_was_recorded_however_long_it_was_b
     RegisterSharedValidationInterface(reader);
     // Of signatures under keys that nobody names nothing is recorded and nobody is told,
     // whoever sends them and however many of them he has
-    for (uint32_t i = 0; i < 5000; ++i) GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)});
+    for (uint32_t i = 0; i < 5000; ++i) BOOST_REQUIRE(GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)}));
     SyncWithPQSignaturesQueue();
     BOOST_CHECK_EQUAL(reader->notices, 0);
 
     constexpr uint32_t KEYS{3 * 4096};
     std::vector<std::vector<uint8_t>> keys{key.typed};
     for (uint32_t i = 0; i < KEYS; ++i) keys.push_back(Under(first, i).pubkey);
-    GetMainSignals().NamePQStatefulKeys(keys);
+    BOOST_REQUIRE(GetMainSignals().NamePQStatefulKeys(keys));
     // One signature, in however many refused transactions the node finds it: one notice
-    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified({first});
+    for (int i = 0; i < 50; ++i) BOOST_REQUIRE(GetMainSignals().PQStatefulSignaturesVerified({first}));
     SyncWithPQSignaturesQueue();
     BOOST_CHECK_EQUAL(reader->notices, 1);
     BOOST_CHECK_EQUAL(reader->read.size(), 1U);
@@ -748,9 +852,9 @@ BOOST_FIXTURE_TEST_CASE(a_listener_reads_what_was_recorded_however_long_it_was_b
     blocker->wait = release.get_future().share();
     blocker->entered = &entered;
     RegisterSharedValidationInterface(blocker);
-    GetMainSignals().PQStatefulSignaturesVerified({VerifiedUnder(key, 1, 1)});
+    BOOST_REQUIRE(GetMainSignals().PQStatefulSignaturesVerified({VerifiedUnder(key, 1, 1)}));
     entered.get_future().wait();
-    for (uint32_t i = 0; i < KEYS; ++i) GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)});
+    for (uint32_t i = 0; i < KEYS; ++i) BOOST_REQUIRE(GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)}));
     release.set_value();
     SyncWithPQSignaturesQueue();
     BOOST_CHECK_EQUAL(reader->read.size(), 2U + KEYS);
@@ -762,12 +866,10 @@ BOOST_FIXTURE_TEST_CASE(a_listener_reads_what_was_recorded_however_long_it_was_b
     BOOST_CHECK_EQUAL(GetMainSignals().PQSignatureLedgerSince(0).size(), 2U + KEYS);
     // What a peer sends again changes nothing and tells nobody
     const int notices_before{reader->notices};
-    for (uint32_t i = 0; i < KEYS; i += 7) GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)});
+    for (uint32_t i = 0; i < KEYS; i += 7) BOOST_REQUIRE(GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)}));
     SyncWithPQSignaturesQueue();
     BOOST_CHECK_EQUAL(reader->notices, notices_before);
 
-    GetMainSignals().UnnamePQStatefulKeys(keys);
-    BOOST_CHECK(GetMainSignals().PQSignatureLedgerSince(0).empty());
     UnregisterSharedValidationInterface(reader);
     UnregisterSharedValidationInterface(blocker);
 }
