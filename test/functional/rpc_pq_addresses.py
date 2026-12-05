@@ -303,7 +303,9 @@ class PQAddressRPCTest(BitcoinTestFramework):
         self.generate(active, 1, sync_fun=self.no_op)
         assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (5, 6))
         assert_equal([u["reused"] for u in avoids.listunspent() if u["address"] == fresh], [False])
-        avoids.sendtoaddress(address=funder.getnewaddress(), amount=1, avoid_reuse=False)
+        # A caller who says so spends what is at the reused address: more than the other address holds
+        avoids.sendtoaddress(address=funder.getnewaddress(), amount=8, avoid_reuse=False)
+        assert sum(u["amount"] for u in avoids.listunspent(0) if u.get("address") == paid_twice) < 6
         avoids.unloadwallet()
 
 

@@ -615,8 +615,8 @@ class PQRetiredLocksTest(DashTestFramework):
         announcer = keeper.add_p2p_connection(Announcer(parked_raw, parked_lock))
         announcer.send_and_ping(announcer.lock)
         self.wait_until(lambda: self.lock_processed(keeper, parked) > taken_up)
-        keeper.syncwithvalidationinterfacequeue()
-        assert_equal(self.serves_lock(keeper, parked_lock), True)
+        # (the node says that it takes a lock up before it has queued it)
+        self.wait_until(lambda: self.serves_lock(keeper, parked_lock))
         # (as the base version does for a lock that waits: the payment is refused each time, for its scripts, and nobody is scored)
         assert_equal([asked_for_when_announced(announcer), asked_for_when_announced(announcer)], [1, 1])
         assert_equal(keeper.testmempoolaccept([parked_raw])[0]["reject-reason"], RETIRED)
@@ -648,6 +648,9 @@ class PQRetiredLocksTest(DashTestFramework):
         self.one_chain()
 
         self.log.info("The lock whose output nobody spent was set aside: the node has it, and asks for its payment as for any payment it has refused, once after a block")
+        assert any(f"txid={parked}" in line and "set aside" in line for line in keeper.debug_log_path.read_text(encoding="utf-8").splitlines())
+        assert not any(f"txid={parked}" in line and "forgotten" in line for line in keeper.debug_log_path.read_text(encoding="utf-8").splitlines())
+        assert keeper.gettxout(two_leaf_coins[2]["txid"], two_leaf_coins[2]["vout"]) is not None
         assert_equal(self.serves_lock(keeper, parked_lock), False)
         taken_up = self.lock_processed(keeper, parked)
         announcer = keeper.add_p2p_connection(Announcer(parked_raw, parked_lock))
@@ -656,6 +659,10 @@ class PQRetiredLocksTest(DashTestFramework):
         time.sleep(1)
         assert_equal(self.lock_processed(keeper, parked), taken_up)
         assert_equal([asked_for_when_announced(announcer), asked_for_when_announced(announcer), asked_for_when_announced(announcer)], [1, 0, 0])
+        # and once more after the next block, which is when a node forgets what it has refused
+        self.mine(node)
+        self.sync_blocks()
+        assert_equal([asked_for_when_announced(announcer), asked_for_when_announced(announcer)], [1, 0])
         assert announcer.is_connected
         keeper.disconnect_p2ps()
         assert_equal([self.has_lock(n, parked) for n in self.nodes], [False] * len(self.nodes))
