@@ -275,7 +275,7 @@ BOOST_AUTO_TEST_CASE(message_limit_before_and_after_the_handshake)
     BOOST_CHECK(!accepts(MAX_PROTOCOL_MESSAGE_LENGTH + 1, std::nullopt));
     BOOST_CHECK(!accepts(8'000'100, std::nullopt));
     const unsigned int raised{MaxProtocolMessageLength(8'000'000)};
-    BOOST_CHECK_EQUAL(raised, 12'000'000U);
+    BOOST_CHECK_EQUAL(raised, 9'048'576U);
     BOOST_CHECK(accepts(MAX_PROTOCOL_MESSAGE_LENGTH + 1, raised));
     BOOST_CHECK(accepts(raised, raised));
     BOOST_CHECK(!accepts(raised + 1, raised));

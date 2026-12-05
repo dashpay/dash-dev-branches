@@ -190,7 +190,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         assert_equal(info["active"], active)
         assert_equal(info["floor"], FLOOR)
         assert_equal(info["ceiling"], CEILING)
-        assert_equal(info["maxmessagelength"], CEILING * 3 // 2)
+        assert_equal(info["maxmessagelength"], CEILING + 1024 * 1024)
         if active:
             assert_equal((info["control"], info["buffer"]), self.state)
             assert_equal(info["sizelimit"], self.model.limit(self.state))
@@ -295,7 +295,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         late.sync_with_ping(timeout=120)
         late.peer_disconnect()
         late.wait_for_disconnect()
-        assert_equal(node.getblocksizeinfo()["maxmessagelength"], 12000000)
+        assert_equal(node.getblocksizeinfo()["maxmessagelength"], CEILING + 1024 * 1024)
 
         self.log.info("Before activation: a block that carries the state is refused")
         block, txs, _ = self.block_of_size(node, FLOOR + 1)

@@ -82,14 +82,17 @@ static const unsigned int MAX_INV_SZ = 50000;
 static constexpr auto EXTRA_BLOCK_RELAY_ONLY_PEER_INTERVAL = 5min;
 /** Maximum length of incoming protocol messages (no message over 3 MiB is currently acceptable). */
 static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 3 * 1024 * 1024;
+/** Room in a message beyond the largest block: what else a block message or the transactions of a
+ *  block sent after a compact block carry. */
+static const unsigned int PROTOCOL_MESSAGE_MARGIN = 1024 * 1024;
 /** Maximum length of incoming protocol messages from a peer the handshake is complete with, on a
- *  chain whose blocks can be as large as max_block_size: MAX_PROTOCOL_MESSAGE_LENGTH unless a
- *  block of that size needs more room. It follows the largest size any rule of the chain allows
- *  and not the limit of the moment: a node whose message limit trails a valid block cannot
- *  receive the block that would raise it. */
-constexpr unsigned int MaxProtocolMessageLength(uint64_t max_block_size)
+ *  chain whose blocks can be as large as max_block_total_size bytes, all of a block counted:
+ *  MAX_PROTOCOL_MESSAGE_LENGTH unless a block of that size needs more room. It follows the largest
+ *  size any rule of the chain allows and not the limit of the moment: a node whose message limit
+ *  trails a valid block cannot receive the block that would raise it. */
+constexpr unsigned int MaxProtocolMessageLength(uint64_t max_block_total_size)
 {
-    return std::max<uint64_t>(MAX_PROTOCOL_MESSAGE_LENGTH, std::min<uint64_t>(MAX_SIZE, max_block_size + max_block_size / 2));
+    return std::max<uint64_t>(MAX_PROTOCOL_MESSAGE_LENGTH, std::min<uint64_t>(MAX_SIZE, max_block_total_size + PROTOCOL_MESSAGE_MARGIN));
 }
 /** Maximum length of the user agent string in `version` message */
 static const unsigned int MAX_SUBVERSION_LENGTH = 256;
