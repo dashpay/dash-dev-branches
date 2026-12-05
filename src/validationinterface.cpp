@@ -72,7 +72,7 @@ public:
      * The keys that the listeners have asked to hear of (CMainSignals::WatchPQStatefulKeys), as
      * a filter of a fixed size with a salt of this process: three bits for a key. A signature
      * under a key that nobody watches is not queued. Asking costs the same on every node and
-     * for every key: one keyed hash of the key and three bits read, with no early way out,
+     * for every key: two keyed hashes of the key and three bits read, with no early way out,
      * whether the filter holds a million keys or none. A key that was added stays; a few
      * keys that nobody added pass too, which costs their signatures a place in the queue
      * and tells nobody anything.
@@ -84,9 +84,10 @@ public:
 
     std::array<size_t, 3> WatchedKeyBits(Span<const unsigned char> pubkey) const
     {
-        const uint64_t hash{CSipHasher{m_pq_watched_k0, m_pq_watched_k1}.Write(pubkey).Finalize()};
+        const uint64_t first{CSipHasher{m_pq_watched_k0, m_pq_watched_k1}.Write(pubkey).Finalize()};
+        const uint64_t second{CSipHasher{m_pq_watched_k1, m_pq_watched_k0}.Write(pubkey).Finalize()};
         constexpr uint64_t mask{PQ_WATCHED_KEYS_BITS - 1};
-        return {static_cast<size_t>(hash & mask), static_cast<size_t>((hash >> 23) & mask), static_cast<size_t>((hash >> 41) & mask)};
+        return {static_cast<size_t>(first & mask), static_cast<size_t>((first >> 32) & mask), static_cast<size_t>(second & mask)};
     }
 
     void WatchPQStatefulKey(Span<const unsigned char> pubkey) EXCLUSIVE_LOCKS_REQUIRED(m_pq_signatures_mutex)

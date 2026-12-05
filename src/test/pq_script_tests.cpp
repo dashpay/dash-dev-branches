@@ -19,6 +19,7 @@
 #include <pqsig/retirement.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
+#include <protocol.h>
 #include <script/interpreter.h>
 #include <script/script.h>
 #include <script/script_error.h>
@@ -26,6 +27,7 @@
 #include <script/sign.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
+#include <spork.h>
 #include <test/util/setup_common.h>
 #include <undo.h>
 #include <util/strencodings.h>
@@ -461,33 +463,53 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_b
 {
     const CScript post_quantum{CScript{} << OP_2 << std::vector<unsigned char>(32, 1)};
     BOOST_REQUIRE(post_quantum.IsPayToMerkleRoot());
-    // A block of a coinbase and one transaction with `inputs` inputs: the first spends a
-    // post-quantum output if asked, the others an output with a script of `script_size`
-    const auto kept{[&](size_t inputs, size_t script_size, bool spends_pq) {
+    struct Spend {
+        size_t inputs;
+        size_t script_size;
+        bool spends_pq{true};
+    };
+    // A block of a coinbase and these transactions, in this order. The first input of each
+    // spends a post-quantum output if asked, the others an output with a script of
+    // script_size. What is told: which of the transactions have their outputs kept.
+    const auto kept{[&](const std::vector<Spend>& spends) {
         CBlock block;
         block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
-        CMutableTransaction tx;
         CBlockUndo undo;
-        undo.vtxundo.emplace_back();
-        for (size_t i = 0; i < inputs; ++i) {
-            tx.vin.emplace_back(COutPoint{uint256{7}, static_cast<uint32_t>(i)});
-            const std::vector<unsigned char> filler(script_size, OP_NOP);
-            const CScript script{i == 0 && spends_pq ? post_quantum : CScript(filler.begin(), filler.end())};
-            undo.vtxundo.back().vprevout.emplace_back(CTxOut{1, script}, 1, false);
+        for (size_t t = 0; t < spends.size(); ++t) {
+            CMutableTransaction tx;
+            undo.vtxundo.emplace_back();
+            for (size_t i = 0; i < spends[t].inputs; ++i) {
+                tx.vin.emplace_back(COutPoint{uint256{static_cast<uint8_t>(t + 1)}, static_cast<uint32_t>(i)});
+                const std::vector<unsigned char> filler(spends[t].script_size, OP_NOP);
+                const CScript script{i == 0 && spends[t].spends_pq ? post_quantum : CScript(filler.begin(), filler.end())};
+                undo.vtxundo.back().vprevout.emplace_back(CTxOut{1, script}, 1, false);
+            }
+            block.vtx.push_back(MakeTransactionRef(tx));
         }
-        block.vtx.push_back(MakeTransactionRef(tx));
-        return PQRecentlySpent::OfBlock(block, undo).size();
+        std::map<size_t, size_t> outputs_of;
+        for (const auto& [outpoint, output] : PQRecentlySpent::OfBlock(block, undo)) ++outputs_of[outpoint.hash.begin()[0] - 1];
+        std::vector<size_t> which;
+        for (const auto& [t, outputs] : outputs_of) {
+            BOOST_CHECK_EQUAL(outputs, spends[t].inputs);
+            which.push_back(t);
+        }
+        return which;
     }};
+    using Kept = std::vector<size_t>;
     // Every output of a transaction that spends a post-quantum output, and none of another
-    BOOST_CHECK_EQUAL(kept(3, 25, true), 3U);
-    BOOST_CHECK_EQUAL(kept(3, 25, false), 0U);
-    // Up to the bound, whatever the scripts are; over it nothing of the block
+    BOOST_CHECK((kept({{3, 25}, {3, 25, false}, {1, 0}}) == Kept{0, 2}));
+    // Up to the bound, whatever the scripts are
     const size_t each{PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT};
     const size_t room{PQRecentlySpent::MAX_BYTES_OF_A_BLOCK - (each + post_quantum.size()) - each};
-    BOOST_CHECK_EQUAL(kept(2, room, true), 2U);
-    BOOST_CHECK_EQUAL(kept(2, room + 1, true), 0U);
-    BOOST_CHECK_EQUAL(kept(1 + 200, 10'000, true), 0U);
-    BOOST_CHECK_EQUAL(kept(1 + 199, 10'000, true), 200U);
+    BOOST_CHECK((kept({{2, room}}) == Kept{0}));
+    BOOST_CHECK((kept({{2, room + 1}}) == Kept{}));
+    BOOST_CHECK((kept({{1 + 199, 10'000}}) == Kept{0}));
+    BOOST_CHECK((kept({{1 + 200, 10'000}}) == Kept{}));
+    // Over the bound the smallest are kept, wherever they stand in the block: outputs with
+    // long scripts, which whoever makes the block can put in it, do not push out a payment
+    // that is smaller than they are
+    BOOST_CHECK((kept({{2, room + 1}, {2, 25}, {1 + 150, 10'000}, {3, 25}}) == Kept{1, 2, 3}));
+    BOOST_CHECK((kept({{1 + 150, 10'000}, {1 + 100, 10'000}, {2, 25}}) == Kept{1, 2}));
 }
 
 namespace {
@@ -594,6 +616,75 @@ BOOST_FIXTURE_TEST_CASE(no_more_signatures_wait_to_be_told_than_the_bound, TestC
     BOOST_CHECK_EQUAL(slow->told.size(), 4097U);
     UnregisterSharedValidationInterface(slow);
     UnregisterSharedValidationInterface(blocker);
+}
+
+BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside_has_bounds, TestChain100Setup)
+{
+    constexpr const char* REGTEST_SPORK_PRIVKEY{"cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"};
+    BOOST_REQUIRE(m_node.sporkman->SetSporkAddress(Params().SporkAddress()));
+    BOOST_REQUIRE(m_node.sporkman->SetPrivKey(REGTEST_SPORK_PRIVKEY));
+    BOOST_REQUIRE(m_node.sporkman->UpdateSpork(SPORK_2_INSTANTSEND_ENABLED, 0).has_value());
+    auto& isman{*m_node.isman};
+
+    uint32_t made{0};
+    struct Waiting {
+        CTransactionRef tx;
+        instantsend::InstantSendLockPtr islock;
+        uint256 hash;
+    };
+    // A transaction with this many inputs and a lock for it, which comes without it
+    const auto waits{[&](size_t inputs) {
+        CMutableTransaction tx;
+        ++made;
+        for (size_t i = 0; i < inputs; ++i) tx.vin.emplace_back(COutPoint{uint256{1}, made * 4096 + static_cast<uint32_t>(i)});
+        Waiting waiting;
+        waiting.tx = MakeTransactionRef(tx);
+        auto islock{std::make_shared<instantsend::InstantSendLock>()};
+        islock->txid = waiting.tx->GetHash();
+        for (const CTxIn& txin : tx.vin) islock->inputs.push_back(txin.prevout);
+        waiting.islock = islock;
+        waiting.hash = ::SerializeHash(*islock);
+        isman.AddPendingISLock(waiting.hash, waiting.islock, /*from=*/0);
+        return waiting;
+    }};
+    const auto known{[&](const Waiting& waiting) { return isman.AlreadyHave(CInv{MSG_ISDLOCK, waiting.hash}); }};
+    const auto set_aside{[&] { return isman.SetAsideLocksThatWaitedSince(/*height=*/1000, /*tip_height=*/1000); }};
+
+    // Set aside, a lock is known, waits for its transaction and is joined to it, as before
+    const Waiting first{waits(2)};
+    const Waiting second{waits(1)};
+    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()));
+    BOOST_CHECK_EQUAL(set_aside(), 2U);
+    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()));
+    BOOST_CHECK(isman.AttachISLockToTx(first.tx) == first.islock);
+    BOOST_CHECK(known(first) && !isman.IsWaitingForTx(first.tx->GetHash()));
+    BOOST_CHECK(isman.AttachISLockToTx(first.tx) == nullptr);
+    BOOST_CHECK(known(second) && isman.IsWaitingForTx(second.tx->GetHash()));
+
+    // The last 4096 are kept. One that is pushed out is one this node never received.
+    std::vector<Waiting> later;
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 1024; ++i) later.push_back(waits(1));
+        BOOST_CHECK_EQUAL(set_aside(), 1024U);
+    }
+    BOOST_CHECK(!known(second) && !isman.IsWaitingForTx(second.tx->GetHash()));
+    BOOST_CHECK(isman.AttachISLockToTx(second.tx) == nullptr);
+    BOOST_CHECK(known(later.front()) && known(later.back()));
+
+    // And no more than name 64 * 4096 inputs together: a lock names as many as its transaction has
+    std::vector<Waiting> large;
+    for (int i = 0; i < 131; ++i) large.push_back(waits(2000));
+    BOOST_CHECK_EQUAL(set_aside(), 131U);
+    // 4096 + 131 * 2000 inputs were 3952 too many, and 131 locks more than 4096: the oldest
+    // went, which are the first three rounds and some of the fourth (the locks that are set
+    // aside at one block have no order among them)
+    BOOST_CHECK(std::none_of(later.begin(), later.begin() + 3 * 1024, known));
+    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.end(), known), 4096 - 3952);
+    BOOST_CHECK(std::all_of(large.begin(), large.end(), known));
+    const auto kept{std::find_if(later.begin(), later.end(), known)};
+    BOOST_REQUIRE(kept != later.end());
+    BOOST_CHECK(isman.AttachISLockToTx(kept->tx) == kept->islock);
+    BOOST_CHECK(isman.AttachISLockToTx(large.back().tx) == large.back().islock);
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

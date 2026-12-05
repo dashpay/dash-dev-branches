@@ -12,6 +12,8 @@
 #include <stats/client.h>
 #include <undo.h>
 
+#include <algorithm>
+
 using node::fImporting;
 using node::fReindex;
 
@@ -151,17 +153,15 @@ size_t CInstantSendManager::SetAsideLocksThatWaitedSince(int height, int tip_hei
         if (m_set_aside.emplace(it->first, it->second.islock).second) {
             m_set_aside_by_txid.emplace(it->second.islock->txid, it->first);
             m_set_aside_order.push_back(it->first);
+            m_set_aside_inputs += it->second.islock->inputs.size();
         }
         it = pendingNoTxInstantSendLocks.erase(it);
         ++set_aside;
     }
-    // The order also holds the hashes of locks that were joined to their transactions since
-    while (!m_set_aside_order.empty() && (m_set_aside.size() > MAX_SET_ASIDE || m_set_aside.count(m_set_aside_order.front()) == 0)) {
-        ForgetSetAside(m_set_aside_order.front());
-        m_set_aside_order.pop_front();
-    }
-    if (m_set_aside_order.size() > 2 * MAX_SET_ASIDE) {
-        std::erase_if(m_set_aside_order, [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks) { return m_set_aside.count(hash) == 0; });
+    // The oldest go when there are too many, or when together they name too many inputs: a
+    // lock names as many as its transaction has
+    while (!m_set_aside_order.empty() && (m_set_aside.size() > MAX_SET_ASIDE || m_set_aside_inputs > MAX_SET_ASIDE_INPUTS)) {
+        ForgetSetAside(uint256{m_set_aside_order.front()});
     }
     return set_aside;
 }
@@ -177,7 +177,11 @@ void CInstantSendManager::ForgetSetAside(const uint256& hash)
             break;
         }
     }
+    m_set_aside_inputs -= it->second->inputs.size();
     m_set_aside.erase(it);
+    if (const auto in_order{std::find(m_set_aside_order.begin(), m_set_aside_order.end(), hash)}; in_order != m_set_aside_order.end()) {
+        m_set_aside_order.erase(in_order);
+    }
 }
 
 void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
@@ -689,7 +693,7 @@ CInstantSendManager::Counts CInstantSendManager::GetCounts() const
     {
         LOCK(cs_pendingLocks);
         ret.m_unverified = pendingInstantSendLocks.size();
-        ret.m_awaiting_tx = pendingNoTxInstantSendLocks.size();
+        ret.m_awaiting_tx = pendingNoTxInstantSendLocks.size() + m_set_aside.size();
     }
     {
         LOCK(cs_nonLocked);

@@ -380,9 +380,8 @@ static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
  * to verify a signature in it (CheckRefusedPQSpend) takes every output it spends, which the
  * chain state no longer has. Nothing here depends on a wallet, and nothing in consensus or in
  * what the mempool accepts depends on it. It is empty after a start and for blocks connected
- * during the initial download, and of a block whose outputs would take more than
- * MAX_BYTES_OF_A_BLOCK it keeps none: what is missing here is a refused spend that is not
- * looked at, and nothing else.
+ * during the initial download, and of one block it keeps no more than MAX_BYTES_OF_A_BLOCK:
+ * what is missing here is a refused spend that is not looked at, and nothing else.
  */
 class PQRecentlySpent
 {
@@ -390,14 +389,16 @@ public:
     //! A second signer whose wallet has seen the block of the first spend does not sign; the
     //! blocks that matter are the ones its payment raced.
     static constexpr size_t MAX_BLOCKS{6};
-    //! What is kept of one block, counted as the outputs with their outpoints: a block of
-    //! standard transactions stays under it, and a script can be as long as a block has room
-    //! for. With MAX_BLOCKS it bounds what is kept.
+    //! What is kept of one block, counted as the outputs with their outpoints (the memory it
+    //! takes is two to three times that): a block of standard transactions stays under it,
+    //! and a script can be as long as a block has room for. With MAX_BLOCKS it bounds what is
+    //! kept.
     static constexpr size_t MAX_BYTES_OF_A_BLOCK{2'000'000};
     static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
 
     //! What is kept of a block: every output spent by a transaction of it that spends a
-    //! post-quantum output, or nothing if that is over MAX_BYTES_OF_A_BLOCK.
+    //! post-quantum output; if that is over MAX_BYTES_OF_A_BLOCK, of the transactions with
+    //! the fewest bytes, as many as fit.
     static std::vector<std::pair<COutPoint, CTxOut>> OfBlock(const CBlock& block, const CBlockUndo& undo);
     void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);
     void BlockDisconnected(const uint256& block);

@@ -81,7 +81,9 @@ private:
     Uint256HashMap<instantsend::InstantSendLockPtr> m_set_aside GUARDED_BY(cs_pendingLocks);
     std::unordered_multimap<uint256, uint256, StaticSaltedHasher> m_set_aside_by_txid GUARDED_BY(cs_pendingLocks);
     std::deque<uint256> m_set_aside_order GUARDED_BY(cs_pendingLocks);
+    size_t m_set_aside_inputs GUARDED_BY(cs_pendingLocks){0};
     static constexpr size_t MAX_SET_ASIDE{4 * MAX_PENDING_INSTANTSEND_LOCKS};
+    static constexpr size_t MAX_SET_ASIDE_INPUTS{64 * MAX_SET_ASIDE};
     void ForgetSetAside(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
     // Regtest-only: when false, FetchPendingLocks() hands out nothing so tests can queue a deterministic batch
     bool m_fetch_pending_active GUARDED_BY(cs_pendingLocks){true};
@@ -245,9 +247,10 @@ public:
      * its transaction, so a lock that is set aside is still held. It counts as known, the
      * mempool is told that a lock waits for its transaction (IsWaitingForTx), and it is joined
      * to the transaction when that comes (AttachISLockToTx), exactly as one in the queue. What
-     * differs is what peers get: it is not served to them. The newest MAX_SET_ASIDE are kept;
-     * one that is pushed out, and every one at a restart, is forgotten, and the node is then
-     * as one that never received it: it takes the lock when a peer announces it again.
+     * differs is what peers get: it is not served to them. The newest MAX_SET_ASIDE are kept,
+     * and no more than name MAX_SET_ASIDE_INPUTS inputs together; one that is pushed out, and
+     * every one at a restart, is forgotten, and the node is then as one that never received
+     * it: it takes the lock when a peer announces it again.
      * A lock that came when the height of the tip was not known begins to wait at tip_height.
      */
     size_t SetAsideLocksThatWaitedSince(int height, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);

@@ -702,7 +702,7 @@ class PQRetiredLocksTest(DashTestFramework):
             force_finish_mnsync(self.nodes[index])
         # Post-quantum coins for the payments below, made while legacy coins can still pay for them
         pq_coins = [coins[i][1] for i in range(3)]
-        for _ in range(2):
+        for _ in range(3):
             address = node.pqgetnewaddress()
             pq_coins.append(self.coin_of(node.sendtoaddress(address, 3), address))
         self.mine(node)
@@ -836,6 +836,22 @@ class PQRetiredLocksTest(DashTestFramework):
         # It has the lock and does not ask for it again, and the payment is locked when it is there
         assert_equal(announced_by_a_peer(a, pay, pay_hex, lock_hex), ["transaction"])
         assert_equal((is_locked(a, pay), self.has_lock(a, pay)), (True, True))
+
+        self.log.info("The payment comes in a block and from no peer: the lock that was set aside is joined to it there")
+        pay, pay_hex, _, lock_hex = locked_payment(pq_coins[5])
+        send_lock(a, lock_hex, pay)
+        for _ in range(LOCK_WAITS + 1):
+            self.bump_mocktime(1)
+            a.submitblock(node.getblock(self.generate(node, 1, sync_fun=lambda: self.sync_blocks(holders + [self.nodes[late], self.nodes[miner]]))[0], 0))
+        assert_equal((self.serves_lock(a, lock_hex), is_locked(a, pay)), (False, None))
+        node.prioritisetransaction(pay, COIN)
+        self.bump_mocktime(1)
+        with_payment = self.generate(node, 1, sync_fun=lambda: self.sync_blocks(holders + [self.nodes[late], self.nodes[miner]]))[0]
+        assert pay in node.getblock(with_payment)["tx"]
+        a.submitblock(node.getblock(with_payment, 0))
+        assert_equal(a.getbestblockhash(), with_payment)
+        self.wait_until(lambda: is_locked(a, pay), timeout=30)
+        assert_equal(self.has_lock(a, pay), True)
 
         self.log.info("A node that was restarted between the lock and the payment has forgotten the lock, and takes it again")
         pay, pay_hex, _, lock_hex = locked_payment(pq_coins[3])

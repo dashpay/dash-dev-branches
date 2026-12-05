@@ -1870,23 +1870,34 @@ std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const C
 
 std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock& block, const CBlockUndo& undo)
 {
+    // The transactions that spend a post-quantum output, each with what keeping its outputs counts
+    std::vector<std::pair<size_t, size_t>> wanted;
+    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
+        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
+        if (coins.size() != block.vtx[i]->vin.size()) continue;
+        if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
+        size_t bytes{0};
+        for (const Coin& coin : coins) bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
+        wanted.emplace_back(bytes, i);
+    }
+    // The smallest first, until the next does not fit. Whoever makes the block can fill it
+    // with outputs of his own; taken in this order they do not push out a payment that is
+    // smaller than they are, and a block has room for only so many transactions.
+    std::sort(wanted.begin(), wanted.end());
     std::vector<std::pair<COutPoint, CTxOut>> spent;
     size_t bytes{0};
-    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
+    size_t kept{0};
+    for (const auto& [tx_bytes, i] : wanted) {
+        if (tx_bytes > MAX_BYTES_OF_A_BLOCK - bytes) break;
+        bytes += tx_bytes;
+        ++kept;
         const CTransaction& tx{*block.vtx[i]};
         const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
-        if (coins.size() != tx.vin.size()) continue;
-        if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
-        for (size_t j = 0; j < coins.size(); ++j) {
-            bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coins[j].out.scriptPubKey.size();
-            // Before the output is copied: a script can be as long as a block has room for
-            if (bytes > MAX_BYTES_OF_A_BLOCK) {
-                LogPrintf("%s: the outputs that block %s spends next to post-quantum outputs take more than %u bytes: none is kept, and a spend of one of them again is not looked at\n",
-                          __func__, block.GetHash().ToString(), MAX_BYTES_OF_A_BLOCK);
-                return {};
-            }
-            spent.emplace_back(tx.vin[j].prevout, coins[j].out);
-        }
+        for (size_t j = 0; j < coins.size(); ++j) spent.emplace_back(tx.vin[j].prevout, coins[j].out);
+    }
+    if (kept < wanted.size()) {
+        LogPrintf("%s: the outputs that block %s spends next to post-quantum outputs take more than %u bytes: those of %u of %u transactions are kept, the smallest, and a spend of one of the others again is not looked at\n",
+                  __func__, block.GetHash().ToString(), MAX_BYTES_OF_A_BLOCK, kept, wanted.size());
     }
     return spent;
 }
