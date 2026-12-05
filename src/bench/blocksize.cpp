@@ -14,7 +14,6 @@
 #include <node/context.h>
 #include <node/miner.h>
 #include <pow.h>
-#include <script/sigcache.h>
 #include <script/sign.h>
 #include <script/signingprovider.h>
 #include <script/solver.h>
@@ -34,16 +33,17 @@ enum class Run {
     SETUP_ONLY,
     //! Accept its transactions to the mempool and nothing else: what to subtract from SEEN
     SETUP_SEEN,
-    //! Validate it with empty signature and script caches, as a block of transactions never seen before
+    //! Validate it once, as a block of transactions never seen before: nothing before this
+    //! validation put its signatures or scripts in the caches, and the validation itself does
     UNSEEN,
     //! Accept its transactions to the mempool, which fills the caches, then validate it
     SEEN,
 };
 
 //! Script checks run on worker threads, which the benchmark's own counters do not see: measure the
-//! process (perf stat -e instructions:u) and subtract the matching setup run. Every run validates
-//! the block this many times.
-constexpr int VALIDATIONS{5};
+//! process (perf stat -e instructions:u) and subtract the matching setup run. SEEN validates the
+//! block this many times.
+constexpr int SEEN_VALIDATIONS{5};
 
 struct PaymentChainSetup : public TestChainSetup {
     PaymentChainSetup(ChainType chain_type, const std::vector<const char*>& extra_args) :
@@ -159,10 +159,6 @@ void ValidatePaymentBlock(benchmark::Bench& bench, size_t block_size, Run run)
                                            chainman.ActiveChain().Tip(), /*fCheckPOW=*/true, /*fCheckMerkleRoot=*/true)};
         assert(valid);
     };
-    const auto empty_caches = [] {
-        const bool emptied{InitSignatureCache(32 << 20) && InitScriptExecutionCache(32 << 20)};
-        assert(emptied);
-    };
     const auto accept_to_mempool = [&] {
         LOCK(::cs_main);
         for (const CTransactionRef& tx : block.vtx | std::views::drop(1)) {
@@ -179,14 +175,11 @@ void ValidatePaymentBlock(benchmark::Bench& bench, size_t block_size, Run run)
         bench.epochs(1).epochIterations(1).run(accept_to_mempool);
         break;
     case Run::UNSEEN:
-        bench.epochs(VALIDATIONS).epochIterations(1).run([&] {
-            empty_caches();
-            validate();
-        });
+        bench.epochs(1).epochIterations(1).run(validate);
         break;
     case Run::SEEN:
         accept_to_mempool();
-        bench.epochs(VALIDATIONS).epochIterations(1).run(validate);
+        bench.epochs(SEEN_VALIDATIONS).epochIterations(1).run(validate);
         break;
     }
 }
