@@ -253,6 +253,8 @@ struct PQUsedState {
 /** What the chain says about post-quantum outputs, as the wallet last heard it. */
 struct PQChainState {
     bool active{false};
+    //! ML-DSA-44 keys are a key type of post-quantum outputs on this chain now.
+    bool mldsa_active{false};
     //! A tripwire proof or a miner lockdown has started the retirement of ECDSA.
     bool retirement_scheduled{false};
     //! The next block rejects spends that rest on ECDSA alone.

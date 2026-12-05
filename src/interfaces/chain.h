@@ -323,6 +323,8 @@ public:
     struct PQState {
         //! Post-quantum outputs are active.
         bool active{false};
+        //! ML-DSA-44 keys are a key type of post-quantum outputs.
+        bool mldsa_active{false};
         //! A tripwire proof or a miner lockdown has started the retirement of ECDSA.
         bool retirement_scheduled{false};
         //! Spends that rest on ECDSA signatures alone are invalid.

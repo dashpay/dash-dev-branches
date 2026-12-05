@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr unsigned int PQ_BENCH_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ};
+constexpr unsigned int PQ_BENCH_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_PQ_MLDSA};
 //! The unbalanced tree depth the wallet uses for its SHRINCS keys.
 constexpr uint8_t BENCH_SHRINCS_DEPTH{255};
 

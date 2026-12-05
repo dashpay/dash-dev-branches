@@ -5512,7 +5512,7 @@ void CWallet::RefreshPQChainState()
     AssertLockHeld(cs_wallet);
     if (!HaveChain()) return;
     const interfaces::Chain::PQState state{chain().pqState()};
-    m_pq_chain_state = {.active = state.active, .retirement_scheduled = state.retirement_scheduled, .ecdsa_retired = state.ecdsa_retired,
+    m_pq_chain_state = {.active = state.active, .mldsa_active = state.mldsa_active, .retirement_scheduled = state.retirement_scheduled, .ecdsa_retired = state.ecdsa_retired,
                         .instantsend_cutoff = state.instantsend_cutoff};
     if (m_pq_spk_man) m_pq_spk_man->SetChainState(m_pq_chain_state);
 }

@@ -30,6 +30,7 @@ UniValue PQRetirementToJSON(const CBlockIndex* pindexPrev, const ChainstateManag
     const pqsig::RetirementState state{GetPQRetirementState(pindexPrev, chainman)};
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("active", state.pq_active);
+    obj.pushKV("mldsa44", state.mldsa_active);
     obj.pushKV("grace", chainman.GetConsensus().nPQRetirementGrace);
     if (state.tripwire_height) obj.pushKV("tripwire_height", *state.tripwire_height);
     if (state.lockdown_height) obj.pushKV("lockdown_height", *state.lockdown_height);
@@ -52,6 +53,7 @@ static RPCHelpMan getpqinfo()
                 {RPCResult::Type::STR_HEX, "hash", "The block the state is reported after"},
                 {RPCResult::Type::NUM, "height", "Its height"},
                 {RPCResult::Type::BOOL, "active", "Whether post-quantum outputs are active for the next block"},
+                {RPCResult::Type::BOOL, "mldsa44", "Whether ML-DSA-44 keys are a key type of post-quantum outputs for the next block (a chain parameter: a chain may leave the scheme off)"},
                 {RPCResult::Type::NUM, "grace", "Blocks between the start of the retirement of ECDSA and its effect"},
                 {RPCResult::Type::NUM, "tripwire_height", /*optional=*/true, "Height of the first block of this chain holding a tripwire proof"},
                 {RPCResult::Type::NUM, "lockdown_height", /*optional=*/true, "Height from which the miner lockdown counts"},

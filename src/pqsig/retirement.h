@@ -52,6 +52,8 @@ bool IsTripwireScript(const CScript& script, const CPubKey& key);
 struct RetirementState {
     //! Whether post-quantum outputs are active for the next block.
     bool pq_active{false};
+    //! Whether the key type of ML-DSA-44 is assigned in their leaves for the next block.
+    bool mldsa_active{false};
     //! Height of the first block of this chain that holds a tripwire proof.
     std::optional<int> tripwire_height;
     //! Height from which the miner lockdown counts as active.
@@ -89,13 +91,13 @@ bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Co
  * change to what these rules accept in a block, so that a node connects again the blocks that
  * a version with other rules connected.
  */
-inline constexpr int32_t PQ_RULES_REVISION{8}; // a change here needs a new row in the table of pq_script_tests.cpp
+inline constexpr int32_t PQ_RULES_REVISION{9}; // a change here needs a new row in the table of pq_script_tests.cpp
 
 /**
  * Identifies everything besides the chain that the post-quantum rules read when a block is
  * connected: the revision of the rules, the tripwire key, the two deployments (the outputs and
- * the miner lockdown), the grace period, and the two parameters that say from when a masternode
- * payout may be a post-quantum output. What is recorded of a block under one value (that this
+ * the miner lockdown), the grace period, the two parameters that say from when a masternode
+ * payout may be a post-quantum output, and the height from which ML-DSA-44 keys are assigned. What is recorded of a block under one value (that this
  * version connected it, and whether it holds a tripwire proof) says nothing under another.
  * Nothing else is in it: a parameter that these rules do not read changes no answer.
  */

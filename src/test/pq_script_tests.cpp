@@ -371,6 +371,7 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
         return pqsig::TripwireMarkParamsHash(other) != hash;
     }};
     BOOST_CHECK(changed([](Consensus::Params& p) { p.pqTestTripwirePubKey = ToByteVector(MakeEcdsaKey(3).GetPubKey()); }));
+    BOOST_CHECK(changed([](Consensus::Params& p) { p.PQMlDsaHeight += 1; }));
     for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nStartTime = 0; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nTimeout = 1; }));
@@ -394,8 +395,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 8);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "c537479cf5dbd0cb7a1bf07aefaad678ff9c229581348e675f68a63579136b3b");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 9);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "ee677c7ba21817df08418e1ec03adcb77200f4b3ad4ea1bc0d9758c03224fd8e");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -1714,7 +1715,7 @@ BOOST_AUTO_TEST_CASE(what_a_witness_counts_for_against_the_signature_operations_
     // (the last input is of another kind, and has no witness)
 
     // Every one of them is valid in a block
-    constexpr unsigned int BLOCK_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ};
+    constexpr unsigned int BLOCK_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_PQ_MLDSA};
     for (size_t in = 0; in < 9; ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in, BLOCK_FLAGS) == SCRIPT_ERR_OK, "input " << in << ": " << ScriptErrorString(ctx.Verify(in, BLOCK_FLAGS)));
     }
@@ -1781,6 +1782,25 @@ BOOST_AUTO_TEST_CASE(what_a_witness_counts_for_against_the_signature_operations_
     for (size_t in = 0; in < 9; ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in, RELAY_FLAGS) == (in == 6 ? SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS : SCRIPT_ERR_OK), "input " << in << ": " << ScriptErrorString(ctx.Verify(in, RELAY_FLAGS)));
     }
+    // At the bound exactly: ten checks need 1,680 units of weight, of which 300 are outside the witness
+    {
+        CScript ten;
+        ten << OP_SWAP << OP_DROP << ecdsa;
+        for (int i = 0; i < 9; ++i) ten << OP_2DUP << OP_CHECKSIGVERIFY;
+        ten << OP_CHECKSIG;
+        const pqsig::ScriptTree ten_tree = SingleLeaf(ten);
+        SpendContext bound{{PQOutput(ten_tree)}};
+        const valtype sig{EcdsaSig(bound, 0, LeafHash(ten_tree.leaves[0]), ecdsa_key)};
+        size_t padding{1200};
+        SetSpend(bound.tx.vin[0], {valtype(padding, 0), sig}, ten_tree.leaves[0]);
+        padding += 1380 - WitnessSize(bound.tx.vin[0]);
+        SetSpend(bound.tx.vin[0], {valtype(padding, 0), sig}, ten_tree.leaves[0]);
+        BOOST_REQUIRE_EQUAL(PQ_INPUT_BASE_WEIGHT + static_cast<int64_t>(WitnessSize(bound.tx.vin[0])), 10 * PQ_STANDARD_WEIGHT_PER_ECDSA_CHECK);
+        BOOST_CHECK(bound.Verify(0, RELAY_FLAGS) == SCRIPT_ERR_OK);
+        SetSpend(bound.tx.vin[0], {valtype(padding - 1, 0), sig}, ten_tree.leaves[0]);
+        BOOST_CHECK(bound.Verify(0, RELAY_FLAGS) == SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS);
+        BOOST_CHECK(bound.Verify(0, BLOCK_FLAGS) == SCRIPT_ERR_OK);
+    }
     BOOST_CHECK(STANDARD_NOT_MANDATORY_VERIFY_FLAGS & SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS);
     BOOST_CHECK(!(pqsig::PQScriptFlagsMask() & SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS));
     // A leaf that needs the signatures of several ECDSA keys brings a key and a signature for
@@ -1802,6 +1822,81 @@ BOOST_AUTO_TEST_CASE(what_a_witness_counts_for_against_the_signature_operations_
         BOOST_CHECK_MESSAGE(all_of.Verify(0, RELAY_FLAGS) == (keys <= 4 ? SCRIPT_ERR_OK : SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS), keys << " keys: " << ScriptErrorString(all_of.Verify(0, RELAY_FLAGS)));
         BOOST_CHECK_EQUAL(CountPQLeafSigChecks(all_of.tx.vin[0].scriptWitness), keys);
     }
+}
+
+BOOST_AUTO_TEST_CASE(a_chain_may_leave_ml_dsa_off)
+{
+    // Whether ML-DSA-44 keys are a key type of post-quantum outputs is a parameter of the
+    // chain. No public network has it; regtest has it with post-quantum outputs.
+    for (const ChainType type : {ChainType::MAIN, ChainType::TESTNET}) {
+        BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, type)->GetConsensus().PQMlDsaHeight, std::numeric_limits<int>::max());
+    }
+    const Consensus::Params regtest{CreateChainParams(ArgsManager{}, ChainType::REGTEST)->GetConsensus()};
+    BOOST_CHECK_EQUAL(regtest.PQMlDsaHeight, 0);
+
+    // The state of a block follows the height, and only where post-quantum outputs are active
+    Consensus::Params params{regtest};
+    params.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+    std::vector<CBlockIndex> chain(12);
+    for (size_t i = 0; i < chain.size(); ++i) {
+        chain[i].nHeight = static_cast<int>(i);
+        chain[i].pprev = i > 0 ? &chain[i - 1] : nullptr;
+    }
+    for (const int height : {0, 8, std::numeric_limits<int>::max()}) {
+        params.PQMlDsaHeight = height;
+        VersionBitsCache cache;
+        for (const CBlockIndex& prev : chain) {
+            const pqsig::RetirementState state{pqsig::GetRetirementState(&prev, params, cache, {})};
+            BOOST_CHECK(state.pq_active);
+            BOOST_CHECK_EQUAL(state.mldsa_active, prev.nHeight + 1 >= height);
+            BOOST_CHECK_EQUAL((pqsig::ScriptFlagsFor(state) & SCRIPT_VERIFY_PQ_MLDSA) != 0, state.mldsa_active);
+        }
+    }
+    {
+        params.PQMlDsaHeight = 0;
+        VersionBitsCache cache;
+        const pqsig::RetirementState state{pqsig::GetRetirementState(&chain[5], regtest, cache, {})};
+        BOOST_CHECK(!state.pq_active && !state.mldsa_active);
+        BOOST_CHECK_EQUAL(pqsig::ScriptFlagsFor(state), 0U);
+    }
+    BOOST_CHECK(pqsig::PQScriptFlagsMask() & SCRIPT_VERIFY_PQ_MLDSA);
+
+    const MlDsaKey mldsa_key = MakeMlDsaKey(4);
+    const SlhDsaKey slh_key = MakeSlhDsaKey(2);
+    const pqsig::ScriptTree mldsa_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed}));
+    const pqsig::ScriptTree both_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed, slh_key.typed}));
+    SpendContext ctx{{PQOutput(mldsa_tree), PQOutput(mldsa_tree), PQOutput(both_tree)}};
+    const auto& ml{mldsa_tree.leaves[0]};
+    const auto& bl{both_tree.leaves[0]};
+    SetSpend(ctx.tx.vin[0], {MlDsaSig(ctx, 0, LeafHash(ml), mldsa_key)}, ml);
+    // The same output with a signature that is one byte of anything
+    SetSpend(ctx.tx.vin[1], {valtype{1}}, ml);
+    SetSpend(ctx.tx.vin[2], {SlhDsaSig(ctx, 2, LeafHash(bl), slh_key), MlDsaSig(ctx, 2, LeafHash(bl), mldsa_key)}, bl);
+
+    constexpr unsigned int WITHOUT{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ};
+    constexpr unsigned int WITH{WITHOUT | SCRIPT_VERIFY_PQ_MLDSA};
+    // Where the chain has the scheme, a signature is verified
+    BOOST_CHECK(ctx.Verify(0, WITH) == SCRIPT_ERR_OK);
+    BOOST_CHECK(ctx.Verify(1, WITH) == SCRIPT_ERR_PQ_SIG_SIZE);
+    BOOST_CHECK(ctx.Verify(2, WITH) == SCRIPT_ERR_OK);
+    // Where it has not, the type is one that is reserved: any signature passes in a block
+    // (so that taking the scheme up later only narrows what is valid), and none is relayed
+    BOOST_CHECK(ctx.Verify(0, WITHOUT) == SCRIPT_ERR_OK);
+    BOOST_CHECK(ctx.Verify(1, WITHOUT) == SCRIPT_ERR_OK);
+    BOOST_CHECK(ctx.Verify(2, WITHOUT) == SCRIPT_ERR_OK);
+    for (size_t in = 0; in < 3; ++in) {
+        BOOST_CHECK(ctx.Verify(in, WITHOUT | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_KEY_TYPE);
+    }
+    BOOST_CHECK(ctx.Verify(0, WITH | SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) == SCRIPT_ERR_OK);
+    // The other key of a leaf is verified either way
+    auto& both_stack{ctx.tx.vin[2].scriptWitness.stack};
+    both_stack[0][100] ^= 1;
+    ctx.tx.vin[2].scriptSig = WitnessCommitmentScript(ctx.tx.vin[2].scriptWitness);
+    BOOST_CHECK(ctx.Verify(2, WITHOUT) == SCRIPT_ERR_PQ_SIG);
+    BOOST_CHECK(ctx.Verify(2, WITH) == SCRIPT_ERR_PQ_SIG);
+    // What a wallet signs it verifies with the scheme, whatever the chain: it never takes a
+    // signature of its own for good that is none
+    BOOST_CHECK(STANDARD_PQ_SCRIPT_VERIFY_FLAGS & SCRIPT_VERIFY_PQ_MLDSA);
 }
 
 BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
@@ -2063,6 +2158,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {6, "6a3597a81873eb3f092d4c3d6b30f6936381475337b1594a5f3646570b1a1740"},
     {7, "2862ef1deb174d2973f3713004595b76bf6a27c81e90390b5f8c944b20264c7e"},
     {8, "ad01df20c5bebceb9183aa3096c43d3748c2c010cc10a9bf2e98ef184b1ddd0e"},
+    {9, "3732459655742ecfaef07495cc69d274057193a4320f0bf8ea9571e60564dd7a"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -2167,6 +2263,23 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     }
     // What each of those spends counts for against the signature operations of its block
     for (const CTxIn& in : kinds.spends->tx.vin) verdicts << GetPQWitnessSigOpCount(in.scriptWitness);
+    // Where the chain has taken up ML-DSA-44: the state by height, and the spends under it
+    {
+        Consensus::Params with_mldsa{active};
+        with_mldsa.PQMlDsaHeight = 8;
+        VersionBitsCache cache;
+        for (const CBlockIndex& prev : chain) {
+            const pqsig::RetirementState state{pqsig::GetRetirementState(&prev, with_mldsa, cache, {})};
+            verdicts << state.mldsa_active << pqsig::ScriptFlagsFor(state);
+        }
+        pqsig::RetirementState state;
+        state.pq_active = true;
+        state.mldsa_active = true;
+        const unsigned int flags{BLOCK_FLAGS | pqsig::ScriptFlagsFor(state)};
+        for (size_t in = 0; in < kinds.spends->tx.vin.size(); ++in) {
+            verdicts << (kinds.spends->Verify(in, flags) == SCRIPT_ERR_OK) << (with_nothing.Verify(in, flags) == SCRIPT_ERR_OK);
+        }
+    }
 
     // Which InstantSend locks bind once ECDSA is retired: a block that spends what a binding
     // lock names for another transaction is invalid until a ChainLock says otherwise

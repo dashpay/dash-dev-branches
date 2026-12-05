@@ -5,6 +5,7 @@
 #include <addresstype.h>
 #include <coins.h>
 #include <crypto/hmac_sha512.h>
+#include <crypto/sha256.h>
 #include <hash.h>
 #include <key.h>
 #include <policy/policy.h>
@@ -1667,6 +1668,17 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     TestWallet w{m_node.chain.get(), 7, true};
     const CTxDestination dest{w.NewAddress(PQAddressType::MLDSA)};
     BOOST_CHECK(!w.Info(dest).state_next);
+    // On a chain that has not taken ML-DSA-44 up, a spend through that leaf would not be
+    // relayed: the wallet spends through the other
+    {
+        Spend without_the_scheme{w.man, dest};
+        BOOST_CHECK(without_the_scheme.Verifies());
+        BOOST_CHECK_EQUAL(without_the_scheme.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
+    }
+    PQChainState with_the_scheme;
+    with_the_scheme.active = true;
+    with_the_scheme.mldsa_active = true;
+    w.man.SetChainState(with_the_scheme);
     const auto provider{w.man.GetSolvingProvider(GetScriptForDestination(dest))};
     BOOST_REQUIRE(provider);
     std::vector<pqsig::LeafSpend> leaves;
@@ -1698,6 +1710,50 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     Spend again{w.man, dest};
     BOOST_CHECK(again.Verifies());
     BOOST_CHECK(again.tx.vin[0].scriptWitness.stack != lattice.tx.vin[0].scriptWitness.stack);
+
+    // The keys of the address as another wallet derives them from the same words (the DIP's
+    // vector: a BIP 39 seed of 64 bytes 0x07, coin type 1, the first address of the type):
+    //   root   = HMAC-SHA512(key = "DashPQ/root", seed || coin type as 4 bytes, big endian)
+    //   secret = HMAC-SHA512(key = root, "DashPQ/key" || address type 5 || index as 4 bytes, big endian || role)
+    // The ML-DSA-44 key is made from the first 32 bytes of the secret of role 4, as the seed of
+    // FIPS 204's key generation; the SLH-DSA key from the first 48 bytes of the secret of role 2
+    {
+        const std::vector<unsigned char> seed(64, 7);
+        const unsigned char coin_type[4]{0, 0, 0, 1};
+        const std::string root_tag{"DashPQ/root"};
+        const std::string key_tag{"DashPQ/key"};
+        std::array<unsigned char, 64> root;
+        CHMAC_SHA512(reinterpret_cast<const unsigned char*>(root_tag.data()), root_tag.size()).Write(seed.data(), seed.size()).Write(coin_type, 4).Finalize(root.data());
+        const auto secret{[&](uint8_t role) {
+            const unsigned char tail[6]{5, 0, 0, 0, 0, role};
+            std::array<unsigned char, 64> out;
+            CHMAC_SHA512(root.data(), root.size()).Write(reinterpret_cast<const unsigned char*>(key_tag.data()), key_tag.size()).Write(tail, 6).Finalize(out.data());
+            return out;
+        }};
+        const auto sha{[](Span<const unsigned char> data) {
+            uint256 out;
+            CSHA256().Write(data.data(), data.size()).Finalize(out.begin());
+            return HexStr(out);
+        }};
+        BOOST_CHECK_EQUAL(HexStr(root), "90b7ab67fa42ae0453b9a48c660c20d6b063471bfec22af11c0377369acea3df3b41cce0f8a6b90a788f389375e17abbb9710626329ae96c98b9a2928c3359bd");
+        BOOST_CHECK_EQUAL(HexStr(Span{secret(4)}.first(32)), "cdffc5b518b2dbef5b847ad26b9c113d380b46cc5b3dff23dd57242a71c71993");
+        BOOST_CHECK_EQUAL(HexStr(Span{secret(2)}.first(48)), "5d4c09f63713368581f3efac1bd77dc5908abb4307d825b03b35c7e99eee4041b1553fbd8e6941c9c2230a05107360c9");
+        pqsig::MlDsa44SecKey mldsa_sk;
+        pqsig::MlDsa44PubKey mldsa_pk;
+        BOOST_REQUIRE(pqsig::MlDsa44KeyGen(Span{secret(4)}.first(pqsig::MLDSA44_SEED_SIZE), mldsa_sk, mldsa_pk));
+        BOOST_CHECK(pqsig::TypedMlDsa44PubKey(mldsa_pk) == lattice_keys->at(0));
+        BOOST_CHECK_EQUAL(sha(mldsa_pk), "dc065d061521bc637161abc0337c55710d91865d5001e90451778257731babb7");
+        pqsig::SlhDsaSecKey slh_sk;
+        pqsig::SlhDsaPubKey slh_pk;
+        BOOST_REQUIRE(pqsig::SlhDsaKeyGen(Span{secret(2)}.first(pqsig::SLHDSA_SEED_SIZE), slh_sk, slh_pk));
+        BOOST_CHECK(pqsig::TypedSlhDsaPubKey(slh_pk) == hash_keys->at(0));
+        BOOST_CHECK_EQUAL(HexStr(slh_pk), "b1553fbd8e6941c9c2230a05107360c957c82afda4e24d4ecd0d4b0fd1db31c7");
+        // The leaves, in this order, and the output
+        BOOST_CHECK_EQUAL(leaves[0].script.size(), 1317U);
+        BOOST_CHECK_EQUAL(sha(leaves[0].script), "ec446d2b2e4d5021c7bbe6f304fd540ba49404eaf1a0ede7c0a3c5e8c543531e");
+        BOOST_CHECK_EQUAL(HexStr(leaves[1].script), "2110b1553fbd8e6941c9c2230a05107360c957c82afda4e24d4ecd0d4b0fd1db31c7ac");
+        BOOST_CHECK_EQUAL(HexStr(GetScriptForDestination(dest)), "522029c5fea8996c737b98aa0545f3b6bc07959ee63d4afa619ea97aa8a6890a9cd7");
+    }
 
     // An owner who no longer trusts the lattice scheme spends through the other leaf
     w.man.SetAvoidMlDsa(true);

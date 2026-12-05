@@ -1751,6 +1751,7 @@ public:
         const bool peers_reached_tip{chainman().m_pq_peers_reached_tip};
         const bool blocks_ahead{pqsig::HeadersShowBlocksAhead(tip, best_header, GetTime())};
         return {.active = state.pq_active,
+                .mldsa_active = state.mldsa_active,
                 .retirement_scheduled = state.retirement_height.has_value(),
                 .ecdsa_retired = state.ecdsa_retired,
                 .height = tip ? tip->nHeight : -1,

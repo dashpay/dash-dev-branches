@@ -172,6 +172,14 @@ static void ReadPQArgs(const ArgsManager& args, CChainParams::PQOptions& options
         options.masternode_payout_height = static_cast<int>(height);
         LogPrintf("Setting pqmnpayoutheight=%d\n", height);
     }
+    if (args.IsArgSet("-pqmldsaheight")) {
+        const int64_t height{args.GetIntArg("-pqmldsaheight", 0)};
+        if (height < -1 || height >= std::numeric_limits<int>::max()) {
+            throw std::runtime_error(strprintf("Invalid -pqmldsaheight (%d), expecting a height, or -1 for never", height));
+        }
+        options.mldsa_height = height == -1 ? std::numeric_limits<int>::max() : static_cast<int>(height);
+        LogPrintf("Setting pqmldsaheight=%d\n", height);
+    }
     if (args.IsArgSet("-pqtesttripwirekey")) {
         const std::string hex{args.GetArg("-pqtesttripwirekey", "")};
         const CPubKey key{ParseHex(hex)};
@@ -414,6 +422,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-pqmnpayoutswithretirement", "Whether masternode payout scripts may be post-quantum outputs from the moment a retirement of ECDSA-only spending is foreseen, whatever -pqmnpayoutheight says (default: 1; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqretirementgrace=<n>", "Blocks between a tripwire proof or miner lockdown and ECDSA-only spends becoming invalid (default: 576 on devnet, 100 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqtesttripwirekey=<hex>", "Replace the post-quantum tripwire key, whose private key nobody has, with the given compressed secp256k1 public key, to rehearse a break of ECDSA (devnet and regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmldsaheight=<n>", "Height from which ML-DSA-44 keys are a key type of post-quantum outputs, where those are active; -1 for never (default: 0 on regtest, never on a devnet; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqmnpayoutheight=<n>", "Height from which masternode payout scripts may be post-quantum outputs (default: never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqplatform=<quorum name>", "Override the default LLMQ type used for Platform. (default: llmq_devnet_platform, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqmnhf=<quorum name>", "Override the default LLMQ type used for EHF. (default: llmq_devnet, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
