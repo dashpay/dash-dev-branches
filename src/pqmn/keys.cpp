@@ -279,7 +279,8 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
     if (spec.starts_with(FILE_PREFIX)) {
         const std::string path{spec.substr(FILE_PREFIX.size())};
         std::ifstream file{path, std::ios::binary};
-        std::array<char, 2 * MLDSA_SEED_SIZE + 2> buffer{};
+        // room for an end of line of either kind, and to see that nothing follows it
+        std::array<char, 2 * MLDSA_SEED_SIZE + 8> buffer{};
         file.read(buffer.data(), buffer.size());
         size_t size{static_cast<size_t>(file.gcount())};
         while (size > 0 && (buffer[size - 1] == '\n' || buffer[size - 1] == '\r'))

@@ -257,8 +257,9 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
                                                              *mark)};
         }
         const CBlockIndex* tip{chainstate->m_chain.Tip()};
+        // (the mark is written with the masternode list, which starts with DIP3)
         if (!mark && height != Consensus::PQMNParams::NEVER && tip != nullptr && tip->nHeight >= height &&
-            !chainstate->m_from_snapshot_blockhash) {
+            tip->nHeight >= consensus.DIP0003Height && !chainstate->m_from_snapshot_blockhash) {
             return {ChainstateLoadStatus::FAILURE,
                     strprintf(_("The block database was written without the pqmn deployment past the height %d at "
                                 "which "

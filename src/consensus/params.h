@@ -70,7 +70,7 @@ struct PQMNParams {
     [[nodiscard]] bool IsDeadline(int height) const { return deadlineHeight != NEVER && height == deadlineHeight; }
     [[nodiscard]] bool DeadlinePassedAt(int height) const { return deadlineHeight != NEVER && height >= deadlineHeight; }
 
-    //! Devnet and regtest only (0 elsewhere means the chain's default): the number of blocks
+    //! Settable on devnet and regtest only: the number of blocks
     //! after an operator lattice key is mined for which a masternode still authenticates to
     //! its peers with its BLS key alone. Not a consensus rule.
     int mnauthGraceBlocks{576};
@@ -244,8 +244,11 @@ struct Params {
 
     //! The longest time, in blocks, from the block a quorum's members are selected at to the
     //! last block at which that quorum, or for rotation a later one that still holds a quarter
-    //! selected then, may sign: over every quorum type of this chain, with two DKG intervals to
-    //! spare (the DKG itself, and one that fails and leaves the oldest quorum in use).
+    //! selected then, may sign: over every quorum type of this chain, with two DKG intervals
+    //! added. The first is the DKG with its mining window and the offsets of selection and
+    //! signing. The second covers a DKG that fails and leaves the oldest quorum in use where
+    //! the longest-lived type has a long interval (mainnet, testnet); with the 24-block
+    //! intervals of regtest and devnets it is slack of some blocks only.
     [[nodiscard]] int PqmnQuorumLifeBlocks() const
     {
         int life{0};

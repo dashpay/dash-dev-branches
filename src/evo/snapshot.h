@@ -57,8 +57,7 @@ namespace evo {
 
 static constexpr uint16_t EVO_SNAPSHOT_VERSION{4};
 /** The version of a section whose masternode list names lattice keys (DEPLOYMENT_PQMN): the
- *  keys follow the fields of version 4. A list that names none is written as version 4, with
- *  the bytes it always had. */
+ *  keys follow the fields of version 4. A list that names none is written as version 4. */
 static constexpr uint16_t EVO_SNAPSHOT_VERSION_LATTICE{5};
 /** Serialized little-endian bytes are "DASHEVO\0". */
 static constexpr uint64_t EVO_SNAPSHOT_MARKER{0x004f564548534144ULL};

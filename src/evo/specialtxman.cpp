@@ -2243,7 +2243,8 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
                                                new_owner != nullptr ? new_owner->GetKeyId() : pq.ownerKeyId)};
             if (std::string error; check_sigs && !CMessageSigner::VerifyMessage(ToKeyID(*collateral_key),
                                                                                 ptx.vchCollateralSig, message, error)) {
-                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-withdrawal-consent");
+                // (which owner key the consent must name depends on the tip: not a reason to punish a peer)
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-withdrawal-consent");
             }
         }
         break;
