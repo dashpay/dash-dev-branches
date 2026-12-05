@@ -71,15 +71,15 @@ bool HasLockInputs(const CTransaction& tx)
     return !tx.IsCoinBase() && (!tx.vin.empty() || IsAssetUnlockPayload(tx));
 }
 
-uint64_t RelockWeight(const CTransaction& tx, const CCoinsView& coins, int basis_height)
+std::optional<uint64_t> RelockWeight(const CTransaction& tx, const CCoinsView& coins, int basis_height)
 {
     if (IsAssetUnlockPayload(tx)) return std::numeric_limits<uint64_t>::max();
     std::vector<std::pair<int64_t, int>> spent;
     spent.reserve(tx.vin.size());
     for (const CTxIn& in : tx.vin) {
-        if (Coin coin; coins.GetCoin(in.prevout, coin)) {
-            spent.emplace_back(coin.out.nValue, static_cast<int>(coin.nHeight));
-        }
+        Coin coin;
+        if (!coins.GetCoin(in.prevout, coin)) return std::nullopt;
+        spent.emplace_back(coin.out.nValue, static_cast<int>(coin.nHeight));
     }
     return RelockWalk::Weight(spent, tx.vin.size() + 1, basis_height);
 }

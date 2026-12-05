@@ -7,6 +7,7 @@
 #include <bls/bls_batchverifier.h>
 #include <chainlock/chainlock.h>
 #include <chainparams.h>
+#include <coins.h>
 #include <consensus/params.h>
 #include <cxxtimer.hpp>
 #include <evo/deterministicmns.h>
@@ -23,6 +24,7 @@
 #include <llmq/utils.h>
 #include <masternode/sync.h>
 #include <node/interface_ui.h>
+#include <txmempool.h>
 #include <util/thread.h>
 #include <validation.h>
 
@@ -933,11 +935,23 @@ std::vector<std::pair<uint256, uint64_t>> NetInstantSend::RelockWeights(const ui
     }
     for (size_t begin{0}; begin < unknown.size(); begin += RELOCK_WEIGHTS_AT_ONCE) {
         LOCK(::cs_main);
-        const CCoinsViewCache& coins{m_chainman.ActiveChainstate().CoinsTip()};
+        CCoinsViewCache& tip_coins{m_chainman.ActiveChainstate().CoinsTip()};
+        const CCoinsViewMemPool coins{&tip_coins, m_mempool};
         for (size_t i{begin}; i < std::min(unknown.size(), begin + RELOCK_WEIGHTS_AT_ONCE); i++) {
-            weights.emplace_back(unknown[i]->GetHash(), instantsend::RelockWeight(*unknown[i], coins, basis_height));
+            const CTransaction& tx{*unknown[i]};
+            // What is read for this is not kept in the cache of unspent outputs
+            std::vector<COutPoint> uncached;
+            for (const CTxIn& in : tx.vin) {
+                if (!tip_coins.HaveCoinInCache(in.prevout)) uncached.push_back(in.prevout);
+            }
+            const auto weight{instantsend::RelockWeight(tx, coins, basis_height)};
+            for (const COutPoint& outpoint : uncached)
+                tip_coins.Uncache(outpoint);
+            // It left the mempool since it was listed
+            if (!weight) continue;
+            weights.emplace_back(tx.GetHash(), *weight);
             LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- %s spends %d below the basis %s at height %d\n", __func__,
-                     weights.back().first.ToString(), weights.back().second, basis.ToString(), basis_height);
+                     tx.GetHash().ToString(), *weight, basis.ToString(), basis_height);
         }
     }
     LOCK(cs_relock);

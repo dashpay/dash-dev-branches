@@ -35,13 +35,14 @@ namespace instantsend {
  *    differ at one block in BASIS_BLOCKS. The transactions with a lock of BLS12-381, which were shown as final,
  *    come first, in the order of the hashes of the basis' hash with each transaction's.
  *  - Those with no lock come behind them, the ones that spend the most coin age first (Weight: the value of
- *    each input that is in a block below the basis times the blocks it is below it, by the signing sessions the
- *    transaction takes), and by the hash where that is equal. Both are the chain's and the transaction's: a
- *    member reads them from its own unspent outputs, which hold every output below the basis that a waiting
- *    transaction spends, the same at every tip above the basis. A payer can make two transactions that spend the
- *    same input, each sent to a part of the members, which members sign for and never lock. It cannot make them
- *    for the first places: a hash can be tried until it is small, the age of a coin cannot, and a place before a
- *    waiting transaction costs the payer more coin age for each session than that transaction spends.
+ *    each input times the blocks its coin is below the basis, by the signing sessions the transaction takes),
+ *    and by the hash where that is equal. A coin that is not below the basis, in a block or not yet in one,
+ *    counts as one block old. Both are the chain's and the transaction's: a member reads them from its own
+ *    unspent outputs and from the transactions that wait with this one, and reads the same at every tip above
+ *    the basis. A payer can make two transactions that spend the same input, each sent to a part of the
+ *    members, which members sign for and never lock. It cannot make them for the first places: a hash can be
+ *    tried until it is small, the value and the age of a coin cannot, and a place before a waiting transaction
+ *    takes more coin age for each session than that transaction spends.
  *  - A member signs for the first transactions of that order that still wait and that it has not passed over,
  *    as many as fit SESSION_BUDGET. A transaction leaves when its lock comes, which every member sees, and the
  *    next of the order takes its place. Members with the same basis are at the same transactions, whenever
@@ -115,18 +116,19 @@ public:
     {
         return ::SerializeHash(std::make_pair(basis, txid));
     }
-    /** The coin age that a transaction spends, by signing session. coins: the value and the height of the coin
-     *  of each input that is in a block. One at the basis' height or above it counts nothing, and neither does
-     *  an input whose coin is not in a block yet: what is younger than the basis can be made for it. The value
-     *  is in duffs and the age in blocks, and the sum stops at the largest number (18,000 coins from ten
-     *  million blocks below), which is the same on every member. */
+    /** The coin age that a transaction spends, by signing session. coins: the value of the coin of each input
+     *  and the height of its block, negative for one that is in no block. A coin at the basis' height, above it
+     *  or in no block counts as one block old: whether its block has come is a member's own, and its value is
+     *  not. The value is in duffs and the age in blocks, and the sum stops at the largest number (18,000 coins
+     *  from ten million blocks below), which is the same on every member. */
     [[nodiscard]] static uint64_t Weight(const std::vector<std::pair<int64_t, int>>& coins, size_t sessions, int basis_height)
     {
         constexpr uint64_t MOST{std::numeric_limits<uint64_t>::max()};
         uint64_t sum{0};
         for (const auto& [value, height] : coins) {
-            if (value <= 0 || height < 0 || height >= basis_height) continue;
-            const uint64_t amount{static_cast<uint64_t>(value)}, age{static_cast<uint64_t>(basis_height - height)};
+            if (value <= 0) continue;
+            const uint64_t amount{static_cast<uint64_t>(value)};
+            const uint64_t age{height >= 0 && height < basis_height ? static_cast<uint64_t>(basis_height - height) : 1};
             const uint64_t product{amount > MOST / age ? MOST : amount * age};
             sum = product > MOST - sum ? MOST : sum + product;
         }

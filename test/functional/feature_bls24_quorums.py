@@ -616,9 +616,8 @@ class Bls24QuorumsTest(DashTestFramework):
         for (txid, basis, basis_height), by_node in read.items():
             value, coin_height = self.coin_spent_by[txid]
             assert_equal(nodes[0].getblockhash(basis_height), basis)
-            # One input: two signing sessions
-            expected = value * (basis_height - coin_height) // 2 if coin_height < basis_height else 0
-            assert expected > 0
+            # One input: two signing sessions. A coin that is not below the basis counts as one block old.
+            expected = value * (basis_height - coin_height if coin_height < basis_height else 1) // 2
             assert_equal(set(by_node.values()), {expected})
         self.log.info(f"{len(read)} readings of the coin age of {len(txids)} transactions, each the same on every masternode that made it")
 

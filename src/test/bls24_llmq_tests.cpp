@@ -10,6 +10,7 @@
 #include <chainlock/chainlock.h>
 #include <chainlock/clsig.h>
 #include <chainparams.h>
+#include <coins.h>
 #include <consensus/validation.h>
 #include <dbwrapper.h>
 #include <deploymentstatus.h>
@@ -45,6 +46,7 @@
 #include <test/util/net.h>
 #include <test/util/random.h>
 #include <test/util/setup_common.h>
+#include <txmempool.h>
 #include <util/strencodings.h>
 #include <util/time.h>
 #include <util/translation.h>
@@ -1440,10 +1442,11 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     }
     BOOST_CHECK(std::equal(order.begin(), order.end(), classes.Queue().begin()));
 
-    // What a transaction spends: the value of each coin below the basis times the blocks it is below it, by
-    // session. A coin at the basis or above it counts nothing, and neither does one that is in no block.
+    // What a transaction spends: the value of each coin times the blocks it is below the basis, by session. A
+    // coin at the basis, above it or in no block counts as one block old.
     BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}}, 2, 100), 500U);
-    BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}, {7, 99}, {1'000, 100}, {1'000, 101}, {1'000, -1}}, 2, 100), 503U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}, {7, 99}, {1'000, 100}, {1'000, 101}, {1'000, -1}}, 2, 100), 2'003U);
+    BOOST_CHECK_EQUAL(RelockWalk::Weight({{1'000, 100}}, 1, 100), RelockWalk::Weight({{1'000, -1}}, 1, 100));
     BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}, {7, 99}}, 3, 100), 335U);
     BOOST_CHECK_EQUAL(RelockWalk::Weight({}, 1, 100), 0U);
     BOOST_CHECK_EQUAL(RelockWalk::Weight({{100, 90}}, 0, 100), 0U);
@@ -2542,12 +2545,13 @@ BOOST_FIXTURE_TEST_CASE(coin_age_of_a_waiting_transaction_is_the_same_at_every_t
 {
     // The order in which quorum members lock again what waits without a lock is that of the coin age a
     // transaction spends below the basis (instantsend::RelockWeight). A member reads it from its own unspent
-    // outputs, and members whose tips differ read the same number: a waiting transaction spends what is unspent
-    // on every chain that has the basis, or what another waiting transaction makes.
+    // outputs and its mempool, and members whose tips differ read the same number: a coin below the basis is at
+    // the same height for all of them, and every other counts as one block old, in a block or not.
     using instantsend::RelockWalk;
     const auto weight = [&](const CMutableTransaction& tx, int basis_height) {
         LOCK(::cs_main);
-        return instantsend::RelockWeight(CTransaction{tx}, m_node.chainman->ActiveChainstate().CoinsTip(), basis_height);
+        const CCoinsViewMemPool coins{&m_node.chainman->ActiveChainstate().CoinsTip(), *m_node.mempool};
+        return instantsend::RelockWeight(CTransaction{tx}, coins, basis_height);
     };
     const auto spending = [](const std::vector<COutPoint>& outpoints) {
         CMutableTransaction tx;
@@ -2566,36 +2570,50 @@ BOOST_FIXTURE_TEST_CASE(coin_age_of_a_waiting_transaction_is_the_same_at_every_t
     const int basis{RelockWalk::BasisHeight(100)};
     BOOST_REQUIRE_EQUAL(basis, 88);
     const auto one{spending({old_coin})}, two{spending({old_coin, younger_coin})};
-    BOOST_CHECK_EQUAL(weight(one, basis), value * (88 - 5) / 2);
-    BOOST_CHECK_EQUAL(weight(two, basis), (value * (88 - 5) + value * (88 - 20)) / 3);
+    BOOST_CHECK(weight(one, basis) == value * (88 - 5) / 2);
+    BOOST_CHECK(weight(two, basis) == (value * (88 - 5) + value * (88 - 20)) / 3);
 
-    // A member that is three blocks ahead has the same basis, and reads the same
+    // A transaction that waits in the mempool and one that spends its output: the output is in no block
+    const CAmount paid{3 * COIN};
+    const CMutableTransaction parent{CreateValidMempoolTransaction(m_coinbase_txns[0], 0, 1, coinbaseKey, script, paid)};
+    const auto child{spending({COutPoint{parent.GetHash(), 0}})};
+    const auto child_and_old{spending({COutPoint{parent.GetHash(), 0}, old_coin})};
+    BOOST_CHECK(weight(child, basis) == static_cast<uint64_t>(paid) / 2);
+    BOOST_CHECK(weight(child_and_old, basis) == (static_cast<uint64_t>(paid) + value * (88 - 5)) / 3);
+
+    // A member that is three blocks ahead has the same basis, and reads the same. Its first block has the
+    // parent: the output is in a block above the basis there, and counts as it did.
     std::vector<CBlock> blocks;
-    for (int i{0}; i < 3; i++)
+    blocks.push_back(CreateAndProcessBlock({parent}, script));
+    for (int i{0}; i < 2; i++)
         blocks.push_back(CreateAndProcessBlock({}, script));
     BOOST_REQUIRE_EQUAL(WITH_LOCK(::cs_main, return m_node.chainman->ActiveHeight()), 103);
+    BOOST_REQUIRE(!m_node.mempool->exists(parent.GetHash()));
     BOOST_CHECK_EQUAL(RelockWalk::BasisHeight(103), basis);
-    BOOST_CHECK_EQUAL(weight(one, basis), value * (88 - 5) / 2);
-    BOOST_CHECK_EQUAL(weight(two, basis), (value * (88 - 5) + value * (88 - 20)) / 3);
+    BOOST_CHECK(weight(one, basis) == value * (88 - 5) / 2);
+    BOOST_CHECK(weight(two, basis) == (value * (88 - 5) + value * (88 - 20)) / 3);
+    BOOST_CHECK(weight(child, basis) == static_cast<uint64_t>(paid) / 2);
+    BOOST_CHECK(weight(child_and_old, basis) == (static_cast<uint64_t>(paid) + value * (88 - 5)) / 3);
 
-    // An output that is in a block at the basis or above it counts nothing, at a member that has the block; one
-    // that is in no block counts nothing, which is what a member reads that does not have the block yet
-    const COutPoint young{blocks[0].vtx[0]->GetHash(), 0}, unmined{InsecureRand256(), 0};
-    //! The coinbase of the basis block itself
-    const COutPoint at_basis{m_coinbase_txns[87]->GetHash(), 0};
-    BOOST_CHECK_EQUAL(weight(spending({young}), basis), 0U);
-    BOOST_CHECK_EQUAL(weight(spending({unmined}), basis), 0U);
-    BOOST_CHECK_EQUAL(weight(spending({at_basis}), basis), 0U);
-    BOOST_CHECK_EQUAL(weight(spending({old_coin, young}), basis), value * (88 - 5) / 3);
-    BOOST_CHECK_EQUAL(weight(spending({old_coin, unmined}), basis), value * (88 - 5) / 3);
+    // A coin of the basis block itself is one block old, and so is one above it
+    const COutPoint at_basis{m_coinbase_txns[87]->GetHash(), 0}, young{blocks[1].vtx[0]->GetHash(), 0};
+    const uint64_t young_value{static_cast<uint64_t>(blocks[1].vtx[0]->vout[0].nValue)};
+    BOOST_CHECK(weight(spending({at_basis}), basis) == value / 2);
+    BOOST_CHECK(weight(spending({young}), basis) == young_value / 2);
+    BOOST_CHECK(weight(spending({old_coin, young}), basis) == (value * (88 - 5) + young_value) / 3);
+
+    // A transaction with an input that is neither unspent nor made by a waiting transaction does not wait:
+    // it has no number, and is not listed
+    BOOST_CHECK(!weight(spending({COutPoint{InsecureRand256(), 0}}), basis));
+    BOOST_CHECK(!weight(spending({old_coin, COutPoint{InsecureRand256(), 0}}), basis));
 
     // The next basis is the same for the members above it, and everything below it is older by its eight blocks
     blocks.push_back(CreateAndProcessBlock({}, script));
     BOOST_CHECK_EQUAL(RelockWalk::BasisHeight(104), 96);
-    BOOST_CHECK_EQUAL(weight(one, 96), value * (96 - 5) / 2);
-    BOOST_CHECK_EQUAL(weight(spending({at_basis}), 96), value * (96 - 88) / 2);
+    BOOST_CHECK(weight(one, 96) == value * (96 - 5) / 2);
+    BOOST_CHECK(weight(spending({at_basis}), 96) == value * (96 - 88) / 2);
     // A member that is still below it has the basis before, and the number of that
-    BOOST_CHECK_EQUAL(weight(one, basis), value * (88 - 5) / 2);
+    BOOST_CHECK(weight(one, basis) == value * (88 - 5) / 2);
 
     // An asset unlock spends no output; a quorum signed it and nobody can make one at will
     CMutableTransaction unlock;
@@ -2604,7 +2622,7 @@ BOOST_FIXTURE_TEST_CASE(coin_age_of_a_waiting_transaction_is_the_same_at_every_t
     unlock.vExtraPayload.assign(ASSET_UNLOCK_PAYLOAD_SIZE, 0);
     unlock.vExtraPayload[0] = 1;
     BOOST_REQUIRE(IsAssetUnlockPayload(unlock));
-    BOOST_CHECK_EQUAL(weight(unlock, basis), std::numeric_limits<uint64_t>::max());
+    BOOST_CHECK(weight(unlock, basis) == std::numeric_limits<uint64_t>::max());
 }
 
 struct Bls24ActiveChainSetup : TestChain100Setup {
