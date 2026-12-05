@@ -22,19 +22,28 @@
 #include <validation.h>
 
 #include <memory>
+#include <ranges>
 #include <vector>
 
 namespace {
 
 //! What a benchmark does with the block it builds
 enum class Run {
-    //! Nothing: the cost of building the chain and the block, to subtract from a whole-process measurement
+    //! Nothing: the cost of building the chain and the block, to subtract from a whole-process
+    //! measurement of UNSEEN
     SETUP_ONLY,
+    //! Accept its transactions to the mempool and nothing else: what to subtract from SEEN
+    SETUP_SEEN,
     //! Validate it with empty signature and script caches, as a block of transactions never seen before
     UNSEEN,
-    //! Validate it with the caches filled, as a block whose transactions all passed through the mempool
+    //! Accept its transactions to the mempool, which fills the caches, then validate it
     SEEN,
 };
+
+//! Script checks run on worker threads, which the benchmark's own counters do not see: measure the
+//! process (perf stat -e instructions:u) and subtract the matching setup run. Every run validates
+//! the block this many times.
+constexpr int VALIDATIONS{5};
 
 struct PaymentChainSetup : public TestChainSetup {
     PaymentChainSetup(ChainType chain_type, const std::vector<const char*>& extra_args) :
@@ -51,7 +60,9 @@ void ValidatePaymentBlock(benchmark::Bench& bench, size_t block_size, Run run)
     const auto setup{MakeNoLogFileContext<PaymentChainSetup>(ChainType::REGTEST,
         {"-dip3params=109:120", "-testactivationheight=v19@130", "-testactivationheight=v20@130",
          "-testactivationheight=mn_rr@141", "-vbparams=v24:0:9999999999:140:1:1:1:5:0",
-         "-adaptiveblocksize=150:8000000:1:1"})};
+         "-adaptiveblocksize=150:8000000:1:1",
+         // The consistency check after every accepted transaction would be most of SETUP_SEEN
+         "-checkmempool=0"})};
     ChainstateManager& chainman{*setup->m_node.chainman};
     Chainstate& chainstate{chainman.ActiveChainstate()};
     const CScript coinbase_script{GetScriptForRawPubKey(setup->coinbaseKey.GetPubKey())};
@@ -152,27 +163,38 @@ void ValidatePaymentBlock(benchmark::Bench& bench, size_t block_size, Run run)
         const bool emptied{InitSignatureCache(32 << 20) && InitScriptExecutionCache(32 << 20)};
         assert(emptied);
     };
+    const auto accept_to_mempool = [&] {
+        LOCK(::cs_main);
+        for (const CTransactionRef& tx : block.vtx | std::views::drop(1)) {
+            const MempoolAcceptResult result{chainman.ProcessTransaction(tx)};
+            assert(result.m_result_type == MempoolAcceptResult::ResultType::VALID);
+        }
+    };
 
     switch (run) {
     case Run::SETUP_ONLY:
         bench.epochs(1).epochIterations(1).run([] {});
         break;
+    case Run::SETUP_SEEN:
+        bench.epochs(1).epochIterations(1).run(accept_to_mempool);
+        break;
     case Run::UNSEEN:
-        bench.epochs(3).epochIterations(1).run([&] {
+        bench.epochs(VALIDATIONS).epochIterations(1).run([&] {
             empty_caches();
             validate();
         });
         break;
     case Run::SEEN:
-        empty_caches();
-        validate();
-        bench.epochs(3).epochIterations(1).run(validate);
+        accept_to_mempool();
+        bench.epochs(VALIDATIONS).epochIterations(1).run(validate);
         break;
     }
 }
 
 void BlockSizeSetup2MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 2'000'000, Run::SETUP_ONLY); }
 void BlockSizeSetup8MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 8'000'000, Run::SETUP_ONLY); }
+void BlockSizeSetupSeen2MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 2'000'000, Run::SETUP_SEEN); }
+void BlockSizeSetupSeen8MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 8'000'000, Run::SETUP_SEEN); }
 void BlockSizeUnseen2MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 2'000'000, Run::UNSEEN); }
 void BlockSizeUnseen8MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 8'000'000, Run::UNSEEN); }
 void BlockSizeSeen2MB(benchmark::Bench& bench) { ValidatePaymentBlock(bench, 2'000'000, Run::SEEN); }
@@ -189,6 +211,8 @@ void BlockSizeNextState(benchmark::Bench& bench)
 
 BENCHMARK(BlockSizeSetup2MB, benchmark::PriorityLevel::LOW);
 BENCHMARK(BlockSizeSetup8MB, benchmark::PriorityLevel::LOW);
+BENCHMARK(BlockSizeSetupSeen2MB, benchmark::PriorityLevel::LOW);
+BENCHMARK(BlockSizeSetupSeen8MB, benchmark::PriorityLevel::LOW);
 BENCHMARK(BlockSizeUnseen2MB, benchmark::PriorityLevel::LOW);
 BENCHMARK(BlockSizeUnseen8MB, benchmark::PriorityLevel::LOW);
 BENCHMARK(BlockSizeSeen2MB, benchmark::PriorityLevel::LOW);
