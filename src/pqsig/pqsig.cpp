@@ -4,15 +4,54 @@
 
 #include <pqsig/pqsig.h>
 
+#include <crypto/sha256.h>
 #include <hash.h>
 #include <support/cleanse.h>
 
 #include <slh_dsa.h>
 
+#define MLD_CONFIG_FILE "pqsig/mldsa44_config.h"
+#include <pqattest/mldsa-native/mldsa/mldsa_native.h>
+
 #include <algorithm>
 #include <string>
 
 namespace pqsig {
+
+static_assert(MLDSA44_PUBKEY_SIZE == MLDSA44_PUBLICKEYBYTES);
+static_assert(MLDSA44_SECKEY_SIZE == MLDSA44_SECRETKEYBYTES);
+static_assert(MLDSA44_SIG_SIZE == MLDSA44_BYTES);
+static_assert(MLDSA44_SEED_SIZE == MLDSA_SEEDBYTES);
+static_assert(MLDSA44_RND_SIZE == MLDSA_RNDBYTES);
+
+bool MlDsa44KeyGen(Span<const uint8_t> seed, MlDsa44SecKey& seckey, MlDsa44PubKey& pubkey)
+{
+    if (seed.size() != MLDSA44_SEED_SIZE) return false;
+    return dash_mldsa44_keypair_internal(pubkey.data(), seckey.data(), seed.data()) == 0;
+}
+
+bool MlDsa44Sign(Span<const uint8_t> message, const MlDsa44SecKey& seckey, Span<const uint8_t> rnd,
+                 std::vector<uint8_t>& signature, Span<const uint8_t> context)
+{
+    if (rnd.size() != MLDSA44_RND_SIZE || context.size() > 255) return false;
+    std::array<uint8_t, MLD_DOMAIN_SEPARATION_MAX_BYTES> prefix;
+    const size_t prefix_len{dash_mldsa44_prepare_domain_separation_prefix(prefix.data(), nullptr, 0, context.data(), context.size(), MLD_PREHASH_NONE)};
+    if (prefix_len == 0) return false;
+    signature.assign(MLDSA44_SIG_SIZE, 0);
+    if (dash_mldsa44_signature_internal(signature.data(), message.data(), message.size(), prefix.data(), prefix_len, rnd.data(),
+                                        seckey.data(), /*externalmu=*/0) != 0) {
+        signature.clear();
+        return false;
+    }
+    return true;
+}
+
+bool MlDsa44Verify(Span<const uint8_t> message, Span<const uint8_t> signature, Span<const uint8_t> pubkey,
+                   Span<const uint8_t> context)
+{
+    if (pubkey.size() != MLDSA44_PUBKEY_SIZE || signature.size() != MLDSA44_SIG_SIZE || context.size() > 255) return false;
+    return dash_mldsa44_verify(signature.data(), message.data(), message.size(), context.data(), context.size(), pubkey.data()) == 0;
+}
 
 bool SlhDsaKeyGen(Span<const uint8_t> seed, SlhDsaSecKey& seckey, SlhDsaPubKey& pubkey)
 {
@@ -68,6 +107,18 @@ bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint6
         std::copy(seckey.begin(), seckey.end(), key.begin());
         const bool ok{SlhDsaSign(message, key, random, signature)};
         memory_cleanse(key.data(), key.size());
+        return ok;
+    }
+    case KEY_TYPE_MLDSA44: {
+        if (seckey.size() != MLDSA44_SECKEY_SIZE) return false;
+        MlDsa44SecKey key;
+        std::copy(seckey.begin(), seckey.end(), key.begin());
+        // The scheme takes 32 bytes; they are made of the 16 that the caller has
+        std::array<uint8_t, MLDSA44_RND_SIZE> rnd;
+        CSHA256().Write(random.data(), random.size()).Finalize(rnd.data());
+        const bool ok{MlDsa44Sign(message, key, rnd, signature)};
+        memory_cleanse(key.data(), key.size());
+        memory_cleanse(rnd.data(), rnd.size());
         return ok;
     }
     }

@@ -5425,6 +5425,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
     };
     m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, legacy_branch, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
+    m_pq_spk_man->SetAvoidMlDsa(gArgs.GetBoolArg("-pqavoidmldsa", false));
     // The keys a wallet has are of the seed its records name, which need not be the active one
     // any more: importdescriptors can make the descriptors of another seed the active ones, and
     // leaves the ones the wallet was made with, and their words, where they are. Every root key

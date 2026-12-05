@@ -115,6 +115,7 @@ add_executable(test_bitcoin
   pow_tests.cpp
   pq_script_tests.cpp
   pqsig_shrincs_tests.cpp
+  pqsig_mldsa_tests.cpp
   pqsig_slhdsa_tests.cpp
   prevector_tests.cpp
   raii_event_tests.cpp
@@ -188,6 +189,7 @@ target_json_data_sources(test_bitcoin
   data/bip39_vectors.json
   data/proposals_invalid.json
   data/pqsig_shrincs.json
+  data/pqsig_mldsa44_acvp.json
   data/pqsig_slhdsa_acvp.json
   data/proposals_valid.json
   data/trivially_invalid.json

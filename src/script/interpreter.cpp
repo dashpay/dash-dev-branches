@@ -382,6 +382,11 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
         cost = PQ_VALIDATION_COST_SLHDSA;
         sig_size_ok = sig_size == pqsig::SLHDSA_SIG_SIZE;
         break;
+    case pqsig::KEY_TYPE_MLDSA44:
+        pubkey_size = 1 + pqsig::MLDSA44_PUBKEY_SIZE;
+        cost = PQ_VALIDATION_COST_MLDSA44;
+        sig_size_ok = sig_size == pqsig::MLDSA44_SIG_SIZE;
+        break;
     case 0x00:
     case 0x04:
     case 0x06:
@@ -480,7 +485,11 @@ bool EvalScript(std::vector<std::vector<unsigned char> >& stack, const CScript& 
             //
             if (!script.GetOp(pc, opcode, vchPushValue))
                 return set_error(serror, SCRIPT_ERR_BAD_OPCODE);
-            if (vchPushValue.size() > MAX_SCRIPT_ELEMENT_SIZE)
+            // A leaf may push what a witness item may be: its keys are in it, and a key of a
+            // lattice scheme is larger than any element was. The leaf is itself a witness
+            // item, so what it pushes is paid for like the rest; and what is larger than an
+            // element was cannot be copied, here as there.
+            if (vchPushValue.size() > (pq_leaf ? MAX_PQ_SCRIPT_ELEMENT_SIZE : MAX_SCRIPT_ELEMENT_SIZE))
                 return set_error(serror, SCRIPT_ERR_PUSH_SIZE);
 
             // Note how OP_RESERVED does not count towards the opcode limit.
@@ -1831,6 +1840,8 @@ bool GenericTransactionSignatureChecker<T>::VerifyPQSignature(uint8_t key_type, 
         return pqsig::ShrincsVerify(sighash, sig, pubkey);
     case pqsig::KEY_TYPE_SLHDSA_SHA2_128S:
         return pqsig::SlhDsaVerify(sighash, sig, pubkey);
+    case pqsig::KEY_TYPE_MLDSA44:
+        return pqsig::MlDsa44Verify(sighash, sig, pubkey);
     }
     return false;
 }

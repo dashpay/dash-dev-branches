@@ -88,6 +88,22 @@ SlhDsaKey MakeSlhDsaKey(uint8_t tweak)
     return key;
 }
 
+struct MlDsaKey {
+    pqsig::MlDsa44SecKey sk;
+    pqsig::MlDsa44PubKey pk;
+    pqsig::TypedPubKey typed;
+};
+
+MlDsaKey MakeMlDsaKey(uint8_t tweak)
+{
+    std::vector<uint8_t> seed(pqsig::MLDSA44_SEED_SIZE);
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(i * 5 + tweak);
+    MlDsaKey key;
+    BOOST_REQUIRE(pqsig::MlDsa44KeyGen(seed, key.sk, key.pk));
+    key.typed = pqsig::TypedMlDsa44PubKey(key.pk);
+    return key;
+}
+
 CKey MakeEcdsaKey(uint8_t tweak)
 {
     std::array<unsigned char, 32> secret;
@@ -164,6 +180,14 @@ valtype SlhDsaSig(const SpendContext& ctx, size_t in, const uint256& leaf_hash, 
     const uint256 sighash{ctx.SigHash(in, leaf_hash, hash_type, pqsig::KEY_TYPE_SLHDSA_SHA2_128S)};
     std::vector<uint8_t> sig;
     BOOST_REQUIRE(pqsig::SlhDsaSign(sighash, key.sk, {}, sig));
+    return WithHashType(sig, hash_type);
+}
+
+valtype MlDsaSig(const SpendContext& ctx, size_t in, const uint256& leaf_hash, const MlDsaKey& key, uint8_t hash_type = SIGHASH_ALL)
+{
+    const uint256 sighash{ctx.SigHash(in, leaf_hash, hash_type, pqsig::KEY_TYPE_MLDSA44)};
+    std::vector<uint8_t> sig;
+    BOOST_REQUIRE(pqsig::MlDsa44Sign(sighash, key.sk, std::vector<uint8_t>(pqsig::MLDSA44_RND_SIZE, 0), sig));
     return WithHashType(sig, hash_type);
 }
 
@@ -368,8 +392,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 6);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "92e81c748f3f3c6d0f0c88c0f2cd9e728d16bbec2acf627cdd180218eeaf21c8");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 7);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "993bfa406b57e5b8b2dfff8464197bc99e655048b4be259deacce912539bc941");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -962,14 +986,19 @@ BOOST_AUTO_TEST_CASE(valid_spends_with_each_scheme)
     const ShrincsKey shrincs_key = MakeShrincsKey(1);
     const SlhDsaKey slh_key = MakeSlhDsaKey(2);
     const CKey ecdsa_key = MakeEcdsaKey(3);
+    const MlDsaKey mldsa_key = MakeMlDsaKey(4);
     const pqsig::TypedPubKey ecdsa{pqsig::TypedEcdsaPubKey(ecdsa_key.GetPubKey())};
 
     const pqsig::ScriptTree shrincs_tree = SingleLeaf(pqsig::AllOfLeafScript({shrincs_key.typed}));
     const pqsig::ScriptTree slh_tree = SingleLeaf(pqsig::AllOfLeafScript({slh_key.typed}));
     const pqsig::ScriptTree ecdsa_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa}));
     const pqsig::ScriptTree hybrid_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa, shrincs_key.typed}));
+    const pqsig::ScriptTree mldsa_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed}));
+    // A lattice key and a hash-based one together: the spend holds while either scheme does
+    const pqsig::ScriptTree both_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed, shrincs_key.typed}));
 
-    SpendContext ctx{{PQOutput(shrincs_tree), PQOutput(slh_tree, 3 * COIN), PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree, COIN), PQOutput(shrincs_tree, 5 * COIN)}};
+    SpendContext ctx{{PQOutput(shrincs_tree), PQOutput(slh_tree, 3 * COIN), PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree, COIN), PQOutput(shrincs_tree, 5 * COIN),
+                      PQOutput(mldsa_tree, 7 * COIN), PQOutput(both_tree, 9 * COIN)}};
     const auto& sl{shrincs_tree.leaves[0]};
     SetSpend(ctx.tx.vin[0], {ShrincsSig(ctx, 0, LeafHash(sl), shrincs_key, 0)}, sl);
     SetSpend(ctx.tx.vin[1], {SlhDsaSig(ctx, 1, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
@@ -980,6 +1009,10 @@ BOOST_AUTO_TEST_CASE(valid_spends_with_each_scheme)
     // A later state, and the stateless path, of the same key
     SetSpend(ctx.tx.vin[4], {ShrincsSig(ctx, 4, LeafHash(sl), shrincs_key, 4)}, sl);
     SetSpend(ctx.tx.vin[5], {ShrincsSig(ctx, 5, LeafHash(sl), shrincs_key, std::nullopt)}, sl);
+    const auto& ml{mldsa_tree.leaves[0]};
+    SetSpend(ctx.tx.vin[6], {MlDsaSig(ctx, 6, LeafHash(ml), mldsa_key)}, ml);
+    const auto& bl{both_tree.leaves[0]};
+    SetSpend(ctx.tx.vin[7], {ShrincsSig(ctx, 7, LeafHash(bl), shrincs_key, 5), MlDsaSig(ctx, 7, LeafHash(bl), mldsa_key)}, bl);
 
     for (size_t in = 0; in < ctx.tx.vin.size(); ++in) {
         BOOST_CHECK_MESSAGE(ctx.Verify(in) == SCRIPT_ERR_OK, "input " << in << ": " << ScriptErrorString(ctx.Verify(in)));
@@ -989,6 +1022,10 @@ BOOST_AUTO_TEST_CASE(valid_spends_with_each_scheme)
     BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[0]), 1 + 3 + 549 + 1 + 51 + 1 + 1U);
     BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[1]), 1 + 3 + 7857 + 1 + 35 + 1 + 1U);
     BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[5]), 1 + 3 + 5778 + 1 + 51 + 1 + 1U);
+    // An ML-DSA-44 key is 1,312 bytes, and it is in the leaf: the witness of a spend is 3,747
+    // bytes, of which the signature is 2,421
+    BOOST_CHECK_EQUAL(ml.script.size(), 3 + 1 + pqsig::MLDSA44_PUBKEY_SIZE + 1);
+    BOOST_CHECK_EQUAL(WitnessSize(ctx.tx.vin[6]), 1 + 3 + 2421 + 3 + 1317 + 1 + 1U);
     // What the txid covers of each of them is 34 bytes
     for (const CTxIn& in : ctx.tx.vin) BOOST_CHECK_EQUAL(in.scriptSig.size(), WITNESS_COMMITMENT_SIZE);
 
@@ -1152,6 +1189,57 @@ BOOST_AUTO_TEST_CASE(invalid_signatures_and_keys)
     BOOST_CHECK(run_leaf(reserved, {valtype{1}}) == SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_KEY_TYPE);
     BOOST_CHECK(run_leaf(reserved, {valtype{1}}, PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) == SCRIPT_ERR_OK);
     BOOST_CHECK(run_leaf(reserved, {{}}, PQ_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) == SCRIPT_ERR_EVAL_FALSE);
+
+    // ML-DSA-44: a signature has one size, a key has one size, and every bit of both counts
+    {
+        const MlDsaKey mldsa_key = MakeMlDsaKey(4);
+        const pqsig::ScriptTree mldsa_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed}));
+        const auto& ml{mldsa_tree.leaves[0]};
+        SpendContext mctx{{PQOutput(mldsa_tree)}};
+        const valtype mldsa_good{MlDsaSig(mctx, 0, LeafHash(ml), mldsa_key)};
+        BOOST_CHECK_EQUAL(mldsa_good.size(), pqsig::MLDSA44_SIG_SIZE + 1);
+        const auto with_mldsa = [&](const valtype& sig) {
+            SetSpend(mctx.tx.vin[0], {sig}, ml);
+            return mctx.Verify(0);
+        };
+        BOOST_CHECK(with_mldsa(mldsa_good) == SCRIPT_ERR_OK);
+        for (const size_t pos : {size_t{0}, size_t{31}, size_t{32}, size_t{1200}, mldsa_good.size() - 2}) {
+            valtype bad{mldsa_good};
+            bad[pos] ^= 0x04;
+            const ScriptError err{with_mldsa(bad)};
+            BOOST_CHECK_MESSAGE(err == SCRIPT_ERR_PQ_SIG, "byte " << pos << ": " << ScriptErrorString(err));
+        }
+        valtype none_type{mldsa_good};
+        none_type.back() = SIGHASH_NONE;
+        BOOST_CHECK(with_mldsa(none_type) == SCRIPT_ERR_PQ_SIG);
+        none_type.back() = 0x04;
+        BOOST_CHECK(with_mldsa(none_type) == SCRIPT_ERR_SIG_HASHTYPE);
+        BOOST_CHECK(with_mldsa(valtype(pqsig::MLDSA44_SIG_SIZE, 1)) == SCRIPT_ERR_PQ_SIG_SIZE);
+        BOOST_CHECK(with_mldsa(valtype(pqsig::MLDSA44_SIG_SIZE + 2, 1)) == SCRIPT_ERR_PQ_SIG_SIZE);
+        BOOST_CHECK(with_mldsa(valtype(pqsig::MLDSA44_SIG_SIZE + 1, 1)) == SCRIPT_ERR_PQ_SIG);
+        BOOST_CHECK(with_mldsa({}) == SCRIPT_ERR_EVAL_FALSE);
+        // The signature of another scheme, and this one under the key of another scheme
+        BOOST_CHECK(with_mldsa(good) == SCRIPT_ERR_PQ_SIG_SIZE);
+        const ScriptError under_shrincs{with_sig(mldsa_good)};
+        BOOST_CHECK(under_shrincs == SCRIPT_ERR_PQ_SIG_SIZE || under_shrincs == SCRIPT_ERR_PQ_SIG);
+        // The signature of another input of the same transaction, and of another key
+        SpendContext two{{PQOutput(mldsa_tree), PQOutput(mldsa_tree)}};
+        SetSpend(two.tx.vin[0], {MlDsaSig(two, 1, LeafHash(ml), mldsa_key)}, ml);
+        BOOST_CHECK(two.Verify(0) == SCRIPT_ERR_PQ_SIG);
+        const MlDsaKey other_key = MakeMlDsaKey(5);
+        BOOST_CHECK(with_mldsa(MlDsaSig(mctx, 0, LeafHash(ml), other_key)) == SCRIPT_ERR_PQ_SIG);
+
+        valtype short_key{mldsa_key.typed.begin(), mldsa_key.typed.end() - 1};
+        BOOST_CHECK(run_leaf(CScript{} << short_key << OP_CHECKSIG, {mldsa_good}) == SCRIPT_ERR_PUBKEYTYPE);
+        valtype long_key{mldsa_key.typed};
+        long_key.push_back(0);
+        BOOST_CHECK(run_leaf(CScript{} << long_key << OP_CHECKSIG, {mldsa_good}) == SCRIPT_ERR_PUBKEYTYPE);
+        BOOST_CHECK(run_leaf(CScript{} << valtype{pqsig::KEY_TYPE_MLDSA44} << OP_CHECKSIG, {{}}) == SCRIPT_ERR_PUBKEYTYPE);
+        // A key this large is in a leaf once: it cannot be copied
+        BOOST_CHECK(run_leaf(CScript{} << mldsa_key.typed << OP_DUP << OP_2DROP << OP_TRUE, {}) == SCRIPT_ERR_PUSH_SIZE);
+        BOOST_CHECK(run_leaf(CScript{} << mldsa_key.typed << OP_CHECKSIG << OP_NOT, {{}}) == SCRIPT_ERR_OK);
+        BOOST_CHECK(run_leaf(CScript{} << mldsa_key.typed << OP_CHECKSIGVERIFY << OP_TRUE, {{}}) == SCRIPT_ERR_CHECKSIGVERIFY);
+    }
 
     // ECDSA in a leaf: strict encoding and low S are consensus there.
     const pqsig::ScriptTree ecdsa_tree = SingleLeaf(pqsig::AllOfLeafScript({pqsig::TypedEcdsaPubKey(ecdsa_key.GetPubKey())}));
@@ -1375,9 +1463,21 @@ BOOST_AUTO_TEST_CASE(leaf_script_rules)
     BOOST_CHECK(run_leaf(CScript{} << OP_NOTIF << OP_TRUE << OP_ELSE << OP_TRUE << OP_ENDIF, {valtype{2}}) == SCRIPT_ERR_PQ_MINIMALIF);
     // Numbers must be minimally encoded.
     BOOST_CHECK(run_leaf(CScript{} << OP_1ADD << OP_DROP << OP_TRUE, {valtype{1, 0}}) == SCRIPT_ERR_UNKNOWN_ERROR);
-    // Pushes in the script itself keep the 520 byte limit.
-    BOOST_CHECK(run_leaf(CScript{} << valtype(521, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_PUSH_SIZE);
+    // A push in the leaf may be as large as an item of the witness, which the leaf itself is:
+    // the largest that fits is three bytes of push opcode and two more of script short of it.
     BOOST_CHECK(run_leaf(CScript{} << small << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
+    BOOST_CHECK(run_leaf(CScript{} << valtype(521, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
+    BOOST_CHECK(run_leaf(CScript{} << valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE - 5, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_OK);
+    BOOST_CHECK(run_leaf(CScript{} << valtype(MAX_PQ_SCRIPT_ELEMENT_SIZE - 4, 1) << OP_DROP << OP_TRUE, {}) == SCRIPT_ERR_PUSH_SIZE);
+    // Outside a leaf the limit is the 520 bytes it was, with the rules for post-quantum outputs or without
+    {
+        SpendContext legacy{{CTxOut{COIN, CScript{} << OP_DROP << OP_TRUE}}};
+        legacy.tx.vin[0].scriptSig = CScript{} << small;
+        BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_OK);
+        legacy.tx.vin[0].scriptSig = CScript{} << valtype(521, 1);
+        BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ) == SCRIPT_ERR_PUSH_SIZE);
+        BOOST_CHECK(legacy.Verify(0, SCRIPT_VERIFY_P2SH) == SCRIPT_ERR_PUSH_SIZE);
+    }
     // A leaf script is itself an element of the scriptSig, which bounds its size.
     CScript long_script;
     for (int i = 0; i < 15; ++i) long_script << small << OP_DROP;
@@ -1440,7 +1540,7 @@ BOOST_AUTO_TEST_CASE(validation_budget)
     // A check against a key type that is not defined yet costs what the cheapest check costs,
     // so that the type can be given a cost later without a spend that is valid today failing.
     {
-        const pqsig::TypedPubKey future_key{0x20, 0x01};
+        const pqsig::TypedPubKey future_key{0x30, 0x01};
         const auto run_future{[&](int checks) {
             CScript leaf_script;
             for (int i = 1; i < checks; ++i) leaf_script << OP_DUP << future_key << OP_CHECKSIGVERIFY;
@@ -1456,12 +1556,24 @@ BOOST_AUTO_TEST_CASE(validation_budget)
         }};
         BOOST_CHECK(run_future(1) == SCRIPT_ERR_OK);
         BOOST_CHECK(run_future(14) == SCRIPT_ERR_PQ_VALIDATION_BUDGET);
-        BOOST_CHECK_EQUAL(PQ_VALIDATION_COST_UNKNOWN, std::min({PQ_VALIDATION_COST_ECDSA, PQ_VALIDATION_COST_SHRINCS, PQ_VALIDATION_COST_SLHDSA}));
+        BOOST_CHECK_EQUAL(PQ_VALIDATION_COST_UNKNOWN, std::min({PQ_VALIDATION_COST_ECDSA, PQ_VALIDATION_COST_SHRINCS, PQ_VALIDATION_COST_SLHDSA, PQ_VALIDATION_COST_MLDSA44}));
     }
 
     // Every post-quantum signature is larger than what its check costs.
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SHRINCS, int64_t{shrincs::STATEFUL_SIG_SIZE_MIN});
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SLHDSA, int64_t{pqsig::SLHDSA_SIG_SIZE});
+    BOOST_CHECK_LT(PQ_VALIDATION_COST_MLDSA44, int64_t{pqsig::MLDSA44_SIG_SIZE});
+
+    // No leaf can ask for more ML-DSA-44 checks than its witness pays for: a signature cannot be
+    // copied, nor can a key, so every check that is not of an empty signature brings both
+    BOOST_CHECK_LT(PQ_VALIDATION_COST_MLDSA44, int64_t{pqsig::MLDSA44_PUBKEY_SIZE});
+    {
+        const MlDsaKey mldsa_key = MakeMlDsaKey(4);
+        const pqsig::ScriptTree tree = SingleLeaf(CScript{} << OP_DUP << mldsa_key.typed << OP_CHECKSIGVERIFY << mldsa_key.typed << OP_CHECKSIG);
+        SpendContext ctx{{PQOutput(tree)}};
+        SetSpend(ctx.tx.vin[0], {MlDsaSig(ctx, 0, LeafHash(tree.leaves[0]), mldsa_key)}, tree.leaves[0]);
+        BOOST_CHECK(ctx.Verify(0) == SCRIPT_ERR_PUSH_SIZE);
+    }
 }
 
 /** Spends of every kind of output that the retirement of ECDSA tells apart, each valid before it. */
@@ -1472,12 +1584,13 @@ struct SpendsOfEveryKind {
     //! What rests on ECDSA alone: every legacy signature check, and a leaf that only checks ECDSA.
     //! A check against a key of an unknown type counts as a post-quantum one: if it did not, a
     //! fork that defines the type would make a spend valid that is invalid now.
-    const std::vector<bool> ecdsa_only{true, true, true, true, true, false, true, false, false, false, false, false, true, false, false};
+    const std::vector<bool> ecdsa_only{true, true, true, true, true, false, true, false, false, false, false, false, true, false, false, false, false, true};
 
     SpendsOfEveryKind()
     {
         const ShrincsKey shrincs_key = MakeShrincsKey(1);
         const SlhDsaKey slh_key = MakeSlhDsaKey(2);
+        const MlDsaKey mldsa_key = MakeMlDsaKey(4);
         const CKey ecdsa_key2 = MakeEcdsaKey(4);
         const pqsig::TypedPubKey ecdsa{pqsig::TypedEcdsaPubKey(pubkey)};
 
@@ -1491,6 +1604,10 @@ struct SpendsOfEveryKind {
         const pqsig::ScriptTree upgrade_tree = SingleLeaf(CScript{} << ecdsa << OP_CHECKSIGVERIFY << valtype(20, 0x55) << OP_CHECKSIG);
         // Either an ECDSA signature or a SHRINCS one
         const pqsig::ScriptTree either_tree = SingleLeaf(CScript{} << OP_IF << ecdsa << OP_ELSE << shrincs_key.typed << OP_ENDIF << OP_CHECKSIG);
+        const pqsig::ScriptTree mldsa_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed}));
+        const pqsig::ScriptTree ecdsa_mldsa_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa, mldsa_key.typed}));
+        // Either an ECDSA signature or an ML-DSA one
+        const pqsig::ScriptTree either_mldsa_tree = SingleLeaf(CScript{} << OP_IF << ecdsa << OP_ELSE << mldsa_key.typed << OP_ENDIF << OP_CHECKSIG);
 
         const CScript p2pkh{GetScriptForDestination(PKHash(pubkey))};
         const CScript p2pk{GetScriptForRawPubKey(pubkey)};
@@ -1501,7 +1618,8 @@ struct SpendsOfEveryKind {
 
         spends.emplace(std::vector<CTxOut>{CTxOut{COIN, p2pkh}, CTxOut{COIN, p2pk}, CTxOut{COIN, multisig}, CTxOut{COIN, p2sh}, CTxOut{COIN, datasig}, CTxOut{COIN, anyone},
                           PQOutput(ecdsa_tree), PQOutput(hybrid_tree), PQOutput(shrincs_tree), PQOutput(slh_tree), PQOutput(hashlock_tree),
-                          PQOutput(reserved_tree), PQOutput(either_tree), PQOutput(either_tree), PQOutput(upgrade_tree)});
+                          PQOutput(reserved_tree), PQOutput(either_tree), PQOutput(either_tree), PQOutput(upgrade_tree),
+                          PQOutput(mldsa_tree), PQOutput(ecdsa_mldsa_tree), PQOutput(either_mldsa_tree)});
         SpendContext& ctx{*spends};
         const auto legacy_sig = [&](size_t in, const CScript& script_code) {
             valtype sig;
@@ -1533,6 +1651,11 @@ struct SpendsOfEveryKind {
         SetSpend(ctx.tx.vin[13], {ShrincsSig(ctx, 13, LeafHash(el), shrincs_key, 2), valtype{}}, el);
         const auto& ul{upgrade_tree.leaves[0]};
         SetSpend(ctx.tx.vin[14], {valtype{1}, EcdsaSig(ctx, 14, LeafHash(ul), ecdsa_key)}, ul);
+        SetSpend(ctx.tx.vin[15], {MlDsaSig(ctx, 15, LeafHash(mldsa_tree.leaves[0]), mldsa_key)}, mldsa_tree.leaves[0]);
+        const auto& eml{ecdsa_mldsa_tree.leaves[0]};
+        SetSpend(ctx.tx.vin[16], {MlDsaSig(ctx, 16, LeafHash(eml), mldsa_key), EcdsaSig(ctx, 16, LeafHash(eml), ecdsa_key)}, eml);
+        const auto& oml{either_mldsa_tree.leaves[0]};
+        SetSpend(ctx.tx.vin[17], {EcdsaSig(ctx, 17, LeafHash(oml), ecdsa_key), valtype{1}}, oml);
         BOOST_REQUIRE_EQUAL(ecdsa_only.size(), ctx.tx.vin.size());
     }
 };
@@ -1794,6 +1917,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {4, "f1dc4b674c812314ff9b93ba5b134f23d3fc541e9802f43884bd17e4268a4458"},
     {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
     {6, "6a3597a81873eb3f092d4c3d6b30f6936381475337b1594a5f3646570b1a1740"},
+    {7, "2862ef1deb174d2973f3713004595b76bf6a27c81e90390b5f8c944b20264c7e"},
 };
 // END PQ_RULES_DIGESTS
 

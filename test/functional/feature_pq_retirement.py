@@ -135,7 +135,7 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(info["ecdsa_retired"], False)
 
         self.log.info("Prepare coins of every kind")
-        types = ("shrincs", "slhdsa", "hybrid", "fallback")
+        types = ("shrincs", "slhdsa", "hybrid", "fallback", "mldsa")
         addresses = {t: node.pqgetnewaddress("", t) for t in types}
         utxos = {t: [self.fund(node, addresses[t], 5) for _ in range(3)] for t in types}
         assert_equal(len(node.getaddressinfo(addresses["fallback"])["leaves"]), 2)

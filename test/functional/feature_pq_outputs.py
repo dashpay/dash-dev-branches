@@ -28,6 +28,8 @@ PQ_ARGS = [
 
 SHRINCS_STATELESS_SIG = 5777
 SLHDSA_SIG = 7856
+MLDSA44_SIG = 2420
+MLDSA44_PUBKEY = 1312
 
 
 def witness_items(vin):
@@ -159,7 +161,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.assert_block_rejected(loose, anyone.serialize().hex())
 
         self.log.info("Fund and spend an output of each address type")
-        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback")}
+        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "mldsa")}
         for address in addresses.values():
             assert address.startswith("Tq")
             assert_equal(len(address), 52)
@@ -188,6 +190,7 @@ class PQOutputsTest(BitcoinTestFramework):
             "slhdsa": (1, SLHDSA_SIG + 1),
             "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
             "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
+            "mldsa": (1, MLDSA44_SIG + 1),  # the ML-DSA-44 leaf, unless the owner says otherwise
         }
         spends = {}
         for t, (txid, vout) in utxos.items():
@@ -200,10 +203,14 @@ class PQOutputsTest(BitcoinTestFramework):
             assert_equal(len(elements), count + 2)
             if t == "fallback":
                 assert max(len(e) for e in elements[:count]) <= largest
-                assert_equal(len(elements[-1]), 33)  # control block with one sibling
             else:
                 assert_equal(max(len(e) for e in elements[:count]), largest)
-                assert_equal(len(elements[-1]), 1)
+            # The control block of an address with two leaves has one sibling
+            assert_equal(len(elements[-1]), 33 if t in ("fallback", "mldsa") else 1)
+            if t == "mldsa":
+                # The leaf holds the key, which is larger than any element of a script was
+                assert_equal(len(elements[-2]), 3 + 1 + MLDSA44_PUBKEY + 1)
+                assert_equal(elements[-2][3], 0x20)
             assert_equal(elements[-1][0], 0xd1)
             accept = node.testmempoolaccept([tx_hex])[0]
             assert_equal(accept["allowed"], True)
@@ -234,11 +241,22 @@ class PQOutputsTest(BitcoinTestFramework):
         for t in ("shrincs", "hybrid", "fallback"):
             assert_equal(state[addresses[t]]["shrincs_stateful_left"], 0)
         assert "shrincs_stateful_left" not in state[addresses["slhdsa"]]
-        self.restart_node(0, self.extra_args[0])
+        assert "shrincs_stateful_left" not in state[addresses["mldsa"]]
+        txid, vout = self.fund(node, addresses["mldsa"], 5)
+        self.sync_mempools()
+        self.generate(node, 1)
+        # An owner who no longer trusts ML-DSA spends the same coins through the SLH-DSA leaf
+        self.restart_node(0, self.extra_args[0] + ["-pqavoidmldsa=1"])
         self.connect_nodes(0, 1)
         self.connect_nodes(0, 2)
         assert_equal(node.pqgetwalletinfo()["stateful_allowed"], False)
         assert_equal(node.getaddressinfo(addresses["shrincs"])["ismine"], True)
+        through_slhdsa = self.spend_pq_utxo(node, txid, vout, Decimal(5), dest)
+        elements = witness_items(node.decoderawtransaction(through_slhdsa)["vin"][0])
+        assert_equal([len(e) for e in elements], [SLHDSA_SIG + 1, 1 + 1 + 32 + 1, 33])
+        node.sendrawtransaction(through_slhdsa)
+        self.sync_mempools()
+        self.generate(node, 1)
 
         self.log.info("A wallet with only post-quantum coins pays through the usual RPCs")
         node1.createwallet("pqonly")

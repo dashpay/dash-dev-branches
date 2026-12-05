@@ -35,9 +35,11 @@ enum class PQAddressType : uint8_t {
     SLHDSA = 2,   //!< one leaf: an SLH-DSA-SHA2-128s key
     HYBRID = 3,   //!< one leaf: an ECDSA key and a SHRINCS key, both of which must sign
     FALLBACK = 4, //!< two leaves: an ECDSA key alone, or a SHRINCS key alone
+    MLDSA = 5,    //!< two leaves: an ML-DSA-44 key alone, or an SLH-DSA-SHA2-128s key alone
 };
-inline constexpr std::array<PQAddressType, 4> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
-                                                                PQAddressType::HYBRID, PQAddressType::FALLBACK};
+inline constexpr std::array<PQAddressType, 5> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
+                                                                PQAddressType::HYBRID, PQAddressType::FALLBACK,
+                                                                PQAddressType::MLDSA};
 
 std::optional<PQAddressType> ParsePQAddressType(const std::string& name);
 std::string FormatPQAddressType(PQAddressType type);
@@ -62,8 +64,22 @@ struct PQKeyRecord {
     pqsig::TypedPubKey slhdsa;
     pqsig::TypedPubKey ecdsa;
     int64_t create_time{0};
+    //! Follows the rest in the record of an address that has one, and in no other record
+    pqsig::TypedPubKey mldsa;
 
-    SERIALIZE_METHODS(PQKeyRecord, obj) { READWRITE(obj.shrincs, obj.slhdsa, obj.ecdsa, obj.create_time); }
+    template <typename Stream>
+    void Serialize(Stream& s) const
+    {
+        s << shrincs << slhdsa << ecdsa << create_time;
+        if (!mldsa.empty()) s << mldsa;
+    }
+    template <typename Stream>
+    void Unserialize(Stream& s)
+    {
+        s >> shrincs >> slhdsa >> ecdsa >> create_time;
+        mldsa.clear();
+        if (!s.empty()) s >> mldsa;
+    }
 };
 
 /**
@@ -468,6 +484,8 @@ public:
 
     void SetChainState(const PQChainState& state);
     PQChainState GetChainState() const;
+    //! The owner no longer trusts ML-DSA: "mldsa" addresses are spent through their SLH-DSA leaf (-pqavoidmldsa)
+    void SetAvoidMlDsa(bool avoid);
 
     struct AddressInfo {
         PQAddressType type;
@@ -535,6 +553,7 @@ private:
     //! Whether the wallet had caught up with the chain when the outermost size estimate began.
     std::optional<bool> m_caught_up_in_estimate;
     PQChainState m_chain_state;
+    bool m_avoid_mldsa{false};
     std::function<bool()> m_caught_up;
     std::function<std::string()> m_waiting_reason;
     //! The name of the signature this wallet made with a state of a key, where it is known: from

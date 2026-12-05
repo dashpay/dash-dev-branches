@@ -58,6 +58,15 @@ BenchKey BenchSlhDsaKey(uint8_t tweak = 1)
     return {pqsig::KEY_TYPE_SLHDSA_SHA2_128S, {sk.begin(), sk.end()}, pqsig::TypedSlhDsaPubKey(pk)};
 }
 
+BenchKey BenchMlDsaKey(uint8_t tweak = 1)
+{
+    pqsig::MlDsa44SecKey sk;
+    pqsig::MlDsa44PubKey pk;
+    const bool ok{pqsig::MlDsa44KeyGen(Span{BenchSeed(tweak)}.first(pqsig::MLDSA44_SEED_SIZE), sk, pk)};
+    assert(ok);
+    return {pqsig::KEY_TYPE_MLDSA44, {sk.begin(), sk.end()}, pqsig::TypedMlDsa44PubKey(pk)};
+}
+
 struct EccGuard {
     EccGuard() { ECC_Start(); }
     ~EccGuard() { ECC_Stop(); }
@@ -216,6 +225,46 @@ void SlhDsaVerify(benchmark::Bench& bench)
     });
 }
 
+const std::vector<uint8_t> BENCH_MLDSA_RND(pqsig::MLDSA44_RND_SIZE, 0);
+
+void MlDsaKeyGen(benchmark::Bench& bench)
+{
+    const shrincs::Seed seed{BenchSeed(5)};
+    bench.run([&] {
+        pqsig::MlDsa44SecKey sk;
+        pqsig::MlDsa44PubKey pk;
+        const bool ok{pqsig::MlDsa44KeyGen(Span{seed}.first(pqsig::MLDSA44_SEED_SIZE), sk, pk)};
+        assert(ok);
+    });
+}
+
+void MlDsaSign(benchmark::Bench& bench)
+{
+    const BenchKey key{BenchMlDsaKey()};
+    pqsig::MlDsa44SecKey sk;
+    std::copy(key.seckey.begin(), key.seckey.end(), sk.begin());
+    bench.run([&] {
+        std::vector<uint8_t> sig;
+        const bool ok{pqsig::MlDsa44Sign(BENCH_MESSAGE, sk, BENCH_MLDSA_RND, sig)};
+        assert(ok);
+    });
+}
+
+void MlDsaVerify(benchmark::Bench& bench)
+{
+    const BenchKey key{BenchMlDsaKey()};
+    pqsig::MlDsa44SecKey sk;
+    std::copy(key.seckey.begin(), key.seckey.end(), sk.begin());
+    std::vector<uint8_t> sig;
+    const bool signed_ok{pqsig::MlDsa44Sign(BENCH_MESSAGE, sk, BENCH_MLDSA_RND, sig)};
+    assert(signed_ok);
+    const Span<const unsigned char> pubkey{Span{key.typed}.subspan(1)};
+    bench.run([&] {
+        const bool ok{pqsig::MlDsa44Verify(BENCH_MESSAGE, sig, pubkey)};
+        assert(ok);
+    });
+}
+
 /** ECDSA over secp256k1, the scheme the others are compared with. */
 void EcdsaVerifyBaseline(benchmark::Bench& bench)
 {
@@ -256,6 +305,7 @@ void VerifyInput(benchmark::Bench& bench, const BenchKey& key, std::optional<uin
 void PQVerifyInputShrincsStateful(benchmark::Bench& bench) { VerifyInput(bench, BenchShrincsKey(), 0); }
 void PQVerifyInputShrincsStateless(benchmark::Bench& bench) { VerifyInput(bench, BenchShrincsKey(), std::nullopt); }
 void PQVerifyInputSlhDsa(benchmark::Bench& bench) { VerifyInput(bench, BenchSlhDsaKey(), std::nullopt); }
+void PQVerifyInputMlDsa(benchmark::Bench& bench) { VerifyInput(bench, BenchMlDsaKey(), std::nullopt); }
 
 void PQVerifyInputEcdsaLeaf(benchmark::Bench& bench)
 {
@@ -322,10 +372,14 @@ BENCHMARK(ShrincsVerifyStateless, benchmark::PriorityLevel::HIGH);
 BENCHMARK(SlhDsaKeyGen, benchmark::PriorityLevel::HIGH);
 BENCHMARK(SlhDsaSign, benchmark::PriorityLevel::HIGH);
 BENCHMARK(SlhDsaVerify, benchmark::PriorityLevel::HIGH);
+BENCHMARK(MlDsaKeyGen, benchmark::PriorityLevel::HIGH);
+BENCHMARK(MlDsaSign, benchmark::PriorityLevel::HIGH);
+BENCHMARK(MlDsaVerify, benchmark::PriorityLevel::HIGH);
 BENCHMARK(EcdsaSignBaseline, benchmark::PriorityLevel::HIGH);
 BENCHMARK(EcdsaVerifyBaseline, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputShrincsStateful, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputShrincsStateless, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputSlhDsa, benchmark::PriorityLevel::HIGH);
+BENCHMARK(PQVerifyInputMlDsa, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputEcdsaLeaf, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyBlockOfShrincsSpends, benchmark::PriorityLevel::LOW);

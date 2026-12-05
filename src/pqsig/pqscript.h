@@ -24,6 +24,7 @@ using TypedPubKey = std::vector<unsigned char>;
 
 TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey);
 TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey);
+TypedPubKey TypedMlDsa44PubKey(const MlDsa44PubKey& pubkey);
 /** A compressed secp256k1 key is already typed by its parity byte. */
 TypedPubKey TypedEcdsaPubKey(const CPubKey& pubkey);
 

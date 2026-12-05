@@ -1662,6 +1662,73 @@ BOOST_AUTO_TEST_CASE(the_two_leaf_address_follows_the_retirement)
     BOOST_CHECK_EQUAL(both.SignatureSizes().size(), 2U);
 }
 
+BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
+{
+    TestWallet w{m_node.chain.get(), 7, true};
+    const CTxDestination dest{w.NewAddress(PQAddressType::MLDSA)};
+    BOOST_CHECK(!w.Info(dest).state_next);
+    const auto provider{w.man.GetSolvingProvider(GetScriptForDestination(dest))};
+    BOOST_REQUIRE(provider);
+    std::vector<pqsig::LeafSpend> leaves;
+    BOOST_REQUIRE(provider->GetPQLeafSpends(uint256{std::get<PQMerkleRoot>(dest)}, leaves));
+    BOOST_REQUIRE_EQUAL(leaves.size(), 2U);
+    const auto lattice_keys{pqsig::ParseAllOfLeafScript(leaves[0].script)};
+    const auto hash_keys{pqsig::ParseAllOfLeafScript(leaves[1].script)};
+    BOOST_REQUIRE(lattice_keys && hash_keys);
+    BOOST_CHECK_EQUAL(lattice_keys->at(0).at(0), pqsig::KEY_TYPE_MLDSA44);
+    BOOST_CHECK_EQUAL(hash_keys->at(0).at(0), pqsig::KEY_TYPE_SLHDSA_SHA2_128S);
+    // What the fee of a spend is worked out for is what the signature is
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(lattice_keys->at(0)), pqsig::MLDSA44_SIG_SIZE);
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(hash_keys->at(0)), pqsig::SLHDSA_SIG_SIZE);
+
+    Spend lattice{w.man, dest};
+    BOOST_CHECK(lattice.Verifies());
+    BOOST_CHECK_EQUAL(lattice.SignatureSizes().size(), 1U);
+    BOOST_CHECK_EQUAL(lattice.SignatureSizes().at(0), pqsig::MLDSA44_SIG_SIZE + 1);
+    BOOST_CHECK_EQUAL(lattice.tx.vin[0].scriptWitness.stack.back().size(), 1U + 32U);
+    // Signed again it is another signature: the wallet signs with fresh randomness
+    Spend again{w.man, dest};
+    BOOST_CHECK(again.Verifies());
+    BOOST_CHECK(again.tx.vin[0].scriptWitness.stack != lattice.tx.vin[0].scriptWitness.stack);
+
+    // An owner who no longer trusts the lattice scheme spends through the other leaf
+    w.man.SetAvoidMlDsa(true);
+    Spend hash_based{w.man, dest};
+    w.man.SetAvoidMlDsa(false);
+    BOOST_CHECK(hash_based.Verifies());
+    BOOST_CHECK_EQUAL(hash_based.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
+
+    // The record of such an address has its lattice key after what every record has; the
+    // record of another address is what it was before there were such addresses
+    const auto read_record{[&](PQAddressType type) {
+        PQKeyRecord record;
+        BOOST_REQUIRE(w.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(type), uint32_t{0})), record));
+        return record;
+    }};
+    const PQKeyRecord good{read_record(PQAddressType::MLDSA)};
+    BOOST_CHECK(good.mldsa == lattice_keys->at(0));
+    BOOST_CHECK(good.slhdsa == hash_keys->at(0));
+    w.NewAddress(PQAddressType::SLHDSA);
+    const PQKeyRecord plain{read_record(PQAddressType::SLHDSA)};
+    BOOST_CHECK(plain.mldsa.empty());
+    BOOST_CHECK_EQUAL(::GetSerializeSize(plain), ::GetSerializeSize(plain.shrincs) + ::GetSerializeSize(plain.slhdsa) + ::GetSerializeSize(plain.ecdsa) + sizeof(int64_t));
+
+    TestWallet loaded{m_node.chain.get(), 7, false};
+    PQKeyRecord without{good};
+    without.mldsa.clear();
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, without);
+    PQKeyRecord truncated{good};
+    truncated.mldsa.pop_back();
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, truncated);
+    PQKeyRecord other_scheme{good};
+    other_scheme.mldsa = good.slhdsa;
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, other_scheme);
+    BOOST_CHECK(loaded.man.ListAddresses().empty());
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, good);
+    BOOST_CHECK_EQUAL(loaded.man.IsMine(dest), ISMINE_SPENDABLE);
+    BOOST_CHECK(Spend(loaded.man, dest).Verifies());
+}
+
 BOOST_AUTO_TEST_CASE(malformed_records_are_not_loaded)
 {
     TestWallet w{m_node.chain.get(), 8, true};

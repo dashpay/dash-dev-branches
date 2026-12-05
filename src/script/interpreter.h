@@ -256,7 +256,7 @@ private:
 
 protected:
     virtual bool VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;
-    /** Verify a SHRINCS or SLH-DSA signature; pubkey excludes its key type byte. */
+    /** Verify a SHRINCS, SLH-DSA or ML-DSA signature; pubkey excludes its key type byte. */
     virtual bool VerifyPQSignature(uint8_t key_type, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& sighash) const;
 
 public:
