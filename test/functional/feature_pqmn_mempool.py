@@ -11,7 +11,10 @@ transaction of the owner's authority sends away what waits with the operator's, 
 is itself not sent away by the operator's."""
 
 from decimal import Decimal
+from types import SimpleNamespace
 
+from test_framework.messages import msg_tx, tx_from_hex
+from test_framework.p2p import P2PInterface
 from test_framework.pqmn import (
     NoClockJumpInFlight,
     ANCHOR_PROTX,
@@ -19,6 +22,7 @@ from test_framework.pqmn import (
     PqMasternode,
     ROLE_OPERATOR,
     ROLE_OWNER,
+    block_with,
     fund_fee_addresses,
     hash_to_bytes,
     owner_update_raw,
@@ -142,6 +146,36 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("What was sent away was signed for the masternode as it was: the block with the owner's transaction decided")
         assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, by_operator)
+
+        self.log.info("What depends on the list at the tip is refused without a score: a peer that is a block ahead relays in good faith "
+                      "what the key of its tip signed, or an update of a masternode this node does not list")
+        behind = self.nodes[1]
+        self.sync_all()
+        self.disconnect_nodes(0, 1)
+
+        def rotation_to(key, by, fee=0, masternode=mn):
+            return owner_update_raw(node, bank, masternode, by, [key.entry(node, ANCHOR_PROTX, hash_to_bytes(masternode.pro_tx_hash))], fee=fee)
+
+        next_owner_key = PqKey(node, ROLE_OWNER)
+        self.bump_mocktime(1)
+        assert_equal(node.submitblock(block_with(node, rotation_to(next_owner_key, new_owner_key))), None)
+        by_next_key = rotation_to(PqKey(node, ROLE_OWNER), next_owner_key, fee=30000)
+        by_next_key_txid = node.sendrawtransaction(by_next_key)
+        unlisted = rotation_to(PqKey(node, ROLE_OWNER), next_owner_key, fee=30000, masternode=SimpleNamespace(pro_tx_hash="ab" * 32))
+        peer = behind.add_p2p_connection(P2PInterface())
+        for raw, reason in ((by_next_key, "bad-protx-pq-auth"), (unlisted, "bad-protx-hash")):
+            with behind.assert_debug_log([reason], unexpected_msgs=["Misbehaving"]):
+                peer.send_message(msg_tx(tx_from_hex(raw)))
+                peer.sync_with_ping()
+        assert peer.is_connected
+        assert_equal(behind.getrawmempool(), [])
+        peer.peer_disconnect()
+        self.connect_nodes(0, 1)
+        self.sync_blocks()
+        self.mine()
+        for n in self.nodes:
+            assert_equal(n.getrawtransaction(by_next_key_txid, 1)["confirmations"], 1)
+            assert_equal(n.getrawmempool(), [])
 
 
 if __name__ == '__main__':

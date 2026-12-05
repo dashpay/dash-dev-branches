@@ -1600,7 +1600,9 @@ static bool CheckPqAuth(const pqmn::CAuth& auth, const ProTx& ptx, const uint256
 {
     if (key_id.IsNull() || auth.pubKey.size() != pqmn::RolePubKeySize(role) ||
         auth.sig.size() != pqmn::RoleSigSize(role) || pqmn::KeyId(role, auth.pubKey) != key_id) {
-        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+        // Which key a masternode has is a matter of the list at the tip: a peer one block ahead
+        // or behind relays in good faith what the key of its own tip signed
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
     }
     if (check_sigs &&
         !pqmn::Verify(role, auth.pubKey,
@@ -1620,7 +1622,7 @@ static bool CheckOperatorPqAuth(const ProTx& ptx, const CDeterministicMN& dmn, c
 {
     const pqmn::CMnState& pq{dmn.pdmnState->pq};
     if (!pq.HasOperatorKey()) {
-        if (!ptx.pqAuth.IsNull()) return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-auth");
+        if (!ptx.pqAuth.IsNull()) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
         return true;
     }
     return CheckPqAuth(ptx.pqAuth, ptx, dmn.proTxHash, pqmn::Role::OPERATOR, pq.operatorKeyId, consensus_params,
@@ -2197,7 +2199,8 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
     const auto mnList = dmnman.GetListForBlock(pindexPrev);
     const auto dmn = mnList.GetMN(ptx.proTxHash);
     if (!dmn) {
-        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-hash");
+        // A peer one block ahead relays an update for a masternode this node does not list yet
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-hash");
     }
     const CDeterministicMNState& mn_state{*dmn->pdmnState};
     const pqmn::CMnState& pq{mn_state.pq};
