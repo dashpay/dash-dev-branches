@@ -468,16 +468,24 @@ private:
 
 FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
 {
-    // A polynomial, ids, factors and one error from the input. One input in four has 11 to 24 coefficients, whose
-    // sums of more than ten points are made as a node makes its sums; the others have up to five, and are run
-    // many to the second with the sanitizers. The one equation that the shares of a DKG justification are
-    // checked by holds for the shares of the polynomial whatever the factors, and for a set with one wrong share
-    // exactly when that share's factor is zero. Then the same shares through what the DKG calls: the check that
-    // draws its own factors, summed in one to seven parts, and by the workers of the pool.
+    // A polynomial, ids, factors and one error from the input. The one equation that the shares of a DKG
+    // justification are checked by holds for the shares of the polynomial whatever the factors, and for a set
+    // with one wrong share exactly when that share's factor is zero. Then the same shares through what the DKG
+    // calls: the check that draws its own factors, summed in one to seven parts, and by the workers of the pool.
+    //
+    // The sizes: a node sums the 46 to 341 points of a quorum's threshold and one more, by the bucket method at
+    // window widths of 4 to 7, and its workers take a sum in as many parts as there are sixteen points for, four at
+    // most. One input in 32 has 45 to 340 coefficients, which is those widths and two to four parts on the pool.
+    // A public key for each coefficient is what makes an input slow with the sanitizers, so the coefficients of
+    // such an input are a first one and a step, and their keys are made by adding the step's key: two
+    // multiplications whatever the size. One input in four of the others has 11 to 24 coefficients, each drawn by
+    // itself (widths 2 and 3, one part on the pool), and the rest have up to five and are run many to the second.
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
-    const size_t size_class{provider.ConsumeIntegralInRange<size_t>(0, 3)};
-    const size_t threshold{size_class == 0 ? provider.ConsumeIntegralInRange<size_t>(11, 24)
-                                           : provider.ConsumeIntegralInRange<size_t>(1, 5)};
+    const size_t size_class{provider.ConsumeIntegralInRange<size_t>(0, 31)};
+    const bool in_steps{size_class == 0};
+    const size_t threshold{in_steps            ? provider.ConsumeIntegralInRange<size_t>(45, 340)
+                           : size_class % 4 == 1 ? provider.ConsumeIntegralInRange<size_t>(11, 24)
+                                                 : provider.ConsumeIntegralInRange<size_t>(1, 5)};
     const size_t count{provider.ConsumeIntegralInRange<size_t>(1, 8)};
     const size_t wrong{provider.ConsumeIntegralInRange<size_t>(0, count - 1)};
     const size_t parts_asked{provider.ConsumeIntegralInRange<size_t>(1, 7)};
@@ -486,13 +494,32 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
     std::vector<ScalarBytes> coefficients(threshold);
     std::vector<const uint8_t*> coefficient_pointers;
     std::vector<bls24::G2> points;
-    for (ScalarBytes& coefficient : coefficients) {
-        ScalarBytes any{numbers.Next<bls24::SCALAR_SIZE>()};
-        any[0] &= 0x01; // below 2^409, as the bytes of a secret key are
-        bls24::ScalarAdd(coefficient.data(), any.data(), zero.data());
+    ScalarBytes step;
+    bls24::G2 step_key;
+    for (size_t i{0}; i < coefficients.size(); i++) {
+        ScalarBytes& coefficient{coefficients[i]};
+        if (in_steps && i >= 2) {
+            bls24::ScalarAdd(coefficient.data(), coefficients[i - 1].data(), step.data());
+        } else {
+            ScalarBytes any{numbers.Next<bls24::SCALAR_SIZE>()};
+            any[0] &= 0x01; // below 2^409, as the bytes of a secret key are
+            bls24::ScalarAdd(coefficient.data(), any.data(), zero.data());
+            if (in_steps && i == 1) {
+                // The second coefficient is the first and the step
+                step = coefficient;
+                if (!bls24::IsSecretScalar(step.data())) return;
+                step_key = bls24::PublicKeyOf(step.data());
+                bls24::ScalarAdd(coefficient.data(), coefficients[0].data(), step.data());
+            }
+        }
         if (!bls24::IsSecretScalar(coefficient.data())) return;
         coefficient_pointers.push_back(coefficient.data());
-        points.push_back(bls24::PublicKeyOf(coefficient.data()));
+        if (in_steps && i >= 1) {
+            points.push_back(points.back());
+            points.back().Add(step_key);
+        } else {
+            points.push_back(bls24::PublicKeyOf(coefficient.data()));
+        }
     }
     points.push_back(bls24::GeneratorOfG2());
     std::vector<const bls24::G2*> point_pointers;
