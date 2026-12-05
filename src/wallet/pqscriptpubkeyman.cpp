@@ -634,13 +634,13 @@ bool PQScriptPubKeyMan::CommitLoad()
         // This file is a copy made by backupwallet, or the wallet stopped while making one. The
         // original may have signed since, or may sign with keys this copy has not made yet.
         LogPrintf("PQScriptPubKeyMan: this wallet file is a backup copy\n");
-        recorded = EndStateful("this wallet file is a copy made by backupwallet", /*another_signer=*/false, /*superseded=*/true);
+        recorded &= EndStateful("this wallet file is a copy made by backupwallet", /*another_signer=*/false, /*superseded=*/true);
         // The mark goes last: if a write failed, this session is stateless all the same, and
         // the next load finds the mark and tries again.
         recorded = recorded && WalletBatch(m_storage.GetDatabase()).ErasePQBackupMarker();
     } else if (m_ended && m_permit) {
         // A write failed when the permission ended. It ended.
-        recorded = EndStateful(m_ended->reason, m_ended->another_signer, m_ended->superseded);
+        recorded &= EndStateful(m_ended->reason, m_ended->another_signer, m_ended->superseded);
     } else if (!m_permit) {
         // No permission: whatever states are left were given to another file. They are used up,
         // so that nothing in this file ever takes one.
@@ -1011,7 +1011,7 @@ std::vector<WalletDestination> PQScriptPubKeyMan::MarkUnusedAddresses(WalletBatc
     if (batch.WritePQNextIndex(static_cast<uint8_t>(type), index + 1)) m_next_index[type] = index + 1;
     bilingual_str error;
     if (!TopUpType(type, m_keypool_size, error) && m_load_committed) {
-        LogPrintf("PQScriptPubKeyMan: could not make more %s addresses ready (locked wallet?)\n", FormatPQAddressType(type));
+        LogPrintf("PQScriptPubKeyMan: could not make more %s addresses ready: %s\n", FormatPQAddressType(type), error.original);
     }
     return result;
 }
