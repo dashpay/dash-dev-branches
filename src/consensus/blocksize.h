@@ -22,6 +22,8 @@ struct AdaptiveBlockSizeParams {
     static constexpr uint64_t SIGOPS_DIVISOR{50};
     //! Largest ceiling a chain may configure, in bytes: one block must fit one serialized object
     static constexpr uint64_t MAX_CEILING_BYTES{32'000'000};
+    //! What a full block does not count: the miner stops this far short of the limit
+    static constexpr uint64_t FULL_BLOCK_MARGIN{2'000};
 
     //! Devnet and regtest only: the height from which the rules are in force whatever the
     //! version bit says, or NEVER

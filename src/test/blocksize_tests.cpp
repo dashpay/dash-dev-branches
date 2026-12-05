@@ -212,20 +212,39 @@ BOOST_AUTO_TEST_CASE(parameter_validity)
     BOOST_CHECK(invalid([](auto& p) { p.ceiling = ((AdaptiveBlockSizeParams::MAX_CEILING_BYTES + 1) << FRAC_BITS); }));
     BOOST_CHECK(!invalid([](auto& p) { p.ceiling = AdaptiveBlockSizeParams::MAX_CEILING_BYTES << FRAC_BITS; }));
     BOOST_CHECK(!invalid([](auto& p) { p.ceiling = p.control_floor + p.buffer_floor; }));
-    // A reciprocal so large that the value it divides could never move
-    BOOST_CHECK(!invalid([](auto& p) { p.gamma_reciprocal = 128'000'000; }));
-    BOOST_CHECK(invalid([](auto& p) { p.gamma_reciprocal = 128'000'001; }));
+    // A reciprocal so large that the value it divides could never move. For the control value
+    // the measure is a block that a miner can build: one that counts the whole limit does not exist.
+    BOOST_CHECK(!invalid([](auto& p) { p.gamma_reciprocal = 127'808'000; }));
+    BOOST_CHECK(invalid([](auto& p) { p.gamma_reciprocal = 127'808'001; }));
+    BOOST_CHECK(invalid([](auto& p) { p.gamma_reciprocal = 128'000'000; }));
     BOOST_CHECK(!invalid([](auto& p) { p.theta_reciprocal = 256'000'000; }));
     BOOST_CHECK(invalid([](auto& p) { p.theta_reciprocal = 256'000'001; }));
     {
         AdaptiveBlockSizeParams slowest;
-        slowest.gamma_reciprocal = 128'000'000;
+        slowest.gamma_reciprocal = 127'808'000;
         slowest.theta_reciprocal = 256'000'000;
+        BOOST_REQUIRE(slowest.IsValid());
         const BlockSizeState initial{InitialBlockSizeState(slowest)};
-        const BlockSizeState risen{NextBlockSizeState(slowest, initial, BlockSizeLimit(initial))};
-        BOOST_CHECK_GT(risen.control, initial.control);
+        const uint64_t full{BlockSizeLimit(initial) - AdaptiveBlockSizeParams::FULL_BLOCK_MARGIN};
+        const BlockSizeState risen{NextBlockSizeState(slowest, initial, full)};
+        BOOST_CHECK_EQUAL(risen.control, initial.control + 1);
+        BOOST_CHECK_EQUAL(NextBlockSizeState(slowest, initial, full - 1).control, initial.control);
         const BlockSizeState fallen{NextBlockSizeState(slowest, risen, 0)};
         BOOST_CHECK_LT(fallen.buffer, risen.buffer);
+    }
+
+    {
+        // A ceiling equal to the floor is a limit that never moves, and needs no room of its own
+        AdaptiveBlockSizeParams fixed;
+        fixed.ceiling = fixed.control_floor + fixed.buffer_floor;
+        BOOST_REQUIRE(fixed.IsValid());
+        BlockSizeState state{InitialBlockSizeState(fixed)};
+        for (const uint64_t counted : {uint64_t{0}, uint64_t{1'000'000}, uint64_t{2'000'000}, uint64_t{5'000'000}}) {
+            state = NextBlockSizeState(fixed, state, counted);
+            BOOST_CHECK(state == InitialBlockSizeState(fixed));
+            BOOST_CHECK_EQUAL(BlockSizeLimit(state), 2'000'000U);
+        }
+        BOOST_CHECK_EQUAL(MaxProtocolMessageLength(fixed.CeilingBytes()), MAX_PROTOCOL_MESSAGE_LENGTH);
     }
 
     using Options = CChainParams::AdaptiveBlockSizeOptions;
