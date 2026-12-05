@@ -897,13 +897,25 @@ private:
 
     bool RejectIncomingTxs(const CNode& peer) const;
 
-    /** Whether a final commitment that this peer announces is left to the other peers that announce it. With the
-     *  quorums on BLS24-509 a commitment that fails costs its receiver two verifications of that curve and its
-     *  sender the connection, and an address that was discouraged for it is taken again while there is room
-     *  (CConnman::AcceptConnection): the next connection from it is not asked. An announcement does not say
-     *  which quorum type its commitment is of, so this holds for the commitments of every type. Not before the
-     *  deployment is active, and not for a peer that the operator added or exempted. */
-    bool CommitmentNotAskedOf(const CNode& peer) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Whether a final commitment that this peer announces is asked for, where the deployment of the quorums on
+     *  BLS24-509 is active. A commitment from a peer costs two verifications of that curve before it is known to
+     *  be of use. One that fails costs its sender the connection, which is nothing to a sender with addresses to
+     *  spare, so nothing that is held against a source bounds it. What bounds it is held against nobody: between
+     *  one tip and the next this node asks the peers that connected to it for COMMITMENTS_OF_INBOUND_PER_TIP
+     *  commitments that nobody has announced to it before, which is more than DKGs finish at one block. An
+     *  inbound peer at an address that is discouraged is not asked at all, and takes nothing of that number.
+     *  Announcements of the peers this node chose, and of those its operator named or exempted, are not counted
+     *  and are always taken: a commitment that the node does not ask an inbound peer for comes from them, and
+     *  it is in the block that mines it. Before the deployment is active every announcement is taken. */
+    bool TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    static constexpr int COMMITMENTS_OF_INBOUND_PER_TIP{16};
+    //! Commitments that were announced and taken, the last of them: another announcement of one is another
+    //! source of it, not another commitment
+    static constexpr size_t COMMITMENTS_ANNOUNCED_KEPT{256};
+    const CBlockIndex* m_commitment_budget_tip GUARDED_BY(::cs_main){nullptr};
+    int m_commitment_budget GUARDED_BY(::cs_main){COMMITMENTS_OF_INBOUND_PER_TIP};
+    Uint256HashSet m_commitments_announced GUARDED_BY(::cs_main);
+    std::deque<uint256> m_commitments_announced_order GUARDED_BY(::cs_main);
 
     /** Whether we've completed initial sync yet, for determining when to turn
       * on extra block-relay-only peers. */
@@ -4712,8 +4724,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
                         pfrom.fDisconnect = true;
                         return;
                     }
-                    if (inv.type == MSG_QUORUM_FINAL_COMMITMENT && CommitmentNotAskedOf(pfrom)) {
-                        LogPrint(BCLog::NET, "not asking peer=%d at a discouraged address for commitment %s\n", pfrom.GetId(), inv.hash.ToString());
+                    if (inv.type == MSG_QUORUM_FINAL_COMMITMENT && !TakesCommitmentAnnouncement(pfrom, inv.hash)) {
+                        LogPrint(BCLog::NET, "not asking inbound peer=%d for commitment %s\n", pfrom.GetId(), inv.hash.ToString());
                         continue;
                     }
                     bool allowWhileInIBD = allowWhileInIBDObjs.count(inv.type);
@@ -6468,12 +6480,28 @@ public:
 };
 } // namespace
 
-bool PeerManagerImpl::CommitmentNotAskedOf(const CNode& peer) const
+bool PeerManagerImpl::TakesCommitmentAnnouncement(const CNode& peer, const uint256& hash)
 {
     AssertLockHeld(::cs_main);
-    if (!m_banman || peer.IsManualConn() || peer.HasPermission(NetPermissionFlags::NoBan)) return false;
-    if (!m_banman->IsDiscouraged(peer.addr)) return false;
-    return llmq::GetBls24State(m_chainman, m_chainman.ActiveTip()).enabled;
+    const CBlockIndex* const tip{m_chainman.ActiveTip()};
+    if (!llmq::GetBls24State(m_chainman, tip).enabled) return true;
+    if (m_commitments_announced.count(hash) != 0) return true;
+    if (peer.IsInboundConn() && !peer.HasPermission(NetPermissionFlags::NoBan)) {
+        if (m_banman && m_banman->IsDiscouraged(peer.addr)) return false;
+        if (tip != m_commitment_budget_tip) {
+            m_commitment_budget_tip = tip;
+            m_commitment_budget = COMMITMENTS_OF_INBOUND_PER_TIP;
+        }
+        if (m_commitment_budget == 0) return false;
+        --m_commitment_budget;
+    }
+    m_commitments_announced.insert(hash);
+    m_commitments_announced_order.push_back(hash);
+    if (m_commitments_announced_order.size() > COMMITMENTS_ANNOUNCED_KEPT) {
+        m_commitments_announced.erase(m_commitments_announced_order.front());
+        m_commitments_announced_order.pop_front();
+    }
+    return true;
 }
 
 bool PeerManagerImpl::RejectIncomingTxs(const CNode& peer) const

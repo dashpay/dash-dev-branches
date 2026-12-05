@@ -1891,57 +1891,96 @@ struct Bls24ActiveChainSetup : TestChain100Setup {
     }
 };
 
-BOOST_FIXTURE_TEST_CASE(commitment_not_asked_of_a_discouraged_address, Bls24ActiveChainSetup)
+BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24ActiveChainSetup)
 {
-    // An address is discouraged for a commitment that failed, and is taken again as an inbound connection while the
-    // node has room. Its next connection announces a commitment and is not asked for it: no verification for a
-    // connection, however often the address comes back. A peer at any other address is asked.
+    // A final commitment from a peer is verified before it is known to be of use, and one that fails costs its
+    // sender a connection, which is free to whoever has addresses. What a node asks the peers that connected to it
+    // for is therefore bounded for the node and not for a source: so many commitments that nobody has announced
+    // before, between one tip and the next, from however many addresses. The peers the node chose, and those its
+    // operator named or exempted, are always asked: an honest commitment comes from them.
     LOCK(NetEventsInterface::g_msgproc_mutex);
     BOOST_REQUIRE(llmq::GetBls24State(*m_node.chainman, WITH_LOCK(::cs_main, return m_node.chainman->ActiveTip())).enabled);
 
     BanMan* const banman{Assert(m_node.banman.get())};
     auto* const connman{static_cast<ConnmanTestMsg*>(m_node.connman.get())};
     PeerManager* const peerman{m_node.peerman.get()};
-    const auto address = [](uint32_t number) {
+    //! Every peer at an address of its own
+    uint32_t addresses{0};
+    const auto fresh_address = [&] {
         struct in_addr in;
-        in.s_addr = number;
+        in.s_addr = htonl(0xa0b0c000 + ++addresses);
         return CAddress{CService{CNetAddr{in}, Params().GetDefaultPort()}, NODE_NONE};
     };
-    const CAddress discouraged{address(0xa0b0c001)}, other{address(0xa0b0c002)};
-    banman->Discourage(discouraged);
-    BOOST_REQUIRE(banman->IsDiscouraged(discouraged) && !banman->IsDiscouraged(other));
+    uint8_t commitments{0};
+    const auto new_commitment = [&] {
+        uint256 hash;
+        *hash.begin() = ++commitments;
+        return hash;
+    };
 
     NodeId id{0};
-    const auto asked_for_commitment = [&](const CAddress& addr, ConnectionType type,
-                                          uint8_t tag) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+    //! Whether a peer of this kind is asked for the commitment after it announced it. `seconds` is how long it is
+    //! given: a second source of a commitment is asked when the first has not answered.
+    const auto asked = [&](const uint256& hash, ConnectionType type, const CAddress& addr,
+                           NetPermissionFlags permissions = NetPermissionFlags::None,
+                           int seconds = 30) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
         CNode* node{new CNode{id++, /*sock=*/nullptr, addr, /*nKeyedNetGroupIn=*/0, /*nLocalHostNonceIn=*/0, CAddress(),
-                              /*addrNameIn=*/"", type, /*inbound_onion=*/false}};
+                              /*addrNameIn=*/"", type, /*inbound_onion=*/false,
+                              CNodeOptions{.permission_flags = permissions}}};
         connman->AddTestNode(*node);
         connman->Handshake(*node, /*successfully_connected=*/true, ServiceFlags(NODE_NETWORK),
                            ServiceFlags(NODE_NETWORK), PROTOCOL_VERSION, /*relay_txs=*/true);
-        uint256 hash;
-        *hash.begin() = tag;
         (void)connman->ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::INV,
                                                           std::vector<CInv>{CInv{MSG_QUORUM_FINAL_COMMITMENT, hash}}));
         node->fPauseSend = false;
         connman->ProcessMessagesOnce(*node);
-        // What was announced is asked for some seconds later
-        bool asked{false};
-        for (int second{0}; second < 90 && !asked; second += 5) {
+        bool got_request{false};
+        for (int second{0}; second < seconds && !got_request; second += 5) {
             SetMockTime(GetTime() + 5);
             peerman->SendMessages(node);
             LOCK(node->cs_vSend);
-            asked = std::ranges::any_of(node->vSendMsg,
-                                        [](const CSerializedNetMsg& msg) { return msg.m_type == NetMsgType::GETDATA; });
+            got_request = std::ranges::any_of(node->vSendMsg, [](const CSerializedNetMsg& msg) {
+                return msg.m_type == NetMsgType::GETDATA;
+            });
         }
         BOOST_CHECK(!node->fDisconnect);
-        return asked;
+        return got_request;
     };
     SetMockTime(GetTime());
-    BOOST_CHECK(asked_for_commitment(other, ConnectionType::INBOUND, 1));
-    BOOST_CHECK(!asked_for_commitment(discouraged, ConnectionType::INBOUND, 2));
-    // A peer that the operator added is asked, whatever is held against its address
-    BOOST_CHECK(asked_for_commitment(discouraged, ConnectionType::MANUAL, 3));
+
+    // Sixteen commitments from sixteen addresses are asked for, and the seventeenth from no address
+    uint256 first;
+    for (int i{0}; i < 16; i++) {
+        const uint256 hash{new_commitment()};
+        if (i == 0) first = hash;
+        BOOST_CHECK(asked(hash, ConnectionType::INBOUND, fresh_address()));
+    }
+    BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
+    BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
+    // A peer that the node chose is asked, and one that the operator named or exempted
+    const uint256 from_chosen{new_commitment()};
+    BOOST_CHECK(asked(from_chosen, ConnectionType::OUTBOUND_FULL_RELAY, fresh_address()));
+    BOOST_CHECK(asked(new_commitment(), ConnectionType::MANUAL, fresh_address()));
+    BOOST_CHECK(asked(new_commitment(), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::NoBan));
+    // What they are asked for takes nothing of what the others may be asked for, and gives them nothing
+    BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
+    // An inbound peer that announces a commitment that was announced before is one more source of it: it is asked
+    // when the peer that announced it first has not answered
+    BOOST_CHECK(asked(first, ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
+    BOOST_CHECK(asked(from_chosen, ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
+
+    // The next tip: sixteen more
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    // An inbound peer at a discouraged address is not asked, and takes nothing of the sixteen
+    const CAddress discouraged{fresh_address()};
+    banman->Discourage(discouraged);
+    BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, discouraged));
+    for (int i{0}; i < 16; i++) {
+        BOOST_CHECK(asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
+    }
+    BOOST_CHECK(!asked(new_commitment(), ConnectionType::INBOUND, fresh_address()));
+    // The operator's own choice is asked, whatever is held against its address
+    BOOST_CHECK(asked(new_commitment(), ConnectionType::MANUAL, discouraged));
     SetMockTime(0);
 
     for (CNode* node : connman->TestNodes()) {

@@ -16,6 +16,7 @@ from decimal import Decimal
 import importlib.util
 from io import BytesIO
 import os
+import random
 import shutil
 import struct
 import time
@@ -27,6 +28,7 @@ from test_framework.messages import (
     COIN,
     COutPoint,
     CTransaction,
+    MSG_BLOCK,
     MSG_GOVERNANCE_OBJECT_VOTE,
     hash256,
     msg_clsig,
@@ -80,6 +82,40 @@ SECRET_SIZE_BLS24_509 = 52
 MSG_QUORUM_FINAL_COMMITMENT = 21
 MSG_QUORUM_RECOVERED_SIG = 28
 MSG_CLSIG = 29
+
+
+class AnnouncingPeer(P2PInterface):
+    """Announces final commitments that do not exist, each under a hash of its own, and records which of them the
+    node asks for. With `at_every_tip` it does so each time the node announces a block to it."""
+    def __init__(self, at_every_tip=0):
+        super().__init__()
+        self.at_every_tip = at_every_tip
+        self.rounds = []
+        self.blocks = set()
+        self.asked = set()
+
+    def announce(self, count):
+        hashes = [random.getrandbits(256) for _ in range(count)]
+        self.rounds.append(hashes)
+        self.send_message(msg_inv([CInv(MSG_QUORUM_FINAL_COMMITMENT, inv_hash) for inv_hash in hashes]))
+
+    def new_tip(self, block_hash):
+        if self.at_every_tip and block_hash not in self.blocks:
+            self.blocks.add(block_hash)
+            self.announce(self.at_every_tip)
+
+    def on_inv(self, message):
+        for inv in message.inv:
+            if inv.type & 0xff == MSG_BLOCK:
+                self.new_tip(inv.hash)
+
+    def on_headers(self, message):
+        for header in message.headers:
+            header.calc_sha256()
+            self.new_tip(header.sha256)
+
+    def on_getdata(self, message):
+        self.asked.update(inv.hash for inv in message.inv if inv.type == MSG_QUORUM_FINAL_COMMITMENT)
 
 
 class ChainLockPeer(P2PInterface):
@@ -1075,9 +1111,10 @@ class Bls24QuorumsTest(DashTestFramework):
         self.nodes.pop()
         shutil.rmtree(get_datadir_path(self.options.tmpdir, behind.index))
 
-    def dkg_until_commitment(self):
+    def dkg_until_commitment(self, last_blocks_of=None):
         """A DKG of llmq_test_bls24 from the base block that is tip, up to where the masternodes and the controller
-        have its final commitment and no block of the mining window is mined"""
+        have its final commitment and no block of the mining window is mined. The two blocks that bring the last
+        phase are mined by `last_blocks_of`, if given: that node has them before any member has"""
         nodes = [self.nodes[0]] + [mn.get_node(self) for mn in self.mninfo]
         quorum_hash = self.nodes[0].getbestblockhash()
         name = {"llmq_type_name": "llmq_test_bls24", "all_types": False}
@@ -1087,7 +1124,11 @@ class Bls24QuorumsTest(DashTestFramework):
                                        (4, "receivedJustifications", 0), (5, "receivedPrematureCommitments", self.llmq_size)):
             self.move_blocks(nodes, 2)
             self.wait_for_quorum_phase(quorum_hash, phase, self.llmq_size, field, expected, self.mninfo, **name)
-        self.move_blocks(nodes, 2)
+        if last_blocks_of is None:
+            self.move_blocks(nodes, 2)
+        else:
+            self.bump_mocktime(1)
+            self.generate(last_blocks_of, 2, sync_fun=lambda: self.sync_blocks(nodes + [last_blocks_of]))
         self.wait_for_quorum_phase(quorum_hash, 6, self.llmq_size, None, 0, self.mninfo, **name)
         self.wait_for_quorum_commitment(quorum_hash, self.mninfo, llmq_type=LLMQ_TEST_BLS24)
         self.wait_for_quorum_commitments_on_miner(quorum_hash, self.mninfo)
@@ -1095,7 +1136,7 @@ class Bls24QuorumsTest(DashTestFramework):
 
     def test_commitment_reaches_a_miner_without_masternode_peers(self):
         """A miner whose own peers are no masternodes takes the quorum's commitment from the peer it has, whatever
-        peers that connected to it sent before, and mines it."""
+        peers that connected to it sent before and however many commitments they announce, and mines it."""
         node = self.nodes[0]
         reference = self.reference()
         self.log.info("A miner whose only peer is no masternode, and peers that send it commitments of the quorum that fail")
@@ -1137,11 +1178,40 @@ class Bls24QuorumsTest(DashTestFramework):
         miner.disconnect_p2ps()
         force_finish_mnsync(miner)
 
+        # What a node asks the peers that connected to it for is bounded for the node, not for a source: sixteen
+        # commitments that nobody announced to it before, at one tip. The three above were of them
+        announcer = miner.add_p2p_connection(AnnouncingPeer())
+        announcer.announce(20)
+        announcer.sync_with_ping()
+        self.bump_mocktime(5)
+        announcer.sync_with_ping()
+        assert_equal(len(announcer.asked), 16 - 3)
+        miner.disconnect_p2ps()
+
         # The masternodes run the DKG, and the controller has the commitment from them. The miner takes it from
-        # the controller
-        with miner.assert_debug_log([f"received commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24}"], timeout=60):
-            self.dkg_until_commitment()
+        # the controller, the peer it chose, while a peer that connected to it announces twenty commitments at
+        # every tip: the miner mines the blocks that bring the DKG's last phase, so at that tip it has been
+        # announced those twenty before any member has made the quorum's commitment
+        announcer = miner.add_p2p_connection(AnnouncingPeer(at_every_tip=20))
+        with miner.assert_debug_log([f"received commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24}",
+                                     "not asking inbound peer="], timeout=60):
+            self.dkg_until_commitment(last_blocks_of=miner)
             self.bump_mocktime(1)
+        announcer.sync_with_ping()
+        self.bump_mocktime(5)
+        announcer.sync_with_ping()
+        # Ten blocks since the base, which reached the miner one or two at a time
+        assert_greater_than(len(announcer.rounds), 4)
+        assert_greater_than(16 * len(announcer.rounds) + 1, len(announcer.asked))
+        assert_greater_than(len(announcer.asked), 15)
+        # At the tip that brought the last phase, the miner had refused four of the twenty before the quorum's
+        # commitment came from the controller
+        with open(miner.debug_log_path, encoding="utf-8", errors="replace") as log:
+            lines = log.read().splitlines()
+        last_tip = max(i for i, line in enumerate(lines) if f"UpdateTip: new best={miner.getbestblockhash()}" in line)
+        came = next(i for i, line in enumerate(lines) if i > last_tip and f"received commitment for quorum {quorum_hash}:{LLMQ_TEST_BLS24}" in line)
+        assert_greater_than(sum("not asking inbound peer=" in line for line in lines[last_tip:came]), 3)
+        miner.disconnect_p2ps()
         # and mines it: the quorum forms with the miner's blocks alone
         while miner.getblockcount() < node.getblock(quorum_hash)["height"] + 19:
             self.bump_mocktime(1)
