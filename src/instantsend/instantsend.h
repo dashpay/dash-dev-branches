@@ -247,10 +247,11 @@ public:
      * its transaction, so a lock that is set aside is still held. It counts as known, the
      * mempool is told that a lock waits for its transaction (IsWaitingForTx), and it is joined
      * to the transaction when that comes (AttachISLockToTx), exactly as one in the queue. What
-     * differs is what peers get: it is not served to them. The newest MAX_SET_ASIDE are kept,
-     * and no more than name MAX_SET_ASIDE_INPUTS inputs together; one that is pushed out, and
-     * every one at a restart, is forgotten, and the node is then as one that never received
-     * it: it takes the lock when a peer announces it again.
+     * differs is what peers get: it is not served to them. No more than name
+     * MAX_SET_ASIDE_INPUTS inputs together are kept (the ones that name the most go first),
+     * and of those the newest MAX_SET_ASIDE; one that is pushed out, and every one at a
+     * restart, is forgotten, and the node is then as one that never received it: it takes
+     * the lock when a peer announces it again.
      * A lock that came when the height of the tip was not known begins to wait at tip_height.
      */
     size_t SetAsideLocksThatWaitedSince(int height, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);

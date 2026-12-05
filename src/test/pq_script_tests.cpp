@@ -671,20 +671,29 @@ BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside
     BOOST_CHECK(isman.AttachISLockToTx(second.tx) == nullptr);
     BOOST_CHECK(known(later.front()) && known(later.back()));
 
-    // And no more than name 64 * 4096 inputs together: a lock names as many as its transaction has
+    // And no more than name 64 * 4096 inputs together. A lock names as many as its
+    // transaction has, and the ones that name the most go first: a few locks of large
+    // transactions do not push out the many of small ones.
     std::vector<Waiting> large;
     for (int i = 0; i < 131; ++i) large.push_back(waits(2000));
     BOOST_CHECK_EQUAL(set_aside(), 131U);
-    // 4096 + 131 * 2000 inputs were 3952 too many, and 131 locks more than 4096: the oldest
-    // went, which are the first three rounds and some of the fourth (the locks that are set
-    // aside at one block have no order among them)
-    BOOST_CHECK(std::none_of(later.begin(), later.begin() + 3 * 1024, known));
-    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.end(), known), 4096 - 3952);
-    BOOST_CHECK(std::all_of(large.begin(), large.end(), known));
-    const auto kept{std::find_if(later.begin(), later.end(), known)};
-    BOOST_REQUIRE(kept != later.end());
+    // 4096 + 131 * 2000 inputs were 3952 too many: two of the large ones went. Then there
+    // were 129 locks more than 4096: the oldest went, which are of the first round (the
+    // locks that are set aside at one block have no order among them).
+    BOOST_CHECK_EQUAL(std::count_if(large.begin(), large.end(), known), 129);
+    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 129);
+    BOOST_CHECK(std::all_of(later.begin() + 1024, later.end(), known));
+    const auto kept{std::find_if(large.begin(), large.end(), known)};
+    BOOST_REQUIRE(kept != large.end());
     BOOST_CHECK(isman.AttachISLockToTx(kept->tx) == kept->islock);
-    BOOST_CHECK(isman.AttachISLockToTx(large.back().tx) == large.back().islock);
+    BOOST_CHECK(isman.AttachISLockToTx(later.back().tx) == later.back().islock);
+    // Many more large ones push out one another, and none of the small ones
+    for (int i = 0; i < 300; ++i) large.push_back(waits(2000));
+    BOOST_CHECK_EQUAL(set_aside(), 300U);
+    BOOST_CHECK(std::all_of(later.begin() + 1024, later.end(), known));
+    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 129);
+    // (129 of them set aside, and the one that was joined above)
+    BOOST_CHECK_EQUAL(std::count_if(large.begin(), large.end(), known), 130);
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

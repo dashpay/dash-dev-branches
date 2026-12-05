@@ -11,6 +11,7 @@
 #include <spork.h>
 #include <stats/client.h>
 #include <undo.h>
+#include <util/check.h>
 
 #include <algorithm>
 
@@ -158,10 +159,25 @@ size_t CInstantSendManager::SetAsideLocksThatWaitedSince(int height, int tip_hei
         it = pendingNoTxInstantSendLocks.erase(it);
         ++set_aside;
     }
-    // The oldest go when there are too many, or when together they name too many inputs: a
-    // lock names as many as its transaction has
-    while (!m_set_aside_order.empty() && (m_set_aside.size() > MAX_SET_ASIDE || m_set_aside_inputs > MAX_SET_ASIDE_INPUTS)) {
-        ForgetSetAside(uint256{m_set_aside_order.front()});
+    // A lock names as many inputs as its transaction has. When together they name too many,
+    // the ones that name the most go first: a few locks of large transactions do not push
+    // out the many of small ones.
+    while (m_set_aside_inputs > MAX_SET_ASIDE_INPUTS) {
+        const auto largest{std::max_element(m_set_aside.begin(), m_set_aside.end(), [](const auto& a, const auto& b) {
+            return a.second->inputs.size() < b.second->inputs.size();
+        })};
+        if (!Assume(largest != m_set_aside.end())) break;
+        ForgetSetAside(uint256{largest->first});
+    }
+    // And when there are too many of them, the oldest go
+    while (m_set_aside.size() > MAX_SET_ASIDE) {
+        if (!Assume(!m_set_aside_order.empty())) break;
+        const uint256 oldest{m_set_aside_order.front()};
+        if (!Assume(m_set_aside.count(oldest) > 0)) {
+            m_set_aside_order.pop_front();
+            continue;
+        }
+        ForgetSetAside(oldest);
     }
     return set_aside;
 }
