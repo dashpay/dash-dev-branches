@@ -204,6 +204,13 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
             assert_equal(n.submitblock(blocks[SETTING]), "conflict-tx-lock")
         self.bump_mocktime(30)
         self.sync_mempools()
+        # the three members talk to each other again before they are asked to sign: what a
+        # member signs for a block is announced once to the members it is connected to
+        def members_connected():
+            self.bump_mocktime(1)  # a masternode tries a member again that it could not reach, after a while of its clock
+            return all(sum(1 for peer in n.getpeerinfo() if peer.get("verified_proregtx_hash")) >= 2 for n in self.nodes[5:])
+
+        self.wait_until(members_connected, timeout=60, sleep=0.5)
         self.bump_mocktime(1)
         tip = self.generate(node, 1)[0]
         # the members sign for a block once what is in the chain without a lock is ten minutes old to them
