@@ -59,9 +59,12 @@ class ChainLocksWithheldTest(DashTestFramework):
 
     def send(self, raw, txid):
         self.nodes[0].sendrawtransaction(raw)
-        # Inventory is trickled on mocktime
-        self.bump_mocktime(10)
-        self.wait_until(lambda: all(txid in n.getrawmempool() for n in self.nodes), timeout=30)
+
+        # Inventory is trickled at random times on mocktime
+        def everywhere():
+            self.bump_mocktime(5)
+            return all(txid in n.getrawmempool() for n in self.nodes)
+        self.wait_until(everywhere, timeout=30)
 
     def chainlocked(self, block_hash):
         return all(n.getbestchainlock()['blockhash'] == block_hash for n in self.nodes)
@@ -88,7 +91,8 @@ class ChainLocksWithheldTest(DashTestFramework):
             self.log.info("A node with the default policy neither announces nor serves nor mines it")
             # By the time the permissive node has announced it, so would have the masternode
             self.wait_until(lambda: int(txid, 16) in control.tx_invs, timeout=30)
-            self.bump_mocktime(10)
+            # Inventory is trickled at random intervals of five seconds on average
+            self.bump_mocktime(60)
             recorder.sync_with_ping()
             with p2p_lock:
                 assert int(txid, 16) not in recorder.tx_invs

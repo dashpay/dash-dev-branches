@@ -5,6 +5,7 @@
 
 #include <consensus/validation.h>
 #include <index/txindex.h>
+#include <instantsend/instantsend.h>
 #include <net.h>
 #include <net_processing.h>
 #include <node/blockstorage.h>
@@ -55,6 +56,15 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
             // So if the output does exist, then this transaction exists in the chain.
             if (!existingCoin.IsSpent()) return TransactionError::ALREADY_IN_CHAIN;
         }
+        // This node would take it from a peer but neither relay nor mine it, so a broadcast would never leave it
+        if (relay) {
+            const auto* isman{node.chainman->ActiveChainstate().m_isman};
+            if (const auto withheld{node.mempool->GetWithheldReason(*tx)};
+                withheld && (isman == nullptr || !isman->IsLocked(txid))) {
+                err_string = Untranslated(*withheld);
+                return TransactionError::MEMPOOL_REJECTED;
+            }
+        }
         const auto mempool_tx = node.mempool->get(txid);
         // A version 2 asset unlock sharing a mempool entry's txid but carrying different quorum
         // signing info is a re-signed instance of that withdrawal and must reach the mempool,
@@ -69,12 +79,6 @@ TransactionError BroadcastTransaction(NodeContext& node, const CTransactionRef t
             //
         } else {
             // Transaction is not already in the mempool.
-            // This node would take it from a peer but would neither relay nor mine it, so submitting it here would
-            // leave it stuck in this mempool.
-            if (const auto withheld{node.mempool->GetWithheldReason(*tx)}) {
-                err_string = Untranslated(*withheld);
-                return TransactionError::MEMPOOL_REJECTED;
-            }
             if (max_tx_fee > 0) {
                 // First, call ATMP with test_accept and check the fee. If ATMP
                 // fails here, return error immediately.

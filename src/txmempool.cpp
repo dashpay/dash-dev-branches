@@ -1412,8 +1412,25 @@ void CTxMemPool::removeExpiredAssetUnlock(int nBlockHeight)
 
 std::optional<std::string> CTxMemPool::GetWithheldReason(const CTransaction& tx) const
 {
-    if (!m_require_standard) return std::nullopt;
-    return ::GetWithheldReason(tx, m_permit_bare_multisig, m_permit_p2pk);
+    // Platform withdrawals are not user transactions and must not wait for a permissive miner
+    if (!m_require_standard || tx.IsPlatformTransfer()) return std::nullopt;
+    if (auto reason{::GetWithheldReason(tx, m_permit_bare_multisig, m_permit_p2pk)}) return reason;
+    // A transaction that spends an unconfirmed withheld one is withheld with it: no peer could take it alone
+    LOCK(cs);
+    std::vector<uint256> todo;
+    std::set<uint256> seen;
+    for (const auto& txin : tx.vin) todo.push_back(txin.prevout.hash);
+    while (!todo.empty()) {
+        const uint256 hash{todo.back()};
+        todo.pop_back();
+        if (!seen.insert(hash).second) continue;
+        const auto it{mapTx.find(hash)};
+        if (it == mapTx.end()) continue;
+        const CTransaction& parent{it->GetTx()};
+        if (auto reason{::GetWithheldReason(parent, m_permit_bare_multisig, m_permit_p2pk)}) return reason;
+        for (const auto& txin : parent.vin) todo.push_back(txin.prevout.hash);
+    }
+    return std::nullopt;
 }
 
 void CTxMemPool::removeInvalidMNHFSignals(const std::function<bool(const CTransaction&)>& invalid)

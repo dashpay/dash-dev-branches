@@ -504,6 +504,10 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         GetMainSignals().NotifyTransactionLock(tx, islock);
         // bump m_mempool counter to make sure newly locked txes are picked up by getblocktemplate
         m_mempool.AddTransactionsUpdated(1);
+        // A withheld transaction is relayed once it is locked
+        if (m_mempool.exists(tx->GetHash()) && m_mempool.GetWithheldReason(*tx)) {
+            m_peer_manager->PeerRelayTransaction(tx->GetHash());
+        }
     }
 
     CInv inv(MSG_ISDLOCK, hash);
