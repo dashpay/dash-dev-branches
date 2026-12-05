@@ -758,6 +758,7 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
         mapNextTx.erase(txin.prevout);
 
     RemoveUnbroadcastTx(hash, true /* add logging because unchecked */ );
+    m_contested.erase(hash);
 
     if (txns_randomized.size() > 1) {
         // Remove entry from txns_randomized by replacing it with the back and deleting the back.

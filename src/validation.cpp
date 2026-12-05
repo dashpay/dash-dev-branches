@@ -962,15 +962,24 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         m_pool.removeAssetUnlockConflicts(tx);
     } else {
         // Check for conflicts with in-memory transactions
-        for (const CTxIn &txin : tx.vin)
-        {
-            const CTransaction* ptxConflicting = m_pool.GetConflictTx(txin.prevout);
-            if (ptxConflicting)
-            {
-                // Transaction conflicts with mempool and RBF doesn't exist in Dash
-                return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
-            }
+        bool conflicts{false};
+        for (unsigned int i{0}; i < tx.vin.size(); i++) {
+            const CTransaction* ptxConflicting = m_pool.GetConflictTx(tx.vin[i].prevout);
+            if (ptxConflicting == nullptr) continue;
+            // Transaction conflicts with mempool and RBF doesn't exist in Dash. The pool remembers of its own
+            // transaction that another spend was offered (CTxMemPool::MarkContested), if this one is signed for
+            // the input they share: then whoever can spend that input has made both, and nobody else can say so
+            // of a transaction that is not theirs.
+            conflicts = true;
+            if (args.m_test_accept || m_pool.IsContested(ptxConflicting->GetHash())) continue;
+            Coin coin;
+            if (!m_viewmempool.GetCoin(tx.vin[i].prevout, coin)) continue;
+            if (!CScriptCheck(coin.out, tx, i, STANDARD_SCRIPT_VERIFY_FLAGS, /*cacheIn=*/false, /*txdataIn=*/nullptr)()) continue;
+            LogPrint(BCLog::MEMPOOL, "%s spends an input of %s, which is in the mempool and is contested from now\n",
+                     hash.ToString(), ptxConflicting->GetHash().ToString());
+            m_pool.MarkContested(ptxConflicting->GetHash());
         }
+        if (conflicts) return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
     m_view.SetBackend(m_viewmempool);
 

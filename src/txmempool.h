@@ -432,6 +432,10 @@ private:
      */
     std::set<uint256> m_unbroadcast_txids GUARDED_BY(cs);
 
+    /** The transactions of the pool of which another spend of an input was seen (MarkContested) */
+    std::set<uint256> m_contested GUARDED_BY(cs);
+    std::atomic<uint64_t> m_contested_marks{0};
+
 
     /**
      * Helper function to calculate all in-mempool ancestors of staged_ancestors and apply ancestor
@@ -585,6 +589,20 @@ public:
 
     /** Get the transaction in the pool that spends the same prevout */
     const CTransaction* GetConflictTx(const COutPoint& prevout) const EXCLUSIVE_LOCKS_REQUIRED(cs);
+
+    /** A transaction of the pool of which another spend of one of its inputs, signed for that input, was offered
+     *  to this node and refused for it. The pool keeps that for as long as it keeps the transaction, and decides
+     *  nothing by it: the quorum members that lock waiting transactions again on BLS24-509 sign for these after
+     *  the others (instantsend::RelockWalk). Returns whether that is new of the transaction. */
+    bool MarkContested(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs)
+    {
+        const bool is_new{m_contested.insert(txid).second};
+        if (is_new) ++m_contested_marks;
+        return is_new;
+    }
+    bool IsContested(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs) { return m_contested.count(txid) != 0; }
+    //! How often a transaction of the pool became contested
+    uint64_t ContestedMarks() const { return m_contested_marks; }
 
     /** Returns an iterator to the given hash, if found */
     std::optional<txiter> GetIter(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs);
