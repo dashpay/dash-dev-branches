@@ -182,11 +182,12 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK_EQUAL(base->threshold, params.threshold);
         BOOST_CHECK_EQUAL(base->useRotation, params.useRotation);
         // The phases of a DKG are as long as a member of the shape needs on this curve: those of the type on
-        // BLS12-381 for the shapes of regtest and devnets and for 25 members, longer for 50 and more. A DKG is
-        // six phases and the blocks in which its commitment is mined, and all of it lies between two DKGs.
+        // BLS12-381 for the shapes of regtest and devnets and for 25 members, longer for 50 and more, and longer
+        // again for the rotating type of 60, whose 32 DKGs of a cycle begin a block apart and overlap at a member.
+        // A DKG is six phases and the blocks in which its commitment is mined, and all of it lies between two DKGs.
         const int phase_blocks{params.size >= 400   ? (params.threshold > 300 ? 26 : 20)
                                : params.size >= 100 ? 5
-                               : params.size >= 50  ? 3
+                               : params.size >= 50  ? (params.useRotation ? 6 : 3)
                                                     : 2};
         BOOST_CHECK_EQUAL(params.dkgPhaseBlocks, phase_blocks);
         BOOST_CHECK(params.dkgPhaseBlocks >= base->dkgPhaseBlocks);

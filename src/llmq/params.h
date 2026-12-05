@@ -740,13 +740,16 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .minSize = 50,
         .threshold = 45,
 
-        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
-        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
-        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
+        // Longer phases than the type of BLS12-381. A lone DKG of this shape fits three blocks on a node of four
+        // cores at 3 G instructions a second, twice over, in all but one phase in a hundred. But the 32 DKGs of a
+        // cycle begin a block apart, so that on a network of a few hundred masternodes a member is in several at
+        // once, and a phase counted in blocks is as short as its blocks come: with six, a phase holds the work of
+        // such a member at half that speed while blocks come twice as fast, and at that speed when six blocks
+        // come within a minute (DIP, "DKG phases, PoSe and the hardware a shape needs").
         .dkgInterval = 24 * 12, // DKG cycle every 12 hours
-        .dkgPhaseBlocks = 3,
-        .dkgMiningWindowStart = 47, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 55,
+        .dkgPhaseBlocks = 6,
+        .dkgMiningWindowStart = 62, // signingActiveQuorumCount + dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 70,
         .dkgBadVotesThreshold = 48,
 
         .signingActiveQuorumCount = 32,
