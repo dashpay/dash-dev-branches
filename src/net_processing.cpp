@@ -5942,9 +5942,11 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             PostProcessMessage(m_cj_walletman->processMessage(pfrom, m_chainman.ActiveChainstate(), m_connman, m_mempool, msg_type, vRecv), pfrom.GetId());
         }
         PostProcessMessage(CMNAuth::ProcessMessage(pfrom, peer->m_their_services, m_connman, m_mn_metaman, m_nodeman, m_mn_sync, m_chainman.ActiveEvo().dmnman->GetListAtChainTip(), msg_type, vRecv), pfrom.GetId());
+        // Where the deployment is active: until then a hand-added peer is dealt with as without the curve
         const bool bls24_commitment{
             msg_type == NetMsgType::QFCOMMITMENT && bls24::Enabled() && vRecv.size() > 2 &&
-            Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2])))};
+            Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2]))) &&
+            llmq::GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
         auto commitment_result{m_chainman.ActiveEvo().quorum_block_processor->ProcessMessage(
             pfrom, msg_type, vRecv, [this, &pfrom](const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(!::cs_main) {
                 return WITH_LOCK(::cs_main, return PeerConsumeGetDataResponse(pfrom.GetId(), inv)) !=

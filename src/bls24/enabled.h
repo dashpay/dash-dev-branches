@@ -19,6 +19,21 @@ namespace bls24 {
  */
 [[nodiscard]] bool Enabled();
 void SetEnabled(bool enabled);
+
+/**
+ * While one lives, Enabled() answers "no" to the thread that made it: what that thread reads and
+ * writes, it reads and writes as a process on a network without the curve does. For a message of
+ * one of the curve's quorum types that arrives before the deployment is active, which is to get
+ * what such a process gives it. An object that was read under it is not used after it.
+ */
+class WithoutCurve
+{
+public:
+    WithoutCurve();
+    ~WithoutCurve();
+    WithoutCurve(const WithoutCurve&) = delete;
+    WithoutCurve& operator=(const WithoutCurve&) = delete;
+};
 } // namespace bls24
 
 #endif // BITCOIN_BLS24_ENABLED_H

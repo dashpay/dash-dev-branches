@@ -16,6 +16,7 @@ this same test against that binary:
 A difference is a place where the dormant code can be told from the code without it.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -219,6 +220,42 @@ EXPECTED = json.loads(r"""
    "misbehaving": [],
    "parse_exception": true,
    "unknown_command": false
+  },
+  "qfcommit_v5_bls24_points": {
+   "accounted_as": "qfcommit",
+   "connected": true,
+   "misbehaving": [],
+   "parse_exception": true,
+   "unknown_command": false
+  },
+  "qfcommit_v5_bls24_points_asked": {
+   "asked": true,
+   "connected": true,
+   "misbehaving": []
+  },
+  "qfcommit_v5_type110_as_bls12": {
+   "accounted_as": "qfcommit",
+   "connected": true,
+   "misbehaving": [
+    [
+     0,
+     10,
+     "unrequested quorum commitment"
+    ]
+   ],
+   "parse_exception": false,
+   "unknown_command": false
+  },
+  "qfcommit_v5_type110_as_bls12_asked": {
+   "asked": true,
+   "connected": false,
+   "misbehaving": [
+    [
+     0,
+     100,
+     ""
+    ]
+   ]
   },
   "qfcommit_v6_bls12": {
    "accounted_as": "qfcommit",
@@ -450,6 +487,15 @@ class Bls24DormantTest(DashTestFramework):
         node.disconnect_p2ps()
         return result
 
+    def reference(self):
+        """contrib/bls24/reference.py as a module"""
+        if getattr(self, "reference_module", None) is None:
+            path = os.path.join(self.config["environment"]["SRCDIR"], "contrib", "bls24", "reference.py")
+            spec = importlib.util.spec_from_file_location("bls24_reference", path)
+            self.reference_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.reference_module)
+        return self.reference_module
+
     def mempool_probe(self, node, raw):
         result = node.testmempoolaccept([raw])[0]
         tx = tx_from_hex(raw)
@@ -584,6 +630,22 @@ class Bls24DormantTest(DashTestFramework):
                        bytes.fromhex(qc["quorumSig"]) + bytes.fromhex(qc["membersSig"]))
         observed["p2p"]["qfcommit_type_not_enabled"] = self.announced_probe(
             mn_node, MSG_QUORUM_FINAL_COMMITMENT, uint256_from_str(hash256(not_enabled)), b"qfcommit", not_enabled)
+        # Commitments that name a type on BLS24-509 and are well formed, sent unasked and sent when asked for.
+        # In the layout of that curve, with a key and signatures that are points of it: without the curve the first
+        # 48 bytes of the key are read as a key of BLS12-381, which they are not
+        reference = self.reference()
+        on_curve = (struct.pack("<HB", 5, LLMQ_TEST_BLS24) + quorum_bytes + ser_compact_size(3) + b"\x07" + ser_compact_size(3) + b"\x07" +
+                    reference.encode(reference.public_key(0x24509), PUBKEY_BLS24_509) + b"\x44" * 32 +
+                    reference.encode(reference.sign(0x24509, b"\x24" * 32), SIG_BLS24_509) * 2)
+        observed["p2p"]["qfcommit_v5_bls24_points"] = self.p2p_probe(mn_node, b"qfcommit", on_curve)
+        observed["p2p"]["qfcommit_v5_bls24_points_asked"] = self.announced_probe(
+            mn_node, MSG_QUORUM_FINAL_COMMITMENT, uint256_from_str(hash256(on_curve)), b"qfcommit", on_curve)
+        # In the layout of BLS12-381, with the key and the signatures of the commitment that was mined: without the
+        # curve this is read, and is a commitment of a type that does not exist
+        as_bls12 = struct.pack("<HB", 5, LLMQ_TEST_BLS24) + not_enabled[3:]
+        observed["p2p"]["qfcommit_v5_type110_as_bls12"] = self.p2p_probe(mn_node, b"qfcommit", as_bls12)
+        observed["p2p"]["qfcommit_v5_type110_as_bls12_asked"] = self.announced_probe(
+            mn_node, MSG_QUORUM_FINAL_COMMITMENT, uint256_from_str(hash256(as_bls12)), b"qfcommit", as_bls12)
         # A governance object (a trigger) that names the masternode and carries a signature of 64 bytes: announced,
         # and sent when the node asks for it, as a node takes none that it has not asked for
         collateral = COutPoint(int(mn.collateral_txid, 16), mn.collateral_vout).serialize()

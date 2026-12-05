@@ -212,6 +212,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.wait_for_sporks_same()
 
         self.test_before_activation()
+        self.test_commitment_from_a_peer_before_activation()
         self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
         self.test_key_registration()
         quorum_hash = self.test_dkg_on_bls24()
@@ -231,6 +232,64 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_restart_and_fresh_sync()
         self.test_dkg_penalty()
         self.test_reorg_across_activation()
+
+    def commitment_of_a_peer(self, quorum_hash, llmq_type, quorum_secret, signing_secret):
+        """A commitment that names every member as a signer, with a quorum key of the sender's own"""
+        reference = self.reference()
+        qc = CFinalCommitment()
+        qc.nVersion = 5
+        qc.llmqType = llmq_type
+        qc.quorumHash = int(quorum_hash, 16)
+        qc.signers = qc.validMembers = [True] * 3
+        qc.quorumPublicKey = reference.encode(reference.public_key(quorum_secret), PUBKEY_SIZE_BLS24_509)
+        qc.quorumVvecHash = 1
+        signed = hash256(bytes([llmq_type]) + ser_uint256(qc.quorumHash) + ser_dyn_bitset(qc.validMembers, False) + qc.quorumPublicKey +
+                         ser_uint256(qc.quorumVvecHash))
+        qc.quorumSig = reference.encode(reference.sign(signing_secret, signed), SIG_SIZE_BLS24_509)
+        # A signature, of no member
+        qc.membersSig = reference.encode(reference.sign(signing_secret, signed), SIG_SIZE_BLS24_509)
+        return qc.serialize()
+
+    @staticmethod
+    def add_manual_peer(node, connect_id=11):
+        """A peer that the node connects to as to one added by hand. It listens where the node of the test with the
+        index MAX_NODES - connect_id would, and the port stays taken."""
+        manual = CommitmentPeer()
+        manual.p2p_connected_to_node = False
+        manual.peer_accept_connection(connect_cb=lambda address, port: node.addnode(f"{address}:{port}", "onetry"), connect_id=connect_id,
+                                      net=node.chain, timeout_factor=node.timeout_factor, supports_v2_p2p=False, reconnect=False)()
+        manual.wait_for_connect()
+        node.p2ps.append(manual)
+        manual.wait_for_verack()
+        manual.sync_with_ping()
+        assert_equal([p["connection_type"] for p in node.getpeerinfo() if p["subver"] == manual.strSubVer], ["manual"])
+        return manual
+
+    def test_commitment_from_a_peer_before_activation(self):
+        """Until the deployment is active a commitment that names a type on BLS24-509 gets what a node without the
+        curve gives it. There its versions are unknown ones with a key of BLS12-381, which the first 48 bytes of a
+        key of this curve are not: the message is not read, nobody is scored and no connection ends.
+        feature_bls24_dormant.py --configured compares these and the other cases with a record of develop."""
+        node = self.nodes[0]
+        self.generate(node, DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL, sync_fun=self.sync_blocks)
+        quorum_hash = node.getbestblockhash()
+        not_as_develop = ["Misbehaving", "unrequested commitment", "is not valid", "invalid quorum signature",
+                          "disconnecting manually connected peer"]
+        peer = node.add_p2p_connection(CommitmentPeer())
+        with node.assert_debug_log(["ProcessMessages(qfcommit, 455 bytes): Exception"], unexpected_msgs=not_as_develop):
+            peer.send_and_ping(msg_generic(b"qfcommit", self.commitment_of_a_peer(quorum_hash, LLMQ_TEST_BLS24, 0x1111, 0x1111)))
+        with node.assert_debug_log(["ProcessMessages(qfcommit, 455 bytes): Exception"], unexpected_msgs=not_as_develop):
+            peer.announce(self.commitment_of_a_peer(quorum_hash, LLMQ_TEST_BLS24, 0x1234, 0x1234))
+            peer.sync_with_ping()
+        assert peer.is_connected
+        node.disconnect_p2ps()
+        # A peer that was added by hand: after activation it is disconnected for a commitment that fails
+        manual = self.add_manual_peer(node, connect_id=1)
+        with node.assert_debug_log(["ProcessMessages(qfcommit, 455 bytes): Exception"], unexpected_msgs=not_as_develop):
+            manual.announce(self.commitment_of_a_peer(quorum_hash, LLMQ_TEST_BLS24, 0x3333, 0x3333))
+            manual.sync_with_ping()
+        assert manual.is_connected
+        node.disconnect_p2ps()
 
     def test_before_activation(self):
         node = self.nodes[0]
@@ -873,30 +932,14 @@ class Bls24QuorumsTest(DashTestFramework):
     def test_commitment_from_a_peer(self):
         node = self.nodes[0]
         self.log.info("A commitment from a peer that is not a masternode: what is cheap is checked first")
-        path = os.path.join(self.config["environment"]["SRCDIR"], "contrib", "bls24", "reference.py")
-        spec = importlib.util.spec_from_file_location("bls24_reference", path)
-        reference = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(reference)
+        reference = self.reference()
 
         # The first block of a DKG interval is tip: the quorum that starts there has no commitment yet
         self.generate(node, DKG_INTERVAL - node.getblockcount() % DKG_INTERVAL, sync_fun=self.sync_blocks)
         quorum_hash = node.getbestblockhash()
 
         def commitment(llmq_type, quorum_secret, signing_secret):
-            """One that names every member as a signer, with a quorum key of the sender's own"""
-            qc = CFinalCommitment()
-            qc.nVersion = 5
-            qc.llmqType = llmq_type
-            qc.quorumHash = int(quorum_hash, 16)
-            qc.signers = qc.validMembers = [True] * 3
-            qc.quorumPublicKey = reference.encode(reference.public_key(quorum_secret), PUBKEY_SIZE_BLS24_509)
-            qc.quorumVvecHash = 1
-            signed = hash256(bytes([llmq_type]) + ser_uint256(qc.quorumHash) + ser_dyn_bitset(qc.validMembers, False) + qc.quorumPublicKey +
-                             ser_uint256(qc.quorumVvecHash))
-            qc.quorumSig = reference.encode(reference.sign(signing_secret, signed), SIG_SIZE_BLS24_509)
-            # A signature, of no member
-            qc.membersSig = reference.encode(reference.sign(signing_secret, signed), SIG_SIZE_BLS24_509)
-            return qc.serialize()
+            return self.commitment_of_a_peer(quorum_hash, llmq_type, quorum_secret, signing_secret)
 
         # The quorum's signature is one verification. The members' needs the sum of every signer's key, and is only
         # looked at for a commitment whose own signature holds. Either way the peer has sent its last message
@@ -945,15 +988,7 @@ class Bls24QuorumsTest(DashTestFramework):
         node.disconnect_p2ps()
         # A peer that was added by hand is not punished for a score. It is disconnected all the same: it would
         # have every commitment it sends verified otherwise, for as long as the quorum is not mined
-        manual = CommitmentPeer()
-        manual.p2p_connected_to_node = False
-        manual.peer_accept_connection(connect_cb=lambda address, port: node.addnode(f"{address}:{port}", "onetry"), connect_id=11,
-                                      net=node.chain, timeout_factor=node.timeout_factor, supports_v2_p2p=False, reconnect=False)()
-        manual.wait_for_connect()
-        node.p2ps.append(manual)
-        manual.wait_for_verack()
-        manual.sync_with_ping()
-        assert_equal([p["connection_type"] for p in node.getpeerinfo() if p["subver"] == manual.strSubVer], ["manual"])
+        manual = self.add_manual_peer(node)
         with node.assert_debug_log(["invalid aggregated members signature", "is not valid"]):
             manual.announce(commitment(LLMQ_TEST_BLS24, 0x3333, 0x3333))
             manual.wait_for_disconnect()

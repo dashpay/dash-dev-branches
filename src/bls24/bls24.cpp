@@ -340,8 +340,11 @@ Scalar ToScalar(const Number& number)
 } // namespace
 
 static std::atomic<bool> g_enabled{false};
-bool Enabled() { return g_enabled.load(std::memory_order_relaxed); }
+static thread_local int t_without_curve{0};
+bool Enabled() { return t_without_curve == 0 && g_enabled.load(std::memory_order_relaxed); }
 void SetEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_relaxed); }
+WithoutCurve::WithoutCurve() { ++t_without_curve; }
+WithoutCurve::~WithoutCurve() { --t_without_curve; }
 
 G1::G1()
 {

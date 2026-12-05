@@ -41,8 +41,10 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <map>
 #include <set>
+#include <thread>
 #include <vector>
 
 // The structures that carry keys and signatures of the quorums on BLS24-509: what they are
@@ -453,6 +455,32 @@ BOOST_AUTO_TEST_CASE(final_commitment_versions)
         other_version[0] = indexed ? llmq::CFinalCommitment::BASIC_BLS_INDEXED_QUORUM_VERSION
                                    : llmq::CFinalCommitment::BASIC_BLS_NON_INDEXED_QUORUM_VERSION;
         BOOST_CHECK(!Reads<llmq::CFinalCommitment>(other_version));
+
+        // A message that names the type before the deployment is active is read as on a network without the
+        // curve: there the version is an unknown one, of a commitment without an index and with the key and the
+        // signatures of BLS12-381. The layout of the curve is not read so, and the other one is.
+        {
+            const bls24::WithoutCurve as_without_the_curve;
+            BOOST_CHECK(!bls24::Enabled());
+            {
+                const bls24::WithoutCurve again;
+                BOOST_CHECK(!bls24::Enabled());
+            }
+            BOOST_CHECK(!bls24::Enabled());
+            bool enabled_elsewhere{false};
+            std::thread{[&] { enabled_elsewhere = bls24::Enabled(); }}.join();
+            BOOST_CHECK(enabled_elsewhere);
+            BOOST_CHECK(!Reads<llmq::CFinalCommitment>(bytes));
+            const CBLSSecretKey key_381{NewKey(BLSCurve::Bls12_381)};
+            llmq::CFinalCommitment unknown{qc};
+            unknown.quorumPublicKey = key_381.GetPublicKey();
+            unknown.quorumSig = key_381.Sign(InsecureRand256());
+            unknown.membersSig = unknown.quorumSig;
+            BOOST_CHECK(!unknown.IsBls24Version() && !unknown.IsIndexed());
+            BOOST_CHECK(unknown.GetBLSScheme() == BLSScheme::Basic);
+            RoundTrip(unknown, 2 + 1 + 32 + 2 * (1 + 1) + 48 + 32 + 96 + 96);
+        }
+        BOOST_CHECK(bls24::Enabled());
     }
     const auto& params{*std::ranges::find_if(Consensus::available_llmqs, [](const auto& p) { return p.type == BLS24_TYPE; })};
     BOOST_CHECK_EQUAL(llmq::CFinalCommitment::GetVersion(params, false, true), 5);

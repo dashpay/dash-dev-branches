@@ -95,11 +95,13 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
     // is what follows on BLS12-381: the two signatures are verified, at a cost that hardly grows with the number
     // of signers (utils::VerifyMembersSig), and a commitment that fails ends the connection it came on
     // (PeerManagerImpl::MaybeDiscourageAndDisconnect).
-    // Only where the deployment is active: until then such a message is dealt with as without the curve.
-    const bool bls24_message{
+    // Only where the deployment is active. Until then a node does with a message that names such a type what a
+    // node of a network without the curve does (below).
+    const bool bls24_type{
         bls24::Enabled() && vRecv.size() > 2 &&
-        Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2]))) &&
-        GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
+        Consensus::IsBls24LLMQ(static_cast<Consensus::LLMQType>(std::to_integer<uint8_t>(vRecv.data()[2])))};
+    const bool bls24_message{bls24_type &&
+                             GetBls24State(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip())).enabled};
     const auto unrequested = [&] {
         LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- unrequested commitment from peer=%d\n", __func__,
                  peer.GetId());
@@ -109,6 +111,20 @@ MessageProcessingResult CQuorumBlockProcessor::ProcessMessage(const CNode& peer,
 
     // Note: no m_to_erase, the request is consumed by the solicitation check.
     MessageProcessingResult ret;
+    if (bls24_type && !bls24_message) {
+        // Without the curve the type is not known and the two versions of its commitments are unknown ones, whose
+        // key and signatures are read as those of BLS12-381. The message is read so, which throws where it throws
+        // there; the hash that is asked for is that of what was read; and what was asked for is of a type that
+        // does not exist. Nothing of it reaches the curve.
+        const bls24::WithoutCurve as_without_the_curve;
+        CFinalCommitment unknown;
+        vRecv >> unknown;
+        if (!consume_request(CInv{MSG_QUORUM_FINAL_COMMITMENT, ::SerializeHash(unknown)})) return unrequested();
+        LogPrint(BCLog::LLMQ, "CQuorumBlockProcessor::%s -- invalid commitment type %d from peer=%d\n", __func__,
+                 std23::to_underlying(unknown.llmqType), peer.GetId());
+        ret.m_error = MisbehavingError{100};
+        return ret;
+    }
     const CBlockIndex* pQuorumBaseBlockIndex{nullptr};
     //! Everything that asks for no key and no signature of the commitment. With `shallow` the
     //! commitment has only what stands before its keys. True if the message is dealt with.
