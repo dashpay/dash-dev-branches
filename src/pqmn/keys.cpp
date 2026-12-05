@@ -130,6 +130,12 @@ uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const
     return (Tagged(PURPOSE_MNAUTH, chain_id, Role::OPERATOR) << pro_tx_hash << sign_hash).GetHash();
 }
 
+int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_height, int32_t grace_blocks)
+{
+    const uint256 hash{(HashWriter{} << std::string{"pqmn mnauth height"} << pro_tx_hash << operator_key_height).GetHash()};
+    return operator_key_height + grace_blocks + static_cast<int32_t>(hash.GetUint64(0) % (grace_blocks / 4 + 1));
+}
+
 bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig)
 {
     return MlDsaVerify(RoleAlgorithm(role), pubkey, message, RoleContext(role), sig);

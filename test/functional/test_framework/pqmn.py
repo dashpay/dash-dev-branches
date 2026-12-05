@@ -79,6 +79,13 @@ def mnauth_message(chain_id, pro_tx_hash, sign_hash):
     return _tagged("DashPQMN/mnauth/v1", chain_id, ROLE_OPERATOR, pro_tx_hash + sign_hash)
 
 
+def mnauth_required_height(pro_tx_hash, operator_key_height, grace_blocks):
+    """The height from which a masternode's peers ask for its operator lattice key: the grace after
+    the block that gave it the key, and up to a quarter of the grace more by a hash of the two"""
+    spread = hash256(ser_string(b"pqmn mnauth height") + hash_to_bytes(pro_tx_hash) + operator_key_height.to_bytes(4, "little", signed=True))
+    return operator_key_height + grace_blocks + int.from_bytes(spread[:8], "little") % (grace_blocks // 4 + 1)
+
+
 def registration_anchor(key_id_owner, bls_operator_key, key_id_voting):
     return hash256(key_id_owner + bls_operator_key + key_id_voting)
 

@@ -90,6 +90,14 @@ enum class Anchor : uint8_t {
                                               const uint256& object_sig_hash);
 [[nodiscard]] uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const uint256& sign_hash);
 
+/** The height from which the peers of a masternode ask for the signature of its operator
+ *  lattice key: the grace after the block that gave it the key, and up to a quarter of the
+ *  grace more, by a hash of the masternode and of that block's height. Masternodes whose keys
+ *  were registered in one block, and whose nodes do not get them, then do not all lose their
+ *  connections in one block. A function of the masternode's entry alone: every node, and
+ *  the masternode itself, computes the same height. */
+[[nodiscard]] int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_height, int32_t grace_blocks);
+
 /** Verifies a signature of a key of `role` over a 32-byte message. Wrong sizes fail. */
 [[nodiscard]] bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig);
 

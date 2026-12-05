@@ -19,7 +19,7 @@ import time
 
 from test_framework.messages import NODE_BLOOM, NODE_HEADERS_COMPRESSED, NODE_NETWORK
 from test_framework.p2p import MESSAGEMAP, P2PInterface, p2p_lock
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight, mnauth_required_height
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, p2p_port
 
@@ -156,9 +156,12 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         status = self.nodes[first.nodeIdx].masternode("status")
         assert "pqOperatorKey" not in status
         key_height = self.register_operator_key(first, fees[0])
+        # every masternode has a height of its own, a function of its entry: not all that were registered in one block end in one
+        required_height = mnauth_required_height(first.proTxHash, key_height, GRACE_BLOCKS)
+        assert required_height in (key_height + GRACE_BLOCKS, key_height + GRACE_BLOCKS + 1)
         status = self.nodes[first.nodeIdx].masternode("status")["pqOperatorKey"]
         assert_equal((status["registeredKeyId"], status["missing"], status["requiredFromHeight"]),
-                     (first.pq_operator.key_id_hex, True, key_height + GRACE_BLOCKS))
+                     (first.pq_operator.key_id_hex, True, required_height))
         assert status["status"].startswith("MISSING") and "-masternodepqkey" in status["status"]
         assert "configuredKeyId" not in status
         with self.nodes[first.nodeIdx].assert_debug_log(["WARNING: operator lattice key MISSING"]):
@@ -181,7 +184,9 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         self.wait_until(lambda: len(self.verified_as(first)) == 1)
 
         self.log.info("From then on a mnauth without the lattice signature authenticates nobody")
-        self.mine(key_height + GRACE_BLOCKS - node.getblockcount())
+        self.mine(required_height - 1 - node.getblockcount())
+        assert_equal(len(self.verified_as(first)), 1)
+        self.mine()
         self.disconnect_nodes(0, first.nodeIdx)
         self.connect_nodes(first.nodeIdx, 0)
         self.wait_until(lambda: self.log_count(NO_LATTICE_SIGNATURE) == 1)
@@ -241,7 +246,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("... and is lost at a random time within the grace period if the masternode does not come")
         assert_equal(len(self.verified_as(third)), 1)
-        self.register_operator_key(third, fees[2], sync=False)
+        third_required_height = mnauth_required_height(third.proTxHash, self.register_operator_key(third, fees[2], sync=False), GRACE_BLOCKS)
         self.wait_until(lambda: self.nodes[third.nodeIdx].getbestblockhash() == node.getbestblockhash())
         assert_equal(len(self.verified_as(third)), 1)
         with node.assert_debug_log(["that authenticated without the lattice key its entry names"], timeout=60):
@@ -259,7 +264,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         self.wait_until(lambda: len(self.verified_as(third)) == 1, timeout=60)
         assert "verified_pq_operator_key" not in self.verified_as(third)[0]
         with node.assert_debug_log(["that authenticated without the lattice key its entry names"], timeout=60):
-            self.mine(GRACE_BLOCKS, sync=False)
+            self.mine(third_required_height - node.getblockcount(), sync=False)
             self.wait_until(lambda: self.verified_as(third) == [], timeout=30)
         assert_equal(len(self.verified_as(first)), 1)
         assert_equal(len(self.verified_as(second)), 1)

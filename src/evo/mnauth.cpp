@@ -128,7 +128,8 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         // good as none). A peer that is let in that way is marked, and is dropped at a random
         // time before the key is required, or when it is (CMNAuth::DropBlsOnlyPeers).
         const bool required{tip_mn_list.GetHeight() >=
-                            pq.operatorKeyHeight + Params().GetConsensus().pqmn.mnauthGraceBlocks};
+                            pqmn::MnAuthRequiredHeight(mnauth.proRegTxHash, pq.operatorKeyHeight,
+                                                       Params().GetConsensus().pqmn.mnauthGraceBlocks)};
         std::vector<uint8_t> pq_sig;
         try {
             vRecv >> LIMITED_VECTOR(pq_sig, pqmn::RoleSigSize(pqmn::Role::OPERATOR));
@@ -255,7 +256,8 @@ void CMNAuth::DropBlsOnlyPeers(CConnman& connman, const CDeterministicMNList& ti
     if (!consensus.PqmnCanActivate()) return;
     const int64_t now{GetTime<std::chrono::seconds>().count()};
     // Half the time the grace takes at the target spacing: connections are closed one by one
-    // well before the height at which those that are left are closed together
+    // well before the height at which those that are left are closed together (a height of
+    // the masternode's own, see pqmn::MnAuthRequiredHeight)
     const int64_t window{consensus.pqmn.mnauthGraceBlocks * consensus.nPowTargetSpacing / 2};
     connman.ForEachNode([&](CNode* pnode) {
         const uint256 pro_tx_hash{pnode->GetVerifiedProRegTxHash()};
@@ -268,7 +270,8 @@ void CMNAuth::DropBlsOnlyPeers(CConnman& connman, const CDeterministicMNList& ti
         const int64_t deadline{pnode->m_mnauth_bls_only_deadline.load()};
         // From the height at which the key is required no connection has the identity without it
         const bool required{tip_mn_list.GetHeight() >=
-                            dmn->pdmnState->pq.operatorKeyHeight + consensus.pqmn.mnauthGraceBlocks};
+                            pqmn::MnAuthRequiredHeight(pro_tx_hash, dmn->pdmnState->pq.operatorKeyHeight,
+                                                       consensus.pqmn.mnauthGraceBlocks)};
         if (deadline == 0 && !required) {
             pnode->m_mnauth_bls_only_deadline = now + (window > 0 ? GetRand<int64_t>(window) : 0) + 1;
         } else if (required || now >= deadline) {

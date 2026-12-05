@@ -11,7 +11,7 @@ status` and its log tell the operator what is missing and from which height it c
 
 import time
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight, mnauth_required_height
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
@@ -91,7 +91,8 @@ class PqmnDkgGraceTest(NoClockJumpInFlight, DashTestFramework):
         status = mn_node.masternode("status")["pqOperatorKey"]
         registered_at = node.getblockcount() - node.getrawtransaction(registration, 1)["confirmations"] + 1
         assert_equal((status["registeredKeyId"], status["missing"], status["requiredFromHeight"]),
-                     (key.key_id_hex, True, registered_at + MNAUTH_GRACE))
+                     (key.key_id_hex, True, mnauth_required_height(mn.proTxHash, registered_at, MNAUTH_GRACE)))
+        assert registered_at + MNAUTH_GRACE <= status["requiredFromHeight"] <= registered_at + MNAUTH_GRACE + MNAUTH_GRACE // 4
         assert status["status"].startswith("MISSING")
         with mn_node.assert_debug_log(["WARNING: operator lattice key MISSING"]):
             self.bump_mocktime(1)

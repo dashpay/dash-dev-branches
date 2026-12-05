@@ -5,6 +5,7 @@
 #include <pqmn/keys.h>
 
 #include <addresstype.h>
+#include <arith_uint256.h>
 #include <chainparams.h>
 #include <common/args.h>
 #include <consensus/params.h>
@@ -29,6 +30,7 @@
 
 #include <array>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -454,6 +456,27 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     auto four_keys{Bytes(by_owner)};
     four_keys[35] = 4;
     BOOST_CHECK(!Decodes(four_keys, decoded));
+}
+
+BOOST_AUTO_TEST_CASE(the_height_that_requires_an_operator_key_is_the_masternodes_own)
+{
+    // without a grace the key is required from its own block, for everyone
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 0), 1000);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, 3), 1003);
+    // Masternodes that got their keys in one block: each is required at a height of its own
+    // within a quarter of the grace after it, the same whoever computes it
+    std::set<int32_t> heights;
+    for (int i{1}; i <= 200; ++i) {
+        const uint256 pro_tx_hash{ArithToUint256(arith_uint256(i))};
+        const int32_t height{pqmn::MnAuthRequiredHeight(pro_tx_hash, 1000, 576)};
+        BOOST_CHECK(height >= 1576 && height <= 1576 + 144);
+        BOOST_CHECK_EQUAL(height, pqmn::MnAuthRequiredHeight(pro_tx_hash, 1000, 576));
+        heights.insert(height);
+    }
+    BOOST_CHECK_GT(heights.size(), 100U);
+    // ... and a new key of the same masternode in another block has another
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 576), 1000 + 576 + 135);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1001, 576), 1001 + 576 + 116);
 }
 
 BOOST_AUTO_TEST_CASE(a_spend_of_collaterals_pays_each_predefined_withdrawal_address_what_it_is_owed)
