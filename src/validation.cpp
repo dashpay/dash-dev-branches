@@ -839,14 +839,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
     if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason)) {
-        // A transaction that an InstantSend lock waits for, or that is locked, passes the output types this version
-        // made nonstandard: masternodes with an older policy lock such transactions, and a lock binds a node only
-        // once the node has its transaction.
-        const bool lock_binds{reason == "bare-multisig" && m_isman != nullptr &&
-                              (m_isman->IsWaitingForTx(hash) || m_isman->IsLocked(hash))};
-        if (!lock_binds || !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, /*permit_bare_multisig=*/true, m_pool.m_dust_relay_feerate, reason)) {
-            return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
-        }
+        return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
     }
 
     if (m_pool.m_require_standard && !IsStandardSpecialTx(tx, reason)) {
