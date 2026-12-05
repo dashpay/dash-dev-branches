@@ -26,6 +26,10 @@ Once active:
   collateral's public key: from then
   on the collateral is protected by the rule and not by the hash of its key. The collateral
   must be an ordinary key address (P2PKH); a shared masternode has no address.
+- One operator lattice key is one masternode's: a transaction that would give a masternode a
+  key that another masternode of the list has is invalid (`bad-protx-dup-key`). An operator
+  of several masternodes makes a key for each, and a collateral that moves into a new
+  registration gets a new operator key.
 - Governance votes and triggers of a masternode with lattice keys carry lattice signatures, as
   does `mnauth` (`-masternodepqkey=<seed or file:path>` gives a masternode its operator's
   lattice key).
