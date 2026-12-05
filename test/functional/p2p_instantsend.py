@@ -24,7 +24,7 @@ from test_framework.messages import (
     tx_from_hex,
 )
 from test_framework.p2p import P2PInterface
-from test_framework.script_util import key_to_p2pk_script, keys_to_multisig_script
+from test_framework.script_util import keys_to_multisig_script
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
@@ -73,9 +73,9 @@ class InstantSendTest(DashTestFramework):
     def set_test_params(self):
         # One masternode with single-member quorums: this test is about InstantSend on the non-masternode
         # nodes, not about the quorums themselves
-        # Every node but the isolated one keeps develop's policy, under which a transaction creating a P2PK or bare
-        # multisig output is standard; the isolated node has this version's defaults.
-        develop_policy = ["-llmqtestinstantsenddip0024=llmq_test_instantsend", "-permitp2pk=1", "-permitbaremultisig=1"]
+        # Every node but the isolated one keeps develop's policy, under which a transaction creating a bare multisig
+        # output is standard; the isolated node has this version's defaults.
+        develop_policy = ["-llmqtestinstantsenddip0024=llmq_test_instantsend", "-permitbaremultisig=1"]
         self.set_dash_test_params(5, 1, [develop_policy, ["-llmqtestinstantsenddip0024=llmq_test_instantsend"]] + [develop_policy] * 3)
         self.set_dash_llmq_test_params(1, 1)
         # set sender,  receiver,  isolated nodes
@@ -98,7 +98,7 @@ class InstantSendTest(DashTestFramework):
         self.test_genesis_cycle_islock_isolated()
         self.test_cached_recsig_islock_isolated()
         self.test_provider_tx_not_locked()
-        for kind in ("p2pk", "bare-multisig"):
+        for kind in ("bare-multisig",):
             self.test_lock_binds_a_tx_this_policy_refuses(kind)
 
     def test_block_doublespend(self):
@@ -376,7 +376,7 @@ class InstantSendTest(DashTestFramework):
         node = self.nodes[0]
         isolated = self.nodes[self.isolated_idx]
         pubkey = bytes.fromhex(node.getaddressinfo(node.getnewaddress())['pubkey'])
-        script = key_to_p2pk_script(pubkey) if kind == "p2pk" else keys_to_multisig_script([pubkey], k=1)
+        script = keys_to_multisig_script([pubkey], k=1)
 
         def locked_tx():
             utxo = next(u for u in node.listunspent() if u['amount'] > 10)

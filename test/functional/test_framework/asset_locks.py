@@ -74,7 +74,7 @@ class AssetLocksMixin:
         remaining = sum(int(COIN * c['amount']) for c in coins) - tiny_amount - amount
 
         tx_output_ret = CTxOut(amount, CScript([OP_RETURN, b""]))
-        tx_output = CTxOut(remaining, key_to_p2pkh_script(pubkey))
+        tx_output = CTxOut(remaining, key_to_p2pk_script(pubkey))
 
         lock_tx = CTransaction()
         lock_tx.vin = inputs
@@ -91,12 +91,11 @@ class AssetLocksMixin:
         request_id_buf = ser_string(b"plwdtx") + struct.pack("<Q", index)
         return hash256(request_id_buf)[::-1].hex()
 
-    def create_assetunlock(self, index, withdrawal, pubkey=None, fee=tiny_amount, version=1, requested_height=None, p2pk=False):
+    def create_assetunlock(self, index, withdrawal, pubkey=None, fee=tiny_amount, version=1, requested_height=None):
         node_wallet = self.nodes[0]
         mninfo = self.mninfo
         assert_greater_than(int(withdrawal), fee)
-        script = key_to_p2pk_script(pubkey) if p2pk else key_to_p2pkh_script(pubkey)
-        tx_output = CTxOut(int(withdrawal) - fee, script)
+        tx_output = CTxOut(int(withdrawal) - fee, key_to_p2pk_script(pubkey))
 
         request_id = self.create_assetunlock_request_id(index)
 

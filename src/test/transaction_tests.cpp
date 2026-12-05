@@ -587,12 +587,6 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     g_bare_multi = false;
     CheckIsNotStandard(t, "bare-multisig");
     g_bare_multi = DEFAULT_PERMIT_BAREMULTISIG;
-
-    // Check P2PK outputs (standard only with permit_p2pk)
-    t.vout[0].scriptPubKey = GetScriptForRawPubKey(key.GetPubKey());
-    CheckIsNotStandard(t, "p2pk");
-    std::string reason;
-    BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, g_bare_multi, g_dust, reason, /*permit_p2pk=*/true));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

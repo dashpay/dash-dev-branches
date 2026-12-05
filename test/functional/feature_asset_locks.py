@@ -367,14 +367,6 @@ class AssetLocksTest(AssetLocksMixin, DashTestFramework):
         asset_unlock_tx_bad_sig.rehash()
         self.create_and_check_block([asset_unlock_tx_bad_sig], expected_error = "bad-assetunlock-not-verified")
 
-        self.log.info("An asset unlock paying P2PK stays valid (this fixture runs with -acceptnonstdtxn)")
-        asset_unlock_tx_p2pk = self.create_assetunlock(107, COIN, pubkey, p2pk=True)
-        self.check_mempool_result(tx=asset_unlock_tx_p2pk, result_expected={'allowed': True, 'fees': {'base': Decimal(str(tiny_amount / COIN))}})
-        p2pk_txid = self.send_tx(asset_unlock_tx_p2pk)
-        p2pk_block = self.generate(node, 1)[0]
-        assert p2pk_txid in node.getblock(p2pk_block)['tx']
-        self.validate_credit_pool_balance(locked - 3 * COIN)
-
     def test_withdrawal_limits(self, node_wallet, node, pubkey):
         self.log.info("Testing withdrawal limits before v22 'withdrawal fork'...")
         assert not softfork_active(node_wallet, 'withdrawals')

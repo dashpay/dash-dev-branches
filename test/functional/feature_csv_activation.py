@@ -105,7 +105,6 @@ class BIP68_112_113Test(BitcoinTestFramework):
             '-dip3params=2000:2000',
             '-testactivationheight=v20@2000',
             '-testactivationheight=mn_rr@2000',
-            '-permitp2pk',  # the RAW_P2PK MiniWallet pays to P2PK outputs
         ]]
         self.supports_cli = False
 
