@@ -151,7 +151,8 @@ UniValue CCbTx::ToJson() const
         if (nVersion >= CCbTx::Version::CLSIG_AND_BALANCE) {
             ret.pushKV("bestCLHeightDiff", bestCLHeightDiff);
             // The field of BLS12-381 as it is in the payload: zeros next to a ChainLock of another scheme
-            ret.pushKV("bestCLSignature", bestCLSignature.Get().ToString(BLSScheme::Basic));
+            const CBLSSignature& best_sig{bestCLSignature.Get()};
+            ret.pushKV("bestCLSignature", (best_sig.IsValid() && best_sig.IsBls24() ? CBLSSignature{} : best_sig).ToString(BLSScheme::Basic));
             ret.pushKV("creditPoolBalance", ValueFromAmount(creditPoolBalance));
             if (nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                 ret.pushKV("merkleRootAssetUnlocks", merkleRootAssetUnlocks.ToString());
