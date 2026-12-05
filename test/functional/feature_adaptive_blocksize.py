@@ -15,7 +15,6 @@ environment variable DEVELOP_DASHD) runs beside the others until the activation 
 from contextlib import nullcontext
 from decimal import Decimal
 import os
-import time
 
 from test_framework.blocksize import AdaptiveBlockSize, block_from_template, pad_tx_to, split_sizes
 from test_framework.messages import (
@@ -25,6 +24,7 @@ from test_framework.messages import (
     CTxOut,
     MSG_BLOCK,
     from_hex,
+    hash256,
     msg_block,
     msg_getdata,
     msg_headers,
@@ -71,6 +71,13 @@ class CompactBlockPeer(P2PInterface):
 
     def on_cmpctblock(self, message):
         self.compact_blocks.add(message.header_and_shortids.header.rehash())
+
+
+class NoVerackPeer(P2PInterface):
+    """A peer that sends its version and never completes the handshake."""
+
+    def on_version(self, message):
+        pass
 
 
 class AdaptiveBlockSizeTest(BitcoinTestFramework):
@@ -274,14 +281,18 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
                 p.wait_for_disconnect()
 
         self.log.info("Before the handshake a peer is held to the message limit of today; after it, to the chain's")
-        oversized = MAGIC_BYTES[self.chain] + b"block".ljust(12, b"\x00") + (3 * 1024 * 1024 + 1).to_bytes(4, "little") + bytes(4)
-        early = node.add_p2p_connection(P2PInterface(), send_version=False, wait_for_verack=False)
-        early.send_raw_message(oversized)
-        early.wait_for_disconnect()
-        late = node.add_p2p_connection(P2PInterface())
+        # A message of 3 MiB + 1 byte of a type the node does not know, which it reads and ignores.
+        # Sent as plain version 1 messages, whatever transport the test runs with.
+        payload = bytes(3 * 1024 * 1024 + 1)
+        oversized = MAGIC_BYTES[self.chain] + b"lane9".ljust(12, b"\x00") + len(payload).to_bytes(4, "little") + hash256(payload)[:4] + payload
+        early = node.add_p2p_connection(NoVerackPeer(), wait_for_verack=False, supports_v2_p2p=False)
+        early.wait_until(lambda: "version" in early.last_message)
+        with node.assert_debug_log(["Header error: Size too large (lane9, 3145729 bytes)"]):
+            early.send_raw_message(oversized[:24])
+            early.wait_for_disconnect()
+        late = node.add_p2p_connection(P2PInterface(), supports_v2_p2p=False)
         late.send_raw_message(oversized)
-        time.sleep(1)
-        assert late.is_connected
+        late.sync_with_ping(timeout=120)
         late.peer_disconnect()
         late.wait_for_disconnect()
         assert_equal(node.getblocksizeinfo()["maxmessagelength"], 12000000)
