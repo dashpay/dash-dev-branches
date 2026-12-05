@@ -91,6 +91,7 @@ class PlatformBanMessagesTest(DashTestFramework):
         stale = self.create_ban(self.mninfo[2], requested_height=node.getblockcount() + 110)
         for _ in range(4):
             self.mine_quorum(llmq_type_name='llmq_test_platform', llmq_type=106)
+        assert node.getblockcount() <= stale.requested_height
         self.generate(node, max(0, stale.requested_height - node.getblockcount()), sync_fun=self.no_op)
         assert node.getblockcount() - late.requested_height < 576
 
