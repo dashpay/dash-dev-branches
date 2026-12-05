@@ -113,10 +113,6 @@ static constexpr int RECENT_OBJECT_REQUEST_TTL_INTERVALS{2};
 static constexpr size_t MAX_RECENT_OBJECT_REQUESTS{256};
 /** How long to wait before downloading a transaction from an additional peer */
 static constexpr auto GETDATA_TX_INTERVAL{60s};
-/** How long a transaction that was refused for one of the mempool, and that the peers were told of, is kept for
- *  them to ask for (PeerManagerImpl::ProcessPeerTransaction), and how many bytes of such are kept */
-static constexpr auto CONFLICTING_SPEND_LIFE{2min};
-static constexpr size_t CONFLICTING_SPENDS_MAX_BYTES{20'000'000};
 /** Limit to avoid sending big packets. Not used in processing incoming GETDATA for compatibility */
 static const unsigned int MAX_GETDATA_SZ = 1000;
 
@@ -606,8 +602,7 @@ public:
 
     /** Overridden from CValidationInterface. */
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexConnected) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex, !m_recent_confirmed_transactions_mutex,
-                                 !m_conflicting_spends_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex, !m_recent_confirmed_transactions_mutex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_recent_confirmed_transactions_mutex);
     void UpdatedBlockTip(const CBlockIndex *pindexNew, const CBlockIndex *pindexFork, bool fInitialDownload) override
@@ -624,7 +619,7 @@ public:
     bool HasAllDesirableServiceFlags(ServiceFlags services) const override;
     bool ProcessMessages(CNode* pfrom, std::atomic<bool>& interrupt) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex, !m_recent_confirmed_transactions_mutex,
-                                 !m_most_recent_block_mutex, !m_conflicting_spends_mutex, g_msgproc_mutex);
+                                 !m_most_recent_block_mutex, g_msgproc_mutex);
     bool SendMessages(CNode* pto) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex, !m_recent_confirmed_transactions_mutex,
                                  !m_most_recent_block_mutex, g_msgproc_mutex);
@@ -652,7 +647,7 @@ public:
     void ProcessMessage(CNode& pfrom, const std::string& msg_type, DataStream& vRecv,
                         const std::chrono::microseconds time_received, const std::atomic<bool>& interruptMsgProc) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex, !m_recent_confirmed_transactions_mutex,
-                                 !m_most_recent_block_mutex, !m_conflicting_spends_mutex, g_msgproc_mutex);
+                                 !m_most_recent_block_mutex, g_msgproc_mutex);
     void UpdateLastBlockAnnounceTime(NodeId node, int64_t time_in_seconds) override;
     ServiceFlags GetDesirableServiceFlags(ServiceFlags services) const override;
     size_t GetRequestedObjectCount(NodeId nodeid) const override EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex);
@@ -696,15 +691,6 @@ public:
 
 private:
     void _RelayTransaction(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
-
-    /** ProcessTransaction of a transaction that a peer sent. If it was refused for a transaction of the mempool
-     *  and was the first to make that one contested (CTxMemPool::MarkContested), the peers are told of it, and
-     *  it is kept for them for CONFLICTING_SPEND_LIFE: those that have the transaction of the mempool learn the
-     *  same from it, and tell their peers. So the nodes that have one of two spends of an input know of the
-     *  other, and not only those with a peer that has it. A node relays one such transaction for each one of
-     *  its mempool. */
-    MempoolAcceptResult ProcessPeerTransaction(const CTransactionRef& tx)
-        EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex, !m_conflicting_spends_mutex);
 
     /** Ask peers that have a transaction in their inventory to relay it to us. */
     void AskPeersForTransaction(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
@@ -807,7 +793,7 @@ private:
      *                     will be empty.
      */
     bool ProcessOrphanTx(NodeId node_id)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex, !m_conflicting_spends_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
 
     /** Process a single headers message from a peer.
      *
@@ -1162,15 +1148,6 @@ private:
                                                 std::chrono::seconds average_interval);
 
 
-    //! The transactions that ProcessPeerTransaction told the peers of, with the time: CONFLICTING_SPENDS_MAX_BYTES
-    //! at most and for CONFLICTING_SPEND_LIFE, the oldest go first
-    Mutex m_conflicting_spends_mutex;
-    std::deque<std::pair<std::chrono::seconds, CTransactionRef>> m_conflicting_spends GUARDED_BY(m_conflicting_spends_mutex);
-    Uint256HashMap<CTransactionRef> m_conflicting_spends_by_txid GUARDED_BY(m_conflicting_spends_mutex);
-    size_t m_conflicting_spends_bytes GUARDED_BY(m_conflicting_spends_mutex){0};
-    //! Drops what is too old, and the oldest while there is more than `max_bytes`
-    void TrimConflictingSpends(std::chrono::seconds now, size_t max_bytes) EXCLUSIVE_LOCKS_REQUIRED(m_conflicting_spends_mutex);
-
     // All of the following cache a recent block, and are protected by m_most_recent_block_mutex
     Mutex m_most_recent_block_mutex;
     std::shared_ptr<const CBlock> m_most_recent_block GUARDED_BY(m_most_recent_block_mutex);
@@ -1218,11 +1195,10 @@ private:
 
     /** Determine whether or not a peer can request a transaction, and return it (or nullptr if not found or not allowed). */
     CTransactionRef FindTxForGetData(const Peer::TxRelay& tx_relay, const uint256& txid)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, !m_conflicting_spends_mutex, NetEventsInterface::g_msgproc_mutex);
+        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, NetEventsInterface::g_msgproc_mutex);
 
     void ProcessGetData(CNode& pfrom, Peer& peer, const std::atomic<bool>& interruptMsgProc)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, !m_conflicting_spends_mutex, peer.m_getdata_requests_mutex,
-                                 NetEventsInterface::g_msgproc_mutex)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_most_recent_block_mutex, peer.m_getdata_requests_mutex, NetEventsInterface::g_msgproc_mutex)
         LOCKS_EXCLUDED(::cs_main);
 
     /** Process a new block. Perform any post-processing housekeeping */
@@ -2857,45 +2833,6 @@ void PeerManagerImpl::_RelayTransaction(const uint256& txid)
     };
 }
 
-void PeerManagerImpl::TrimConflictingSpends(std::chrono::seconds now, size_t max_bytes)
-{
-    AssertLockHeld(m_conflicting_spends_mutex);
-    while (!m_conflicting_spends.empty() && (m_conflicting_spends_bytes > max_bytes ||
-                                             now - m_conflicting_spends.front().first >= CONFLICTING_SPEND_LIFE)) {
-        m_conflicting_spends_bytes -= m_conflicting_spends.front().second->GetTotalSize();
-        m_conflicting_spends_by_txid.erase(m_conflicting_spends.front().second->GetHash());
-        m_conflicting_spends.pop_front();
-    }
-}
-
-MempoolAcceptResult PeerManagerImpl::ProcessPeerTransaction(const CTransactionRef& tx)
-{
-    const uint64_t marks{m_mempool.ContestedMarks()};
-    MempoolAcceptResult result{m_chainman.ProcessTransaction(tx)};
-    if (m_mempool.ContestedMarks() == marks) return result;
-
-    const auto now{GetTime<std::chrono::seconds>()};
-    {
-        LOCK(m_conflicting_spends_mutex);
-        if (m_conflicting_spends_by_txid.try_emplace(tx->GetHash(), tx).second) {
-            m_conflicting_spends.emplace_back(now, tx);
-            m_conflicting_spends_bytes += tx->GetTotalSize();
-        }
-        TrimConflictingSpends(now, CONFLICTING_SPENDS_MAX_BYTES);
-    }
-    // Not with the transactions of the mempool, which are announced only while they are in it
-    const CInv inv{MSG_TX, tx->GetHash()};
-    READ_LOCK(m_peer_mutex);
-    for (auto& [_, peer] : m_peer_map) {
-        auto tx_relay{peer->GetTxRelay()};
-        if (!tx_relay) continue;
-        LOCK(tx_relay->m_tx_inventory_mutex);
-        if (tx_relay->m_next_inv_send_time == 0s || tx_relay->m_tx_inventory_known_filter.contains(inv.hash)) continue;
-        tx_relay->vInventoryOtherToSend.push_back(inv);
-    }
-    return result;
-}
-
 void PeerManagerImpl::RelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay)
 {
     if (proactive_relay) {
@@ -3152,13 +3089,6 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const Peer::TxRelay& tx_relay,
             auto it = m_most_recent_block_txs->find(txid);
             if (it != m_most_recent_block_txs->end()) return it->second;
         }
-    }
-
-    // Or one that this node told its peers of for the transaction of the mempool that it was refused for
-    {
-        LOCK(m_conflicting_spends_mutex);
-        TrimConflictingSpends(GetTime<std::chrono::seconds>(), CONFLICTING_SPENDS_MAX_BYTES);
-        if (const auto it{m_conflicting_spends_by_txid.find(txid)}; it != m_conflicting_spends_by_txid.end()) return it->second;
     }
 
     return {};
@@ -3599,7 +3529,7 @@ bool PeerManagerImpl::ProcessOrphanTx(NodeId node_id)
     CTransactionRef porphanTx = nullptr;
 
     while (CTransactionRef porphanTx = m_orphanage.GetTxToReconsider(node_id)) {
-        const MempoolAcceptResult result = ProcessPeerTransaction(porphanTx);
+        const MempoolAcceptResult result = m_chainman.ProcessTransaction(porphanTx);
         const TxValidationState& state = result.m_state;
         const Txid& orphanHash = porphanTx->GetHash();
 
@@ -5227,7 +5157,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             return;
         }
 
-        const MempoolAcceptResult result = ProcessPeerTransaction(ptx);
+        const MempoolAcceptResult result = m_chainman.ProcessTransaction(ptx);
         const TxValidationState& state = result.m_state;
 
         if (result.m_result_type == MempoolAcceptResult::ResultType::VALID) {

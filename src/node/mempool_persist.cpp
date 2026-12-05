@@ -130,21 +130,6 @@ bool LoadMempool(CTxMemPool& pool, const fs::path& load_path, Chainstate& active
                 if (pool.get(txid) != nullptr) pool.AddUnbroadcastTx(txid);
             }
         }
-
-        // The transactions of which another spend was seen (CTxMemPool::MarkContested): what the node knew of
-        // its transactions before it was stopped, it knows again. A file that a version before this one wrote
-        // ends here.
-        try {
-            std::set<uint256> contested_txids;
-            file >> contested_txids;
-            LOCK2(cs_main, pool.cs);
-            if (active_chainstate.m_chainman.ContestedSpendsNoted(active_chainstate.m_chain.Tip())) {
-                for (const uint256& txid : contested_txids) {
-                    if (pool.exists(txid)) pool.MarkContested(txid);
-                }
-            }
-        } catch (const std::ios_base::failure&) {
-        }
     } catch (const std::exception& e) {
         LogPrintf("Failed to deserialize mempool data on disk: %s. Continuing anyway.\n", e.what());
         return false;
@@ -161,7 +146,6 @@ bool DumpMempool(const CTxMemPool& pool, const fs::path& dump_path, FopenFn mock
     std::map<uint256, CAmount> mapDeltas;
     std::vector<TxMempoolInfo> vinfo;
     std::set<uint256> unbroadcast_txids;
-    std::set<uint256> contested_txids;
 
     static Mutex dump_mutex;
     LOCK(dump_mutex);
@@ -173,7 +157,6 @@ bool DumpMempool(const CTxMemPool& pool, const fs::path& dump_path, FopenFn mock
         }
         vinfo = pool.infoAll();
         unbroadcast_txids = pool.GetUnbroadcastTxs();
-        contested_txids = pool.GetContested();
     }
 
     auto mid = SteadyClock::now();
@@ -201,8 +184,6 @@ bool DumpMempool(const CTxMemPool& pool, const fs::path& dump_path, FopenFn mock
 
         LogPrintf("Writing %d unbroadcast transactions to disk.\n", unbroadcast_txids.size());
         file << unbroadcast_txids;
-        // Nothing where there is none: the file is then what a version without this writes
-        if (!contested_txids.empty()) file << contested_txids;
 
         if (!skip_file_commit && !FileCommit(file.Get()))
             throw std::runtime_error("FileCommit failed");

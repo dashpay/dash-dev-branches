@@ -759,13 +759,6 @@ private:
          * transactions (which may include its ancestors and/or descendants). */
         CFeeRate m_package_feerate{0};
 
-        /** Whether a conflict with the mempool may be noted of this transaction (AcceptSingleTransaction). */
-        bool m_may_contest{false};
-        /** The mempool transactions that this one spends an input of and of which no other spend is noted yet,
-         * where such spends are noted: PreChecks() lets the transaction go on then, and it is refused for the
-         * conflict at the end of the checks (RefuseConflicting). */
-        std::set<uint256> m_contests;
-
         const CTransactionRef& m_ptx;
         /** Txid. */
         const Txid& m_hash;
@@ -816,11 +809,6 @@ private:
     // PolicyScriptChecks(). This requires that all inputs either be in our
     // utxo set or in the mempool.
     bool ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
-
-    // The end of a transaction that went through the checks although it spends inputs of the pool's
-    // (Workspace::m_contests): those transactions are contested from now if it passed them all, and it is
-    // refused for the conflict, or for what makes it invalid.
-    MempoolAcceptResult RefuseConflicting(Workspace& ws, bool passed) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_pool.cs);
 
     // Try to add the transaction to the mempool, removing any conflicts first.
     // Returns true if the transaction is in the mempool after any size
@@ -887,20 +875,6 @@ bool MemPoolAccept::CheckSpecialTxForMempool(const CTransaction& tx, SpecialTxRu
     if (state.GetRejectReason() != "bad-assetunlock-too-old-quorum") return false;
     state = TxValidationState{};
     return check_at(chain[last_height], state);
-}
-
-//! The same transaction but for what unlocks its inputs: it moves the same coins to the same outputs, and whoever
-//! made the other can have made this one without a key
-static bool DiffersOnlyInScriptSigs(const CTransaction& a, const CTransaction& b)
-{
-    if (a.nVersion != b.nVersion || a.nType != b.nType || a.nLockTime != b.nLockTime || a.vout != b.vout ||
-        a.vExtraPayload != b.vExtraPayload || a.vin.size() != b.vin.size()) {
-        return false;
-    }
-    for (size_t i{0}; i < a.vin.size(); i++) {
-        if (a.vin[i].prevout != b.vin[i].prevout || a.vin[i].nSequence != b.vin[i].nSequence) return false;
-    }
-    return true;
 }
 
 bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
@@ -988,29 +962,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         m_pool.removeAssetUnlockConflicts(tx);
     } else {
         // Check for conflicts with in-memory transactions
-        std::optional<bool> notes_contested;
-        bool conflicts{false};
-        for (const CTxIn& txin : tx.vin) {
+        for (const CTxIn &txin : tx.vin)
+        {
             const CTransaction* ptxConflicting = m_pool.GetConflictTx(txin.prevout);
-            if (ptxConflicting == nullptr) continue;
-            if (!notes_contested) {
-                notes_contested = ws.m_may_contest && !args.m_test_accept &&
-                                  m_active_chainstate.m_chainman.ContestedSpendsNoted(m_active_chainstate.m_chain.Tip());
-            }
-            // Transaction conflicts with mempool and RBF doesn't exist in Dash.
-            if (!*notes_contested || DiffersOnlyInScriptSigs(tx, *ptxConflicting)) {
+            if (ptxConflicting)
+            {
+                // Transaction conflicts with mempool and RBF doesn't exist in Dash
                 return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
             }
-            conflicts = true;
-            if (!m_pool.IsContested(ptxConflicting->GetHash())) ws.m_contests.insert(ptxConflicting->GetHash());
-        }
-        // While members lock waiting transactions again, or will (ChainstateManager::ContestedSpendsNoted), the pool
-        // notes of its own transactions that another spend was offered (CTxMemPool::MarkContested), and the node
-        // tells its peers of that spend. Both only of a spend the node would have taken were its inputs free, so
-        // it goes through every check a transaction goes through and is refused at their end, at the cost of any
-        // transaction that is refused there; once per transaction of the pool, as the next one is refused here.
-        if (conflicts && ws.m_contests.empty()) {
-            return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
         }
     }
     m_view.SetBackend(m_viewmempool);
@@ -1516,32 +1475,6 @@ std::optional<MempoolAcceptResult> MemPoolAccept::TryAssetUnlockRefresh(const CT
     return MempoolAcceptResult::Success(vsize, fee, effective_feerate, single_txid);
 }
 
-MempoolAcceptResult MemPoolAccept::RefuseConflicting(Workspace& ws, bool passed)
-{
-    AssertLockHeld(cs_main);
-    AssertLockHeld(m_pool.cs);
-    // What is invalid in any chain costs its sender what it costs in any transaction, and what this node could
-    // not check is no conflict
-    if (!passed && (ws.m_state.IsError() || ws.m_state.GetResult() == TxValidationResult::TX_CONSENSUS)) {
-        return MempoolAcceptResult::Failure(ws.m_state);
-    }
-
-    // One that also spends what the pool's transaction makes can be in no chain
-    const bool spends_them{std::any_of(ws.m_ancestors.begin(), ws.m_ancestors.end(), [&ws](const auto& ancestor) {
-        return ws.m_contests.count(ancestor->GetTx().GetHash()) != 0;
-    })};
-    if (passed && !spends_them) {
-        for (const uint256& txid : ws.m_contests) {
-            LogPrint(BCLog::MEMPOOL, "%s spends an input of %s, which is in the mempool and is contested from now\n",
-                     ws.m_hash.ToString(), txid.ToString());
-            m_pool.MarkContested(txid);
-        }
-    }
-    TxValidationState state;
-    state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict", passed ? "" : ws.m_state.ToString());
-    return MempoolAcceptResult::Failure(state);
-}
-
 MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef& ptx, ATMPArgs& args)
 {
     auto start = Now<SteadyMilliseconds>();
@@ -1551,13 +1484,14 @@ MempoolAcceptResult MemPoolAccept::AcceptSingleTransaction(const CTransactionRef
     if (auto refresh_result = TryAssetUnlockRefresh(ptx, args)) return *refresh_result;
 
     Workspace ws(ptx);
-    ws.m_may_contest = true;
+
+    if (!PreChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
 
     // Perform the inexpensive checks first and avoid hashing and signature verification unless
     // those checks pass, to mitigate CPU exhaustion denial-of-service attacks.
-    const bool passed{PreChecks(args, ws) && PolicyScriptChecks(args, ws) && ConsensusScriptChecks(args, ws)};
-    if (!ws.m_contests.empty()) return RefuseConflicting(ws, passed);
-    if (!passed) return MempoolAcceptResult::Failure(ws.m_state);
+    if (!PolicyScriptChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
+
+    if (!ConsensusScriptChecks(args, ws)) return MempoolAcceptResult::Failure(ws.m_state);
 
     const CFeeRate effective_feerate{ws.m_modified_fees, static_cast<uint32_t>(ws.m_vsize)};
     const std::vector<uint256> single_txid{ws.m_ptx->GetHash()};
@@ -7169,18 +7103,6 @@ int ChainstateManager::InstantSendSwitchHeight(const CBlockIndex* known) const
 {
     if (GetConsensus().llmqTypeDIP0024InstantSendBls24 == Consensus::LLMQType::LLMQ_NONE) return 0;
     return Bls24SwitchHeight(known);
-}
-
-bool ChainstateManager::ContestedSpendsNoted(const CBlockIndex* tip) const
-{
-    const Consensus::Params& consensus{GetConsensus()};
-    if (tip == nullptr || !Consensus::IsBls24LLMQ(consensus.InstantSendType(/*bls24_signing=*/true)) ||
-        !DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) ||
-        !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_BLS24)) {
-        return false;
-    }
-    const int switch_height{InstantSendSwitchHeight(tip)};
-    return switch_height == 0 || tip->nHeight + 1 < switch_height + consensus.nBls24SwitchWindow;
 }
 
 static const std::string DB_BLS24_DECISION{"bls24_decision"};
