@@ -1297,6 +1297,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
     uint256 extra;
     {
         std::vector<uint256> places;
+        places.reserve(all.size());
         for (const uint256& txid : all)
             places.push_back(RelockWalk::Place(basis, txid));
         std::sort(places.begin(), places.end());
@@ -1796,6 +1797,7 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
         std::set<uint256> locked;
         const auto list = [&](size_t lights) {
             std::vector<std::pair<uint256, uint64_t>> listed;
+            listed.reserve(heavy.size() + lights);
             for (const uint256& txid : heavy)
                 listed.emplace_back(txid, 300);
             for (size_t i{0}; i < lights; i++) {
@@ -2860,6 +2862,7 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
         const auto announce = [&](NodeId peer, const std::vector<uint256>& hashes) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
             CNode* const node{connman->TestNodes().at(peer)};
             std::vector<CInv> invs;
+            invs.reserve(hashes.size());
             for (const uint256& hash : hashes)
                 invs.emplace_back(MSG_QUORUM_FINAL_COMMITMENT, hash);
             (void)connman->ReceiveMsgFrom(*node, NetMsg::Make(NetMsgType::INV, invs));

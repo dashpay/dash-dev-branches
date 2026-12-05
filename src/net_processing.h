@@ -147,8 +147,7 @@ public:
     /** Ask this peer for a transaction, as if it had announced it: the request is one of the node's requests for
      *  transactions, with their turn and with the limits of what one peer announces (as many kept for a peer, and
      *  the delay of a peer with many requests under way). Not all of what holds for an announcement: the peer is
-     *  asked as one that the node prefers, whoever it is, and a peer that is exempt from the delay by permission
-     *  has it. False if the peer has left. */
+     *  asked as one that the node prefers, whoever it is. False if the peer has left. */
     virtual bool PeerAskPeerForTransaction(NodeId peer, const uint256& txid) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;

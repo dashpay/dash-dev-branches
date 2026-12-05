@@ -105,6 +105,7 @@ struct Quorum {
             verification_vector.push_back(bls24::PublicKeyOf(coefficients.back().data()));
         }
         std::vector<const uint8_t*> pointers;
+        pointers.reserve(coefficients.size());
         for (const Secret& coefficient : coefficients) {
             pointers.push_back(coefficient.data());
         }
@@ -119,6 +120,7 @@ struct Quorum {
     bls24::G2 PublicKeyShare(size_t member) const
     {
         std::vector<const bls24::G2*> pointers;
+        pointers.reserve(verification_vector.size());
         for (const bls24::G2& coefficient : verification_vector) {
             pointers.push_back(&coefficient);
         }
@@ -138,6 +140,7 @@ void CheckRecovery(const Quorum& quorum, const std::vector<size_t>& signers, con
         ids.push_back(quorum.ids[member]);
     }
     std::vector<const bls24::G1*> pointers;
+    pointers.reserve(shares.size());
     for (const bls24::G1& share : shares) {
         pointers.push_back(&share);
     }
@@ -457,6 +460,7 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
             refused_shares.push_back(g1(refused["signature_shares"][i]));
         }
         std::vector<const bls24::G1*> refused_pointers;
+        refused_pointers.reserve(refused_shares.size());
         for (const bls24::G1& share : refused_shares) {
             refused_pointers.push_back(&share);
         }
@@ -862,6 +866,7 @@ BOOST_AUTO_TEST_CASE(aggregate_of_distinct_messages)
         aggregate.Add(bls24::Sign(secret.data(), hashes.back()));
     }
     std::vector<const bls24::G2*> pointers;
+    pointers.reserve(pks.size());
     for (const bls24::G2& pk : pks) pointers.push_back(&pk);
 
     BOOST_CHECK(bls24::VerifyAggregated(pointers, hashes, aggregate));
@@ -1017,6 +1022,7 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
         verification_vector.push_back(bls24::PublicKeyOf(coefficient.data()));
     }
     std::vector<const bls24::G2*> vvec_pointers;
+    vvec_pointers.reserve(verification_vector.size());
     for (const bls24::G2& coefficient : verification_vector) vvec_pointers.push_back(&coefficient);
     struct ShareVector {
         const char* id;
@@ -1183,6 +1189,7 @@ BOOST_AUTO_TEST_CASE(secret_arithmetic_at_the_edges)
             keys.push_back(bls24::PublicKeyOf(edges[i].data()));
         }
         std::vector<const bls24::G2*> vvec;
+        vvec.reserve(keys.size());
         for (const bls24::G2& key : keys) vvec.push_back(&key);
         for (const uint256& id : {id_one, id_max, id_random}) {
             Secret share;
@@ -1283,8 +1290,10 @@ BOOST_AUTO_TEST_CASE(no_share_for_id_zero)
     FastRandomContext rng{uint256{32}};
     Quorum quorum{rng, 3, 2};
     std::vector<const uint8_t*> coefficients;
+    coefficients.reserve(quorum.coefficients.size());
     for (const Secret& coefficient : quorum.coefficients) coefficients.push_back(coefficient.data());
     std::vector<const bls24::G2*> vvec;
+    vvec.reserve(quorum.verification_vector.size());
     for (const bls24::G2& coefficient : quorum.verification_vector) vvec.push_back(&coefficient);
 
     Secret share;
@@ -1344,6 +1353,7 @@ BOOST_AUTO_TEST_CASE(weighted_sum_of_many_points)
             expected.Add(multiple);
         }
         std::vector<const bls24::G2*> pointers;
+        pointers.reserve(points.size());
         for (const bls24::G2& point : points) pointers.push_back(&point);
         const bls24::G2 sum{bls24::WeightedSum(Span<const bls24::G2* const>{pointers}, factors)};
         BOOST_CHECK_MESSAGE(sum == expected, "sum of " << count << " points");
@@ -1640,6 +1650,7 @@ BOOST_AUTO_TEST_CASE(the_largest_quorum_fits_a_small_stack)
         if (i != 0) verification_vector.back().Mul(coefficients[i].data());
         factors.push_back(RandomSecret(rng));
     }
+    vector_pointers.reserve(verification_vector.size());
     for (const bls24::G2& point : verification_vector) {
         vector_pointers.push_back(&point);
     }
@@ -1651,6 +1662,7 @@ BOOST_AUTO_TEST_CASE(the_largest_quorum_fits_a_small_stack)
         shares.push_back(bls24::Sign(coefficients[i].data(), hash));
         ids.push_back(Id(i));
     }
+    share_pointers.reserve(shares.size());
     for (const bls24::G1& share : shares) {
         share_pointers.push_back(&share);
     }

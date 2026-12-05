@@ -301,6 +301,7 @@ std::array<ScalarBytes, 4> CheckField(const std::vector<ScalarBytes>& coefficien
     assert(out[2] == Remainder(WideOf(a), order));
 
     std::vector<const uint8_t*> pointers;
+    pointers.reserve(coefficients.size());
     ScalarBytes value{};
     for (const ScalarBytes& coefficient : coefficients) {
         pointers.push_back(coefficient.data());
@@ -363,6 +364,8 @@ FUZZ_TARGET(bls24_recover, .init = initialize_bls24)
 
     std::vector<bls24::G2> verification_vector;
     std::vector<const bls24::G2*> verification_pointers;
+    verification_vector.reserve(coefficients.size());
+    verification_pointers.reserve(coefficients.size());
     for (const ScalarBytes& coefficient : coefficients) {
         verification_vector.push_back(bls24::PublicKeyOf(coefficient.data()));
     }
@@ -523,6 +526,7 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
     }
     points.push_back(bls24::GeneratorOfG2());
     std::vector<const bls24::G2*> point_pointers;
+    point_pointers.reserve(points.size());
     for (const bls24::G2& point : points) {
         point_pointers.push_back(&point);
     }

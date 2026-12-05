@@ -393,6 +393,7 @@ void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
                                         TRANSACTION_PROVIDER_UPDATE_BLS24_KEY};
     const auto& consensus{m_chainman.GetConsensus()};
     const SpecialTxRules rules{GetSpecialTxRules(&tip, m_chainman)};
+    const auto& func{__func__};
     m_mempool->removeStaleSpecialTxs(operator_txs ? ALL : SIGNED_BY_QUORUMS, [&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         TxValidationState state;
         // A signal or an unlock is of the curve of the quorums that sign for its role. Whatever
@@ -414,7 +415,7 @@ void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
                 if (m_special_tx.CheckSpecialTx(tx, &tip, rules, CoinsTip(), /*check_sigs=*/false, state)) return false;
             } catch (const evo::LocalStateError& e) {
                 // What this node cannot judge stays where it is
-                LogPrintf("%s: %s\n", __func__, e.what());
+                LogPrintf("%s: %s\n", func, e.what());
                 return false;
             }
         }

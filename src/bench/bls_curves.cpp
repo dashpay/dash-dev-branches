@@ -268,6 +268,7 @@ void DkgDecodeContribution(benchmark::Bench& bench, BLSCurve curve, size_t size,
     Quorum quorum{curve, 0, threshold};
     const BLSScheme scheme{BLSSchemeOf(curve)};
     std::vector<std::vector<uint8_t>> encoded;
+    encoded.reserve(quorum.verification_vector.size());
     for (const CBLSPublicKey& coefficient : quorum.verification_vector) {
         encoded.push_back(coefficient.ToByteVector(scheme));
     }
