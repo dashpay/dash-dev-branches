@@ -48,7 +48,7 @@ static void ReadAdaptiveBlockSizeArgs(const ArgsManager& args,
         !read_field(1, parsed.ceiling_bytes) || !read_field(2, parsed.gamma_reciprocal) ||
         !read_field(3, parsed.theta_reciprocal) || !parsed.IsValid()) {
         throw std::runtime_error(strprintf("Invalid -adaptiveblocksize=<height>[:<ceiling>[:<gammareciprocal>[:<thetareciprocal>]]] (%s): "
-                                           "the height is at least 1, the ceiling is between 2000000 and %d bytes and the reciprocals are at least 1",
+                                           "the height is at least 1, the ceiling is between 2000000 and %d bytes and the reciprocals are at least 1 and not so large that the limit could never move",
                                            arg, Consensus::AdaptiveBlockSizeParams::MAX_CEILING_BYTES));
     }
     LogPrintf("Setting adaptive block size parameters to %s\n", arg);

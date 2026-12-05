@@ -42,6 +42,10 @@ bool AdaptiveBlockSizeParams::IsValid() const
     if (control_floor == 0 || buffer_floor == 0) return false;
     if (ceiling > (MAX_CEILING_BYTES << FRAC_BITS)) return false;
     if (ceiling < control_floor + buffer_floor) return false;
+    // A value whose smallest step rounds to nothing never moves: the control value has to rise
+    // under a block as large as itself, and the buffer has to decay
+    if (gamma_reciprocal > MulDiv(zeta - ZETA_DENOMINATOR, control_floor, ZETA_DENOMINATOR)) return false;
+    if (theta_reciprocal > buffer_floor) return false;
     return true;
 }
 
