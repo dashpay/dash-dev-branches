@@ -1161,6 +1161,33 @@ BOOST_AUTO_TEST_CASE(what_each_sign_of_a_second_signer_does)
               {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &copy);
     }
     {
+        // Numbers of states that no version writes, in two keys of a file, which add up around
+        // 2^64 to what the permit says: each is taken as "none left", and the sum is not the
+        // permit's
+        Pair pair{make(/*twin_before_signing=*/false)};
+        MockableData damaged{pair.holder->Records()};
+        int changed{0};
+        for (auto& [record_key, record_value] : damaged) {
+            DataStream key{Span{record_key}};
+            std::string type;
+            key >> type;
+            if (type != DBKeys::PQ_STATE || changed == 2) continue;
+            DataStream value{Span{record_value}};
+            PQKeyState state;
+            value >> state;
+            state.next += uint64_t{1} << 63;
+            DataStream written;
+            written << state;
+            record_value = SerializeData{written.begin(), written.end()};
+            ++changed;
+        }
+        BOOST_REQUIRE_EQUAL(changed, 2);
+        TestWallet copy{m_node.chain.get(), pair.holder->seed_byte, false, damaged, CopyOfPermitDir(pair.holder->permit_dir)};
+        check("numbers of states that add up to the permit's only around 2^64", pair, pair.signed_a,
+              {.ended = true, .another_signer = false, .evidence_key_reused = false, .signed_keys_reused = false}, &copy);
+        BOOST_CHECK(!Spend(copy.man, pair.signed_a, 9).IsStateful());
+    }
+    {
         // A copy made by backupwallet, wherever it is loaded
         Pair pair{make(/*twin_before_signing=*/false)};
         TestWallet backup{m_node.chain.get(), pair.holder->seed_byte, false, pair.holder->Records(), CopyOfPermitDir(pair.holder->permit_dir), /*is_copy=*/true};

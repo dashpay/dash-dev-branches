@@ -552,7 +552,13 @@ void PQScriptPubKeyMan::LoadKey(PQAddressType type, uint32_t index, const PQKeyR
 void PQScriptPubKeyMan::LoadState(PQAddressType type, uint32_t index, const PQKeyState& state)
 {
     LOCK(m_wallet_mutex);
-    m_states[{type, index}] = state;
+    PQKeyState& loaded{m_states[{type, index}]};
+    loaded = state;
+    // No version writes more than a key has states. A larger number says "none left" and no
+    // more, and is taken as that: the key signs without a state, the numbers of all keys add
+    // up without wrapping around, and a permit that was written for another sum does not
+    // match. A file that is damaged so stays one its coins can be moved from.
+    loaded.next = std::min(loaded.next, SHRINCS_CAPACITY);
 }
 
 void PQScriptPubKeyMan::LoadNextIndex(PQAddressType type, uint32_t next)
