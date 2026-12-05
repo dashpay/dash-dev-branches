@@ -231,6 +231,10 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
                     txinwitness.push_back(HexStr(item));
                 }
                 in.pushKV("txinwitness", txinwitness);
+            } else if (IsTxWitnessKnown() && txin.scriptSig.IsWitnessCommitment()) {
+                // The input commits to a witness and this copy does not have it: it is not the
+                // whole transaction, and cannot be sent or signed as it is
+                in.pushKV("witness_missing", true);
             }
 
             // Add address and value info if spentindex enabled

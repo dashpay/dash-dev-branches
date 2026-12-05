@@ -74,7 +74,7 @@ from test_framework.script import (
     pq_output_script,
 )
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error, p2p_port
 
 WINDOW = 10
 KEEP = 20  # blocks whose witnesses node 2 keeps
@@ -409,6 +409,7 @@ class PQWitnessTest(BitcoinTestFramework):
         self.signature_work_of_a_block()
         self.fees_follow_the_virtual_size()
         self.old_witnesses_are_dropped()
+        self.what_the_raw_topics_give()
         self.a_late_node_finds_the_witnesses()
         self.an_index_built_again()
 
@@ -646,12 +647,81 @@ class PQWitnessTest(BitcoinTestFramework):
         assert_equal(witness_stack(in_block["vin"][0]), whole.vin[0].scriptWitness.stack)
         # What is given back to a node in that form is not the transaction or the block
         assert_equal(keeper.testmempoolaccept([base])[0]["reject-reason"], "bad-witness-missing")
+        # and whoever decodes that form is told so
+        decoded = keeper.decoderawtransaction(base)
+        assert_equal(decoded["vin"][0]["witness_missing"], True)
+        assert "txinwitness" not in decoded["vin"][0]
+        assert "witness_missing" not in keeper.decoderawtransaction(whole.serialize().hex())["vin"][0]
+        assert "witness_missing" not in verbose["vin"][0]
         # A wallet shows what it holds as it holds it
         assert_equal(self.nodes[0].gettransaction(whole.hash)["hex"], whole.serialize().hex())
         self.restart_node(1, extra_args=self.extra_args[1])
         self.connect_nodes(0, 1)
         self.connect_nodes(1, 2)
         assert_equal(keeper.getrawtransaction(whole.hash), whole.serialize().hex())
+
+    def what_the_raw_topics_give(self):
+        node, keeper = self.nodes[:2]
+        try:
+            import zmq
+        except ImportError:
+            zmq = None
+        if zmq is None or not self.is_zmq_compiled():
+            self.log.info("ZMQ is not available: its raw topics are not tested")
+            return
+        self.log.info("The raw topics of ZMQ give the form that every parser reads, unless they are told to give witnesses")
+        addresses = [f"tcp://127.0.0.1:{p2p_port(self.num_nodes + 1 + i)}" for i in range(2)]
+        topics = [f"-zmqpubrawtx={addresses[0]}", f"-zmqpubrawblock={addresses[0]}"]
+        self.restart_node(0, extra_args=self.extra_args[0] + topics)
+        self.restart_node(1, extra_args=self.extra_args[1] + [t.replace(addresses[0], addresses[1]) for t in topics] + ["-zmqserialversion=1"])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+        self.connect_nodes(1, 2)
+        context = zmq.Context()
+        sockets = {}
+        for name, address in zip(("default", "witnesses"), addresses):
+            for topic in (b"rawtx", b"rawblock"):
+                socket = context.socket(zmq.SUB)
+                socket.setsockopt(zmq.SUBSCRIBE, topic)
+                socket.set(zmq.RCVTIMEO, 1000)
+                socket.connect(address)
+                sockets[name, topic] = socket
+
+        def received(socket, wanted):
+            """Read what was published until the wanted body comes."""
+            for _ in range(120):
+                try:
+                    _, body, _ = socket.recv_multipart()
+                except zmq.ZMQError:
+                    continue
+                if body == wanted:
+                    return True
+            return False
+
+        # A subscriber gets what is published after its connection is up: blocks are mined until each has one
+        for _ in range(30):
+            block = bytes.fromhex(node.getblock(self.mine()[0], 0))
+            if all(received(sockets[name, b"rawblock"], block) for name in ("default", "witnesses")):
+                break
+        else:
+            raise AssertionError("no block arrived at the subscribers")
+        tx = self.drop_spend(self.drop_coins(1, 1), 500, 1)
+        node.sendrawtransaction(tx.serialize().hex())
+        self.sync_mempools(self.net())
+        assert received(sockets["default", b"rawtx"], tx.serialize_without_witness())
+        assert received(sockets["witnesses", b"rawtx"], tx.serialize())
+        whole_block = from_hex(CBlock(), node.getblock(self.mine()[0], 0))
+        assert_greater_than(len(whole_block.serialize()), len(whole_block.serialize(with_witness=False)))
+        assert received(sockets["default", b"rawblock"], whole_block.serialize(with_witness=False))
+        assert received(sockets["witnesses", b"rawblock"], whole_block.serialize())
+        for socket in sockets.values():
+            socket.close(linger=0)
+        context.destroy(linger=0)
+        self.restart_node(0, extra_args=self.extra_args[0])
+        self.restart_node(1, extra_args=self.extra_args[1])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(0, 2)
+        self.connect_nodes(1, 2)
 
     def rest(self, node, path):
         url = urllib.parse.urlparse(node.url)
@@ -699,6 +769,7 @@ class PQWitnessTest(BitcoinTestFramework):
         assert_equal(old["size"], old["strippedsize"])
         in_block = next(tx for tx in old["tx"] if tx["txid"] == whole.hash)
         assert "txinwitness" not in in_block["vin"][0]
+        assert_equal(in_block["vin"][0]["witness_missing"], True)
         assert_equal(in_block["vin"][0]["scriptSig"]["hex"], whole.vin[0].scriptSig.hex())
         assert_equal(pruner.getrawtransaction(whole.hash), whole.serialize_without_witness().hex())
         assert_equal(keeper.getblock(old_hash, 1)["witnesses"], True)
