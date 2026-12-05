@@ -217,6 +217,7 @@ class PQRetiredLocksTest(DashTestFramework):
         bounty_txid = node.sendrawtransaction(funded)
         bounty_vout = next(o["n"] for o in node.decoderawtransaction(funded)["vout"] if o["scriptPubKey"]["hex"] == tripwire_script.hex())
         self.bounty = (bounty_txid, bounty_vout)
+        self.claim_hex = None
         coins = []
         for _ in range(3):
             pq_address, legacy_address = node.pqgetnewaddress(), node.getnewaddress()
@@ -250,18 +251,23 @@ class PQRetiredLocksTest(DashTestFramework):
                 return False
         self.wait_until(locked, timeout=60)
 
+    def tripwire_claim(self):
+        """The proof of the tripwire, made once: every branch that spends the bounty spends it with these bytes."""
+        if self.claim_hex is None:
+            tripwire_script = key_to_p2pkh_script(self.tripwire_key.get_pubkey().get_bytes())
+            claim = CTransaction()
+            claim.nVersion = 2
+            claim.vin = [CTxIn(COutPoint(int(self.bounty[0], 16), self.bounty[1]))]
+            claim.vout = [CTxOut(5 * COIN - 10000, tripwire_script)]
+            sighash, err = LegacySignatureHash(tripwire_script, claim, 0, SIGHASH_ALL)
+            assert err is None
+            claim.vin[0].scriptSig = CScript([self.tripwire_key.sign_ecdsa(sighash) + bytes([SIGHASH_ALL]), self.tripwire_key.get_pubkey().get_bytes()])
+            self.claim_hex = claim.serialize().hex()
+        return self.claim_hex
+
     def spend_tripwire(self, nodes=None):
         """The proof of the tripwire, sent and locked. The block that takes it makes a retirement foreseeable."""
-        node = self.nodes[0]
-        tripwire_script = key_to_p2pkh_script(self.tripwire_key.get_pubkey().get_bytes())
-        claim = CTransaction()
-        claim.nVersion = 2
-        claim.vin = [CTxIn(COutPoint(int(self.bounty[0], 16), self.bounty[1]))]
-        claim.vout = [CTxOut(5 * COIN - 10000, tripwire_script)]
-        sighash, err = LegacySignatureHash(tripwire_script, claim, 0, SIGHASH_ALL)
-        assert err is None
-        claim.vin[0].scriptSig = CScript([self.tripwire_key.sign_ecdsa(sighash) + bytes([SIGHASH_ALL]), self.tripwire_key.get_pubkey().get_bytes()])
-        self.wait_for_lock_on(nodes or self.nodes, node.sendrawtransaction(claim.serialize().hex()))
+        self.wait_for_lock_on(nodes or self.nodes, self.nodes[0].sendrawtransaction(self.tripwire_claim()))
 
     def pay_mixed(self, legacy_coin, pq_coin, address):
         node = self.nodes[0]
@@ -1413,9 +1419,59 @@ class PQRetiredLocksTest(DashTestFramework):
         self.mine(node)
         self.one_chain()
 
+    def a_branch_with_the_retirement_that_the_chain_left(self, coins):
+        node, late = self.nodes[0], self.nodes[REBUILT]
+        holders = [node] + self.nodes[2:]
+        self.log.info("A node mines a branch of its own that spends the tripwire, and a block at the retirement on it; the others have a longer branch without the tripwire")
+        # (no ChainLock decides between the branches)
+        self.without_chainlocks(True)
+        legacy_coin, pq_coin = coins[2]
+        # The block at the retirement spends the payment's post-quantum input otherwise. (The spend
+        # pays no fee and has an output below the dust limit: it is in no mempool when its block
+        # leaves the chain.)
+        raw = node.createrawtransaction([pq_coin], [{node.pqgetnewaddress(): Decimal(3) - Decimal("0.00000001")}, {node.getnewaddress(): Decimal("0.00000001")}])
+        respent = node.signrawtransactionwithwallet(raw)
+        assert respent["complete"]
+        self.cut_off(REBUILT)
+        payment = self.pay_mixed(legacy_coin, pq_coin, node.getnewaddress())
+        self.wait_for_lock_on(holders, payment)
+        payment_hex = node.getrawtransaction(payment)
+        lock_hex = node.getislocks([payment])[0]["hex"]
+        fork = late.getblockcount()
+        late.sendrawtransaction(self.tripwire_claim())
+        # (a miner takes a transaction without a lock when it has known it for ten minutes)
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(late, 1, sync_fun=self.no_op)
+        retirement = late.getpqinfo()["retirement_height"]
+        while late.getblockcount() < retirement - 1:
+            self.bump_mocktime(1)
+            self.generate(late, 1, sync_fun=self.no_op)
+        assert_equal(late.getpqinfo()["ecdsa_retired"], True)
+        self.bump_mocktime(1)
+        left = self.generateblock(late, late.getnewaddress(), [respent["hex"]], sync_fun=self.no_op)["hash"]
+        assert_equal(late.getblockcount(), retirement)
+
+        # The others' branch, one block longer, from where the node left them
+        for _ in range(retirement - fork + 1):
+            self.bump_mocktime(1)
+            block = self.generateblock(node, node.getnewaddress(), [], sync_fun=lambda: self.sync_blocks(holders))["hash"]
+            late.submitblock(node.getblock(block, 0))
+        assert_equal(late.getbestblockhash(), node.getbestblockhash())
+        assert_equal((late.getpqinfo()["active"], late.getpqinfo()["ecdsa_retired"]), (True, False))
+        assert_equal(next(tip["status"] for tip in late.getchaintips() if tip["hash"] == left), "valid-fork")
+
+        self.log.info("The lock of a payment with a legacy input reaches the node with its payment: the block at the retirement of the branch it left is not held against it")
+        late.sendrawtransaction(payment_hex)
+        self.send_lock(late, lock_hex, payment)
+        self.wait_until(lambda: self.is_locked(late, payment))
+        # (it would bind nothing in that block: it names a legacy output)
+        assert_equal(next(tip["status"] for tip in late.getchaintips() if tip["hash"] == left), "valid-fork")
+        assert f"invalidating block {left}" not in late.debug_log_path.read_text(encoding="utf-8")
+
     def a_reorganisation_across_the_retirement(self, coins):
         node, late = self.nodes[0], self.nodes[REBUILT]
         masternodes = self.nodes[2:]
+        self.a_branch_with_the_retirement_that_the_chain_left(coins)
         self.log.info("A payment with a legacy input is locked while one node is away, and kept out of blocks until the last block before the retirement")
         self.isolate_node(REBUILT)
         connected = [node] + masternodes
