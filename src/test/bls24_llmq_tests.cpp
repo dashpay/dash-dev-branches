@@ -2891,15 +2891,22 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
         const auto useless_2{commitment_of(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24, InsecureRand256())};
         BOOST_CHECK(asked(::SerializeHash(useful_1), ConnectionType::INBOUND, fresh_address()));
         BOOST_CHECK(asked(::SerializeHash(useless_1), ConnectionType::INBOUND, fresh_address()));
-        connman->TestNodes().at(relay)->vSendMsg.clear();
-        connman->TestNodes().at(free_sender)->vSendMsg.clear();
+        (void)requests(relay);
+        (void)requests(free_sender);
         announce(relay, {::SerializeHash(useful_2)});
         announce(free_sender, {::SerializeHash(useless_2)});
         BOOST_CHECK_EQUAL(requests(relay), 1U);
         BOOST_CHECK_EQUAL(requests(free_sender), 1U);
+        // A third peer announces the first peer's two as well, and is asked for them when the first has not
+        // answered for a while: it answers after the first, with what the node holds by then
+        const NodeId second_source{id};
+        BOOST_CHECK(asked(::SerializeHash(useful_1), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
+        announce(second_source, {::SerializeHash(useful_2)});
+        (void)requests(second_source);
         for (const auto* commitment : {&useful_1, &useful_2}) {
             BOOST_REQUIRE(held.AddMineableCommitment(*commitment));
             answer(relay, *commitment);
+            answer(second_source, *commitment);
         }
         for (const auto* commitment : {&useless_1, &useless_2})
             answer(free_sender, *commitment);
@@ -2909,23 +2916,32 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
         next_tip();
         for (int i{0}; i < 40; i++)
             (void)asked(new_commitment(), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/5);
-        std::vector<uint256> of_relay, of_free_sender;
+        std::vector<uint256> of_relay, of_free_sender, of_second_source;
         for (int i{0}; i < 5; i++) {
             of_relay.push_back(new_commitment());
             of_free_sender.push_back(new_commitment());
+            of_second_source.push_back(new_commitment());
         }
-        (void)requests(relay);
-        (void)requests(free_sender);
+        for (const NodeId peer : {relay, free_sender, second_source})
+            (void)requests(peer);
         announce(relay, of_relay);
         announce(free_sender, of_free_sender);
-        BOOST_CHECK_EQUAL(requests(relay), 0U);
-        BOOST_CHECK_EQUAL(requests(free_sender), 0U);
-        // The tip after: the peer with two commitments taken is asked for two before anybody, and has its turn
-        // with the 25 others for the rest; the other peer has that turn alone
+        announce(second_source, of_second_source);
+        for (const NodeId peer : {relay, free_sender, second_source})
+            BOOST_CHECK_EQUAL(requests(peer), 0U);
+        // The tip after: the peer whose two answers brought the node what it holds is asked for two before
+        // anybody, and has its turn with the others for the rest. The peer that answered for free has that
+        // turn alone, and so has the peer whose answers came second.
         next_tip();
-        const size_t relay_asked{requests(relay)}, free_asked{requests(free_sender)};
+        const size_t relay_asked{requests(relay)};
         BOOST_CHECK_MESSAGE(relay_asked >= 2 && relay_asked <= 3, relay_asked);
-        BOOST_CHECK_MESSAGE(free_asked <= 1, free_asked);
+        for (const NodeId peer : {free_sender, second_source}) {
+            const size_t peer_asked{requests(peer)};
+            BOOST_CHECK_MESSAGE(peer_asked <= 1, peer << " " << peer_asked);
+        }
+        // What was of no use from the one peer is not asked of another that connected to the node
+        BOOST_CHECK(!asked(::SerializeHash(useless_1), ConnectionType::INBOUND, fresh_address(), NetPermissionFlags::None, /*seconds=*/300));
+        BOOST_CHECK(asked(::SerializeHash(useless_1), ConnectionType::OUTBOUND_FULL_RELAY, fresh_address()));
     }
     SetMockTime(0);
 

@@ -915,7 +915,9 @@ private:
      *    whose answers this node took for mining: a peer has one credit for each such commitment and one less
      *    for each answer of no use and each request that brought nothing (COMMITMENT_CREDIT_MOST at most), and
      *    is asked for as many as it has credit at a tip before any peer is asked within its address's share.
-     *    An honest relay has credit from its first commitment on; a peer that answers for free has none.
+     *    An honest relay has credit from its first commitment on; a peer that answers for free has none. A
+     *    commitment gives one credit, to the peer whose answer was the first with it, and one that was of no
+     *    use from one peer is not asked of another that connected to this node.
      *  - A request to such a peer that brings nothing, because its time ran out or the peer said it has none,
      *    is counted against the peer's address, once for a commitment however many peers were asked for it.
      *    An honest peer has such requests: a commitment that was mined since, or that a better one of the same
@@ -937,8 +939,9 @@ private:
     //! that is of no use to this node, or with one that it holds for mining
     enum class CommitmentAnswer : uint8_t { NONE, NO_USE, TAKEN };
     void CommitmentRequestEnded(NodeId peer, const uint256& hash, CommitmentAnswer answer) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    //! What is known of a commitment that was announced and taken
-    enum class CommitmentSeen : uint8_t { ASKED, MISSED, TAKEN };
+    //! What is known of a commitment that was announced: a peer was asked for it, a request for it brought
+    //! nothing, an answer with it was of no use, or this node holds it for mining or has seen it mined
+    enum class CommitmentSeen : uint8_t { ASKED, MISSED, NO_USE, TAKEN };
     void CommitmentAnnounced(const uint256& hash, CommitmentSeen seen) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool CommitmentAddressComesLast(const CNetAddr& addr) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     static constexpr int COMMITMENTS_OF_INBOUND_PER_TIP{16};
@@ -6577,7 +6580,7 @@ void PeerManagerImpl::CommitmentAnnounced(const uint256& hash, CommitmentSeen se
 {
     const auto [it, inserted]{m_commitments_announced.try_emplace(hash, seen)};
     if (!inserted) {
-        if (seen != CommitmentSeen::ASKED) it->second = seen;
+        if (seen != CommitmentSeen::ASKED && it->second != CommitmentSeen::TAKEN) it->second = seen;
         return;
     }
     m_commitments_announced_order.push_back(hash);
@@ -6599,11 +6602,15 @@ bool PeerManagerImpl::TakesCommitmentAnnouncement(const CNode& peer, const uint2
     if (!llmq::GetBls24State(m_chainman, m_chainman.ActiveTip()).enabled) return true;
     m_commitments_counted = true;
     AskForKeptCommitments();
+    const bool counted{peer.IsInboundConn() && !peer.HasPermission(NetPermissionFlags::NoBan)};
     if (const auto it{m_commitments_announced.find(hash)}; it != m_commitments_announced.end()) {
-        // Another source of one that a peer was asked for; of one that this node took there is no need
-        return it->second != CommitmentSeen::TAKEN;
+        // Another source of one that a peer was asked for. Of one that this node took there is no need, and one
+        // that was of no use is the same bytes from whoever sends them: only a peer that the node chose is asked
+        // for it again, since the node may know more by now
+        if (it->second == CommitmentSeen::TAKEN) return false;
+        return it->second != CommitmentSeen::NO_USE || !counted;
     }
-    if (peer.IsInboundConn() && !peer.HasPermission(NetPermissionFlags::NoBan)) {
+    if (counted) {
         if (m_banman && m_banman->IsDiscouraged(peer.addr)) return false;
         KeptCommitments& kept{m_commitments_kept[peer.GetId()]};
         kept.addr = peer.addr;
@@ -6659,9 +6666,10 @@ void PeerManagerImpl::AskForKeptCommitments()
                     const auto seen{m_commitments_announced.find(hash)};
                     //! One that another peer was asked for since: this peer is another source of it
                     const bool known{seen != m_commitments_announced.end()};
-                    // What this node has got since, or took and saw mined, is not asked for
-                    if ((known && seen->second == CommitmentSeen::TAKEN) || commitments.HasMineableCommitment(hash) ||
-                        commitments.IsRefusedCommitment(hash)) {
+                    // What this node has got since, took and saw mined, or was sent and had no use for, is not
+                    // asked for
+                    if ((known && (seen->second == CommitmentSeen::TAKEN || seen->second == CommitmentSeen::NO_USE)) ||
+                        commitments.HasMineableCommitment(hash) || commitments.IsRefusedCommitment(hash)) {
                         continue;
                     }
                     WITH_LOCK(m_object_request_mutex,
@@ -6699,15 +6707,21 @@ void PeerManagerImpl::CommitmentRequestEnded(NodeId peer, const uint256& hash, C
     AssertLockHeld(::cs_main);
     const auto it{m_commitments_kept.find(peer)};
     if (answer == CommitmentAnswer::TAKEN) {
+        // The first answer with it has brought it: a second source of what the node holds has brought nothing
+        const auto seen{m_commitments_announced.find(hash)};
+        const bool first{seen == m_commitments_announced.end() || seen->second != CommitmentSeen::TAKEN};
         CommitmentAnnounced(hash, CommitmentSeen::TAKEN);
         if (it != m_commitments_kept.end()) {
             m_commitment_misses.erase(it->second.addr);
-            it->second.credit = std::min(it->second.credit + 1, COMMITMENT_CREDIT_MOST);
+            if (first) it->second.credit = std::min(it->second.credit + 1, COMMITMENT_CREDIT_MOST);
         }
         return;
     }
     if (it != m_commitments_kept.end() && it->second.credit > 0) --it->second.credit;
-    if (answer == CommitmentAnswer::NO_USE) return;
+    if (answer == CommitmentAnswer::NO_USE) {
+        CommitmentAnnounced(hash, CommitmentSeen::NO_USE);
+        return;
+    }
     // Only a commitment that was asked for by this rule, and once: the peers that are asked for it after the
     // first had none are one miss, and nothing is a miss of what this node took from another peer
     const auto seen{m_commitments_announced.find(hash)};

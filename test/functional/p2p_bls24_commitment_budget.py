@@ -251,6 +251,11 @@ class CommitmentBudgetTest(BitcoinTestFramework):
         # They are not scored for what they sent, and nothing of the other peer's was dropped
         assert all(peer.is_connected for peer in free)
         assert_equal(honest.asked_of(waiting), len(waiting))
+        # What one of them sent was of no use: the node does not ask another peer that connected to it for the same
+        sent = next(iter(free[0].asked))
+        honest.send_message(msg_inv([CInv(MSG_QUORUM_FINAL_COMMITMENT, sent)]))
+        self.new_tip(*free, honest)
+        assert_equal(honest.asked_of([sent]), 0)
 
         self.log.info("Twenty such connections from twenty addresses: a peer that has nothing against it is asked in turn with them")
         node.disconnect_p2ps()
