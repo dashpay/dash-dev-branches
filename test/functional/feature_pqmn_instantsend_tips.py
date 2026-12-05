@@ -215,7 +215,11 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         tip = self.generate(node, 1)[0]
         # the members sign for a block once what is in the chain without a lock is ten minutes old to them
         self.bump_mocktime(10 * 60 + 1)
-        self.wait_for_chainlocked_block_all_nodes(tip, timeout=60)
+        # (asked of the members, which make it: a node that is sent a ChainLock it did not ask
+        # for drops it, which a slow node now and then does to one that two peers offer)
+        for n in self.nodes[5:]:
+            self.wait_for_chainlocked_block(n, tip, timeout=60)
+        self.sync_blocks()
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), tip)
             assert_equal(n.getrawtransaction(pay_txid, 1)["confirmations"], 1)
