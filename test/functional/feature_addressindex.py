@@ -6,8 +6,20 @@
 #
 # Test addressindex generation and fetching
 #
+# Its last part covers the addresses of post-quantum outputs. --develop-dashd names a dashd of
+# develop: the node of that part whose chain does not schedule such outputs is then also run
+# with it, on the same data directory, and has to answer the same bytes.
+#
 
-from test_framework.address import address_to_scriptpubkey
+import base64
+import json
+import shutil
+import urllib.error
+import urllib.parse
+import urllib.request
+from decimal import Decimal
+
+from test_framework.address import address_to_scriptpubkey, program_to_witness
 from test_framework.messages import (
     COutPoint,
     CTransaction,
@@ -16,14 +28,32 @@ from test_framework.messages import (
     COIN,
 )
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.script_util import (
     keyhash_to_p2pkh_script,
     scripthash_to_p2sh_script,
 )
-from test_framework.util import assert_equal, assert_greater_than
+from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 from test_framework.wallet import MiniWallet, getnewdestination
 
+PQ_WINDOW = 10
+PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{PQ_WINDOW}:8"]
+ADDRESS_RPCS = ("getaddressbalance", "getaddressutxos", "getaddresstxids", "getaddressdeltas", "getaddressmempool")
+NO_BALANCE = {"balance": 0, "balance_immature": 0, "balance_spendable": 0, "received": 0}
+NOTHING = {"getaddressbalance": NO_BALANCE, "getaddressutxos": [], "getaddresstxids": [], "getaddressdeltas": [], "getaddressmempool": []}
+PQ_INDEX_REFUSED = ("%s: this index was written, for blocks in which post-quantum outputs are active, "
+                    "by a version that does not index them, or on a start without their schedule or with another")
+
+
+def without_time(entries):
+    return [{key: value for key, value in entry.items() if key != "timestamp"} for entry in entries]
+
+
 class AddressIndexTest(BitcoinTestFramework):
+    def add_options(self, parser):
+        parser.add_argument("--develop-dashd", dest="develop_dashd", default=None,
+                            help="A dashd of develop to compare the answers of a node without the post-quantum schedule with")
+
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 4
@@ -326,6 +356,7 @@ class AddressIndexTest(BitcoinTestFramework):
         assert_equal(len(mempool_deltas), 2)
 
         self.test_reorg_while_disabled()
+        self.test_post_quantum_addresses()
 
         self.log.info("Passed")
 
@@ -334,6 +365,12 @@ class AddressIndexTest(BitcoinTestFramework):
 
     def wait_index_synced(self, node):
         self.wait_until(lambda: node.getindexinfo()["addressindex"] == {"synced": True, "best_block_height": node.getblockcount()})
+
+    def wait_indexes_synced(self, nodes):
+        """A block that leaves the chain leaves the indexes after the call that took it away returns."""
+        for node in nodes:
+            self.wait_until(lambda: all(index == {"synced": True, "best_block_height": node.getblockcount()}
+                                        for name, index in node.getindexinfo().items() if name in ("addressindex", "spentindex")))
 
     def test_reorg_while_disabled(self):
         self.log.info("Test that blocks orphaned while the index was disabled are removed from it")
@@ -359,6 +396,461 @@ class AddressIndexTest(BitcoinTestFramework):
         assert_equal(node.getaddressbalance(new_address)["received"], paid)
         assert_equal(node.getaddressbalance(orphan_address)["received"], 0)
         assert_equal(node.getaddresstxids(orphan_address), [])
+
+    def answers(self, node, addresses, *, mempool=True):
+        query = {"addresses": addresses}
+        return {rpc: getattr(node, rpc)(query) for rpc in ADDRESS_RPCS if mempool or rpc != "getaddressmempool"}
+
+    def raw_answer(self, node, method, params):
+        """The bytes a node answers a request with."""
+        url = urllib.parse.urlparse(node.url)
+        credentials = base64.b64encode(f"{url.username}:{url.password}".encode()).decode()
+        request = urllib.request.Request(f"http://{url.hostname}:{url.port}/", headers={"Authorization": f"Basic {credentials}"},
+                                         data=json.dumps({"jsonrpc": "1.0", "id": "raw", "method": method, "params": params}).encode())
+        try:
+            with urllib.request.urlopen(request) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    def tx_position(self, node, txid, height):
+        return node.getblock(node.getblockhash(height))["tx"].index(txid)
+
+    def test_post_quantum_addresses(self):
+        if not self.is_wallet_compiled() or not self.is_sqlite_compiled():
+            self.log.info("Not testing post-quantum addresses: they are spent with a descriptor wallet")
+            return
+        node0, node1, node2, dormant = self.nodes
+        indexed = (node1, node2)
+        # A node that takes non-standard transactions takes an OP_2 <32 bytes> output before the activation
+        index_args = {1: ["-addressindex", "-acceptnonstdtxn=1"] + PQ_ARGS, 2: ["-addressindex", "-spentindex", "-acceptnonstdtxn=1"] + PQ_ARGS,
+                      3: ["-addressindex"] + PQ_ARGS}
+        # The node without the schedule follows until a block spends a post-quantum output: such a spend is not valid for it
+        following = [node0, node1, node2, dormant]
+        mining_address = self.wallet.get_address()
+        legacy_known = "yeMpGzMj3rhtnz48XsfpB8itPHhHtgxLc3"
+
+        def connect(*nodes):
+            for i in nodes:
+                self.connect_nodes(0, i)
+            self.sync_blocks(following)
+            for i in nodes:
+                self.wait_index_synced(self.nodes[i])
+
+        def mine(count=1):
+            hashes = self.generate(node0, count, sync_fun=self.no_op)
+            self.sync_blocks(following)
+            return hashes
+
+        connect(3)
+        legacy_before = self.answers(node1, [legacy_known], mempool=False)
+        assert_greater_than(legacy_before["getaddressbalance"]["received"], 0)
+
+        self.log.info("The schedule of post-quantum outputs comes to nodes whose index was built without it")
+        # The test has no wallet until here; from here the first node has one
+        self.restart_node(0, PQ_ARGS + ["-disablewallet=0", "-acceptnonstdtxn=1"])
+        self.restart_node(1, index_args[1])
+        self.restart_node(2, index_args[2])
+        connect(1, 2, 3)
+        self.wait_until(lambda: node2.getindexinfo()["spentindex"]["synced"])
+        # Nothing was rebuilt and nothing is different
+        assert_equal(self.answers(node1, [legacy_known], mempool=False), legacy_before)
+        assert_equal(node0.getpqinfo()["active"], False)
+
+        self.log.info("Before the activation an OP_2 <32 bytes> output is nobody's, in the index too")
+        root = bytes(range(32, 64))
+        script = "5220" + root.hex()
+        early = program_to_witness(2, root)
+        assert_equal(node0.validateaddress(early)["scriptPubKey"], script)
+        for node in indexed:
+            assert_equal(self.answers(node, [early]), NOTHING)
+        early_outputs = [self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(script), amount=COIN) for _ in range(2)]
+        self.sync_mempools([node0, node1, node2])
+        for node in indexed:
+            assert_equal(self.answers(node, [early]), NOTHING)
+        mine()
+        # Anyone can spend one, and one does
+        anyone = CTransaction()
+        anyone.nVersion = 2
+        anyone.vin = [CTxIn(COutPoint(int(early_outputs[0]["txid"], 16), early_outputs[0]["sent_vout"]))]
+        anyone.vout = [CTxOut(COIN - 10000, address_to_scriptpubkey(mining_address))]
+        self.generateblock(node0, mining_address, [anyone.serialize().hex()], sync_fun=lambda: self.sync_blocks(following))
+        for node in indexed:
+            assert_equal(self.answers(node, [early]), NOTHING)
+
+        self.log.info("From the activation on it is the output of an address")
+        for _ in range(4 * PQ_WINDOW):
+            if node0.getpqinfo()["active"]:
+                break
+            mine()
+        assert_equal(node0.getpqinfo()["active"], True)
+        activation_height = node0.getblockcount() + 1
+        # One wallet has the addresses, another pays them: the first spends only what the test tells it to
+        node0.createwallet(wallet_name="pq", descriptors=True)
+        node0.createwallet(wallet_name="payer", descriptors=True)
+        wallet = node0.get_wallet_rpc("pq")
+        payer = node0.get_wallet_rpc("payer")
+        # A wallet has an address once the next block may pay one. The last block before the
+        # activation is mined again, now with a payment to that address: an output of a block
+        # for which the outputs are not active, which its owner can spend once they are
+        old_address = wallet.pqgetnewaddress("", "slhdsa")
+        last_before = node0.getbestblockhash()
+        for node in following:
+            node.invalidateblock(last_before)
+        self.wait_indexes_synced(indexed)
+        assert_equal(node0.getpqinfo()["active"], False)
+        old = self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(node0.validateaddress(old_address)["scriptPubKey"]), amount=3 * COIN)
+        self.sync_mempools([node0, node1, node2])
+        for node in indexed:
+            assert_equal(self.answers(node, [old_address]), NOTHING)
+        mine()
+        assert_equal(node0.getpqinfo()["active"], True)
+        assert_equal(node0.getblockcount() + 1, activation_height)
+        assert_equal(node0.gettxout(old["txid"], old["sent_vout"])["scriptPubKey"]["address"], old_address)
+        for node in indexed:
+            assert_equal(self.answers(node, [old_address]), NOTHING)
+        # The output that an earlier block holds is described as the address's now. The index
+        # does not take it up: it holds what blocks from the activation on paid and spent, so
+        # that what it holds does not depend on when it was built.
+        left = early_outputs[1]
+        assert_equal(node0.gettxout(left["txid"], left["sent_vout"])["scriptPubKey"]["address"], early)
+        for node in indexed:
+            assert_equal(self.answers(node, [early]), NOTHING)
+        late = self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(script), amount=2 * COIN)
+        # An output of the activation block, which its owner spends later
+        first_address = wallet.pqgetnewaddress("", "shrincs")
+        first = self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(node0.validateaddress(first_address)["scriptPubKey"]), amount=5 * COIN)
+        self.sync_mempools([node0, node1, node2])
+        in_mempool = [{"address": early, "txid": late["txid"], "index": late["sent_vout"], "satoshis": 2 * COIN}]
+        for node in indexed:
+            assert_equal(without_time(node.getaddressmempool(early)), in_mempool)
+            # A string is one address in either case
+            assert_equal(without_time(node.getaddressmempool({"addresses": [early.upper()]})), in_mempool)
+        mine()
+        assert_equal(node0.getblockcount(), activation_height)
+        late_utxo = {"address": early, "txid": late["txid"], "outputIndex": late["sent_vout"], "script": script,
+                     "satoshis": 2 * COIN, "height": activation_height}
+        for node in indexed:
+            assert_equal(node.getaddressbalance(early), {"balance": 2 * COIN, "balance_immature": 0, "balance_spendable": 2 * COIN, "received": 2 * COIN})
+            assert_equal(node.getaddressutxos(early), [late_utxo])
+            assert_equal(node.getaddressutxos(early.upper()), [late_utxo])
+            assert_equal(node.getaddresstxids(early), [late["txid"]])
+            assert_equal(node.getaddressmempool(early), [])
+            assert_equal([(u["txid"], u["height"]) for u in node.getaddressutxos(first_address)], [(first["txid"], activation_height)])
+
+        self.log.info("An address of each type is paid")
+        self.wallet.send_to(from_node=node0, scriptPubKey=address_to_scriptpubkey(payer.getnewaddress()), amount=400 * COIN)
+        mine()
+        types = ("shrincs", "slhdsa", "hybrid", "fallback")
+        addresses = {t: wallet.pqgetnewaddress("", t) for t in types}
+        scripts = {t: node0.validateaddress(addresses[t])["scriptPubKey"] for t in types}
+        legacy = wallet.getnewaddress()
+        funded = {}
+        for n, t in enumerate(types):
+            txid = payer.sendtoaddress(addresses[t], 10 + n)
+            vout = next(o["n"] for o in payer.gettransaction(txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == addresses[t])
+            funded[t] = (txid, vout, (10 + n) * COIN)
+        both_txid = payer.sendmany("", {legacy: 3, addresses["shrincs"]: 4})
+        both_vout = next(o["n"] for o in payer.gettransaction(both_txid, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == addresses["shrincs"])
+        self.sync_mempools([node0, node1, node2])
+        for node in indexed:
+            for t in types:
+                txid, vout, amount = funded[t]
+                entries = [e for e in without_time(node.getaddressmempool(addresses[t])) if e["txid"] == txid]
+                assert_equal(entries, [{"address": addresses[t], "txid": txid, "index": vout, "satoshis": amount}])
+            assert_equal(len(node.getaddressmempool(addresses["shrincs"])), 2)
+            # Addresses of both kinds in one call
+            entries = without_time(node.getaddressmempool({"addresses": [legacy, addresses["shrincs"]]}))
+            assert_equal(sorted(e["address"] for e in entries if e["txid"] == both_txid), sorted([legacy, addresses["shrincs"]]))
+        mine()
+        fund_height = node0.getblockcount()
+        # and a block is mined to one
+        miner_address = wallet.pqgetnewaddress("", "hybrid")
+        coinbase_txid = node0.getblock(self.generatetoaddress(node0, 1, miner_address, sync_fun=lambda: self.sync_blocks(following))[0])["tx"][0]
+        for node in indexed:
+            mined = node.getaddressutxos(miner_address)
+            assert_equal([(u["txid"], u["height"]) for u in mined], [(coinbase_txid, fund_height + 1)])
+            reward = sum(u["satoshis"] for u in mined)
+            assert_greater_than(reward, 0)
+            assert_equal(node.getaddressbalance(miner_address), {"balance": reward, "balance_immature": reward, "balance_spendable": 0, "received": reward})
+
+        def utxo(t, txid, vout, amount):
+            return {"address": addresses[t], "txid": txid, "outputIndex": vout, "script": scripts[t], "satoshis": amount, "height": fund_height}
+
+        def delta(t, txid, index, amount, height):
+            return {"satoshis": amount, "txid": txid, "index": index, "blockindex": self.tx_position(node0, txid, height), "height": height, "address": addresses[t]}
+
+        for node in indexed:
+            for t in types[1:]:
+                txid, vout, amount = funded[t]
+                assert_equal(self.answers(node, [addresses[t]]), {
+                    "getaddressbalance": {"balance": amount, "balance_immature": 0, "balance_spendable": amount, "received": amount},
+                    "getaddressutxos": [utxo(t, txid, vout, amount)],
+                    "getaddresstxids": [txid],
+                    "getaddressdeltas": [delta(t, txid, vout, amount, fund_height)],
+                    "getaddressmempool": [],
+                })
+                in_range = {"addresses": [addresses[t]], "start": fund_height, "end": fund_height}
+                out_of_range = {"addresses": [addresses[t]], "start": fund_height + 1, "end": fund_height + 9}
+                assert_equal(node.getaddressdeltas(in_range), [delta(t, txid, vout, amount, fund_height)])
+                assert_equal(node.getaddresstxids(in_range), [txid])
+                assert_equal(node.getaddressdeltas(out_of_range), [])
+                assert_equal(node.getaddresstxids(out_of_range), [])
+            txid, vout, amount = funded["shrincs"]
+            assert_equal(node.getaddressbalance(addresses["shrincs"])["balance"], amount + 4 * COIN)
+            assert_equal(sorted(node.getaddressutxos(addresses["shrincs"]), key=lambda u: u["satoshis"]),
+                         [utxo("shrincs", both_txid, both_vout, 4 * COIN), utxo("shrincs", txid, vout, amount)])
+            assert_equal(sorted(node.getaddresstxids(addresses["shrincs"])), sorted([txid, both_txid]))
+
+            # Addresses of both kinds in one call: what each has alone, together
+            mixed = [legacy, addresses["slhdsa"], legacy_known, addresses["shrincs"], early]
+            alone = [self.answers(node, [address], mempool=False) for address in mixed]
+            together = self.answers(node, mixed, mempool=False)
+            assert_equal(together["getaddressbalance"], {key: sum(a["getaddressbalance"][key] for a in alone) for key in NO_BALANCE})
+            for rpc in ("getaddressutxos", "getaddressdeltas"):
+                assert_equal(sorted(together[rpc], key=json.dumps), sorted((entry for a in alone for entry in a[rpc]), key=json.dumps))
+            assert_equal(sorted(together["getaddresstxids"]), sorted({txid for a in alone for txid in a["getaddresstxids"]}))
+            assert_equal({d["address"] for d in together["getaddressdeltas"]}, set(mixed))
+        assert_equal(self.answers(node1, list(addresses.values())), self.answers(node2, list(addresses.values())))
+
+        fund_block = node0.getblockhash(fund_height)
+        self.log.info("A node whose chain does not schedule the outputs answers as it always did")
+        self.wait_index_synced(dormant)
+        strangers = (early, early.upper(), addresses["slhdsa"], {"addresses": [addresses["hybrid"]]}, {"addresses": [legacy, addresses["slhdsa"]]})
+        for rpc in ADDRESS_RPCS:
+            for params in strangers:
+                assert_raises_rpc_error(-5, "Invalid address", getattr(dormant, rpc), params)
+        for address in (legacy, legacy_known):
+            assert_equal(self.answers(dormant, [address], mempool=False), self.answers(node1, [address], mempool=False))
+        if self.options.develop_dashd:
+            requests = [(rpc, [params]) for rpc in ADDRESS_RPCS for params in strangers + (legacy, {"addresses": [legacy, legacy_known]})]
+            requests += [("help", [rpc]) for rpc in ADDRESS_RPCS]
+            requests += [("getindexinfo", []), ("getrawtransaction", [funded["slhdsa"][0], 1, fund_block]), ("getrawtransaction", [late["txid"], 1, node0.getblockhash(activation_height)])]
+            ours = [self.raw_answer(dormant, method, params) for method, params in requests]
+            assert_equal(ours[0], (500, b'{"result":null,"error":{"code":-5,"message":"Invalid address"},"id":"raw"}\n'))
+            this_dashd = dormant.binary
+            for binary in (self.options.develop_dashd, this_dashd):
+                self.stop_node(3)
+                dormant.binary = binary
+                dormant.args[0] = binary
+                # The same data directory, and the index in it
+                self.start_node(3, ["-addressindex"])
+                connect(3)
+                for request, answer in zip(requests, ours):
+                    assert_equal((request, self.raw_answer(dormant, *request)), (request, answer))
+            self.log.info(f"  {len(requests)} answers are the bytes that develop gives")
+
+        self.disconnect_nodes(0, 3)
+        following.remove(dormant)
+
+        self.log.info("An output of each type is spent, with the keys of its type")
+        sink = wallet.pqgetnewaddress("", "slhdsa")
+        fee = 100000
+        spends = {}
+        for t in types:
+            txid, vout, amount = funded[t]
+            raw = wallet.createrawtransaction([{"txid": txid, "vout": vout}], {sink: Decimal(amount - fee) / COIN})
+            signed = wallet.signrawtransactionwithwallet(raw)
+            assert signed["complete"], signed
+            spends[t] = node0.sendrawtransaction(signed["hex"])
+        # and the output of the block before the activation: its spend is under no address, as the output was
+        old_sink = payer.getnewaddress()
+        old_outpoint = {"txid": old["txid"], "index": old["sent_vout"]}
+        signed = wallet.signrawtransactionwithwallet(wallet.createrawtransaction([{"txid": old["txid"], "vout": old["sent_vout"]}], {old_sink: Decimal(3 * COIN - fee) / COIN}))
+        assert signed["complete"], signed
+        old_spend = node0.sendrawtransaction(signed["hex"])
+        # and the output of the activation block: its spend is the address's
+        first_sink = payer.getnewaddress()
+        signed = wallet.signrawtransactionwithwallet(wallet.createrawtransaction([{"txid": first["txid"], "vout": first["sent_vout"]}], {first_sink: Decimal(5 * COIN - fee) / COIN}))
+        assert signed["complete"], signed
+        first_spend = node0.sendrawtransaction(signed["hex"])
+        self.sync_mempools([node0, node1, node2])
+        for node in indexed:
+            assert_equal(self.answers(node, [old_address]), NOTHING)
+            assert_equal(without_time(node.getaddressmempool(old_sink)), [{"address": old_sink, "txid": old_spend, "index": 0, "satoshis": 3 * COIN - fee}])
+            assert_equal(without_time(node.getaddressmempool(first_address)),
+                         [{"address": first_address, "txid": first_spend, "index": 0, "satoshis": -5 * COIN, "prevtxid": first["txid"], "prevout": first["sent_vout"]}])
+        # The mempool's spent index keeps no spend of an output without an address, as before
+        assert_raises_rpc_error(-5, "Unable to get spent info", node2.getspentinfo, old_outpoint)
+        old_input = node2.getrawtransaction(old_spend, 1)["vin"][0]
+        assert "address" not in old_input and "valueSat" not in old_input
+        for node in indexed:
+            for t in types:
+                txid, vout, amount = funded[t]
+                entries = [e for e in without_time(node.getaddressmempool(addresses[t])) if e["txid"] == spends[t]]
+                assert_equal(entries, [{"address": addresses[t], "txid": spends[t], "index": 0, "satoshis": -amount, "prevtxid": txid, "prevout": vout}])
+            assert_equal(sorted(e["satoshis"] for e in node.getaddressmempool(sink)), sorted(funded[t][2] - fee for t in types))
+        for t in types:
+            txid, vout, amount = funded[t]
+            assert_equal(node2.getspentinfo({"txid": txid, "index": vout}), {"txid": spends[t], "index": 0, "height": -1})
+            spent_input = node2.getrawtransaction(spends[t], 1)["vin"][0]
+            assert_equal((spent_input["address"], spent_input["valueSat"]), (addresses[t], amount))
+        spend_block = mine()[0]
+        spend_height = node0.getblockcount()
+        for node in indexed:
+            for t in types[1:]:
+                txid, vout, amount = funded[t]
+                assert_equal(self.answers(node, [addresses[t]]), {
+                    "getaddressbalance": {"balance": 0, "balance_immature": 0, "balance_spendable": 0, "received": amount},
+                    "getaddressutxos": [],
+                    "getaddresstxids": [txid, spends[t]],
+                    "getaddressdeltas": [delta(t, txid, vout, amount, fund_height), delta(t, spends[t], 0, -amount, spend_height)],
+                    "getaddressmempool": [],
+                })
+            assert_equal(node.getaddressbalance(addresses["shrincs"]), {"balance": 4 * COIN, "balance_immature": 0, "balance_spendable": 4 * COIN, "received": 14 * COIN})
+            assert_equal(node.getaddressutxos(addresses["shrincs"]), [utxo("shrincs", both_txid, both_vout, 4 * COIN)])
+            assert_equal(node.getaddressbalance(sink)["balance"], sum(funded[t][2] - fee for t in types))
+            assert_equal(len(node.getaddressutxos(sink)), len(types))
+        for t in types:
+            txid, vout, amount = funded[t]
+            assert_equal(node2.getspentinfo({"txid": txid, "index": vout}), {"txid": spends[t], "index": 0, "height": spend_height})
+            spent_input = node2.getrawtransaction(spends[t], 1, spend_block)["vin"][0]
+            assert_equal((spent_input["address"], spent_input["valueSat"]), (addresses[t], amount))
+            spent_output = node2.getrawtransaction(txid, 1, fund_block)["vout"][vout]
+            assert_equal((spent_output["spentTxId"], spent_output["spentIndex"], spent_output["spentHeight"]), (spends[t], 0, spend_height))
+
+        assert_equal(node2.getspentinfo(old_outpoint), {"txid": old_spend, "index": 0, "height": spend_height})
+        old_input = node2.getrawtransaction(old_spend, 1, spend_block)["vin"][0]
+        assert_equal(("address" in old_input, old_input["valueSat"]), (False, 3 * COIN))
+        for node in indexed:
+            assert_equal(self.answers(node, [old_address]), NOTHING)
+            assert_equal(node.getaddressbalance(old_sink)["balance"], 3 * COIN - fee)
+            assert_equal(node.getaddressbalance(first_address), {"balance": 0, "balance_immature": 0, "balance_spendable": 0, "received": 5 * COIN})
+            assert_equal([(d["txid"], d["satoshis"], d["height"]) for d in node.getaddressdeltas(first_address)],
+                         [(first["txid"], 5 * COIN, activation_height), (first_spend, -5 * COIN, spend_height)])
+        spent_input = node2.getrawtransaction(first_spend, 1, spend_block)["vin"][0]
+        assert_equal((spent_input["address"], spent_input["valueSat"]), (first_address, 5 * COIN))
+
+        everything = list(addresses.values()) + [sink, early, legacy, legacy_known, old_address, old_sink, miner_address, first_address, first_sink]
+
+        def settled(node):
+            return {address: self.answers(node, [address], mempool=False) for address in everything}
+
+        final = settled(node1)
+        assert_equal(settled(node2), final)
+
+        self.log.info("A reorganisation takes the spends back, then the payments, and both return")
+        tip = node0.getbestblockhash()
+        for node in following:
+            node.invalidateblock(spend_block)
+        self.wait_indexes_synced(indexed)
+        for node in indexed:
+            for t in types[1:]:
+                txid, vout, amount = funded[t]
+                answer = self.answers(node, [addresses[t]])
+                assert_equal(answer["getaddressbalance"], {"balance": amount, "balance_immature": 0, "balance_spendable": amount, "received": amount})
+                assert_equal(answer["getaddressutxos"], [utxo(t, txid, vout, amount)])
+                assert_equal(answer["getaddresstxids"], [txid])
+                assert_equal(answer["getaddressdeltas"], [delta(t, txid, vout, amount, fund_height)])
+                # The spend waits in the mempool again
+                assert_equal(without_time(answer["getaddressmempool"]),
+                             [{"address": addresses[t], "txid": spends[t], "index": 0, "satoshis": -amount, "prevtxid": txid, "prevout": vout}])
+            assert_equal(self.answers(node, [sink], mempool=False), {rpc: NOTHING[rpc] for rpc in ADDRESS_RPCS[:-1]})
+            # The output that was never in the index is not put into it
+            assert_equal(self.answers(node, [old_address]), NOTHING)
+        assert_equal(node2.getspentinfo({"txid": funded["hybrid"][0], "index": funded["hybrid"][1]})["height"], -1)
+        for node in following:
+            node.invalidateblock(fund_block)
+        self.wait_indexes_synced(indexed)
+        for node in indexed:
+            for address in list(addresses.values()) + [miner_address]:
+                assert_equal(self.answers(node, [address], mempool=False), {rpc: NOTHING[rpc] for rpc in ADDRESS_RPCS[:-1]})
+        for node in following:
+            node.reconsiderblock(fund_block)
+        self.wait_until(lambda: all(node.getbestblockhash() == tip for node in following))
+        self.wait_indexes_synced(indexed)
+        for node in indexed:
+            assert_equal(settled(node), final)
+        assert_equal(node2.getspentinfo({"txid": funded["hybrid"][0], "index": funded["hybrid"][1]})["height"], spend_height)
+
+        self.log.info("A restart, a kill and a reindex leave the index as it is")
+        self.restart_node(1, index_args[1])
+        connect(1)
+        assert_equal(settled(node1), final)
+        # A killed node forgets the last blocks, and the index has what they held
+        payer.sendtoaddress(sink, 1)
+        mine(3)
+        self.wait_index_synced(node1)
+        final = settled(node2)
+        node1.kill_process()
+        self.start_node(1, index_args[1])
+        connect(1)
+        assert_equal(settled(node1), final)
+        self.restart_node(2, index_args[2] + ["-reindex"])
+        connect(2)
+        assert_equal(settled(node2), final)
+
+        self.log.info("With the schedule, an index that was written without it past the activation is refused, and rebuilt")
+        # The node that was left behind holds the blocks up to the payments, which are past the activation
+        self.stop_node(3)
+        dormant.assert_start_raises_init_error(index_args[3], PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
+        shutil.rmtree(dormant.chain_path / "indexes" / "addressindex")
+        self.start_node(3, index_args[3])
+        following.append(dormant)
+        connect(3)
+        assert_equal(settled(dormant), final)
+
+        self.log.info("So is one that a start without the schedule added a block to")
+        # A start without the schedule that adds nothing leaves it usable
+        self.restart_node(1, ["-addressindex"])
+        self.restart_node(1, index_args[1])
+        connect(1)
+        assert_equal(settled(node1), final)
+        self.restart_node(1, ["-addressindex"])
+        connect(1)
+        # A payment that is valid for a node without the schedule too
+        self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(scripts["slhdsa"]), amount=COIN)
+        mine()
+        self.wait_index_synced(node1)
+        final = settled(node2)
+        assert_equal(final[addresses["slhdsa"]]["getaddressbalance"]["balance"], COIN)
+        self.stop_node(1)
+        node1.assert_start_raises_init_error(index_args[1], PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(1, index_args[1] + ["-reindex"])
+        connect(1)
+        assert_equal(settled(node1), final)
+        assert_equal(settled(dormant), final)
+
+        self.log.info("And one from which this version took a block back that a start without the schedule added again")
+        last = node1.getbestblockhash()
+        self.disconnect_nodes(0, 1)
+        node1.invalidateblock(last)
+        self.wait_index_synced(node1)
+        self.restart_node(1, ["-addressindex"])
+        node1.reconsiderblock(last)
+        self.wait_until(lambda: node1.getbestblockhash() == last)
+        self.wait_index_synced(node1)
+        self.stop_node(1)
+        node1.assert_start_raises_init_error(index_args[1], PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
+        shutil.rmtree(node1.chain_path / "indexes" / "addressindex")
+        self.start_node(1, index_args[1])
+        connect(1)
+        assert_equal(settled(node1), final)
+
+        self.log.info("An index is refused under another schedule than the one it was written under")
+        self.stop_node(1)
+        never_active = ["-addressindex", f"-pqvbparams=pq:0:9999999999:1000000:{PQ_WINDOW}:8"]
+        node1.assert_start_raises_init_error(never_active, PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(1, index_args[1])
+        connect(1)
+        assert_equal(settled(node1), final)
+
+        self.log.info("The spent index is held to the same")
+        self.restart_node(2, ["-addressindex", "-spentindex"])
+        connect(2)
+        self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(scripts["hybrid"]), amount=COIN)
+        mine()
+        self.wait_indexes_synced([node2])
+        final = settled(node1)
+        self.stop_node(2)
+        for name in ("addressindex", "spentindex"):
+            node2.assert_start_raises_init_error(index_args[2], PQ_INDEX_REFUSED % name, match=ErrorMatch.PARTIAL_REGEX)
+            shutil.rmtree(node2.chain_path / "indexes" / name)
+        self.start_node(2, index_args[2])
+        connect(2)
+        self.wait_indexes_synced([node2])
+        assert_equal(settled(node2), final)
+        assert_equal(node2.getrawtransaction(spends["hybrid"], 1, spend_block)["vin"][0]["address"], addresses["hybrid"])
 
 
 if __name__ == '__main__':
