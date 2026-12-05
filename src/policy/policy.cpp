@@ -151,17 +151,6 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
     return true;
 }
 
-std::optional<std::string> GetWithheldReason(const CTransaction& tx, bool permit_bare_multisig, bool permit_p2pk)
-{
-    for (const CTxOut& txout : tx.vout) {
-        std::vector<std::vector<unsigned char>> solutions;
-        const TxoutType type{Solver(txout.scriptPubKey, solutions)};
-        if (type == TxoutType::MULTISIG && !permit_bare_multisig) return "bare-multisig";
-        if (type == TxoutType::PUBKEY && !permit_p2pk) return "p2pk";
-    }
-    return std::nullopt;
-}
-
 /**
  * Check transaction inputs to mitigate two
  * potential denial-of-service attacks:
@@ -178,6 +167,17 @@ std::optional<std::string> GetWithheldReason(const CTransaction& tx, bool permit
  * expensive-to-check-upon-redemption script like:
  *   DUP CHECKSIG DROP ... repeated 100 times... OP_1
  */
+std::optional<std::string> GetWithheldReason(const CTransaction& tx, bool permit_bare_multisig, bool permit_p2pk)
+{
+    for (const CTxOut& txout : tx.vout) {
+        std::vector<std::vector<unsigned char>> solutions;
+        const TxoutType type{Solver(txout.scriptPubKey, solutions)};
+        if (type == TxoutType::MULTISIG && !permit_bare_multisig) return "bare-multisig";
+        if (type == TxoutType::PUBKEY && !permit_p2pk) return "p2pk";
+    }
+    return std::nullopt;
+}
+
 bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 {
     if (tx.IsCoinBase())

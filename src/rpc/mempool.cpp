@@ -215,6 +215,14 @@ static RPCHelpMan testmempoolaccept()
                     continue;
                 }
                 const auto& tx_result = it->second;
+                if (const auto withheld{mempool.GetWithheldReason(*tx)}) {
+                    // This node would take it from a peer but sendrawtransaction refuses it (see BroadcastTransaction)
+                    result_inner.pushKV("allowed", false);
+                    result_inner.pushKV("reject-reason", *withheld);
+                    exit_early = true;
+                    rpc_result.push_back(result_inner);
+                    continue;
+                }
                 // Package testmempoolaccept doesn't allow transactions to already be in the mempool.
                 CHECK_NONFATAL(tx_result.m_result_type != MempoolAcceptResult::ResultType::MEMPOOL_ENTRY);
                 if (tx_result.m_result_type == MempoolAcceptResult::ResultType::VALID) {
@@ -222,12 +230,7 @@ static RPCHelpMan testmempoolaccept()
                     // Check that fee does not exceed maximum fee
                     const int64_t virtual_size = tx_result.m_vsize.value();
                     const CAmount max_raw_tx_fee = max_raw_tx_fee_rate.GetFee(virtual_size);
-                    if (const auto withheld{mempool.GetWithheldReason(*tx)}) {
-                        // Accepted from a peer, but sendrawtransaction refuses it (see BroadcastTransaction)
-                        result_inner.pushKV("allowed", false);
-                        result_inner.pushKV("reject-reason", *withheld);
-                        exit_early = true;
-                    } else if (max_raw_tx_fee && fee > max_raw_tx_fee) {
+                    if (max_raw_tx_fee && fee > max_raw_tx_fee) {
                         result_inner.pushKV("allowed", false);
                         result_inner.pushKV("reject-reason", "max-fee-exceeded");
                         exit_early = true;

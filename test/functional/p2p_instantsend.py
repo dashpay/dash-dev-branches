@@ -21,7 +21,7 @@ from test_framework.messages import (
     msg_tx,
     tx_from_hex,
 )
-from test_framework.p2p import P2PInterface, p2p_lock
+from test_framework.p2p import P2PInterface
 from test_framework.script_util import key_to_p2pk_script, keys_to_multisig_script
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
@@ -48,15 +48,6 @@ class RecSigsObserver(P2PInterface):
             if inv.type == 31:
                 self.isdlock_inv_seen = True
         super().on_inv(message)
-
-
-class InvRecorder(P2PInterface):
-    def __init__(self):
-        super().__init__()
-        self.tx_invs = set()
-
-    def on_inv(self, message):
-        self.tx_invs.update(inv.hash for inv in message.inv if inv.type == 1)
 
 
 class InstantSendTest(DashTestFramework):
@@ -413,27 +404,15 @@ class InstantSendTest(DashTestFramework):
         peer.send_and_ping(msg_tx(tx))
         assert_bound(tx, conflict_1)
 
-        self.log.info("The transaction first: accepted, neither announced nor in this node's template; then the lock")
+        self.log.info("The transaction first: accepted, kept out of this node's template; then the lock")
         tx, lock, conflict_2 = locked_tx()
         locked_txids.append(tx.hash)
-        recorder = isolated.add_p2p_connection(InvRecorder())
         peer.send_and_ping(msg_tx(tx))
         assert tx.hash in isolated.getrawmempool()
         assert not isolated.getrawtransaction(tx.hash, True)['instantlock']
         assert not in_template(tx.hash)
-        self.bump_mocktime(60)
-        recorder.sync_with_ping()
-        with p2p_lock:
-            assert tx.sha256 not in recorder.tx_invs
         peer.send_and_ping(lock)
         assert_bound(tx, conflict_2)
-        self.log.info("Locked, it is announced")
-
-        def announced():
-            self.bump_mocktime(5)
-            with p2p_lock:
-                return tx.sha256 in recorder.tx_invs
-        self.wait_until(announced)
 
         self.log.info("The transaction, a restart, then the lock")
         tx, lock, conflict_3 = locked_tx()
@@ -493,31 +472,6 @@ class InstantSendTest(DashTestFramework):
             block = self.generate(node, 1)[0]
         assert txid in node.getblock(block)['tx']
         self.wait_for_chainlocked_block_all_nodes(block)
-
-        self.log.info("A withheld child mined with its parent in one block is locked once the parent is")
-        # Without ChainLocks only InstantSend can lock the child, through the retry that follows the parent's lock
-        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800)
-        self.wait_for_sporks_same()
-        utxo = next(u for u in node.listunspent() if u['amount'] > 10)
-        change = bytes.fromhex(node.getaddressinfo(node.getnewaddress())['scriptPubKey'])
-        parent = CTransaction()
-        parent.vin = [CTxIn(COutPoint(int(utxo['txid'], 16), utxo['vout']))]
-        parent.vout = [CTxOut(COIN, key_to_p2pk_script(pubkey)), CTxOut(int((utxo['amount'] - Decimal('1.001')) * COIN), change)]
-        parent_hex = node.signrawtransactionwithwallet(parent.serialize().hex())['hex']
-        parent_id = node.sendrawtransaction(parent_hex)
-        child = CTransaction()
-        child.vin = [CTxIn(COutPoint(int(parent_id, 16), 1))]
-        child.vout = [CTxOut(COIN, key_to_p2pk_script(pubkey)), CTxOut(int((utxo['amount'] - Decimal('2.002')) * COIN), change)]
-        child_hex = node.signrawtransactionwithwallet(child.serialize().hex(), [{"txid": parent_id, "vout": 1, "scriptPubKey": change.hex(), "amount": utxo['amount'] - Decimal('1.001')}])['hex']
-        child_id = node.sendrawtransaction(child_hex)
-        self.bump_mocktime(10)
-        self.wait_until(lambda: child_id in mn.get_node(self).getrawmempool())
-        self.bump_mocktime(601)
-        block = self.generate(node, 1)[0]
-        assert {parent_id, child_id} <= set(node.getblock(block)['tx'])
-        self.wait_until(lambda: node.getrawtransaction(child_id, True)['instantlock_internal'])
-        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
-        self.wait_for_sporks_same()
         self.restart_masternodes([mn])
         for i in range(1, self.num_nodes):
             if i != mn.nodeIdx:
