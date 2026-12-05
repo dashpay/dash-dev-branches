@@ -56,8 +56,10 @@ bool UsesVotingKey(const CGovernanceVote& vote)
 // of small votes takes their room. An orphan vote is signed by its masternode (it is verified
 // before it is kept), and each masternode has a share of that cache which it cannot exceed,
 // so that one masternode, or a few, cannot fill it and have the votes of the others dropped.
+// The share is half the voting key's and half the operator key's: the two are held by
+// different people, and neither has the votes of the other refused by filling it.
 constexpr size_t MAX_ORPHAN_VOTES_FOR_LATTICE_SIG{16384};
-constexpr size_t MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE{64};
+constexpr size_t MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE_KEY{32};
 
 bool IsLatticeSigned(const CGovernanceVote& vote) { return vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE; }
 
@@ -65,11 +67,15 @@ bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, con
                       const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
 {
     if (IsLatticeSigned(orphan_vote.vote)) {
-        size_t of_masternode{0};
+        const bool by_voting_key{UsesVotingKey(orphan_vote.vote)};
+        size_t of_key{0};
         for (const auto& item : cache.GetItemList()) {
-            if (item.value.vote.GetMasternodeOutpoint() == orphan_vote.vote.GetMasternodeOutpoint()) ++of_masternode;
+            if (item.value.vote.GetMasternodeOutpoint() == orphan_vote.vote.GetMasternodeOutpoint() &&
+                UsesVotingKey(item.value.vote) == by_voting_key) {
+                ++of_key;
+            }
         }
-        if (of_masternode >= MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE) return false;
+        if (of_key >= MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE_KEY) return false;
     }
     const auto& parent = orphan_vote.vote.GetParentHash();
     if (const auto cached{cache.Find(parent, orphan_vote)}) {
