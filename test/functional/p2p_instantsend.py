@@ -9,12 +9,14 @@ from io import BytesIO
 
 from test_framework.messages import (
     COIN,
+    CInv,
     COutPoint,
     CRecoveredSig,
     CTransaction,
     CTxIn,
     CTxOut,
     hash256,
+    msg_inv,
     msg_isdlock,
     msg_qsendrecsigs,
     msg_qsigrec,
@@ -50,6 +52,20 @@ class RecSigsObserver(P2PInterface):
         super().on_inv(message)
 
 
+class TxServer(P2PInterface):
+    """Peer that hands out the transactions it was given when the node asks for them."""
+
+    def __init__(self):
+        super().__init__()
+        self.txs = {}
+        self.serve = True
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if self.serve and inv.hash in self.txs:
+                self.send_message(msg_tx(self.txs[inv.hash]))
+
+
 class InstantSendTest(DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
@@ -57,9 +73,8 @@ class InstantSendTest(DashTestFramework):
     def set_test_params(self):
         # One masternode with single-member quorums: this test is about InstantSend on the non-masternode
         # nodes, not about the quorums themselves
-        # Every node but the isolated one keeps the policy of earlier versions, which relays, mines and locks a
-        # transaction creating a P2PK or bare multisig output; the isolated node has this version's defaults, which
-        # accept such a transaction but withhold it.
+        # Every node but the isolated one keeps develop's policy, under which a transaction creating a P2PK or bare
+        # multisig output is standard; the isolated node has this version's defaults.
         develop_policy = ["-llmqtestinstantsenddip0024=llmq_test_instantsend", "-permitp2pk=1", "-permitbaremultisig=1"]
         self.set_dash_test_params(5, 1, [develop_policy, ["-llmqtestinstantsenddip0024=llmq_test_instantsend"]] + [develop_policy] * 3)
         self.set_dash_llmq_test_params(1, 1)
@@ -84,8 +99,7 @@ class InstantSendTest(DashTestFramework):
         self.test_cached_recsig_islock_isolated()
         self.test_provider_tx_not_locked()
         for kind in ("p2pk", "bare-multisig"):
-            self.test_lock_binds_a_withheld_tx(kind)
-        self.test_masternode_does_not_lock_a_withheld_tx_from_the_mempool()
+            self.test_lock_binds_a_tx_this_policy_refuses(kind)
 
     def test_block_doublespend(self):
         sender = self.nodes[self.sender_idx]
@@ -357,8 +371,8 @@ class InstantSendTest(DashTestFramework):
         self.wait_until(lambda: all(n.getrawtransaction(child_id, True)["instantlock_internal"] for n in self.nodes))
         assert_equal(node.getbestblockhash(), block_hash)
 
-    def test_lock_binds_a_withheld_tx(self, kind):
-        self.log.info(f"A lock binds a transaction whose output ({kind}) this version accepts but withholds")
+    def test_lock_binds_a_tx_this_policy_refuses(self, kind):
+        self.log.info(f"A lock binds a transaction whose output ({kind}) this version alone refuses to relay")
         node = self.nodes[0]
         isolated = self.nodes[self.isolated_idx]
         pubkey = bytes.fromhex(node.getaddressinfo(node.getnewaddress())['pubkey'])
@@ -371,7 +385,6 @@ class InstantSendTest(DashTestFramework):
             tx.vout = [CTxOut(COIN, script), CTxOut(int((utxo['amount'] - Decimal('1.001')) * COIN), bytes.fromhex(utxo['scriptPubKey']))]
             signed = tx_from_hex(node.signrawtransactionwithwallet(tx.serialize().hex())['hex'])
             signed.rehash()
-            # Refused from a local submission, which this node would not relay
             assert_equal(isolated.testmempoolaccept([signed.serialize().hex()])[0]['reject-reason'], kind)
             txid = node.sendrawtransaction(signed.serialize().hex())
             self.wait_for_instantlock(txid, nodes=[n for n in self.nodes if n is not isolated])
@@ -381,16 +394,13 @@ class InstantSendTest(DashTestFramework):
                 [{"txid": utxo['txid'], "vout": utxo['vout']}], {node.getnewaddress(): utxo['amount'] - Decimal('0.01')}))['hex']
             return signed, lock, conflict
 
-        def in_template(txid):
-            # A template is reused for five seconds unless the mempool changed, and a lock does not change it
-            self.bump_mocktime(6)
-            return txid in [t['hash'] for t in isolated.getblocktemplate()['transactions']]
+        def server():
+            peer = isolated.add_p2p_connection(TxServer())
+            return peer
 
         def assert_bound(tx, conflict):
             self.wait_until(lambda: tx.hash in isolated.getrawmempool() and isolated.getrawtransaction(tx.hash, True)['instantlock'], timeout=20)
             assert_equal(isolated.testmempoolaccept([conflict])[0]['reject-reason'], 'tx-txlock-conflict')
-            # Locked, it is relayed and mined like any other transaction
-            assert in_template(tx.hash)
 
         self.isolate_node(self.isolated_idx)
         isolated.setnetworkactive(True)
@@ -398,35 +408,42 @@ class InstantSendTest(DashTestFramework):
         self.log.info("The lock first, then the transaction")
         tx, lock, conflict_1 = locked_tx()
         locked_txids = [tx.hash]
-        peer = isolated.add_p2p_connection(P2PInterface())
+        peer = server()
         with isolated.assert_debug_log([f"ProcessInstantSendLock -- txid={tx.hash}"], timeout=20):
             peer.send_and_ping(lock)
         peer.send_and_ping(msg_tx(tx))
         assert_bound(tx, conflict_1)
 
-        self.log.info("The transaction first: accepted, kept out of this node's template; then the lock")
+        self.log.info("The transaction first (refused, and in the recent-rejects filter), then the lock")
         tx, lock, conflict_2 = locked_tx()
         locked_txids.append(tx.hash)
-        peer.send_and_ping(msg_tx(tx))
-        assert tx.hash in isolated.getrawmempool()
-        assert not isolated.getrawtransaction(tx.hash, True)['instantlock']
-        assert not in_template(tx.hash)
+        peer.txs[tx.sha256] = tx
+        with isolated.assert_debug_log([kind]):
+            peer.send_and_ping(msg_tx(tx))
+        assert tx.hash not in isolated.getrawmempool()
         peer.send_and_ping(lock)
         assert_bound(tx, conflict_2)
 
-        self.log.info("The transaction, a restart, then the lock")
+        self.log.info("The transaction first, the lock still waiting for it at a restart, then both offered again")
         tx, lock, conflict_3 = locked_tx()
         locked_txids.append(tx.hash)
+        peer.serve = False
         peer.send_and_ping(msg_tx(tx))
-        isolated.disconnect_p2ps()
+        peer.send_and_ping(lock)
+        assert isolated.getislocks([tx.hash])[0] == "None"
         self.restart_node(self.isolated_idx)
         force_finish_mnsync(isolated)
-        assert tx.hash in isolated.getrawmempool()
-        peer = isolated.add_p2p_connection(P2PInterface())
-        peer.send_and_ping(lock)
+        assert_equal(isolated.testmempoolaccept([tx.serialize().hex()])[0]['reject-reason'], kind)
+        peer = server()
+        peer.txs[tx.sha256] = tx
+        with isolated.assert_debug_log([f"ProcessInstantSendLock -- txid={tx.hash}"], timeout=20):
+            peer.send_and_ping(lock)
+        peer.send_and_ping(msg_inv([CInv(1, tx.sha256)]))
+        # Announcements from inbound peers are requested after a delay
+        self.bump_mocktime(10)
         assert_bound(tx, conflict_3)
 
-        self.log.info("A restart keeps the bound transactions: the reloaded mempool accepts them again")
+        self.log.info("A restart keeps the bound transactions: the reloaded mempool passes them again")
         isolated.disconnect_p2ps()
         self.restart_node(self.isolated_idx)
         force_finish_mnsync(isolated)
@@ -446,36 +463,6 @@ class InstantSendTest(DashTestFramework):
         assert_equal(node.getbestblockhash(), block)
         self.generate(node, 1)
         assert_equal(isolated.getbestblockhash(), node.getbestblockhash())
-
-    def test_masternode_does_not_lock_a_withheld_tx_from_the_mempool(self):
-        self.log.info("A masternode with the default policy does not lock such a transaction until it is mined")
-        node = self.nodes[0]
-        mn = self.mninfo[0]
-        self.restart_masternodes([mn], extra_args=["-permitp2pk=0", "-permitbaremultisig=0"])
-        for i in range(1, self.num_nodes):
-            if i != mn.nodeIdx:
-                self.connect_nodes(i, mn.nodeIdx)
-        utxo = next(u for u in node.listunspent() if u['amount'] > 10)
-        pubkey = bytes.fromhex(node.getaddressinfo(node.getnewaddress())['pubkey'])
-        tx = CTransaction()
-        tx.vin = [CTxIn(COutPoint(int(utxo['txid'], 16), utxo['vout']))]
-        tx.vout = [CTxOut(COIN, key_to_p2pk_script(pubkey)), CTxOut(int((utxo['amount'] - Decimal('1.001')) * COIN), bytes.fromhex(utxo['scriptPubKey']))]
-        raw = node.signrawtransactionwithwallet(tx.serialize().hex())['hex']
-        with mn.get_node(self).assert_debug_log(["not locked from the mempool (p2pk)"], timeout=20):
-            txid = node.sendrawtransaction(raw)
-            self.bump_mocktime(10)
-            self.wait_until(lambda: txid in mn.get_node(self).getrawmempool())
-        assert not node.getrawtransaction(txid, True)['instantlock_internal']
-        self.log.info("Mined, it is signed for retroactively, and the block is ChainLocked")
-        self.bump_mocktime(601)
-        with mn.get_node(self).assert_debug_log([f"txid={txid}: trying to vote on input", "fRetroactive=1"], timeout=20):
-            block = self.generate(node, 1)[0]
-        assert txid in node.getblock(block)['tx']
-        self.wait_for_chainlocked_block_all_nodes(block)
-        self.restart_masternodes([mn])
-        for i in range(1, self.num_nodes):
-            if i != mn.nodeIdx:
-                self.connect_nodes(i, mn.nodeIdx)
 
 if __name__ == '__main__':
     InstantSendTest().main()

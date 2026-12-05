@@ -676,9 +676,6 @@ public:
 
 private:
     void _RelayTransaction(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs_main, !m_peer_mutex);
-    /** A transaction this node accepted but neither announces nor serves (CTxMemPool::GetWithheldReason), unless it
-     *  is InstantSend-locked */
-    bool IsWithheld(const CTransaction& tx) const;
 
     /** Ask peers that have a transaction in their inventory to relay it to us. */
     void AskPeersForTransaction(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
@@ -2748,14 +2745,8 @@ void PeerManagerImpl::RelayTransaction(const uint256& txid)
     WITH_LOCK(cs_main, _RelayTransaction(txid));
 }
 
-bool PeerManagerImpl::IsWithheld(const CTransaction& tx) const
-{
-    return m_mempool.GetWithheldReason(tx).has_value() && !m_isman.IsLocked(tx.GetHash());
-}
-
 void PeerManagerImpl::_RelayTransaction(const uint256& txid)
 {
-    if (const auto tx = m_mempool.get(txid); tx && IsWithheld(*tx)) return;
     const CInv inv{m_dstxman.GetDSTX(txid) ? MSG_DSTX : MSG_TX, txid};
     READ_LOCK(m_peer_mutex);
     for(auto& it : m_peer_map) {
@@ -3012,7 +3003,7 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const Peer::TxRelay& tx_relay,
             txinfo = m_mempool.info_for_relay(unlock_tx->GetHash(), tx_relay.m_last_inv_sequence);
         }
     }
-    if (txinfo.tx && !IsWithheld(*txinfo.tx)) {
+    if (txinfo.tx) {
         return std::move(txinfo.tx);
     }
 
@@ -6756,7 +6747,6 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                 for (const auto& txinfo : vtxinfo) {
                     const uint256& hash = txinfo.tx->GetHash();
                     tx_relay->m_tx_inventory_to_send.erase(hash);
-                    if (IsWithheld(*txinfo.tx)) continue;
                     if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(*txinfo.tx)) continue;
 
                     auto [nInvType, announce_hash] = GetTxAnnouncement(*txinfo.tx, pto->GetCommonVersion());
@@ -6818,7 +6808,7 @@ bool PeerManagerImpl::SendMessages(CNode* pto)
                     tx_relay->m_tx_inventory_to_send.erase(it);
                     // Not in the mempool anymore? don't bother sending it.
                     auto txinfo = m_mempool.info(hash);
-                    if (!txinfo.tx || IsWithheld(*txinfo.tx)) {
+                    if (!txinfo.tx) {
                         continue;
                     }
                     auto [nInvType, announce_hash] = GetTxAnnouncement(*txinfo.tx, pto->GetCommonVersion());

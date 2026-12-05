@@ -20,7 +20,6 @@
 #include <logging.h>
 #include <masternode/sync.h>
 #include <spork.h>
-#include <txmempool.h>
 #include <util/check.h>
 #include <util/helpers.h>
 #include <validation.h>
@@ -368,13 +367,6 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
 
     if (!CheckCanLock(tx, true, params)) {
         LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: CheckCanLock returned false\n", __func__, tx.GetHash().ToString());
-        return;
-    }
-
-    // A mined transaction is still locked, so that ChainLocks do not wait ten minutes for it
-    if (const auto withheld{m_mempool.GetWithheldReason(tx)}; withheld && !fRetroactive) {
-        LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked from the mempool (%s)\n", __func__,
-                 tx.GetHash().ToString(), *withheld);
         return;
     }
 

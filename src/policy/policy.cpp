@@ -73,7 +73,7 @@ bool IsStandard(const CScript& scriptPubKey, const std::optional<unsigned>& max_
     return true;
 }
 
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason)
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool permit_p2pk)
 {
     if (tx.nVersion > TX_MAX_STANDARD_VERSION || tx.nVersion < 1) {
         reason = "version";
@@ -136,6 +136,9 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
         else if ((whichType == TxoutType::MULTISIG) && (!permit_bare_multisig)) {
             reason = "bare-multisig";
             return false;
+        } else if (whichType == TxoutType::PUBKEY && !permit_p2pk) {
+            reason = "p2pk";
+            return false;
         } else if (IsDust(txout, dust_relay_fee)) {
             reason = "dust";
             return false;
@@ -167,17 +170,6 @@ bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_dat
  * expensive-to-check-upon-redemption script like:
  *   DUP CHECKSIG DROP ... repeated 100 times... OP_1
  */
-std::optional<std::string> GetWithheldReason(const CTransaction& tx, bool permit_bare_multisig, bool permit_p2pk)
-{
-    for (const CTxOut& txout : tx.vout) {
-        std::vector<std::vector<unsigned char>> solutions;
-        const TxoutType type{Solver(txout.scriptPubKey, solutions)};
-        if (type == TxoutType::MULTISIG && !permit_bare_multisig) return "bare-multisig";
-        if (type == TxoutType::PUBKEY && !permit_p2pk) return "p2pk";
-    }
-    return std::nullopt;
-}
-
 bool AreInputsStandard(const CTransaction& tx, const CCoinsViewCache& mapInputs)
 {
     if (tx.IsCoinBase())

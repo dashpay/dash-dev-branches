@@ -1,13 +1,11 @@
 Updated settings
 ----------------
 
-- `-permitbaremultisig` now defaults to `0`, and its meaning changes. A transaction that creates a bare
-  (non-P2SH) multisig output, which puts every public key on the chain from the moment it is created, is
-  still accepted into the mempool, but with the option off the node does not relay it, serve it to peers
-  or put it in its block templates, and a masternode does not vote to InstantSend-lock it while it is
-  unconfirmed. Once it is in a block it is locked as before, so ChainLocks do not wait for it. An
-  InstantSend-locked transaction is relayed and mined as usual. `sendrawtransaction` and
-  `testmempoolaccept` refuse such a transaction submitted to the node itself (reject reason
-  `bare-multisig`). Before, `-permitbaremultisig=0` made the mempool refuse such transactions; it no
-  longer does. Spending existing bare multisig outputs is not affected. `-permitbaremultisig=1` restores
-  the old behaviour.
+- `-permitbaremultisig` now defaults to `0`: a transaction that creates a bare (non-P2SH) multisig
+  output is no longer relayed or mined by default. Bare multisig outputs put every public key on the
+  chain from the moment they are created. Spending existing bare multisig outputs stays standard.
+  `-permitbaremultisig=1` restores the old policy.
+- Masternodes that run an older version, or `-permitbaremultisig=1`, still accept such transactions
+  and can InstantSend-lock them. A node with the new default accepts a bare-multisig-creating
+  transaction anyway once an InstantSend lock for it is known, so every node binds to the same lock
+  and refuses conflicting spends. Without a lock the new default applies.
