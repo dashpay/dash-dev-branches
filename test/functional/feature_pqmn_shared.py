@@ -119,7 +119,8 @@ class PqmnSharedTest(DashTestFramework):
         self.mine()
         first_key_height = node.getblockcount()
         assert_equal(node.protx("info", pro_tx_hash)["state"]["pq"],
-                     {"operatorKeyId": operator_key.key_id_hex, "classicalAuthHeight": first_key_height, "withdrawalAddressSet": False})
+                     {"operatorKeyId": operator_key.key_id_hex, "operatorKeyHeight": first_key_height,
+                      "classicalAuthHeight": first_key_height, "withdrawalAddressSet": False})
         status = node.protx("pq_status")
         assert_equal((status["operatorKey"], status["ownerKey"], status["fullSet"]), (1, 0, 1))
 
@@ -131,7 +132,8 @@ class PqmnSharedTest(DashTestFramework):
                    self.fee_address(), True)
         self.mine()
         assert_equal(node.protx("info", pro_tx_hash)["state"]["pq"],
-                     {"operatorKeyId": replacement.key_id_hex, "classicalAuthHeight": first_key_height, "withdrawalAddressSet": False})
+                     {"operatorKeyId": replacement.key_id_hex, "operatorKeyHeight": node.getblockcount(),
+                      "classicalAuthHeight": first_key_height, "withdrawalAddressSet": False})
 
         self.log.info("The share owners change the operator: the lattice key of the old one goes with its BLS key")
         new_bls = node.bls("generate")

@@ -25,11 +25,16 @@ from test_framework.pqmn import (
 from test_framework.address import address_to_scriptpubkey
 from test_framework.script import hash160
 from test_framework.test_framework import DashTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 ACTIVATION_HEIGHT = 140
 REGISTRATION_HEIGHT = 155
-DEADLINE_HEIGHT = 175
+# Regtest's longest-lived quorum type (rotation, 24 blocks a cycle) lives 144 blocks: from that
+# many blocks before the deadline a masternode without keys is selected for no new quorum
+QUORUM_LIFE = 144
+SELECTION_HEIGHT = 170
+DEADLINE_HEIGHT = SELECTION_HEIGHT + QUORUM_LIFE
 
 
 class PqmnActivationTest(DashTestFramework):
@@ -87,7 +92,8 @@ class PqmnActivationTest(DashTestFramework):
         self.log.info("Before the activation height: no ProUpPqTx, no registration with keys, in the mempool or in a block")
         info = node.getdeploymentinfo()["deployments"]["pqmn"]
         assert_equal((info["type"], info["height"], info["active"]), ("buried", ACTIVATION_HEIGHT, False))
-        assert_equal((info["registration_height"], info["deadline_height"]), (REGISTRATION_HEIGHT, DEADLINE_HEIGHT))
+        assert_equal((info["registration_height"], info["selection_height"], info["deadline_height"]),
+                     (REGISTRATION_HEIGHT, SELECTION_HEIGHT, DEADLINE_HEIGHT))
         early = PqMasternode(self, bank, wallet, 21001)
         plain = PqMasternode(self, bank, wallet, 21002)
         assert node.getblockcount() < ACTIVATION_HEIGHT - 4
@@ -133,21 +139,53 @@ class PqmnActivationTest(DashTestFramework):
         keyless = PqMasternode.__new__(PqMasternode)
         assert_raises_rpc_error(None, "bad-protx-pq-keys-required", PqMasternode.__init__, keyless, self, bank, wallet, 21009)
         complete = PqMasternode(self, bank, wallet, 21004, {role: key.seed for role, key in keys.items()})
-        assert node.getblockcount() < DEADLINE_HEIGHT - 8
+        assert node.getblockcount() < SELECTION_HEIGHT - 8
 
-        self.log.info("At the deadline a masternode without every key is banned; with every key it is not")
+        self.log.info("From the selection height a masternode without every key is valid, and is not selected for new quorums: "
+                      "the simplified list has it as not valid")
         self.bury(early.pq_register({"operator": operator_key.seed}, "", owner_key.seed))
         status = node.protx("pq_status")
         assert_equal((status["total"], status["valid"], status["fullSet"], status["validFullSet"], status["validFullSetRegular"]),
                      (4, 4, 2, 2, 2))
-        self.mine_to(DEADLINE_HEIGHT - 1)
+
+        def simplified(height):
+            diff = node.protx("diff", 1, height)
+            return {entry["proRegTxHash"]: entry["isValid"] for entry in diff["mnList"]}
+
+        self.mine_to(SELECTION_HEIGHT - 1)
         for mn in (early, plain, late, complete):
+            assert "quorumExcluded" not in mn.state(node).get("pq", {})
+        assert all(simplified(SELECTION_HEIGHT - 1)[mn.pro_tx_hash] for mn in (early, plain, late, complete))
+        self.mine_to(SELECTION_HEIGHT)
+        for mn, excluded in ((early, False), (complete, False), (plain, True), (late, True)):
+            assert_equal(mn.state(node)["PoSeBanHeight"], -1)
+            assert_equal(mn.state(node).get("pq", {}).get("quorumExcluded", False), excluded)
+            assert_equal(simplified(SELECTION_HEIGHT)[mn.pro_tx_hash], not excluded)
+        assert_equal(node.masternode("count")["enabled"], 4)
+        self.log.info("... until it has its keys, from the block that gives it the last one")
+        late_keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
+        self.bury(late.pq_register({"owner": late_keys["owner"].seed, "voting": late_keys["voting"].seed}))
+        assert_equal(late.state(node)["pq"]["quorumExcluded"], True)
+        txid = late.pq_register({"operator": late_keys["operator"].seed}, "", late_keys["owner"].seed)
+        self.bury(txid)
+        assert "quorumExcluded" not in late.state(node)["pq"]
+        assert_equal(simplified(node.getblockcount())[late.pro_tx_hash], True)
+        self.log.info("... and again if it loses one: the owner appoints another operator")
+        late.bls = wallet.bls("generate")
+        self.bury(wallet.protx("update_registrar", late.pro_tx_hash, late.bls["public"], "", "", late.fee_address, True,
+                               late_keys["owner"].seed))
+        assert_equal(late.state(node)["pq"]["quorumExcluded"], True)
+
+        self.log.info("At the deadline a masternode without every key is banned; with every key it is not")
+        self.mine_to(DEADLINE_HEIGHT - 1)
+        for mn in (early, plain, complete):
             assert_equal(mn.state(node)["PoSeBanHeight"], -1)
         self.mine_to(DEADLINE_HEIGHT)
         for mn in (early, complete):
             assert_equal(mn.state(node)["PoSeBanHeight"], -1)
-        for mn in (plain, late):
-            assert_equal(mn.state(node)["PoSeBanHeight"], DEADLINE_HEIGHT)
+        assert_equal(plain.state(node)["PoSeBanHeight"], DEADLINE_HEIGHT)
+        # `late` was banned when its operator was replaced, as a masternode always is
+        assert late.state(node)["PoSeBanHeight"] < DEADLINE_HEIGHT
         status = node.protx("pq_status")
         assert_equal((status["total"], status["valid"], status["fullSet"], status["validFullSet"]), (4, 2, 2, 2))
 
@@ -165,7 +203,7 @@ class PqmnActivationTest(DashTestFramework):
                                True, plain_keys["operator"].seed))
         assert_equal(plain.state(node)["PoSeBanHeight"], -1)
         assert_equal(plain.state(node)["PoSeRevivedHeight"], node.getblockcount())
-        assert_equal(late.state(node)["PoSeBanHeight"], DEADLINE_HEIGHT)
+        assert late.state(node)["PoSeBanHeight"] < DEADLINE_HEIGHT
 
         self.log.info("A node that validates the chain anew bans and revives the same masternodes")
 
@@ -178,6 +216,17 @@ class PqmnActivationTest(DashTestFramework):
         self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
         self.connect_nodes(0, 1)
         self.sync_blocks()
+        assert_equal(listing(self.nodes[1]), expected)
+
+        self.log.info("A data directory with the state of these rules is not opened without them, or with them from another height")
+        self.stop_node(1)
+        other = self.nodes[1]
+        for args in ([], [f"-pqmnactivationheight={ACTIVATION_HEIGHT + 1}", f"-pqmnregheight={REGISTRATION_HEIGHT}",
+                          f"-pqmndeadlineheight={DEADLINE_HEIGHT}"], ["-vbparams=pqmn:0:999999999999"]):
+            other.assert_start_raises_init_error(
+                extra_args=args, match=ErrorMatch.PARTIAL_REGEX,
+                expected_msg=f"written with the pqmn deployment active \\(activation height {ACTIVATION_HEIGHT}\\)")
+        self.start_node(1)
         assert_equal(listing(self.nodes[1]), expected)
 
 

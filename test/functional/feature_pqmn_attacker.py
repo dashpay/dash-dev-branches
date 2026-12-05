@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
 from test_framework.pqmn import (
+    ANCHOR_REGISTRATION,
     AUTH_PQ_OWNER,
     CProUpPqTx,
     LOCK_CLEAR,
@@ -23,8 +24,8 @@ from test_framework.pqmn import (
     hash_to_bytes,
     inputs_hash,
     make_special_tx,
-    protx_message,
     register_external,
+    registration_anchor,
     setup_wallets,
     ser_proregtx_pq_section,
     sig_hash_proregtx,
@@ -57,9 +58,10 @@ class PqmnAttackerTest(DashTestFramework):
         return (mn.collateral_txid, mn.collateral_vout, mn.collateral_wif, mn.service, bank.getnewaddress(),
                 bank.bls("generate")["public"], bank.getnewaddress(), bank.getnewaddress(), fee_address)
 
-    def registration_on_collateral(self, mn, destination, sign_move=None):
+    def registration_on_collateral(self, mn, destination, sign_move=None, owner_key=None):
         """A registration that spends the collateral of `mn` into its own collateral output at
-        `destination`. sign_move(sig_hash) returns the move authorisation (key, signature)."""
+        `destination`. sign_move(sig_hash) returns the move authorisation (key, signature);
+        `owner_key` is the lattice owner key of the masternode that is registered."""
         node = self.bank
         coin = take_coin(node)
         inputs = [{"txid": mn.collateral_txid, "vout": mn.collateral_vout}, {"txid": coin["txid"], "vout": coin["vout"]}]
@@ -74,8 +76,12 @@ class PqmnAttackerTest(DashTestFramework):
         tx.nVersion = 3
         tx.nType = TX_TYPE_PROREG
         tx.vExtraPayload = payload.serialize()
+        keys = None
+        if owner_key is not None:
+            anchor = registration_anchor(payload.keyIDOwner, payload.pubKeyOperator, payload.keyIDVoting)
+            keys = [owner_key.entry(self.nodes[0], ANCHOR_REGISTRATION, anchor)]
         if sign_move is not None:
-            tx.vExtraPayload += ser_proregtx_pq_section(None, *sign_move(sig_hash_proregtx(payload)))
+            tx.vExtraPayload += ser_proregtx_pq_section(keys, *sign_move(sig_hash_proregtx(payload, keys)))
         raw = node.signrawtransactionwithkey(tx.serialize().hex(), [mn.collateral_wif])["hex"]
         signed = node.signrawtransactionwithwallet(raw)
         assert signed["complete"]
@@ -94,10 +100,12 @@ class PqmnAttackerTest(DashTestFramework):
         plain = PqMasternode(self, bank, wallet, 21001)
         owned = PqMasternode(self, bank, wallet, 21002)
         locked = PqMasternode(self, bank, wallet, 21003)
+        owned_too = PqMasternode(self, bank, wallet, 21004)
         owned_key = PqKey(node, ROLE_OWNER)
         locked_key = PqKey(node, ROLE_OWNER)
         lock_address = wallet.getnewaddress()
         self.bury_tx(node, owned.pq_register({"owner": owned_key.seed}))
+        self.bury_tx(node, owned_too.pq_register({"owner": owned_key.seed}))
         self.bury_tx(node, locked.pq_register({"owner": locked_key.seed}, lock_address))
         assert "pq" not in plain.state(node)
         assert_equal(owned.state(node)["pq"]["ownerKeyId"], owned_key.key_id_hex)
@@ -108,14 +116,15 @@ class PqmnAttackerTest(DashTestFramework):
         assert_equal(self.nodes[1].protx("info", locked.pro_tx_hash)["state"], locked.state(node))
 
         self.log.info("Replace: a registration that names the collateral and is signed with its key")
-        for mn in (owned, locked):
-            assert_raises_rpc_error(None, "bad-protx-pq-owned", register_external, bank, *self.attacker_registration(mn))
-            assert mn.listed(node)
-        self.log.info("... which is how a masternode without a lattice owner key is taken over, as it always was")
-        taken = register_external(bank, *self.attacker_registration(plain))
-        self.bury_tx(node, taken)
-        assert not plain.listed(node)
-        assert_equal(node.protx("info", taken)["collateralHash"], plain.collateral_txid)
+        assert_raises_rpc_error(None, "bad-protx-pq-owned", register_external, bank, *self.attacker_registration(locked))
+        assert locked.listed(node)
+        self.log.info("... which is how a masternode without a withdrawal address is taken over, as it always was: the key "
+                      "of coins that may be sent anywhere decides about them, lattice owner key or not")
+        for mn in (plain, owned_too):
+            taken = register_external(bank, *self.attacker_registration(mn))
+            self.bury_tx(node, taken)
+            assert not mn.listed(node)
+            assert_equal(node.protx("info", taken)["collateralHash"], mn.collateral_txid)
 
         self.log.info("Spend: the collateral goes to the withdrawal address its owner predefined, or nowhere")
         attacker_address = bank.getnewaddress()
@@ -134,16 +143,19 @@ class PqmnAttackerTest(DashTestFramework):
         attacker_key = PqKey(node, ROLE_OWNER)
 
         def by_attacker(sig_hash):
-            message = protx_message(attacker_key.chain_id, ROLE_OWNER, TX_TYPE_PROREG, hash_to_bytes(locked.pro_tx_hash), sig_hash)
-            return attacker_key.pubkey, attacker_key.sign(node, message)
+            return attacker_key.pubkey, attacker_key.sign_protx(node, TX_TYPE_PROREG, hash_to_bytes(locked.pro_tx_hash), sig_hash)
 
         raw = self.registration_on_collateral(locked, lock_address)
         assert_raises_rpc_error(-26, "bad-protx-pq-move-auth", node.sendrawtransaction, raw)
         assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-move-auth")
-        raw = self.registration_on_collateral(locked, lock_address, by_attacker)
+        raw = self.registration_on_collateral(locked, lock_address, by_attacker, attacker_key)
         assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, raw)
         assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-auth")
-        raw = self.registration_on_collateral(locked, attacker_address, by_attacker)
+        self.log.info("... which would have to bring a lattice owner key of its own in any case")
+        raw = self.registration_on_collateral(locked, lock_address, by_attacker)
+        assert_raises_rpc_error(-26, "bad-protx-pq-move", node.sendrawtransaction, raw)
+        assert_equal(node.submitblock(block_with(node, raw)), "bad-protx-pq-move")
+        raw = self.registration_on_collateral(locked, attacker_address, by_attacker, attacker_key)
         assert_raises_rpc_error(-26, "bad-collateral-withdrawal-address", node.sendrawtransaction, raw)
         assert locked.listed(node)
 

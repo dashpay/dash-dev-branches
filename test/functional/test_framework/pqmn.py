@@ -4,9 +4,10 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Lattice (ML-DSA) masternode keys and the predefined withdrawal address: what a test needs to build
 provider transactions itself. Keys and signatures come from the node (protx pq_keygen,
-protx pq_sign); everything that is hashed is hashed here, so that a test checks the node
-against the specification and not against itself."""
+protx pq_sign); everything that is hashed is hashed here, and the node's message is held
+against it, so that a test checks the node against the specification and not against itself."""
 
+from base64 import b64decode
 from decimal import Decimal
 
 from .address import address_to_scriptpubkey
@@ -80,6 +81,13 @@ def registration_anchor(key_id_owner, bls_operator_key, key_id_voting):
     return hash256(key_id_owner + bls_operator_key + key_id_voting)
 
 
+def consent_message(pro_tx_hash, collateral_txid, collateral_vout, owner_key_id_hex, chain_id=None):
+    """The text the key of a collateral signs to let a lattice owner key decide its withdrawal address"""
+    chain = (chain_id or REGTEST_CHAIN_ID)[::-1].hex()
+    return (f"DashPQMN withdrawal address delegation v1|chain={chain}|masternode={pro_tx_hash}"
+            f"|collateral={collateral_txid}:{collateral_vout}|ownerkey={owner_key_id_hex}")
+
+
 class PqKey:
     """A lattice key made by a node from a seed"""
 
@@ -97,14 +105,29 @@ class PqKey:
     def key_id_hex(self):
         return self.key_id[::-1].hex()
 
-    def sign(self, node, message):
-        sig = bytes.fromhex(node.protx("pq_sign", ROLE_NAMES[self.role], self.seed, message.hex()))
+    def sign(self, node, purpose, fields, expected):
+        """The signature over the message the node makes from `fields`, which must be
+        `expected`: the message as this module computes it"""
+        result = node.protx("pq_sign", ROLE_NAMES[self.role], self.seed, purpose, fields)
+        assert result["message"] == expected.hex(), (purpose, fields, result)
+        assert result["keyId"] == self.key_id_hex
+        sig = bytes.fromhex(result["signature"])
         assert len(sig) == ROLE_PARAMS[self.role][2]
         return sig
 
-    def entry(self, node, anchor_type, anchor, chain_id=REGTEST_CHAIN_ID):
+    def sign_protx(self, node, tx_type, pro_tx_hash, sig_hash):
+        """`pro_tx_hash` and `sig_hash` as they are serialized"""
+        return self.sign(node, "protx", {"txType": tx_type, "proTxHash": pro_tx_hash[::-1].hex(), "sigHash": sig_hash[::-1].hex()},
+                         protx_message(self.chain_id, self.role, tx_type, pro_tx_hash, sig_hash))
+
+    def sign_vote(self, node, pro_tx_hash, vote_sig_hash):
+        return self.sign(node, "vote", {"proTxHash": pro_tx_hash[::-1].hex(), "sigHash": vote_sig_hash[::-1].hex()},
+                         vote_message(self.chain_id, self.role, pro_tx_hash, vote_sig_hash))
+
+    def entry(self, node, anchor_type, anchor):
         """role || key || proof of possession"""
-        pop = self.sign(node, pop_message(chain_id, self.role, anchor_type, anchor, self.key_id))
+        pop = self.sign(node, "pop", {"anchorType": anchor_type, "anchor": anchor[::-1].hex()},
+                        pop_message(self.chain_id, self.role, anchor_type, anchor, self.key_id))
         return PqKeyEntry(self.role, self.pubkey, pop)
 
 
@@ -139,6 +162,7 @@ class CProUpPqTx:
         self.keys = keys or []
         self.lockOp = lock_op
         self.scriptLock = script_lock
+        self.collateralSig = b""  # with LOCK_SET for a masternode that has no address
         self.inputsHash = b"\x00" * 32
         self.vchSig = b""
         self.pqAuthPubKey = b""
@@ -149,7 +173,7 @@ class CProUpPqTx:
         r += bytes([len(self.keys)]) + b"".join(k.serialize() for k in self.keys)
         r += bytes([self.lockOp])
         if self.lockOp == LOCK_SET:
-            r += ser_string(self.scriptLock)
+            r += ser_string(self.scriptLock) + ser_string(self.collateralSig)
         r += self.inputsHash
         return r
 
@@ -159,10 +183,10 @@ class CProUpPqTx:
     def serialize(self):
         return self.serialize_unsigned() + ser_string(self.vchSig) + ser_pq_auth(self.pqAuthPubKey, self.pqAuthSig)
 
-    def sign_pq(self, node, key, chain_id=REGTEST_CHAIN_ID):
+    def sign_pq(self, node, key):
         """The lattice signature of `key` (owner or operator) over this payload"""
         self.pqAuthPubKey = key.pubkey
-        self.pqAuthSig = key.sign(node, protx_message(chain_id, key.role, TX_TYPE_PROUPPQ, self.proTxHash, self.sig_hash()))
+        self.pqAuthSig = key.sign_protx(node, TX_TYPE_PROUPPQ, self.proTxHash, self.sig_hash())
 
 
 def take_coin(wallet):
@@ -237,18 +261,40 @@ class PqMasternode:
     # With `fee_address` the transaction is not sent and is paid for from there, so that it
     # stays valid while the masternode's other transactions spend its fee coin
 
-    def pq_register(self, keys, lock_address="", owner_seed="", fee_address=None):
-        """Set lattice keys, signed by the ECDSA owner key in the wallet or by the lattice owner key"""
-        return self.wallet.protx("pq_register", self.pro_tx_hash, keys, lock_address, owner_seed,
-                                 fee_address or self.fee_address, fee_address is None)
+    def consent(self, owner_key_id_hex):
+        """The consent of the collateral's key, which is not in the wallet, to a withdrawal
+        address that the lattice owner key `owner_key_id_hex` chooses: as a hardware wallet gives it"""
+        consent = self.wallet.protx("pq_withdrawal_consent", self.pro_tx_hash, owner_key_id_hex)
+        assert consent["collateralAddress"] == self.collateral_address
+        assert consent["signMessage"] == consent_message(self.pro_tx_hash, self.collateral_txid, self.collateral_vout, owner_key_id_hex)
+        return self.wallet.signmessagewithprivkey(self.collateral_wif, consent["signMessage"])
+
+    def consent_for(self, owner_seed):
+        """... for the first address of this masternode, by the owner key of this seed; "" if it has an address"""
+        if self.wallet.protx("info", self.pro_tx_hash)["state"].get("pq", {}).get("withdrawalAddressSet", False):
+            return ""
+        return self.consent(self.wallet.protx("pq_keygen", "owner", owner_seed)["keyId"])
+
+    def pq_register(self, keys, lock_address="", owner_seed="", fee_address=None, consent=None):
+        """Set lattice keys, signed by the ECDSA owner key in the wallet or by the lattice owner key.
+        With a withdrawal address the collateral's key consents, unless `consent` says otherwise."""
+        if consent is None:
+            new_owner = keys.get("owner") if isinstance(keys.get("owner"), str) else owner_seed
+            consent = self.consent_for(new_owner) if lock_address and new_owner else ""
+        result = self.wallet.protx("pq_register", self.pro_tx_hash, keys, lock_address, owner_seed,
+                                   fee_address or self.fee_address, fee_address is None, consent)
+        self.warnings = result["warnings"]
+        return result["txid" if fee_address is None else "hex"]
 
     def pq_register_operator(self, seed, current_seed="", fee_address=None):
         return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed,
                                  fee_address or self.fee_address, fee_address is None)
 
-    def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, fee_address=None):
+    def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, fee_address=None, consent=None):
+        if consent is None:
+            consent = self.consent_for(owner_seed)
         return self.wallet.protx("pq_set_withdrawal_address", self.pro_tx_hash, owner_seed, withdrawal_address,
-                                 fee_address or self.fee_address, fee_address is None)
+                                 fee_address or self.fee_address, fee_address is None, consent)
 
     def pq_clear_withdrawal_address(self, owner_seed, fee_address=None):
         return self.wallet.protx("pq_clear_withdrawal_address", self.pro_tx_hash, owner_seed, fee_address or self.fee_address, fee_address is None)
@@ -264,8 +310,8 @@ def height_of(node, txid):
     return node.getblock(node.getrawtransaction(txid, 1)["blockhash"])["height"]
 
 
-def without_auth_height(pq_state):
-    return {name: value for name, value in pq_state.items() if name != "classicalAuthHeight"}
+def without_heights(pq_state):
+    return {name: value for name, value in pq_state.items() if name not in ("classicalAuthHeight", "operatorKeyHeight")}
 
 
 def register_external(wallet, collateral_txid, collateral_vout, collateral_wif, service, owner_address, operator_pubkey,
@@ -360,11 +406,16 @@ def spend_collaterals(wallet, masternodes, outputs, fee_input=True):
     return raw
 
 
-def owner_update_raw(node, wallet, mn, owner_key, keys=None, lock_address=None, clear_lock=False, fee=0):
+def owner_update_raw(node, wallet, mn, owner_key, keys=None, lock_address=None, clear_lock=False, fee=0, consent=None):
     """A ProUpPqTx of a masternode's lattice owner key, made here and paid for by a coin of
     `wallet`. Without a fee it can be put into a block built on a template as it is."""
     if lock_address is not None:
         payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_SET, address_to_scriptpubkey(lock_address))
+        if consent is None and not mn.state(node).get("pq", {}).get("withdrawalAddressSet", False):
+            # the key the masternode has after this transaction decides
+            new_owner = next((k for k in keys or [] if k.role == ROLE_OWNER), None)
+            consent = mn.consent(key_id(ROLE_OWNER, new_owner.pubkey)[::-1].hex() if new_owner else owner_key.key_id_hex)
+        payload.collateralSig = b64decode(consent) if consent else b""
     else:
         payload = CProUpPqTx(mn.pro_tx_hash, AUTH_PQ_OWNER, keys, LOCK_CLEAR if clear_lock else LOCK_NONE)
 

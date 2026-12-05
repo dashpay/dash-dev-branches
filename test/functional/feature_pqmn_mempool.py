@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Provider transactions of one masternode in the mempool.
+
+A ProUpPqTx changes which keys sign for a masternode, so it waits alone for its masternode. If
+whoever came first always stayed, the holder of the BLS operator key (or a forger of it) could keep
+the owner's lattice keys out for good with a service update that is always pending. So a
+transaction of the owner's authority sends away what waits with the operator's, pays for it, and
+is itself not sent away by the operator's."""
+
+from test_framework.pqmn import (
+    ANCHOR_PROTX,
+    PqKey,
+    PqMasternode,
+    ROLE_OPERATOR,
+    ROLE_OWNER,
+    fund_fee_addresses,
+    hash_to_bytes,
+    owner_update_raw,
+    setup_wallets,
+)
+from test_framework.test_framework import DashTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+
+PQMN_HEIGHT = 130
+
+
+class PqmnMempoolTest(DashTestFramework):
+    def add_options(self, parser):
+        self.add_wallet_options(parser)
+
+    def set_test_params(self):
+        self.set_dash_test_params(2, 0, extra_args=[[f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 2)
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def mine(self):
+        """A provider transaction has no InstantSend lock, so a miner takes it after ten minutes"""
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(self.nodes[0], 1)
+
+    def waits_everywhere(self, present, absent=()):
+        self.sync_mempools()
+        for n in self.nodes:
+            mempool = n.getrawmempool()
+            assert all(t in mempool for t in present) and not any(t in mempool for t in absent)
+
+    def run_test(self):
+        node = self.nodes[0]
+        bank, wallet = setup_wallets(self, node)
+        self.generate(node, PQMN_HEIGHT - node.getblockcount() + 1)
+        mn = PqMasternode(self, bank, wallet, 23001)
+        # coins that nothing else spends: who pays a fee says nothing about who signs the payload
+        fees = fund_fee_addresses(self, bank, wallet, 8)
+        owner_fees = fees[6:]
+
+        def service_update(fee_address):
+            return wallet.protx("update_service", mn.pro_tx_hash, mn.service, mn.bls["secret"], "", fee_address)
+
+        self.log.info("The holder of the operator key keeps a service update of the masternode pending")
+        pending = service_update(fees[0])
+        self.waits_everywhere([pending])
+
+        self.log.info("The owner's first lattice keys send it away, on every node, if they pay for it")
+        owner_key = PqKey(node, ROLE_OWNER)
+        node.prioritisetransaction(pending, 100000000)
+        assert_raises_rpc_error(-26, "protx-replacement-fee", mn.pq_register, {"owner": owner_key.seed}, wallet.getnewaddress())
+        node.prioritisetransaction(pending, -100000000)
+        # a wallet pays the least fee a transaction is relayed for: that pays for the transaction and for nothing it sends away
+        assert_raises_rpc_error(-26, "protx-replacement-fee", mn.pq_register, {"owner": owner_key.seed}, wallet.getnewaddress())
+        wallet.settxfee(0.00002)
+        bootstrap = mn.pq_register({"owner": owner_key.seed}, wallet.getnewaddress())
+        self.waits_everywhere([bootstrap], absent=[pending])
+
+        self.log.info("... and what the operator key signs does not enter while they wait, nor a second transaction of the owner")
+        assert_raises_rpc_error(-26, "protx-dup", service_update, fees[1])
+        assert_raises_rpc_error(-26, "protx-dup", wallet.protx, "update_registrar", mn.pro_tx_hash, "", wallet.getnewaddress(), "", owner_fees[0])
+        assert_equal(node.getrawmempool(), [bootstrap])
+        self.mine()
+        for n in self.nodes:
+            assert_equal(mn.state(n)["pq"]["ownerKeyId"], owner_key.key_id_hex)
+            assert_equal(mn.state(n)["pq"]["withdrawalAddressSet"], True)
+
+        self.log.info("A service update waits again, and a transaction of the lattice owner key sends it away as the first keys did")
+        first = service_update(fees[1])
+        assert_raises_rpc_error(-26, "protx-dup", service_update, fees[3])
+        self.waits_everywhere([first])
+        new_owner_key = PqKey(node, ROLE_OWNER)
+        rotation = node.sendrawtransaction(owner_update_raw(node, bank, mn, owner_key, [new_owner_key.entry(node, ANCHOR_PROTX, hash_to_bytes(mn.pro_tx_hash))], fee=30000))
+        self.waits_everywhere([rotation], absent=[first])
+
+        self.mine()
+        assert_equal(mn.state(node)["pq"]["ownerKeyId"], new_owner_key.key_id_hex)
+
+        self.log.info("A change of the operator's lattice key by the operator is of the operator's authority: it gives way to the owner too")
+        operator_key, next_operator_key, named = (PqKey(node, ROLE_OPERATOR) for _ in range(3))
+
+        def name_operator(key, fee=30000):
+            return owner_update_raw(node, bank, mn, new_owner_key, [key.entry(node, ANCHOR_PROTX, hash_to_bytes(mn.pro_tx_hash))], fee=fee)
+
+        node.sendrawtransaction(name_operator(operator_key))
+        self.mine()
+        assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
+        by_operator = mn.pq_register_operator(next_operator_key.seed, operator_key.seed, fees[4])
+        by_operator_txid = node.sendrawtransaction(by_operator)
+        self.waits_everywhere([by_operator_txid])
+        assert_raises_rpc_error(-26, "protx-replacement-fee", node.sendrawtransaction, name_operator(named))
+        naming = node.sendrawtransaction(name_operator(named, fee=80000))
+        self.waits_everywhere([naming], absent=[by_operator_txid])
+        assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_operator)
+        self.mine()
+        for n in self.nodes:
+            assert_equal(mn.state(n)["pq"]["operatorKeyId"], named.key_id_hex)
+            assert_equal(n.getrawmempool(), [])
+
+        self.log.info("What was sent away was signed for the masternode as it was: the block with the owner's transaction decided")
+        assert_raises_rpc_error(-26, "bad-protx-pq-auth", node.sendrawtransaction, by_operator)
+
+
+if __name__ == '__main__':
+    PqmnMempoolTest().main()

@@ -12,6 +12,7 @@ from decimal import Decimal
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
     ANCHOR_PROTX,
+    PQ_AUTH_SIZE,
     PqKey,
     PqMasternode,
     ROLE_OPERATOR,
@@ -25,7 +26,7 @@ from test_framework.pqmn import (
     owner_update_raw,
     setup_wallets,
     spend_collaterals,
-    without_auth_height,
+    without_heights,
 )
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -88,7 +89,7 @@ class PqmnWithdrawalAddressTest(DashTestFramework):
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d2)
         assert_rejected(node, spend_collaterals(bank, [mn], {d1: 1000}), "bad-collateral-withdrawal-address")
         self.bury(mn.pq_clear_withdrawal_address(mn.owner_key.seed))
-        assert_equal(without_auth_height(mn.state(node)["pq"]), {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
+        assert_equal(without_heights(mn.state(node)["pq"]), {"ownerKeyId": mn.owner_key.key_id_hex, "withdrawalAddressSet": False})
         assert_equal(node.testmempoolaccept([spend_collaterals(bank, [mn], {anywhere: 1000})])[0].get("reject-reason", "allowed"), "allowed")
         self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d1))
 
@@ -173,6 +174,25 @@ class PqmnWithdrawalAddressTest(DashTestFramework):
         assert_raises_rpc_error(-26, "mandatory-script-verify-flag-failed", node.sendrawtransaction, partial)
         signed = bank.signrawtransactionwithkey(partial, [moved.collateral_wif])
         assert signed["complete"]
+        self.log.info("... and gives the new masternode a lattice owner key: its ECDSA owner key, which may be the retired one, signs nothing for it")
+        ownerless = dict(move_args[6])
+        del ownerless["owner"]
+        assert_raises_rpc_error(-8, "needs a lattice owner key of its own", wallet.protx, "pq_move", moved.pro_tx_hash,
+                                moved.owner_key.seed, d3, *move_args[:6], ownerless, *move_args[7:])
+
+        def without_owner_key(payload):
+            section_size = 1 + sum(1 + PQ_AUTH_SIZE[role] for role in (ROLE_OWNER, ROLE_VOTING, ROLE_OPERATOR)) + PQ_AUTH_SIZE[ROLE_OWNER]
+            section = payload[-section_size:]
+            assert_equal((section[0], section[1]), (3, ROLE_OWNER))
+            return payload[:-section_size] + bytes([2]) + section[2 + PQ_AUTH_SIZE[ROLE_OWNER]:]
+
+        stripped = tx_from_hex(partial)
+        stripped.vExtraPayload = without_owner_key(stripped.vExtraPayload)
+        for txin in stripped.vin:
+            txin.scriptSig = b""
+        stripped = bank.signrawtransactionwithkey(wallet.signrawtransactionwithwallet(stripped.serialize().hex())["hex"], [moved.collateral_wif])
+        assert stripped["complete"]
+        assert_rejected(node, stripped["hex"], "bad-protx-pq-move")
         self.log.info("... and is not in the mempool together with another transaction of the masternode it ends")
         pending = wallet.protx("update_registrar", moved.pro_tx_hash, "", wallet.getnewaddress(), "", fees[5], True, moved.owner_key.seed)
         assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, signed["hex"])
@@ -191,7 +211,7 @@ class PqmnWithdrawalAddressTest(DashTestFramework):
         assert_equal(state["service"] if "service" in state else state["addresses"]["core_p2p"][0], moved.service)
         assert_equal(state["pq"], {"ownerKeyId": new_keys["owner"].key_id_hex, "votingKeyId": new_keys["voting"].key_id_hex,
                                    "operatorKeyId": new_keys["operator"].key_id_hex, "withdrawalAddressSet": False,
-                                   "classicalAuthHeight": height_of(node, move_txid)})
+                                   "operatorKeyHeight": height_of(node, move_txid), "classicalAuthHeight": height_of(node, move_txid)})
         raw = node.getrawtransaction(move_txid, 1)
         assert_equal(raw["proRegTx"]["pqMoveAuthKeyId"], moved.owner_key.key_id_hex)
 

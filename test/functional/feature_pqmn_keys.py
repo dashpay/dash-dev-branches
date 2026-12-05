@@ -27,6 +27,7 @@ from test_framework.pqmn import (
     make_special_tx,
     rewrite_payload,
     setup_wallets,
+    without_heights,
 )
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -93,8 +94,8 @@ class PqmnKeysTest(DashTestFramework):
 
         self.log.info("The first lattice owner key: the one thing the ECDSA owner key does about lattice keys")
         assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", mn.pq_register, {"voting": voting_key.seed})
-        assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", wallet.protx, "pq_register", mn.pro_tx_hash,
-                                {"voting": voting_key.seed}, wallet.getnewaddress(), "", fees[3])
+        assert_raises_rpc_error(None, "bad-protx-pq-bootstrap", mn.pq_register, {"voting": voting_key.seed}, wallet.getnewaddress(),
+                                fee_address=fees[3], consent=mn.consent("00" * 32))
         bootstrap = mn.pq_register({"owner": owner_key.seed, "voting": voting_key.seed})
         self.bury(bootstrap)
         state = mn.state(node)
@@ -203,21 +204,49 @@ class PqmnKeysTest(DashTestFramework):
         legacy_operator_key = PqKey(node, ROLE_OPERATOR)
         self.log.info("... but not in a block that has given the masternode a lattice owner key before")
         by_operator = legacy.pq_register_operator(legacy_operator_key.seed, fee_address=fees[11])
-        by_owner = legacy.pq_register({"owner": PqKey(node, ROLE_OWNER).seed}, fee_address=fees[10])
-        assert_equal(node.submitblock(block_with(node, by_owner, by_operator)), "bad-protx-pq-auth")
-        self.log.info("... and the mempool holds one such transaction for a masternode at a time")
-        node.sendrawtransaction(by_operator)
-        assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_owner)
-        self.bury(tx_from_hex(by_operator).rehash())
-        assert_equal(legacy.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "withdrawalAddressSet": False,
-                                                "classicalAuthHeight": height_of(node, tx_from_hex(by_operator).rehash())})
-        assert_raises_rpc_error(-8, "its seed is needed to sign", legacy.pq_register_operator, operator_key.seed)
-        self.log.info("... which its owner's first lattice key does not undo")
         legacy_owner_key = PqKey(node, ROLE_OWNER)
-        legacy_bootstrap = legacy.pq_register({"owner": legacy_owner_key.seed})
-        self.bury(legacy_bootstrap)
-        assert_equal(legacy.state(node)["pq"]["operatorKeyId"], legacy_operator_key.key_id_hex)
-        assert_equal(legacy.state(node)["pq"]["classicalAuthHeight"], height_of(node, legacy_bootstrap))
+        by_owner = legacy.pq_register({"owner": legacy_owner_key.seed}, fee_address=fees[10])
+        assert_equal(node.submitblock(block_with(node, by_owner, by_operator)), "bad-protx-pq-auth")
+        self.log.info("... and the mempool holds one such transaction for a masternode at a time: what the owner sends takes "
+                      "the place of what the operator sent, if it pays for both, and not the other way round")
+        by_operator_txid = node.sendrawtransaction(by_operator)
+        assert_raises_rpc_error(-26, "protx-replacement-fee", node.sendrawtransaction, by_owner)
+        assert by_operator_txid in node.getrawmempool()
+        node.prioritisetransaction(tx_from_hex(by_owner).rehash(), 20000)
+        by_owner_txid = node.sendrawtransaction(by_owner)
+        assert_equal(node.getrawmempool(), [by_owner_txid])
+        assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_operator)
+        self.bury(by_owner_txid)
+        assert_equal(without_heights(legacy.state(node)["pq"]), {"ownerKeyId": legacy_owner_key.key_id_hex, "withdrawalAddressSet": False})
+        assert_rejected(node, by_operator, "bad-protx-pq-auth")
+
+        self.log.info("An operator's first key by its BLS key ...")
+        second = PqMasternode(self, bank, wallet, 21007)
+        second_txid = second.pq_register_operator(legacy_operator_key.seed)
+        self.bury(second_txid)
+        operator_height = height_of(node, second_txid)
+        assert_equal(second.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "withdrawalAddressSet": False,
+                                                "operatorKeyHeight": operator_height, "classicalAuthHeight": operator_height})
+        assert_raises_rpc_error(-8, "its seed is needed to sign", second.pq_register_operator, operator_key.seed)
+        self.log.info("... is removed by its owner's first lattice key if that does not name it: a key that the BLS key alone "
+                      "registered is the owner's to vouch for")
+        second_owner_key = PqKey(node, ROLE_OWNER)
+        second_bootstrap = second.pq_register({"owner": second_owner_key.seed})
+        assert any("removes the operator lattice key" in warning for warning in second.warnings)
+        assert any("ECDSA voting key still votes" in warning for warning in second.warnings)
+        self.bury(second_bootstrap)
+        assert "operatorKeyId" not in second.state(node)["pq"]
+        assert_equal(second.state(node)["pq"]["classicalAuthHeight"], height_of(node, second_bootstrap))
+        self.log.info("... and stays if the owner names it, with the proof the operator made")
+        named = PqMasternode(self, bank, wallet, 21008)
+        self.bury(named.pq_register_operator(legacy_operator_key.seed))
+        operator_pop = node.protx("pq_pop", "operator", legacy_operator_key.seed, named.pro_tx_hash)
+        named_voting_key = PqKey(node, ROLE_VOTING)
+        self.bury(named.pq_register({"owner": second_owner_key.seed, "voting": named_voting_key.seed,
+                                     "operator": {"publicKey": operator_pop["publicKey"], "pop": operator_pop["pop"]}}))
+        assert_equal(named.state(node)["pq"]["operatorKeyId"], legacy_operator_key.key_id_hex)
+        assert_equal(named.warnings, ["the masternode has no predefined withdrawal address: the key of its collateral alone "
+                                      "spends the collateral and replaces the registration"])
 
         self.log.info("A registration can carry the keys: then no ECDSA owner key ever signs for the masternode")
         keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
@@ -254,8 +283,8 @@ class PqmnKeysTest(DashTestFramework):
                 assert_equal(node.testmempoolaccept([raw])[0]["allowed"], True)
         status = node.protx("pq_status")
         assert_equal((status["active"], status["total"], status["ownerKey"], status["votingKey"], status["operatorKey"]),
-                     (True, 3, 3, 2, 2))
-        assert_equal((status["fullSet"], status["withWithdrawalAddress"], status["registrationHeight"], status["deadlineHeight"]), (1, 0, -1, -1))
+                     (True, 5, 5, 3, 2))
+        assert_equal((status["fullSet"], status["withWithdrawalAddress"], status["registrationHeight"], status["deadlineHeight"]), (2, 0, -1, -1))
 
         self.log.info("A block that is disconnected takes its keys with it; connected again it brings them back")
         tip_state = mn.state(node)
@@ -275,7 +304,7 @@ class PqmnKeysTest(DashTestFramework):
             return {entry["proTxHash"]: entry["state"] for entry in n.protx("list", "registered", True)}
 
         expected = listing(node)
-        assert_equal(sorted(expected), sorted([mn.pro_tx_hash, born.pro_tx_hash, legacy.pro_tx_hash]))
+        assert_equal(sorted(expected), sorted([mn.pro_tx_hash, born.pro_tx_hash, legacy.pro_tx_hash, second.pro_tx_hash, named.pro_tx_hash]))
         assert_equal(listing(self.nodes[1]), expected)
         self.restart_node(0)
         self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
@@ -283,7 +312,7 @@ class PqmnKeysTest(DashTestFramework):
         self.sync_blocks()
         for n in self.nodes:
             assert_equal(listing(n), expected)
-            for key in list(keys.values()) + [owner_key, voting_key, legacy_operator_key, legacy_owner_key]:
+            for key in list(keys.values()) + [owner_key, voting_key, legacy_operator_key, legacy_owner_key, second_owner_key, named_voting_key]:
                 assert_equal(n.protx("pq_key", key.key_id_hex)["publicKey"], key.pubkey.hex())
 
 

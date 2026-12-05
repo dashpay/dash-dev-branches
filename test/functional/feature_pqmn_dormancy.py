@@ -35,10 +35,13 @@ from test_framework.pqmn import (
 from test_framework.address import address_to_scriptpubkey
 from test_framework.script import hash160
 from test_framework.test_framework import DashTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync, initialize_datadir
 
 FAR_AHEAD = 100000000
-SCHEDULED = [f"-pqmnactivationheight={FAR_AHEAD}", f"-pqmnregheight={FAR_AHEAD}", f"-pqmndeadlineheight={FAR_AHEAD + 1}"]
+SCHEDULED = [f"-pqmnactivationheight={FAR_AHEAD}", f"-pqmnregheight={FAR_AHEAD}", f"-pqmndeadlineheight={FAR_AHEAD + 1000}"]
+# ... and as a release for mainnet would schedule it: by its version bit, with a start time far ahead
+SCHEDULED_BY_BIT = ["-vbparams=pqmn:4000000000:4100000000"]
 
 
 class PqmnDormancyTest(DashTestFramework):
@@ -48,7 +51,7 @@ class PqmnDormancyTest(DashTestFramework):
                             help="dashd of the develop branch, to compare every answer with")
 
     def set_test_params(self):
-        self.set_dash_test_params(2, 0, extra_args=[[], SCHEDULED])
+        self.set_dash_test_params(3, 0, extra_args=[[], SCHEDULED, SCHEDULED_BY_BIT])
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -90,18 +93,18 @@ class PqmnDormancyTest(DashTestFramework):
                 + ser_string(b"\x03" * size))
 
     def run_test(self):
-        node, scheduled = self.nodes
+        node, scheduled, by_bit = self.nodes
         self.bank, wallet = setup_wallets(self, node)
         bank = self.bank
         nodes = list(self.nodes)
         develop = None
         if self.options.develop:
-            initialize_datadir(self.options.tmpdir, 2, self.chain)
+            initialize_datadir(self.options.tmpdir, 3, self.chain)
             self.add_nodes(1, binary=[self.options.develop])
-            develop = self.nodes[2]
-            self.start_node(2)
+            develop = self.nodes[3]
+            self.start_node(3)
             force_finish_mnsync(develop)
-            self.connect_nodes(2, 0)
+            self.connect_nodes(3, 0)
             self.sync_blocks()
             nodes.append(develop)
             self.log.info("Comparing with %s", develop.getnetworkinfo()["subversion"])
@@ -111,12 +114,18 @@ class PqmnDormancyTest(DashTestFramework):
         assert "pqmn" not in deployments
         info = scheduled.getdeploymentinfo()["deployments"]
         assert_equal(info.pop("pqmn"), {"type": "buried", "height": FAR_AHEAD, "active": False,
-                                        "registration_height": FAR_AHEAD, "deadline_height": FAR_AHEAD + 1})
+                                        "registration_height": FAR_AHEAD, "selection_height": FAR_AHEAD + 1000 - 144,
+                                        "deadline_height": FAR_AHEAD + 1000})
+        assert_equal(info, deployments)
+        info = by_bit.getdeploymentinfo()["deployments"]
+        waiting = info.pop("pqmn")
+        assert_equal((waiting["type"], waiting["active"], waiting["bip9"]["status"]), ("bip9", False, "defined"))
         assert_equal(info, deployments)
         if develop:
             assert_equal(develop.getdeploymentinfo()["deployments"], deployments)
         assert_equal(node.protx("pq_status")["active"], False)
         assert_equal(scheduled.protx("pq_status")["active"], False)
+        assert_equal(by_bit.protx("pq_status")["active"], False)
 
         self.log.info("A masternode is registered, updated and revoked: every node has the same chain, list and JSON")
         mn = PqMasternode(self, bank, wallet, 21001)
@@ -150,7 +159,7 @@ class PqmnDormancyTest(DashTestFramework):
             (self.registration_with_keys(keys[1:2]), "bad-protx-payload"),
             (self.registration_with_keys(keys), "bad-txns-payload-oversize"),
         ) + tuple(
-            (rewrite_payload(wallet, raw, lambda payload, key=key: payload + ser_pq_auth(key.pubkey, key.sign(node, b"\x00" * 32))),
+            (rewrite_payload(wallet, raw, lambda payload, key=key: payload + ser_pq_auth(key.pubkey, key.sign_protx(node, 2, b"\x00" * 32, b"\x00" * 32))),
              "bad-protx-payload")
             for raw, key in zip(updates, (keys[2], keys[0], keys[2]))
         ):
@@ -158,13 +167,25 @@ class PqmnDormancyTest(DashTestFramework):
                 # the wallet paid for the size the update had without the signature
                 n.prioritisetransaction(tx_from_hex(raw_tx).rehash(), 100000)
                 assert_equal(self.answers(n, raw_tx), (expected, expected))
+            # ... and shown as a payload nobody can read, which is what it is on this chain
+            decoded = [n.decoderawtransaction(raw_tx) for n in nodes]
+            assert all(d == decoded[0] for d in decoded)
+            assert "extraPayload" in decoded[0] and not any(key.startswith("pro") for key in decoded[0])
         assert_raises_rpc_error(None, "bad-tx-type-check", mn.pq_register, {"owner": keys[0].seed})
+
+        self.log.info("A block with a transaction that is wrong twice is refused for the reason that always came first")
+        twice = tx_from_hex(self.registration_with_keys(keys[1:2]))
+        twice.vExtraPayload += b"\x00" * (10001 - len(twice.vExtraPayload))
+        twice.vout[0].nValue = -1
+        for n in nodes:
+            assert_equal(n.submitblock(block_with(node, twice.serialize().hex(), time_offset=1 + self.nodes.index(n))),
+                         "bad-txns-payload-oversize")
 
         self.log.info("A vote with a signature of a lattice key's size is the malformed message it always was")
         for n in nodes:
             for size in (97, 2420, 3405):
                 peer = n.add_p2p_connection(P2PInterface())
-                if n == scheduled and size != 97:
+                if n in (scheduled, by_bit) and size != 97:
                     # ... except where the chain will have lattice keys: there it is ahead of its
                     # time, and a peer that may be a block further is not punished for it
                     with n.assert_debug_log([], unexpected_msgs=["malformed governance vote"]):
@@ -181,8 +202,8 @@ class PqmnDormancyTest(DashTestFramework):
             tip, listing = node.getbestblockhash(), node.protx("list", "registered", True)
             ours, theirs = self.nodes[0].binary, develop.binary
             self.stop_node(1)
-            self.stop_node(2)
-            for index, binary in ((1, theirs), (2, ours)):
+            self.stop_node(3)
+            for index, binary in ((1, theirs), (3, ours)):
                 self.nodes[index].binary = binary
                 self.nodes[index].args[0] = binary
                 self.start_node(index, extra_args=[])
@@ -191,7 +212,14 @@ class PqmnDormancyTest(DashTestFramework):
                 assert_equal([e["state"] for e in self.nodes[index].protx("list", "registered", True)], [e["state"] for e in listing])
                 self.connect_nodes(index, 0)
             self.generate(node, 2)
-            assert_equal(self.nodes[1].getbestblockhash(), self.nodes[2].getbestblockhash())
+            assert_equal(self.nodes[1].getbestblockhash(), self.nodes[3].getbestblockhash())
+
+        self.log.info("A chain that was validated without the rules is not continued with them from a height it has passed")
+        self.stop_node(0)
+        node.assert_start_raises_init_error(
+            extra_args=["-pqmnactivationheight=10", "-pqmnregheight=10", "-pqmndeadlineheight=1000"], match=ErrorMatch.PARTIAL_REGEX,
+            expected_msg="written without the pqmn deployment past the height 10 ")
+        self.start_node(0)
 
 
 if __name__ == '__main__':

@@ -12,12 +12,13 @@ import struct
 
 from test_framework.governance import prepare_object
 from test_framework.messages import hash256, uint256_to_string
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, vote_message
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, satoshi_round
 
 PQMN_HEIGHT = 140
-ARGS = ["-budgetparams=10:10:10", f"-pqmnactivationheight={PQMN_HEIGHT}"]
+# No blocks of grace for a masternode's node to get its operator's lattice key (feature_pqmn_mnauth.py has those)
+ARGS = ["-budgetparams=10:10:10", f"-pqmnactivationheight={PQMN_HEIGHT}", "-pqmnmnauthgrace=0"]
 SB_CYCLE = 20
 
 
@@ -51,6 +52,11 @@ class PqmnGovernanceTest(DashTestFramework):
                 if other.nodeIdx < mn.nodeIdx:
                     self.connect_nodes(mn.nodeIdx, other.nodeIdx)
 
+    def operator_entry(self, mn):
+        """The operator's key as its owner names it: the public key and the proof the operator made"""
+        pop = self.nodes[0].protx("pq_pop", "operator", mn.pq_operator.seed, mn.proTxHash)
+        return {"publicKey": pop["publicKey"], "pop": pop["pop"]}
+
     def verified_by_controller(self, mn):
         return any(peer.get("verified_proregtx_hash") == mn.proTxHash for peer in self.nodes[0].getpeerinfo())
 
@@ -83,8 +89,6 @@ class PqmnGovernanceTest(DashTestFramework):
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.no_op)
         self.sync_blocks()
-        self.log.info("... a peer that authenticated for the entry before it named a key stays connected")
-        assert all(self.verified_by_controller(mn) for mn in self.mninfo)
         first, second, third = self.mninfo
         with node.assert_debug_log(["mnauth without the lattice signature of the operator"], timeout=30):
             self.restart_masternode(first)
@@ -114,7 +118,8 @@ class PqmnGovernanceTest(DashTestFramework):
 
         self.log.info("Funding votes: by the ECDSA voting key, and by the lattice voting key once the entry names one")
         first.pq_owner, first.pq_voting = PqKey(node, ROLE_OWNER), PqKey(node, ROLE_VOTING)
-        node.protx("pq_register", first.proTxHash, {"owner": first.pq_owner.seed, "voting": first.pq_voting.seed}, "", "", next(fees))
+        node.protx("pq_register", first.proTxHash, {"owner": first.pq_owner.seed, "voting": first.pq_voting.seed,
+                                                    "operator": self.operator_entry(first)}, "", "", next(fees))
         self.mine()
         result = node.gobject("vote-many", proposal, "funding", "yes")
         assert_equal(result["overall"], "Voted successfully 2 time(s) and failed 1 time(s).")
@@ -134,7 +139,8 @@ class PqmnGovernanceTest(DashTestFramework):
             self.wait_until(lambda n=n: self.yes_votes(n, proposal) == 2)
         self.log.info("... and an ECDSA voting key that a lattice voting key takes the place of")
         second.pq_owner, second.pq_voting = PqKey(node, ROLE_OWNER), PqKey(node, ROLE_VOTING)
-        node.protx("pq_register", second.proTxHash, {"owner": second.pq_owner.seed, "voting": second.pq_voting.seed}, "", "", next(fees))
+        node.protx("pq_register", second.proTxHash, {"owner": second.pq_owner.seed, "voting": second.pq_voting.seed,
+                                                     "operator": self.operator_entry(second)}, "", "", next(fees))
         self.mine()
         for n in self.nodes:
             self.wait_until(lambda n=n: self.yes_votes(n, proposal) == 1)
@@ -145,7 +151,7 @@ class PqmnGovernanceTest(DashTestFramework):
         self.log.info("... also as a vote that was signed elsewhere and is handed to the node whole")
         outpoint = bytes.fromhex(second.collateral_txid)[::-1] + struct.pack("<I", second.collateral_vout)
         vote_hash = hash256(outpoint + bytes.fromhex(proposal)[::-1] + struct.pack("<iiq", 1, 1, self.mocktime))
-        signature = second.pq_voting.sign(node, vote_message(second.pq_voting.chain_id, ROLE_VOTING, hash_to_bytes(second.proTxHash), vote_hash))
+        signature = second.pq_voting.sign_vote(node, hash_to_bytes(second.proTxHash), vote_hash)
         assert_equal(node.voteraw(second.collateral_txid, second.collateral_vout, proposal, "funding", "yes", self.mocktime,
                                   base64.b64encode(signature).decode()), "Voted successfully")
         for n in self.nodes:
