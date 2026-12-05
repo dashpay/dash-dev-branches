@@ -172,13 +172,15 @@ public:
      *  the initial state if that coinbase has none, which makes the block the first of the
      *  rules. Raises BlockDataUnavailableError or BlockDataReadError if this node cannot read it. */
     std::optional<Consensus::BlockSizeState> GetBlockSizeState(const CBlockIndex* pindexPrev,
-                                                               const SpecialTxRules& rules) const;
+                                                               const SpecialTxRules& rules) const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_block_size_commitments_mutex);
     /** Check a block against the adaptive block size rules: the state and the counted size its
      *  coinbase commits to, and its size. Returns the block's size limit, or nullopt where the
      *  rules are not in force for it; on failure `state` is invalid. */
     std::optional<uint64_t> CheckBlockSize(const CBlock& block, gsl::not_null<const CBlockIndex*> pindex,
                                            const SpecialTxRules& rules, bool fJustCheck,
-                                           BlockValidationState& state) const;
+                                           BlockValidationState& state) const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_block_size_commitments_mutex);
 
     const Consensus::Params& ConsensusParams() const { return m_consensus_params; }
     CDeterministicMNManager& DeterministicMNManager() { return m_dmnman; }
@@ -205,7 +207,8 @@ private:
     mutable Mutex m_block_size_commitments_mutex;
     mutable Uint256LruHashMap<std::optional<BlockSizeCommitment>, 64> m_block_size_commitments GUARDED_BY(m_block_size_commitments_mutex);
     //! nullopt for a block from before the rules, whose coinbase says nothing
-    std::optional<BlockSizeCommitment> GetBlockSizeCommitment(gsl::not_null<const CBlockIndex*> pindex) const;
+    std::optional<BlockSizeCommitment> GetBlockSizeCommitment(gsl::not_null<const CBlockIndex*> pindex) const
+        EXCLUSIVE_LOCKS_REQUIRED(!m_block_size_commitments_mutex);
 
     // The three phases of RebuildListFromBlock(): per-block updates, one provider transaction, and
     // collateral spends plus payee bookkeeping once every transaction has been applied.
