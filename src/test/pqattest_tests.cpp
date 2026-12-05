@@ -1323,7 +1323,7 @@ BOOST_AUTO_TEST_CASE(update_attestation_payload)
         mtx.nType = TRANSACTION_PROVIDER_UPDATE_ATTESTATION;
         mtx.vExtraPayload.resize(payload_size);
         TxValidationState state;
-        return CheckTransaction(CTransaction{mtx}, state, /*attestation_payload=*/false) ? std::string{"ok"}
+        return CheckTransaction(CTransaction{mtx}, state, {.attestation = false}) ? std::string{"ok"}
                                                                                          : state.GetRejectReason();
     };
     BOOST_CHECK_EQUAL(check_inactive(MAX_TX_EXTRA_PAYLOAD), "ok");

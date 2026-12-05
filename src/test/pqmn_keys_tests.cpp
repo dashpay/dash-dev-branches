@@ -1,0 +1,641 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <pqmn/keys.h>
+
+#include <addresstype.h>
+#include <arith_uint256.h>
+#include <chainparams.h>
+#include <common/args.h>
+#include <consensus/params.h>
+#include <consensus/validation.h>
+#include <evo/deterministicmns.h>
+#include <evo/dmnstate.h>
+#include <evo/netinfo.h>
+#include <evo/providertx.h>
+#include <governance/vote.h>
+#include <hash.h>
+#include <key.h>
+#include <key_io.h>
+#include <primitives/transaction.h>
+#include <script/script.h>
+#include <streams.h>
+#include <test/util/setup_common.h>
+#include <uint256.h>
+#include <util/chaintype.h>
+#include <util/fs.h>
+
+#include <boost/test/unit_test.hpp>
+
+#include <array>
+#include <fstream>
+#include <limits>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+constexpr std::array ROLES{pqmn::Role::OWNER, pqmn::Role::VOTING, pqmn::Role::OPERATOR};
+
+pqmn::CSecretKey KeyFromByte(pqmn::Role role, uint8_t byte)
+{
+    return *pqmn::CSecretKey::FromSeed(role, std::vector<uint8_t>(32, byte));
+}
+
+//! The tagged hash every signed message is, written out here a second time
+uint256 Tagged(const std::string& purpose, const uint256& chain_id, uint8_t role, Span<const uint8_t> body)
+{
+    HashWriter hw{};
+    hw << purpose << chain_id << role;
+    hw.write(MakeByteSpan(body));
+    return hw.GetHash();
+}
+
+template <typename... Args>
+std::vector<uint8_t> Bytes(const Args&... args)
+{
+    DataStream ds{};
+    (ds << ... << args);
+    return {UCharCast(ds.data()), UCharCast(ds.data()) + ds.size()};
+}
+
+template <typename T>
+bool Decodes(Span<const uint8_t> bytes, T& out)
+{
+    try {
+        DataStream ds{bytes};
+        ds >> out;
+        return ds.empty();
+    } catch (const std::ios_base::failure&) {
+        return false;
+    }
+}
+
+std::string TrivialReason(const CProUpPqTx& ptx)
+{
+    TxValidationState state;
+    return ptx.IsTriviallyValid(state) ? "" : state.GetRejectReason();
+}
+
+CScript P2PKH(uint8_t byte) { return GetScriptForDestination(PKHash{uint160{std::vector<uint8_t>(20, byte)}}); }
+
+CDeterministicMNCPtr MakeMasternode(uint64_t id, MnType type, const CScript& lock)
+{
+    auto dmn{std::make_shared<CDeterministicMN>(id, type)};
+    dmn->proTxHash = uint256{static_cast<uint8_t>(id)};
+    dmn->collateralOutpoint = COutPoint{uint256{static_cast<uint8_t>(0x80 + id)}, 0};
+    auto state{std::make_shared<CDeterministicMNState>()};
+    state->netInfo = NetInfoInterface::MakeNetInfo(state->nVersion);
+    state->keyIDOwner = CKeyID{uint160{std::vector<uint8_t>(20, static_cast<uint8_t>(id))}};
+    state->pq.ownerKeyId = uint256{1};
+    state->pq.scriptLock = lock;
+    dmn->pdmnState = state;
+    return dmn;
+}
+
+CTransaction Spend(const std::vector<CDeterministicMNCPtr>& masternodes, const std::vector<std::pair<CScript, CAmount>>& outputs)
+{
+    CMutableTransaction mtx;
+    for (const auto& dmn : masternodes) mtx.vin.emplace_back(dmn->collateralOutpoint);
+    mtx.vin.emplace_back(COutPoint{uint256{0xee}, 3});
+    for (const auto& [script, amount] : outputs) mtx.vout.emplace_back(amount, script);
+    return CTransaction{mtx};
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_SUITE(pqmn_keys_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(key_identifiers_and_messages_are_the_specified_hashes)
+{
+    const uint256 chain_id{uint256S("0a")};
+    const uint256 pro_tx_hash{uint256S("0b")};
+    const uint256 inner{uint256S("0c")};
+    const std::array<uint8_t, 3> algorithm_ids{4, 3, 1};
+    for (size_t i{0}; i < ROLES.size(); ++i) {
+        const pqmn::Role role{ROLES[i]};
+        const auto role_byte{static_cast<uint8_t>(role)};
+        const pqmn::CSecretKey key{KeyFromByte(role, 7)};
+        BOOST_CHECK_EQUAL(key.PubKey().size(), pqmn::RolePubKeySize(role));
+        BOOST_CHECK(key.GetKeyId() == (HashWriter{} << algorithm_ids[i] << key.PubKey()).GetHash());
+        BOOST_CHECK(pqmn::KeyId(role, key.PubKey()) == key.GetKeyId());
+
+        BOOST_CHECK(pqmn::PopMessage(chain_id, role, pqmn::Anchor::PROTX, pro_tx_hash, key.GetKeyId()) ==
+                    Tagged("DashPQMN/pop/v1", chain_id, role_byte, Bytes(uint8_t{1}, pro_tx_hash, key.GetKeyId())));
+        BOOST_CHECK(pqmn::ProTxMessage(chain_id, role, 19, pro_tx_hash, inner) ==
+                    Tagged("DashPQMN/protx/v1", chain_id, role_byte, Bytes(uint16_t{19}, pro_tx_hash, inner)));
+        BOOST_CHECK(pqmn::VoteMessage(chain_id, role, pro_tx_hash, inner) ==
+                    Tagged("DashPQMN/vote/v1", chain_id, role_byte, Bytes(pro_tx_hash, inner)));
+    }
+    BOOST_CHECK(pqmn::GovernanceObjectMessage(chain_id, pro_tx_hash, inner) ==
+                Tagged("DashPQMN/gobject/v1", chain_id, 3, Bytes(pro_tx_hash, inner)));
+    BOOST_CHECK(pqmn::MnAuthMessage(chain_id, pro_tx_hash, inner) ==
+                Tagged("DashPQMN/mnauth/v1", chain_id, 3, Bytes(pro_tx_hash, inner)));
+
+    const uint160 owner{std::vector<uint8_t>(20, 1)};
+    const uint160 voting{std::vector<uint8_t>(20, 2)};
+    const std::vector<uint8_t> bls_key(48, 3);
+    HashWriter anchor{};
+    anchor << owner;
+    anchor.write(MakeByteSpan(bls_key));
+    anchor << voting;
+    BOOST_CHECK(pqmn::RegistrationAnchor(owner, bls_key, voting) == anchor.GetHash());
+}
+
+BOOST_AUTO_TEST_CASE(a_signature_verifies_for_its_role_its_message_and_its_key_only)
+{
+    const uint256 message{uint256S("11")};
+    for (const pqmn::Role role : ROLES) {
+        const pqmn::CSecretKey key{KeyFromByte(role, 1)};
+        std::vector<uint8_t> sig;
+        BOOST_REQUIRE(key.Sign(message, sig));
+        BOOST_CHECK_EQUAL(sig.size(), pqmn::RoleSigSize(role));
+        BOOST_CHECK(pqmn::Verify(role, key.PubKey(), message, sig));
+        BOOST_CHECK(!pqmn::Verify(role, key.PubKey(), uint256S("12"), sig));
+        BOOST_CHECK(!pqmn::Verify(role, KeyFromByte(role, 2).PubKey(), message, sig));
+        for (const pqmn::Role other : ROLES) {
+            if (other != role) BOOST_CHECK(!pqmn::Verify(other, key.PubKey(), message, sig));
+        }
+        auto flipped{sig};
+        flipped.back() ^= 1;
+        BOOST_CHECK(!pqmn::Verify(role, key.PubKey(), message, flipped));
+        BOOST_CHECK(!pqmn::Verify(role, key.PubKey(), message, Span{sig}.first(sig.size() - 1)));
+        BOOST_CHECK(!pqmn::Verify(role, Span{key.PubKey()}.first(key.PubKey().size() - 1), message, sig));
+        BOOST_CHECK(!pqmn::Verify(role, {}, message, {}));
+    }
+    // The same seed is another key in another role
+    BOOST_CHECK(KeyFromByte(pqmn::Role::OWNER, 1).GetKeyId() != KeyFromByte(pqmn::Role::VOTING, 1).GetKeyId());
+    BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::OWNER, std::vector<uint8_t>(31, 1)));
+    BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::OWNER, std::vector<uint8_t>(33, 1)));
+}
+
+BOOST_AUTO_TEST_CASE(a_key_entry_is_well_formed_and_proves_possession_for_one_anchor)
+{
+    const uint256 chain_id{uint256S("0a")};
+    const uint256 anchor{uint256S("0b")};
+    std::vector<pqmn::CKeyEntry> entries;
+    for (const pqmn::Role role : ROLES) {
+        const pqmn::CSecretKey key{KeyFromByte(role, 3)};
+        const pqmn::CKeyEntry entry{pqmn::MakeKeyEntry(key, chain_id, pqmn::Anchor::PROTX, anchor)};
+        BOOST_CHECK(entry.IsWellFormed());
+        BOOST_CHECK(entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, anchor));
+        BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::REGISTRATION, anchor));
+        BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, uint256S("0c")));
+        BOOST_CHECK(!entry.VerifyPop(uint256S("0d"), pqmn::Anchor::PROTX, anchor));
+
+        for (const uint8_t bad_role : {0, 4, 5, 255}) {
+            auto bad{entry};
+            bad.role = bad_role;
+            BOOST_CHECK(!bad.IsWellFormed());
+        }
+        auto short_key{entry};
+        short_key.pubKey.pop_back();
+        BOOST_CHECK(!short_key.IsWellFormed());
+        auto long_pop{entry};
+        long_pop.pop.push_back(0);
+        BOOST_CHECK(!long_pop.IsWellFormed());
+        // The proof of one key is none for another
+        auto other_key{entry};
+        other_key.pubKey = KeyFromByte(role, 4).PubKey();
+        BOOST_CHECK(other_key.IsWellFormed());
+        BOOST_CHECK(!other_key.VerifyPop(chain_id, pqmn::Anchor::PROTX, anchor));
+        entries.push_back(entry);
+    }
+    BOOST_CHECK(pqmn::AreKeyEntriesWellFormed({}));
+    BOOST_CHECK(pqmn::AreKeyEntriesWellFormed(entries));
+    BOOST_CHECK(pqmn::AreKeyEntriesWellFormed({entries[0], entries[2]}));
+    BOOST_CHECK(!pqmn::AreKeyEntriesWellFormed({entries[1], entries[0]}));
+    BOOST_CHECK(!pqmn::AreKeyEntriesWellFormed({entries[1], entries[1]}));
+    BOOST_CHECK(pqmn::FindKeyEntry(entries, pqmn::Role::VOTING) == &entries[1]);
+    BOOST_CHECK(pqmn::FindKeyEntry({entries[0]}, pqmn::Role::VOTING) == nullptr);
+
+    const pqmn::CSecretKey owner{KeyFromByte(pqmn::Role::OWNER, 3)};
+    const pqmn::CAuth auth{pqmn::MakeAuth(owner, anchor)};
+    BOOST_CHECK(auth.Verify(pqmn::Role::OWNER, owner.GetKeyId(), anchor));
+    BOOST_CHECK(!auth.Verify(pqmn::Role::OWNER, uint256S("01"), anchor));
+    BOOST_CHECK(!auth.Verify(pqmn::Role::OWNER, owner.GetKeyId(), chain_id));
+    BOOST_CHECK(!pqmn::CAuth{}.Verify(pqmn::Role::OWNER, owner.GetKeyId(), anchor));
+}
+
+BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_had)
+{
+    const pqmn::CSecretKey operator_key{KeyFromByte(pqmn::Role::OPERATOR, 5)};
+    const pqmn::CAuth auth{pqmn::MakeAuth(operator_key, uint256S("01"))};
+
+    // An update without a lattice signature ends with its BLS signature; one with it has the
+    // signature behind that and nothing in front of it moves
+    CProUpRevTx revocation;
+    revocation.nVersion = ProTxVersion::BasicBLS;
+    revocation.proTxHash = uint256S("02");
+    const std::vector<uint8_t> plain{Bytes(revocation)};
+    revocation.pqAuth = auth;
+    const std::vector<uint8_t> with_auth{Bytes(revocation)};
+    BOOST_CHECK_EQUAL(with_auth.size(), plain.size() + 5267);
+    BOOST_CHECK(std::equal(plain.begin(), plain.end(), with_auth.begin()));
+    CProUpRevTx decoded;
+    BOOST_CHECK(Decodes(with_auth, decoded));
+    BOOST_CHECK(decoded.pqAuth == auth);
+    BOOST_CHECK(Decodes(plain, decoded));
+    BOOST_CHECK(decoded.pqAuth.IsNull());
+    // A section that is there and says nothing is no second encoding of the same update
+    auto empty_section{plain};
+    empty_section.insert(empty_section.end(), {0, 0});
+    BOOST_CHECK(!Decodes(empty_section, decoded));
+    // A section that is cut short
+    BOOST_CHECK(!Decodes(Span{with_auth}.first(with_auth.size() - 1), decoded));
+
+    // A masternode's state without lattice data is stored without the flag, and with it the
+    // version it shows is the one it had
+    CDeterministicMNState state;
+    state.nVersion = ProTxVersion::BasicBLS;
+    state.netInfo = NetInfoInterface::MakeNetInfo(state.nVersion);
+    const std::vector<uint8_t> plain_state{Bytes(state)};
+    state.pq.votingKeyId = uint256S("03");
+    const std::vector<uint8_t> state_with_keys{Bytes(state)};
+    BOOST_CHECK_EQUAL(ReadLE32(plain_state.data()) & CDeterministicMNState::PQMN_STATE_FLAG, 0U);
+    BOOST_CHECK_EQUAL(ReadLE32(state_with_keys.data()), static_cast<uint32_t>(ProTxVersion::BasicBLS) | CDeterministicMNState::PQMN_STATE_FLAG);
+    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 106);
+    BOOST_CHECK(std::equal(plain_state.begin() + 4, plain_state.end(), state_with_keys.begin() + 4));
+    CDeterministicMNState decoded_state;
+    BOOST_CHECK(Decodes(state_with_keys, decoded_state));
+    BOOST_CHECK_EQUAL(decoded_state.nVersion, ProTxVersion::BasicBLS);
+    BOOST_CHECK(decoded_state.pq == state.pq);
+    // a masternode whose lattice operator key an elliptic curve key took away keeps the height of it
+    pqmn::CMnState removed;
+    BOOST_CHECK(removed.IsNull());
+    removed.classicalAuthHeight = 0;
+    BOOST_CHECK(!removed.IsNull());
+    state.pq = removed;
+    BOOST_CHECK(Decodes(Bytes(state), decoded_state));
+    BOOST_CHECK_EQUAL(decoded_state.pq.classicalAuthHeight, 0);
+    BOOST_CHECK(Decodes(plain_state, decoded_state));
+    BOOST_CHECK(decoded_state.pq.IsNull());
+    // the height of the operator's key, and the exclusion from new quorums, are state as well
+    pqmn::CMnState with_operator;
+    with_operator.SetKeyId(pqmn::Role::OPERATOR, uint256S("05"), 77);
+    BOOST_CHECK_EQUAL(with_operator.operatorKeyHeight, 77);
+    with_operator.ClearOperatorKey();
+    BOOST_CHECK(with_operator.IsNull());
+    pqmn::CMnState excluded;
+    excluded.quorumExcluded = true;
+    BOOST_CHECK(!excluded.IsNull());
+    state.pq = excluded;
+    BOOST_CHECK(Decodes(Bytes(state), decoded_state));
+    BOOST_CHECK(decoded_state.pq.quorumExcluded);
+    BOOST_CHECK(!decoded_state.IsBanned() && !decoded_state.IsQuorumSelectable());
+}
+
+BOOST_AUTO_TEST_CASE(the_consent_of_a_collateral_names_the_address_and_the_masternode_it_is_for)
+{
+    const auto message = [](const std::string& chain, const char* pro_tx_hash, const char* txid, uint32_t n, const CScript& script) {
+        return pqmn::WithdrawalConsentMessage(chain, uint256S(pro_tx_hash), COutPoint{uint256S(txid), n}, script);
+    };
+    // The address comes first: it is what the holder of the collateral's key checks on the
+    // device that signs, and a device that shows a long text in pages shows it on the first
+    const std::string text{message("main", "0b", "0c", 3, P2PKH(1))};
+    BOOST_CHECK_EQUAL(text, EncodeDestination(PKHash{uint160{std::vector<uint8_t>(20, 1)}}) +
+                                " is the withdrawal address of Dash masternode "
+                                "000000000000000000000000000000000000000000000000000000000000000b"
+                                " (collateral 000000000000000000000000000000000000000000000000000000000000000c:3,"
+                                " chain main)");
+    BOOST_CHECK_LE(text.size(), 255U);
+    for (const auto& other : {message("test", "0b", "0c", 3, P2PKH(1)), message("main", "1b", "0c", 3, P2PKH(1)),
+                              message("main", "0b", "1c", 3, P2PKH(1)), message("main", "0b", "0c", 4, P2PKH(1)),
+                              message("main", "0b", "0c", 3, P2PKH(2)),
+                              message("main", "0b", "0c", 3, GetScriptForDestination(ScriptHash{uint160{std::vector<uint8_t>(20, 1)}}))}) {
+        BOOST_CHECK(other != text);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_directory)
+{
+    using pqmn::SeedCaller;
+    const std::string hex(64, '7');
+    std::string error;
+    const fs::path dir{m_args.GetDataDirBase() / "seeds"};
+    const fs::path outside{m_args.GetDataDirBase() / "outside.seed"};
+    fs::create_directories(dir / "sub");
+    const auto write = [](const fs::path& path, const std::string& text) {
+        std::ofstream file{path};
+        file << text;
+    };
+    const auto read = [&](const std::string& spec, SeedCaller caller = SeedCaller::RPC) {
+        return pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, spec, dir, caller, error);
+    };
+    const auto from_hex{read(hex)};
+    BOOST_REQUIRE(from_hex);
+    BOOST_CHECK(from_hex->GetKeyId() == KeyFromByte(pqmn::Role::OPERATOR, 0x77).GetKeyId());
+    for (const char* ending : {"", "\n", "\r\n"}) {
+        write(dir / "operator", hex + ending);
+        const auto from_file{read("file:operator")};
+        BOOST_REQUIRE(from_file);
+        BOOST_CHECK(from_file->GetKeyId() == from_hex->GetKeyId());
+    }
+    write(dir / "long", hex + "00\n");
+    BOOST_CHECK(!read("file:long"));
+    BOOST_CHECK(!read("file:none"));
+    BOOST_CHECK(!read(std::string(63, '7')));
+    BOOST_CHECK(!read(std::string(64, 'g')));
+
+    // An RPC caller names a file of the directory, and the node reads no other file for it:
+    // no path, nothing above the directory, no directory, and no link to a file elsewhere
+    write(outside, hex);
+    write(dir / "sub" / "inner", hex);
+#ifndef WIN32
+    write(dir / "C:operator", hex); // a name that only the rule about colons refuses
+#endif
+    fs::create_symlink(outside, dir / "link");
+    for (const std::string& name : {fs::PathToString(outside), std::string{"../outside.seed"}, std::string{"sub/inner"},
+                                    std::string{"sub\\inner"}, std::string{"sub"}, std::string{"."}, std::string{".."},
+                                    std::string{""}, std::string{"link"}, std::string{"C:operator"}}) {
+        error.clear();
+        BOOST_CHECK_MESSAGE(!read("file:" + name), name);
+        BOOST_CHECK(!error.empty());
+        BOOST_CHECK(error.find(hex) == std::string::npos);
+    }
+    // The node's own configuration names any file by its absolute path, or a file of the directory
+    BOOST_CHECK(read("file:" + fs::PathToString(outside), SeedCaller::CONFIG));
+    BOOST_CHECK(read("file:operator", SeedCaller::CONFIG));
+    BOOST_CHECK(!read("file:../outside.seed", SeedCaller::CONFIG));
+    // ... also behind a link, as a mounted secret is
+    BOOST_CHECK(read("file:link", SeedCaller::CONFIG));
+    BOOST_CHECK(read("file:" + fs::PathToString(dir / "link"), SeedCaller::CONFIG));
+}
+
+BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternode_list)
+{
+    const uint256 chain_id{uint256S("0a")};
+    const uint256 pro_tx_hash{uint256S("0b")};
+    const auto entry = [&](pqmn::Role role) {
+        return pqmn::MakeKeyEntry(KeyFromByte(role, 6), chain_id, pqmn::Anchor::PROTX, pro_tx_hash);
+    };
+    const pqmn::CAuth owner_auth{pqmn::MakeAuth(KeyFromByte(pqmn::Role::OWNER, 6), uint256S("01"))};
+    const pqmn::CAuth operator_auth{pqmn::MakeAuth(KeyFromByte(pqmn::Role::OPERATOR, 6), uint256S("01"))};
+
+    CProUpPqTx by_owner;
+    by_owner.proTxHash = pro_tx_hash;
+    by_owner.nAuth = CProUpPqTx::AUTH_PQ_OWNER;
+    by_owner.keys = {entry(pqmn::Role::OWNER), entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR)};
+    by_owner.lockOp = static_cast<uint8_t>(pqmn::LockOp::SET);
+    by_owner.scriptLock = P2PKH(1);
+    by_owner.pqAuth = owner_auth;
+    // An address is set with the consent of the collateral's key to it: this is the largest payload there is
+    by_owner.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 1);
+    BOOST_CHECK_EQUAL(TrivialReason(by_owner), "");
+    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23620U);
+    BOOST_CHECK_LE(Bytes(by_owner).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
+    CProUpPqTx decoded;
+    BOOST_CHECK(Decodes(Bytes(by_owner), decoded));
+    BOOST_CHECK(decoded.keys == by_owner.keys && decoded.scriptLock == by_owner.scriptLock && decoded.pqAuth == by_owner.pqAuth);
+    BOOST_CHECK(decoded.vchCollateralSig == by_owner.vchCollateralSig);
+    {
+        // the consent is part of what the owner's key signs
+        CProUpPqTx other_consent{by_owner};
+        other_consent.vchCollateralSig.assign(CPubKey::COMPACT_SIGNATURE_SIZE, 2);
+        BOOST_CHECK(::SerializeSigHash(other_consent) != ::SerializeSigHash(by_owner));
+    }
+    const auto without_address = [](CProUpPqTx& ptx, uint8_t lock_op) {
+        ptx.lockOp = lock_op;
+        ptx.scriptLock.clear();
+        ptx.vchCollateralSig.clear();
+    };
+
+    const auto with = [](CProUpPqTx ptx, const auto& change) {
+        change(ptx);
+        return TrivialReason(ptx);
+    };
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.nVersion = 2; }), "bad-protx-version");
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.keys.clear(); without_address(p, 0); }), "bad-protx-pq-empty");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { std::swap(p.keys[0], p.keys[1]); }), "bad-protx-pq-key");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.keys[2].role = 4; }), "bad-protx-pq-key");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.lockOp = 3; }), "bad-protx-pq-withdrawal");
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { without_address(p, 0); }), "");
+    // there is no operation that removes an address
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { without_address(p, 2); }), "bad-protx-pq-withdrawal");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.scriptLock = CScript{} << OP_RETURN; }), "bad-protx-pq-withdrawal-address");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.scriptLock.clear(); }), "bad-protx-pq-withdrawal-address");
+    // a consent is a compact signature; it comes with every address that is set, and with nothing else
+    for (const size_t size : {0U, 64U, 66U}) {
+        BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.vchCollateralSig.assign(size, 1); }),
+                          "bad-protx-pq-withdrawal-consent");
+    }
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) {
+        without_address(p, 0);
+        p.vchCollateralSig.assign(65, 1);
+    }), "bad-protx-pq-withdrawal-consent");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.pqAuth = {}; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.pqAuth = operator_auth; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.nAuth = 0; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.nAuth = 4; }), "bad-protx-pq-auth");
+
+    // The ECDSA owner key signs with a compact signature and with no lattice key
+    CProUpPqTx bootstrap{by_owner};
+    bootstrap.nAuth = CProUpPqTx::AUTH_ECDSA_OWNER;
+    bootstrap.pqAuth = {};
+    bootstrap.vchSig.assign(65, 1);
+    BOOST_CHECK_EQUAL(TrivialReason(bootstrap), "");
+    BOOST_CHECK_EQUAL(with(bootstrap, [](auto& p) { p.vchSig.assign(64, 1); }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(bootstrap, [&](auto& p) { p.pqAuth = owner_auth; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(bootstrap, [&](auto& p) { without_address(p, 0); }), "");
+
+    // The operator sets its own key and nothing else
+    CProUpPqTx by_operator;
+    by_operator.proTxHash = pro_tx_hash;
+    by_operator.nAuth = CProUpPqTx::AUTH_OPERATOR;
+    by_operator.keys = {entry(pqmn::Role::OPERATOR)};
+    by_operator.vchSig.assign(96, 1);
+    BOOST_CHECK_EQUAL(TrivialReason(by_operator), "");
+    BOOST_CHECK_EQUAL(Bytes(by_operator).size(), 5436U);
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = operator_auth; }), "");
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = owner_auth; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING)}; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR)}; }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) {
+        p.lockOp = 1;
+        p.scriptLock = P2PKH(1);
+        p.vchCollateralSig.assign(65, 1);
+    }), "bad-protx-pq-auth");
+    BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
+
+    // More than three keys is not read at all
+    auto four_keys{Bytes(by_owner)};
+    four_keys[35] = 4;
+    BOOST_CHECK(!Decodes(four_keys, decoded));
+}
+
+BOOST_AUTO_TEST_CASE(the_height_that_requires_an_operator_key_is_the_masternodes_own)
+{
+    // without a grace the key is required from its own block, for everyone
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 0), 1000);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, 3), 1003);
+    // a grace that no chain lives to see is no height at all, and no overflow
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, std::numeric_limits<int32_t>::max()),
+                      std::numeric_limits<int32_t>::max());
+    // Masternodes that got their keys in one block: each is required at a height of its own
+    // within a quarter of the grace after it, the same whoever computes it
+    std::set<int32_t> heights;
+    for (int i{1}; i <= 200; ++i) {
+        const uint256 pro_tx_hash{ArithToUint256(arith_uint256(i))};
+        const int32_t height{pqmn::MnAuthRequiredHeight(pro_tx_hash, 1000, 576)};
+        BOOST_CHECK(height >= 1576 && height <= 1576 + 144);
+        BOOST_CHECK_EQUAL(height, pqmn::MnAuthRequiredHeight(pro_tx_hash, 1000, 576));
+        heights.insert(height);
+    }
+    BOOST_CHECK_GT(heights.size(), 100U);
+    // ... and a new key of the same masternode in another block has another
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 576), 1000 + 576 + 135);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1001, 576), 1001 + 576 + 116);
+}
+
+BOOST_AUTO_TEST_CASE(a_spend_of_collaterals_pays_each_predefined_withdrawal_address_what_it_is_owed)
+{
+    const CScript d1{P2PKH(1)}, d2{P2PKH(2)}, elsewhere{P2PKH(9)};
+    const CAmount regular{1000 * COIN}, evo{4000 * COIN};
+    const auto unlocked{MakeMasternode(1, MnType::Regular, {})};
+    const auto to_d1{MakeMasternode(2, MnType::Regular, d1)};
+    const auto also_d1{MakeMasternode(3, MnType::Regular, d1)};
+    const auto to_d2{MakeMasternode(4, MnType::Regular, d2)};
+    const auto evo_d1{MakeMasternode(5, MnType::Evo, d1)};
+    CDeterministicMNList list;
+    for (const auto& dmn : {unlocked, to_d1, also_d1, to_d2, evo_d1}) list.AddMN(dmn);
+
+    using Outputs = std::vector<std::pair<CScript, CAmount>>;
+    const auto allowed = [&](const std::vector<CDeterministicMNCPtr>& spent, const Outputs& outputs) {
+        TxValidationState state;
+        const CTransaction tx{Spend(spent, outputs)};
+        const bool ok{CheckCollateralLockSpends(tx, list, state)};
+        BOOST_CHECK(ok || state.GetRejectReason() == "bad-collateral-withdrawal-address");
+        BOOST_CHECK_EQUAL(SpendsLockedCollateral(tx, list), !spent.empty() && spent != std::vector{unlocked});
+        return ok;
+    };
+    BOOST_CHECK(allowed({}, {{elsewhere, regular}}));
+    BOOST_CHECK(allowed({unlocked}, {{elsewhere, regular}}));
+    BOOST_CHECK(allowed({to_d1}, {{d1, regular}}));
+    BOOST_CHECK(allowed({to_d1}, {{d1, regular + 1}, {elsewhere, 5}}));
+    BOOST_CHECK(allowed({to_d1}, {{d1, regular - 1}, {elsewhere, 5}, {d1, 1}}));
+    BOOST_CHECK(!allowed({to_d1}, {{d1, regular - 1}}));
+    BOOST_CHECK(!allowed({to_d1}, {{elsewhere, regular}}));
+    BOOST_CHECK(!allowed({to_d1}, {{d2, regular}}));
+    BOOST_CHECK(!allowed({to_d1}, {}));
+    BOOST_CHECK(allowed({to_d1, also_d1}, {{d1, 2 * regular}}));
+    BOOST_CHECK(!allowed({to_d1, also_d1}, {{d1, 2 * regular - 1}}));
+    BOOST_CHECK(allowed({to_d1, to_d2}, {{d1, regular}, {d2, regular}}));
+    BOOST_CHECK(!allowed({to_d1, to_d2}, {{d1, 2 * regular}}));
+    BOOST_CHECK(allowed({evo_d1}, {{d1, evo}}));
+    BOOST_CHECK(!allowed({evo_d1}, {{d1, regular}}));
+    BOOST_CHECK(allowed({to_d1, evo_d1, unlocked}, {{d1, regular + evo}}));
+    // A script for the same key in another form is another destination
+    BOOST_CHECK(!allowed({to_d1}, {{GetScriptForDestination(ScriptHash{d1}), regular}}));
+
+    BOOST_CHECK(LockedCollateralFilterFor(list)(to_d1->collateralOutpoint));
+    BOOST_CHECK(!LockedCollateralFilterFor(list)(unlocked->collateralOutpoint));
+    BOOST_CHECK(!LockedCollateralFilterFor(list)(COutPoint{uint256{0xee}, 3}));
+}
+
+BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
+{
+    CKey key;
+    key.MakeNewKey(/*fCompressed=*/true);
+    const CPubKey pubkey{key.GetPubKey()};
+    BOOST_CHECK(pqmn::IsLockDestination(GetScriptForDestination(PKHash{pubkey})));
+    BOOST_CHECK(pqmn::IsLockDestination(GetScriptForDestination(ScriptHash{CScript{} << OP_TRUE})));
+    // A script that states its keys is no address to outlast a key
+    BOOST_CHECK(!pqmn::IsLockDestination(GetScriptForRawPubKey(pubkey)));
+    BOOST_CHECK(!pqmn::IsLockDestination(GetScriptForMultisig(1, {pubkey, pubkey})));
+    BOOST_CHECK(!pqmn::IsLockDestination({}));
+    BOOST_CHECK(!pqmn::IsLockDestination(CScript{} << OP_RETURN));
+    BOOST_CHECK(!pqmn::IsLockDestination(CScript{} << OP_RETURN << std::vector<uint8_t>(20, 1)));
+    BOOST_CHECK(!pqmn::IsLockDestination(CScript{} << OP_TRUE));
+
+    pqmn::CMnState pq;
+    BOOST_CHECK(pq.IsNull() && !pq.HasFullSet(false) && !pq.HasFullSet(true) && pq.OperatorSetsOwnKey());
+    pq.operatorKeyId = uint256S("01");
+    BOOST_CHECK(!pq.HasFullSet(false) && pq.HasFullSet(true) && pq.OperatorSetsOwnKey());
+    pq.ownerKeyId = uint256S("02");
+    BOOST_CHECK(!pq.HasFullSet(false) && pq.OperatorSetsOwnKey());
+    pq.votingKeyId = uint256S("03");
+    BOOST_CHECK(pq.HasFullSet(false));
+    pq.operatorKeyId.SetNull();
+    BOOST_CHECK(!pq.HasFullSet(false) && !pq.HasFullSet(true) && !pq.OperatorSetsOwnKey());
+    BOOST_CHECK(!pq.IsLocked());
+    pq.scriptLock = P2PKH(1);
+    BOOST_CHECK(pq.IsLocked() && !pq.IsNull());
+
+    Consensus::PQMNParams params;
+    BOOST_CHECK(!params.ActiveByHeight(1000000) && !params.KeysRequiredAt(1000000) && !params.DeadlinePassedAt(1000000));
+    params.activationHeight = 100;
+    params.registrationHeight = 110;
+    params.deadlineHeight = 120;
+    BOOST_CHECK(!params.ActiveByHeight(99) && params.ActiveByHeight(100));
+    BOOST_CHECK(!params.KeysRequiredAt(109) && params.KeysRequiredAt(110));
+    BOOST_CHECK(!params.IsDeadline(119) && params.IsDeadline(120) && !params.IsDeadline(121));
+    BOOST_CHECK(!params.DeadlinePassedAt(119) && params.DeadlinePassedAt(120) && params.DeadlinePassedAt(121));
+}
+
+BOOST_AUTO_TEST_CASE(the_version_bit_is_an_unknown_bit_where_the_deployment_cannot_activate)
+{
+    // A masternode hard fork signal for a bit no deployment has is valid; one for the bit of a
+    // deployment that is not activated by such signals is not. Where pqmn cannot activate, its
+    // bit is still the first kind.
+    const int bit{Params().GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQMN].bit};
+    BOOST_CHECK_EQUAL(bit, 20);
+    const int64_t some_time{1800000000};
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+        const auto params{CreateChainParams(ArgsManager{}, chain)};
+        BOOST_CHECK(!params->GetConsensus().PqmnCanActivate());
+        BOOST_CHECK(params->IsValidMNActivation(bit, some_time));
+    }
+    ArgsManager args;
+    args.ForceSetArg("-pqmnactivationheight", "100");
+    const auto scheduled{CreateChainParams(args, ChainType::REGTEST)};
+    BOOST_CHECK(scheduled->GetConsensus().PqmnCanActivate());
+    BOOST_CHECK(!scheduled->IsValidMNActivation(bit, some_time));
+
+    // A deadline needs the two heights before it
+    args.ForceSetArg("-pqmndeadlineheight", "200");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    // ... and lies a life of the chain's longest-lived quorum above the registration height, so that
+    // the height from which a masternode without keys is no longer selected is not before it
+    args.ForceSetArg("-pqmnregheight", "150");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    args.ForceSetArg("-pqmndeadlineheight", "293");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+    args.ForceSetArg("-pqmndeadlineheight", "294");
+    const auto with_deadline{CreateChainParams(args, ChainType::REGTEST)};
+    BOOST_CHECK_EQUAL(with_deadline->GetConsensus().PqmnQuorumLifeBlocks(), 144);
+    BOOST_CHECK_EQUAL(with_deadline->GetConsensus().PqmnSelectionHeight(), 150);
+    args.ForceSetArg("-pqmnregheight", "151");
+    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
+
+    // On mainnet the longest life is that of the 400-member quorums: 576 blocks a cycle, signingActiveQuorumCount of them in use and two to spare
+    BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, ChainType::MAIN)->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
+    BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, ChainType::TESTNET)->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
+}
+
+BOOST_AUTO_TEST_CASE(votes_with_lattice_signatures_are_read_only_where_masternodes_can_have_lattice_keys)
+{
+    for (const size_t size : {size_t{64}, size_t{65}, size_t{96}, size_t{97}, size_t{2419}, size_t{2420}, size_t{2421},
+                              size_t{3404}, size_t{3405}, size_t{3406}}) {
+        CGovernanceVote vote{COutPoint{uint256S("01"), 1}, uint256S("02"), VOTE_SIGNAL_FUNDING, VOTE_OUTCOME_YES};
+        vote.SetSignature(std::vector<uint8_t>(size, 1));
+        DataStream bytes{};
+        bytes << GOVERNANCE_NETWORK(vote);
+        const auto reads = [&](const GovernanceSerParams& params) {
+            DataStream copy{bytes};
+            CGovernanceVote decoded;
+            try {
+                copy >> params(decoded);
+                return true;
+            } catch (const std::ios_base::failure&) {
+                return false;
+            }
+        };
+        const bool classical{size == 65 || size == 96};
+        const bool lattice{size == 2420 || size == 3405};
+        BOOST_CHECK_EQUAL(reads(GOVERNANCE_NETWORK), classical);
+        BOOST_CHECK_EQUAL(reads(GOVERNANCE_NETWORK_LATTICE), classical || lattice);
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()

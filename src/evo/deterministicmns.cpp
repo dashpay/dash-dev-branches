@@ -34,6 +34,8 @@
 static const std::string DB_LIST_SNAPSHOT = "dmn_S3";
 static const std::string DB_LIST_DIFF = "dmn_D4";        // Bumped for nVersion-first format
 static const std::string DB_LIST_DIFF_LEGACY = "dmn_D3"; // Legacy format key
+static const std::string DB_PQ_KEY = "dmn_PQ";        // lattice masternode key by identifier
+static const std::string DB_PQ_MARK = "dmn_PQm";      // the database was written with DEPLOYMENT_PQMN active
 static const std::string DB_LIST_REPAIRED = "dmn_R1";
 static const std::string DB_ATTESTATION_FORMAT = "dmn_pqcl";
 
@@ -48,7 +50,7 @@ CSimplifiedMNListEntry CDeterministicMN::to_sml_entry() const
 {
     const CDeterministicMNState& state{*pdmnState};
     CSimplifiedMNListEntry entry(proTxHash, state.confirmedHash, state.netInfo, state.pubKeyOperator, state.keyIDVoting,
-                                 !state.IsBanned(), state.platformHTTPPort, state.platformNodeID, state.scriptPayout,
+                                 state.IsQuorumSelectable(), state.platformHTTPPort, state.platformNodeID, state.scriptPayout,
                                  GetOwnerPayouts(state), state.shares, state.scriptOperatorPayout, state.nVersion, nType);
     entry.attKeys = state.attKeys.Refs();
     return entry;
@@ -584,6 +586,12 @@ void CDeterministicMNList::AddMN(const CDeterministicMNCPtr& dmn, bool fBumpTota
         throw(std::runtime_error(strprintf("%s: Can't add a masternode %s with a duplicate pubKeyOperatorBls24", __func__,
                                            dmn->proTxHash.ToString())));
     }
+    if (const uint256& pq_operator{dmn->pdmnState->pq.operatorKeyId};
+        !pq_operator.IsNull() && !AddUniqueProperty(*dmn, PqOperatorKeySlot{pq_operator})) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw(std::runtime_error(strprintf("%s: Can't add a masternode %s with a duplicate operator lattice key %s",
+                                           __func__, dmn->proTxHash.ToString(), pq_operator.ToString())));
+    }
 
     if (dmn->nType == MnType::Evo) {
         if (dmn->pdmnState->platformNodeID != uint160() && !AddUniqueProperty(*dmn, dmn->pdmnState->platformNodeID)) {
@@ -676,6 +684,12 @@ void CDeterministicMNList::UpdateMN(const CDeterministicMN& oldDmn, const std::s
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't update a masternode %s with a duplicate pubKeyOperatorBls24",
                                            __func__, oldDmn.proTxHash.ToString())));
+    }
+    if (!UpdateUniqueProperty(*dmn, PqOperatorKeySlot{oldState->pq.operatorKeyId},
+                              PqOperatorKeySlot{pdmnState->pq.operatorKeyId})) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw(std::runtime_error(strprintf("%s: Can't update a masternode %s with a duplicate operator lattice key %s",
+                                           __func__, oldDmn.proTxHash.ToString(), pdmnState->pq.operatorKeyId.ToString())));
     }
     if (dmn->nType == MnType::Evo) {
         if (!UpdateUniqueProperty(*dmn, oldState->platformNodeID, pdmnState->platformNodeID)) {
@@ -780,6 +794,12 @@ void CDeterministicMNList::RemoveMN(const uint256& proTxHash, bool retain_attest
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't delete a masternode %s with a pubKeyOperatorBls24", __func__,
                                            proTxHash.ToString())));
+    }
+    if (const uint256& pq_operator{dmn->pdmnState->pq.operatorKeyId};
+        !pq_operator.IsNull() && !DeleteUniqueProperty(*dmn, PqOperatorKeySlot{pq_operator})) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw(std::runtime_error(strprintf("%s: Can't delete a masternode %s with the operator lattice key %s",
+                                           __func__, proTxHash.ToString(), pq_operator.ToString())));
     }
 
     if (dmn->nType == MnType::Evo) {
@@ -1827,4 +1847,112 @@ void CDeterministicMNManager::WriteRepairedDiffs(
 
     LogPrintf("CDeterministicMNManager::%s -- Successfully repaired %d diffs (caches cleared)\n", __func__,
               recalculated_diffs.size());
+}
+
+void CDeterministicMNManager::StorePqKeys(const CTransaction& tx)
+{
+    if (!tx.IsSpecialTxVersion()) return;
+    const std::vector<pqmn::CKeyEntry>* keys{nullptr};
+    std::optional<CProRegTx> reg_tx;
+    std::optional<CProUpPqTx> up_tx;
+    if (tx.nType == TRANSACTION_PROVIDER_REGISTER) {
+        if ((reg_tx = GetTxPayload<CProRegTx>(tx))) keys = &reg_tx->pqKeys;
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+        if ((up_tx = GetTxPayload<CProUpPqTx>(tx))) keys = &up_tx->keys;
+    }
+    if (keys == nullptr) return;
+    for (const auto& key : *keys) {
+        if (!key.IsWellFormed()) continue;
+        const uint256 key_id{key.GetKeyId()};
+        // An identical entry may be there from another branch or another masternode
+        if (!m_evoDb.Exists(std::make_pair(DB_PQ_KEY, key_id))) {
+            m_evoDb.Write(std::make_pair(DB_PQ_KEY, key_id), key.pubKey);
+        }
+        LOCK(m_pq_keys_mutex);
+        if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
+        m_pq_keys.insert_or_assign(key_id, std::make_shared<const std::vector<uint8_t>>(key.pubKey));
+    }
+}
+
+void CDeterministicMNManager::MarkPqmnActive(int activation_height)
+{
+    if (!m_evoDb.Exists(DB_PQ_MARK)) m_evoDb.Write(DB_PQ_MARK, activation_height);
+}
+
+std::optional<int> CDeterministicMNManager::PqmnMark() const
+{
+    int activation_height;
+    if (!m_evoDb.Read(DB_PQ_MARK, activation_height)) return std::nullopt;
+    return activation_height;
+}
+
+bool CDeterministicMNManager::SeedPqKey(pqmn::Role role, const std::vector<uint8_t>& pubkey)
+{
+    if (!Assume(m_evoDb.HasActiveTransaction())) return false;
+    m_evoDb.Write(std::make_pair(DB_PQ_KEY, pqmn::KeyId(role, pubkey)), pubkey);
+    return true;
+}
+
+std::shared_ptr<const std::vector<uint8_t>> CDeterministicMNManager::GetPqKey(const uint256& key_id)
+{
+    if (key_id.IsNull()) return nullptr;
+    {
+        LOCK(m_pq_keys_mutex);
+        if (const auto it{m_pq_keys.find(key_id)}; it != m_pq_keys.end()) return it->second;
+    }
+    std::vector<uint8_t> pubkey;
+    if (!m_evoDb.Read(std::make_pair(DB_PQ_KEY, key_id), pubkey)) return nullptr;
+    auto ptr{std::make_shared<const std::vector<uint8_t>>(std::move(pubkey))};
+    LOCK(m_pq_keys_mutex);
+    if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
+    m_pq_keys.insert_or_assign(key_id, ptr);
+    return ptr;
+}
+
+bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNList& prev_list, TxValidationState& state)
+{
+    if (tx.IsCoinBase()) return true;
+    // Per destination, what the locked collaterals among the inputs are worth
+    std::map<CScript, CAmount> owed;
+    for (const auto& in : tx.vin) {
+        const auto dmn{prev_list.GetMNByCollateral(in.prevout)};
+        if (!dmn || !dmn->pdmnState->pq.IsLocked()) continue;
+        owed[dmn->pdmnState->pq.scriptLock] += GetMnType(dmn->nType).collat_amount;
+    }
+    for (const auto& [script, amount] : owed) {
+        CAmount paid{0};
+        for (const auto& out : tx.vout) {
+            if (out.scriptPubKey == script) paid += out.nValue;
+        }
+        if (paid < amount) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-collateral-withdrawal-address");
+        }
+    }
+    return true;
+}
+
+bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list)
+{
+    for (const auto& in : tx.vin) {
+        const auto dmn{mn_list.GetMNByCollateral(in.prevout)};
+        if (dmn && dmn->pdmnState->pq.IsLocked()) return true;
+    }
+    return false;
+}
+
+std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list)
+{
+    if (!tx.IsSpecialTxVersion() || tx.nType != TRANSACTION_PROVIDER_UPDATE_PQ) return std::nullopt;
+    const auto payload{GetTxPayload<CProUpPqTx>(tx)};
+    if (!payload || payload->lockOp != static_cast<uint8_t>(pqmn::LockOp::SET)) return std::nullopt;
+    const auto dmn{mn_list.GetMN(payload->proTxHash)};
+    return dmn ? std::make_optional(dmn->collateralOutpoint) : std::nullopt;
+}
+
+std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list)
+{
+    return [mn_list](const COutPoint& outpoint) {
+        const auto dmn{mn_list.GetMNByCollateral(outpoint)};
+        return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
+    };
 }

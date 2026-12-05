@@ -86,8 +86,10 @@ public:
 
     void ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
+    //! `mined_in`: the block that contains the transaction, if the caller has just connected it
     //! `resign_lock`: where the lock itself was signed for before, it is signed for again
-    void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params, bool resign_lock = false)
+    void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params,
+                   const CBlockIndex* mined_in = nullptr, bool resign_lock = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
     //! Signs for a transaction that waits with a lock of BLS12-381, with the quorum type that signs
     //! now, and signs again where a vote was cast before and its session ran out: for the inputs, and
@@ -98,7 +100,8 @@ public:
 private:
     /** Whether a retirement of ECDSA is foreseen and takes this mempool transaction with it. Such a one gets no lock. */
     [[nodiscard]] bool IsLostToEcdsaRetirement(const CTransaction& tx) const;
-    [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
+    [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params,
+                                    const CBlockIndex* mined_in = nullptr) const;
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;
     /** Whether an asset unlock may be locked: a version 2 instance that is minable in the next

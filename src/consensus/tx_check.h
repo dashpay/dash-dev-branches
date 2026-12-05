@@ -16,11 +16,24 @@ class CTransaction;
 class TxValidationState;
 
 /** Context-independent validity checks */
-/** `attestation_payload`: whether an attestation key update (special transaction type 13) may
- *  carry up to MAX_TX_EXTRA_PAYLOAD_ATTESTATION bytes of payload. False where the caller knows
- *  that the deployment of that type is not active for the transaction: it is then checked as
- *  every release from before the deployment checks it. */
-bool CheckTransaction(const CTransaction& tx, TxValidationState& state, bool attestation_payload = true);
+/** Which special transaction types may carry more payload than MAX_TX_EXTRA_PAYLOAD. A struct,
+ *  so that no call can give one flag in the place of the other. */
+struct TxPayloadLimits {
+    //! Whether an attestation key update (special transaction type 13) may carry up to
+    //! MAX_TX_EXTRA_PAYLOAD_ATTESTATION bytes of payload. False where the caller knows that the
+    //! deployment of that type is not active for the transaction: it is then checked as every
+    //! release from before the deployment checks it.
+    bool attestation{true};
+    //! Whether a lattice key update (special transaction type 19) may carry up to
+    //! MAX_TX_EXTRA_PAYLOAD_PQMN bytes of payload, and a masternode registration (type 1)
+    //! MAX_PROREG_PQMN_SECTION bytes more than it always could. True only where the caller knows
+    //! that the pqmn deployment is active for the transaction, or cannot know and checks again
+    //! where it can.
+    bool pqmn{false};
+};
+/** The most bytes the payload of this special transaction may have */
+unsigned int MaxTxExtraPayload(const CTransaction& tx, const TxPayloadLimits& payload);
+bool CheckTransaction(const CTransaction& tx, TxValidationState& state, const TxPayloadLimits& payload = {});
 
 /** What the inputs of a transaction say about its witnesses. */
 enum class WitnessForm {

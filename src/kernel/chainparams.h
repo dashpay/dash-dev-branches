@@ -201,6 +201,17 @@ public:
     };
 
     /**
+     * PQMNOptions holds the heights of DEPLOYMENT_PQMN that -pqmnactivationheight,
+     * -pqmnregheight and -pqmndeadlineheight set on a devnet or on regtest
+     */
+    struct PQMNOptions {
+        std::optional<int> activation_height{};
+        std::optional<int> registration_height{};
+        std::optional<int> deadline_height{};
+        std::optional<int> mnauth_grace_blocks{};
+    };
+
+    /**
      * LLMQParameters holds the tweakable size and threshold of a test/devnet LLMQ
      */
     struct LLMQParameters {
@@ -283,6 +294,7 @@ public:
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         PQCLOptions pqcl{};
         Bls24Options bls24{};
+        PQMNOptions pqmn{};
     };
 
     /**
@@ -303,6 +315,7 @@ public:
         Bls24Options bls24{};
         //! A checkpoint above the genesis block, for the rules that read the last checkpoint of a release
         std::optional<std::pair<int, uint256>> checkpoint{};
+        PQMNOptions pqmn{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);

@@ -13,6 +13,7 @@
 #include <evo/cbtx.h>
 #include <evo/evochainstate.h>
 #include <evo/snapshot_types.h>
+#include <evo/specialtxman.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
 #include <instantsend/signing.h>
@@ -874,14 +875,30 @@ void NetInstantSend::ClearConflicting(const Uint256HashMap<CTransactionRef>& to_
     }
 }
 
+std::function<bool(const COutPoint&)> NetInstantSend::LockedCollateralFilter() const
+{
+    LOCK(::cs_main);
+    const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+    return chainstate.m_special_tx.LockedCollateralFilter(chainstate.m_chain.Tip());
+}
+
 void NetInstantSend::RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock)
 {
     Uint256HashMap<CTransactionRef> toDelete;
+    // A lock holds nothing back on an input that is a locked masternode collateral
+    const auto exempt{LockedCollateralFilter()};
+    // ... and it holds back what would give a collateral it spends a withdrawal address
+    const std::vector<uint256> spent_collaterals_of{WITH_LOCK(::cs_main, {
+        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        return chainstate.m_special_tx.MasternodesOnCollaterals(islock.inputs, chainstate.m_chain.Tip());
+    })};
 
     {
         LOCK(m_mempool.cs);
+        m_mempool.removeWithdrawalAddressSetters(spent_collaterals_of);
 
         for (const auto& in : islock.inputs) {
+            if (exempt && exempt(in)) continue;
             auto it = m_mempool.mapNextTx.find(in);
             if (it == m_mempool.mapNextTx.end()) {
                 continue;
@@ -992,7 +1009,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
                 // pending withdrawals spendable, and ChainLocks do not wait for it. It is still
                 // tracked so a lock binding its withdrawal index to another txid is detected.
                 if (m_signer && !tx->vin.empty()) {
-                    m_signer->ProcessTx(*tx, true, Params().GetConsensus());
+                    m_signer->ProcessTx(*tx, true, Params().GetConsensus(), /*mined_in=*/pindex);
                 }
                 // TX is not locked, so make sure it is tracked
                 m_is_manager.AddNonLockedTx(tx, pindex);
@@ -1383,7 +1400,48 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
-    auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
+    auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock, LockedCollateralFilter());
+
+    // A block that gave a collateral this lock spends a withdrawal address conflicts with the
+    // lock as a block with a second spend does. (Once the locked transaction is in the chain
+    // the collateral is spent and its masternode is gone, with the address.) The search goes back to the last block a
+    // ChainLock covers, or as far as a lock is kept: an address that is older stands, and the
+    // lock gives way to it as to any ChainLocked conflict.
+    bool address_stands{false};
+    {
+        LOCK(::cs_main);
+        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        const CBlockIndex* tip{chainstate.m_chain.Tip()};
+        if (tip != nullptr) {
+            int floor_height{std::max(0, tip->nHeight - Params().GetConsensus().nInstantSendKeepLock)};
+            for (const CBlockIndex* index{tip}; index != nullptr && index->nHeight > floor_height; index = index->pprev) {
+                if (m_chainlocks.HasChainLock(index->nHeight, index->GetBlockHash())) {
+                    floor_height = index->nHeight;
+                    break;
+                }
+            }
+            for (const COutPoint& outpoint : islock.inputs) {
+                bool set_below_floor{false};
+                const CBlockIndex* set_block{
+                    chainstate.m_special_tx.FindWithdrawalAddressSetBlock(outpoint, tip, floor_height, set_below_floor)};
+                address_stands |= set_below_floor;
+                if (set_block != nullptr) {
+                    LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: block %s gave collateral %s a withdrawal "
+                              "address\n",
+                              __func__, islock.txid.ToString(), islockHash.ToString(),
+                              set_block->GetBlockHash().ToString(), outpoint.ToStringShort());
+                    conflicts.try_emplace(set_block);
+                }
+            }
+        }
+    }
+    if (address_stands) {
+        LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: spends a collateral whose withdrawal address a ChainLock "
+                  "covers\n",
+                  __func__, islock.txid.ToString(), islockHash.ToString());
+        m_is_manager.RemoveConflictingLock(islockHash, islock);
+        return;
+    }
     // Only the blocks that the lock binds: a rule of each block's height, as in ConnectBlock
     std::erase_if(conflicts, [&](const auto& conflict) {
         const CBlockIndex* pindex{conflict.first};

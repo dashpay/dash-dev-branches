@@ -123,6 +123,9 @@ bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
     if (nBit < 0 || nBit >= VERSIONBITS_NUM_BITS) return false;
 
     for (int index = 0; index < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++index) {
+        // Where pqmn cannot activate its bit is the unknown bit it was before the deployment
+        // was defined, so that a signal for it is judged as it always was
+        if (index == Consensus::DEPLOYMENT_PQMN && !consensus.PqmnCanActivate()) continue;
         if (consensus.vDeployments[index].bit == nBit) {
             auto& deployment = consensus.vDeployments[index];
             // The post-quantum deployments do not exist for any purpose while they are not
@@ -367,6 +370,52 @@ static void ApplyPQCLOptions(Consensus::Params& consensus, const CChainParams::P
     }
 }
 
+static void ApplyPQMNOptions(Consensus::Params& consensus, const CChainParams::PQMNOptions& opts)
+{
+    Consensus::PQMNParams& pqmn{consensus.pqmn};
+    if (opts.mnauth_grace_blocks) pqmn.mnauthGraceBlocks = *opts.mnauth_grace_blocks;
+    if (opts.activation_height) pqmn.activationHeight = *opts.activation_height;
+    if (opts.registration_height) pqmn.registrationHeight = *opts.registration_height;
+    if (opts.deadline_height) pqmn.deadlineHeight = *opts.deadline_height;
+    constexpr int NEVER{Consensus::PQMNParams::NEVER};
+    if (pqmn.activationHeight != NEVER && pqmn.activationHeight < 1) {
+        throw std::runtime_error("pqmn: the activation height must be a block height above the genesis block");
+    }
+    // A registration that must carry keys, and a ban of everything without keys, need a
+    // deployment that is active by then
+    if (pqmn.activationHeight != NEVER) {
+        if (pqmn.registrationHeight != NEVER && pqmn.registrationHeight < pqmn.activationHeight) {
+            throw std::runtime_error("pqmn: the registration height must not lie below the activation height");
+        }
+        if (pqmn.deadlineHeight != NEVER && pqmn.deadlineHeight <= pqmn.activationHeight) {
+            throw std::runtime_error("pqmn: the deadline height must lie above the activation height");
+        }
+    }
+    if (pqmn.registrationHeight != NEVER && pqmn.deadlineHeight != NEVER && pqmn.deadlineHeight < pqmn.registrationHeight) {
+        throw std::runtime_error("pqmn: the deadline height must not lie below the registration height");
+    }
+    // A ban of everything without keys needs registrations that carry them by then, and an
+    // activation whose height is known, or masternodes would be banned for what they could not do
+    if (pqmn.deadlineHeight != NEVER && (pqmn.activationHeight == NEVER || pqmn.registrationHeight == NEVER)) {
+        throw std::runtime_error("pqmn: a deadline height needs an activation height and a registration height");
+    }
+}
+
+//! Once the chain's quorum types are known. From one quorum life before the deadline a
+//! masternode without keys is selected for no new quorum. Registrations carry keys by then, so
+//! that the only masternodes without them are those that had the time since the registration
+//! height to get them.
+static void CheckPQMNSelectionHeight(const Consensus::Params& consensus)
+{
+    const Consensus::PQMNParams& pqmn{consensus.pqmn};
+    if (pqmn.deadlineHeight != Consensus::PQMNParams::NEVER && consensus.PqmnSelectionHeight() < pqmn.registrationHeight) {
+        throw std::runtime_error(
+            strprintf("pqmn: the deadline height must lie at least %d blocks (the life of this chain's "
+                      "longest-lived quorum) above the registration height",
+                      consensus.PqmnQuorumLifeBlocks()));
+    }
+}
+
 /**
  * Main network on which people trade goods and services.
  */
@@ -476,6 +525,10 @@ public:
         SetBls24Dormant(4032);
         consensus.nBls24SwitchDelay = 2304; // 4 days before the first block that may decide the switch
         consensus.nBls24SwitchWindow = 288; // half a day between the decision and the switch
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -725,6 +778,10 @@ public:
         consensus.nBls24SwitchDelay = 2304;
         consensus.nBls24SwitchWindow = 288;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
 
@@ -947,6 +1004,10 @@ public:
 
         SetBls24Dormant(120);
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -1037,6 +1098,8 @@ public:
         ApplyVersionBitsParameters(consensus, opts.version_bits_parameters);
         ApplyPQCLOptions(consensus, opts.pqcl);
         ApplyBls24Options(opts.bls24);
+        ApplyPQMNOptions(consensus, opts.pqmn);
+        CheckPQMNSelectionHeight(consensus);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1310,6 +1373,10 @@ public:
 
         SetBls24Dormant(24);
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].bit = 20;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQMN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
 
@@ -1424,6 +1491,7 @@ public:
         UpdateLLMQInstantSendDIP0024(opts);
         ApplyBls24Options(opts.bls24);
         if (opts.checkpoint) checkpointData.mapCheckpoints.emplace(opts.checkpoint->first, opts.checkpoint->second);
+        CheckPQMNSelectionHeight(consensus);
         // V20 features for CbTx (credit pool, CL) have no meaning without masternodes
         assert(consensus.V20Height >= consensus.DIP0003Height);
         // MN_RR reallocate part of reward to CreditPool which exits since V20
@@ -1504,6 +1572,7 @@ private:
         }
         ApplyVersionBitsParameters(consensus, opts.version_bits_parameters);
         ApplyPQCLOptions(consensus, opts.pqcl);
+        ApplyPQMNOptions(consensus, opts.pqmn);
     }
 
     /**

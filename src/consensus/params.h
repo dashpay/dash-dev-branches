@@ -54,10 +54,36 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_PQ_LOCKDOWN, // Miner signalling that starts the retirement of ECDSA-only spending
     DEPLOYMENT_PQCL,        // Deployment of masternode attestation keys and ChainLock certificates
     DEPLOYMENT_BLS24,       // Deployment of quorums on the BLS24-509 curve
+    DEPLOYMENT_PQMN,        // Deployment of lattice masternode keys and the collateral lock
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
 constexpr bool ValidDeployment(DeploymentPos dep) { return dep < MAX_VERSION_BITS_DEPLOYMENTS; }
+
+/** Heights of DEPLOYMENT_PQMN (lattice masternode keys and the collateral lock). */
+struct PQMNParams {
+    //! No height configured: the stage is never reached.
+    static constexpr int NEVER{-1};
+
+    //! Devnet and regtest only: the height from which the deployment is active whatever its
+    //! version bit says, or NEVER. A devnet evaluates no version bit below MinBIP9WarningHeight.
+    int activationHeight{NEVER};
+    //! The height from which a ProRegTx must carry the masternode's lattice keys, or NEVER
+    int registrationHeight{NEVER};
+    //! The height at which every masternode without its lattice keys is banned, and from which
+    //! a banned masternode is revived only with them, or NEVER
+    int deadlineHeight{NEVER};
+
+    [[nodiscard]] bool ActiveByHeight(int height) const { return activationHeight != NEVER && height >= activationHeight; }
+    [[nodiscard]] bool KeysRequiredAt(int height) const { return registrationHeight != NEVER && height >= registrationHeight; }
+    [[nodiscard]] bool IsDeadline(int height) const { return deadlineHeight != NEVER && height == deadlineHeight; }
+    [[nodiscard]] bool DeadlinePassedAt(int height) const { return deadlineHeight != NEVER && height >= deadlineHeight; }
+
+    //! Settable on devnet and regtest only: the number of blocks
+    //! after an operator lattice key is mined for which a masternode still authenticates to
+    //! its peers with its BLS key alone. Not a consensus rule.
+    int mnauthGraceBlocks{576};
+};
 
 /**
  * Struct for each individual consensus rule change using BIP9.
@@ -381,6 +407,39 @@ struct Params {
             if (role == type && counterpart == LLMQType::LLMQ_NONE) return false;
         }
         return true;
+    }
+
+    PQMNParams pqmn;
+    //! Whether DEPLOYMENT_PQMN can ever be active on this chain. Where it cannot, nothing of
+    //! it exists: its transaction type is unknown and no payload is larger than it ever was.
+    [[nodiscard]] bool PqmnCanActivate() const
+    {
+        return pqmn.activationHeight != PQMNParams::NEVER ||
+               vDeployments[DEPLOYMENT_PQMN].nStartTime != BIP9Deployment::NEVER_ACTIVE;
+    }
+
+    //! The longest time, in blocks, from the block a quorum's members are selected at to the
+    //! last block at which that quorum, or for rotation a later one that still holds a quarter
+    //! selected then, may sign: over every quorum type of this chain, with two DKG intervals
+    //! added. The first is the DKG with its mining window and the offsets of selection and
+    //! signing. The second covers a DKG that fails and leaves the oldest quorum in use where
+    //! the longest-lived type has a long interval (mainnet, testnet); with the 24-block
+    //! intervals of regtest and devnets it is slack of some blocks only.
+    [[nodiscard]] int PqmnQuorumLifeBlocks() const
+    {
+        int life{0};
+        for (const LLMQParams& llmq : llmqs) {
+            const int cycles{(llmq.useRotation ? 4 : llmq.signingActiveQuorumCount) + 2};
+            life = std::max(life, llmq.dkgInterval * cycles);
+        }
+        return life;
+    }
+    //! The height from which a masternode without its lattice keys is selected for no new
+    //! quorum: one quorum life before the deadline, so that at the ban it is in no quorum
+    //! that still signs. NEVER without a deadline.
+    [[nodiscard]] int PqmnSelectionHeight() const
+    {
+        return pqmn.deadlineHeight == PQMNParams::NEVER ? PQMNParams::NEVER : pqmn.deadlineHeight - PqmnQuorumLifeBlocks();
     }
 
     int DeploymentHeight(BuriedDeployment dep) const

@@ -37,6 +37,10 @@ const struct VBDeploymentInfo VersionBitsDeploymentInfo[Consensus::MAX_VERSION_B
         /*.name =*/"bls24",
         /*.gbt_force =*/true,
     },
+    {
+        /*.name =*/"pqmn",
+        /*.gbt_force =*/true,
+    },
 };
 
 std::string DeploymentName(Consensus::BuriedDeployment dep)

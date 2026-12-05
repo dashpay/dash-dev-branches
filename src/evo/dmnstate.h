@@ -111,6 +111,15 @@ public:
     //! be told which of the two wrote it. The same holds for bit 0x800000 of a state diff's fields.
     static constexpr int SER_AMBIGUOUS_FLAG{1 << 16};
 
+    //! Identifiers of the masternode's lattice keys and the destination its collateral is
+    //! locked to (DEPLOYMENT_PQMN). keyIDOwner and keyIDVoting stay what they were: they name
+    //! the masternode's owner and voter, and authorise nothing once the lattice key is set.
+    pqmn::CMnState pq;
+
+    //! Set in the stored nVersion of a state whose `pq` is not null, which then follows the
+    //! other fields. A state without it is stored as it always was.
+    static constexpr int PQMN_STATE_FLAG{1 << 18};
+
 public:
     CDeterministicMNState() = default;
     explicit CDeterministicMNState(const CProRegTx& proTx) :
@@ -128,6 +137,9 @@ public:
         platformP2PPort(proTx.platformP2PPort),
         platformHTTPPort(proTx.platformHTTPPort)
     {
+        for (const auto& key : proTx.pqKeys) {
+            pq.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/-1); // the block that registers it sets the height
+        }
     }
     template <typename Stream>
     CDeterministicMNState(deserialize_type, Stream& s) { s >> *this; }
@@ -141,12 +153,13 @@ public:
     {
         int ser_version{0};
         SER_WRITE(obj, ser_version = obj.nVersion | (obj.HasAttestationData() ? SER_ATTESTATION_KEYS_FLAG : 0) |
-                                     (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0));
+                                     (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0) |
+                                     (obj.pq.IsNull() ? 0 : PQMN_STATE_FLAG));
         READWRITE(ser_version);
         if (ser_version & SER_AMBIGUOUS_FLAG) {
             throw std::ios_base::failure("masternode state written by a single-feature experimental build");
         }
-        SER_READ(obj, obj.nVersion = ser_version & ~(SER_ATTESTATION_KEYS_FLAG | BLS24_KEY_FLAG));
+        SER_READ(obj, obj.nVersion = ser_version & ~(SER_ATTESTATION_KEYS_FLAG | BLS24_KEY_FLAG | PQMN_STATE_FLAG));
         READWRITE(
             obj.nRegisteredHeight,
             obj.nLastPaidHeight,
@@ -190,6 +203,12 @@ public:
         } else {
             SER_READ(obj, obj.pubKeyOperatorBls24 = CBLSLazyPublicKey());
         }
+        if (ser_version & PQMN_STATE_FLAG) {
+            READWRITE(obj.pq);
+            if (obj.pq.IsNull()) throw std::ios_base::failure("lattice key flag set without data");
+        } else {
+            SER_READ(obj, obj.pq = pqmn::CMnState{});
+        }
     }
 
     //! Whether the serialized state carries the attestation fields
@@ -204,6 +223,7 @@ public:
         nVersion = ProTxVersion::LegacyBLS;
         pubKeyOperator = CBLSLazyPublicKey();
         pubKeyOperatorBls24 = CBLSLazyPublicKey();
+        pq.ClearOperatorKey();
         netInfo = NetInfoInterface::MakeNetInfo(nVersion);
         scriptOperatorPayout = CScript();
         nRevocationReason = CProUpRevTx::REASON_NOT_SPECIFIED;
@@ -223,6 +243,8 @@ public:
     {
         return nPoSeBanHeight != -1;
     }
+    //! Whether the masternode is selected for new quorums, and is valid in the simplified list
+    bool IsQuorumSelectable() const { return !IsBanned() && !pq.quorumExcluded; }
     void Revive(int nRevivedHeight)
     {
         nPoSePenalty = 0;
@@ -281,6 +303,7 @@ public:
         Field_attKeysFrozen = 0x1000000,
         Field_attKeys = 0x2000000,
         Field_pubKeyOperatorBls24 = 0x8000000,
+        Field_pq = 0x4000000,
     };
 
 private:
@@ -303,7 +326,7 @@ private:
         DMN_STATE_MEMBER(nEarlyPenalty), DMN_STATE_MEMBER(scriptOperatorPayout), DMN_STATE_MEMBER(nConsecutivePayments),
         DMN_STATE_MEMBER(platformNodeID), DMN_STATE_MEMBER(platformP2PPort), DMN_STATE_MEMBER(platformHTTPPort),
         DMN_STATE_MEMBER(attKeys), DMN_STATE_MEMBER(attKeysFrozen),
-        DMN_STATE_MEMBER(pubKeyOperatorBls24));
+        DMN_STATE_MEMBER(pubKeyOperatorBls24), DMN_STATE_MEMBER(pq));
 #undef DMN_STATE_MEMBER
 
 public:

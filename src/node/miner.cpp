@@ -519,6 +519,26 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
             }
         }
 
+        // Nor is the collateral lock only a special transaction's concern: a spend that was
+        // valid when it entered the mempool is not once a block has locked its input or has
+        // committed another destination for it.
+        if (special_tx_rules.pqmn) {
+            TxValidationState tx_state;
+            if (!m_chainstate.m_special_tx.CheckCollateralLockSpends(it->GetTx(),
+                                                                     gsl::not_null{m_chainstate.m_chain.Tip()}, tx_state)) {
+                return false;
+            }
+            // ... nor one that gives a collateral a withdrawal address while an InstantSend
+            // lock holds a spend of that collateral: the block would conflict with the lock
+            if (auto* isman{m_chainstate.m_isman}; isman != nullptr) {
+                if (const auto restricted{
+                        m_chainstate.m_special_tx.RestrictedCollateral(it->GetTx(), m_chainstate.m_chain.Tip())};
+                    restricted && isman->GetLockSpending(*restricted) != nullptr) {
+                    return false;
+                }
+            }
+        }
+
         const auto& txid = it->GetTx().GetHash();
         if (auto* isman{m_chainstate.m_isman};
             isman == nullptr || !isman->IsInstantSendEnabled() ||

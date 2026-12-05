@@ -1,0 +1,369 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <pqmn/keys.h>
+
+#include <addresstype.h>
+#include <common/args.h>
+#include <consensus/params.h>
+#include <hash.h>
+#include <key_io.h>
+#include <random.h>
+#include <script/solver.h>
+#include <support/cleanse.h>
+#include <tinyformat.h>
+#include <util/strencodings.h>
+
+#include <univalue.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <fstream>
+#include <limits>
+
+namespace pqmn {
+namespace {
+constexpr std::string_view CONTEXT_OWNER{"DashPQMN/owner/v1"};
+constexpr std::string_view CONTEXT_VOTING{"DashPQMN/voting/v1"};
+constexpr std::string_view CONTEXT_OPERATOR{"DashPQMN/operator/v1"};
+
+constexpr std::string_view PURPOSE_POP{"DashPQMN/pop/v1"};
+constexpr std::string_view PURPOSE_PROTX{"DashPQMN/protx/v1"};
+constexpr std::string_view PURPOSE_VOTE{"DashPQMN/vote/v1"};
+constexpr std::string_view PURPOSE_GOBJECT{"DashPQMN/gobject/v1"};
+constexpr std::string_view PURPOSE_MNAUTH{"DashPQMN/mnauth/v1"};
+
+Span<const uint8_t> TextBytes(std::string_view text)
+{
+    return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
+}
+
+HashWriter Tagged(std::string_view purpose, const uint256& chain_id, Role role)
+{
+    HashWriter hw{};
+    hw << purpose << chain_id << static_cast<uint8_t>(role);
+    return hw;
+}
+} // namespace
+
+std::string_view RoleName(Role role)
+{
+    switch (role) {
+    case Role::OWNER:
+        return "owner";
+    case Role::VOTING:
+        return "voting";
+    case Role::OPERATOR:
+        return "operator";
+    }
+    return "unknown";
+}
+
+std::optional<Role> RoleFromName(std::string_view name)
+{
+    if (name == "owner") return Role::OWNER;
+    if (name == "voting") return Role::VOTING;
+    if (name == "operator") return Role::OPERATOR;
+    return std::nullopt;
+}
+
+Span<const uint8_t> RoleContext(Role role)
+{
+    switch (role) {
+    case Role::OWNER:
+        return TextBytes(CONTEXT_OWNER);
+    case Role::VOTING:
+        return TextBytes(CONTEXT_VOTING);
+    case Role::OPERATOR:
+        return TextBytes(CONTEXT_OPERATOR);
+    }
+    return {};
+}
+
+uint256 KeyId(MlDsa algorithm, Span<const uint8_t> pubkey)
+{
+    HashWriter hw{};
+    hw << static_cast<uint8_t>(algorithm);
+    WriteCompactSize(hw, pubkey.size());
+    hw.write(AsBytes(pubkey));
+    return hw.GetHash();
+}
+
+uint256 ChainId(const Consensus::Params& params)
+{
+    return params.hashDevnetGenesisBlock.IsNull() ? params.hashGenesisBlock : params.hashDevnetGenesisBlock;
+}
+
+uint256 RegistrationAnchor(const uint160& key_id_owner, Span<const uint8_t> bls_operator_key, const uint160& key_id_voting)
+{
+    HashWriter hw{};
+    hw << key_id_owner;
+    hw.write(AsBytes(bls_operator_key));
+    hw << key_id_voting;
+    return hw.GetHash();
+}
+
+uint256 PopMessage(const uint256& chain_id, Role role, Anchor anchor_type, const uint256& anchor, const uint256& key_id)
+{
+    return (Tagged(PURPOSE_POP, chain_id, role) << static_cast<uint8_t>(anchor_type) << anchor << key_id).GetHash();
+}
+
+uint256 ProTxMessage(const uint256& chain_id, Role role, uint16_t tx_type, const uint256& pro_tx_hash,
+                     const uint256& sig_hash)
+{
+    return (Tagged(PURPOSE_PROTX, chain_id, role) << tx_type << pro_tx_hash << sig_hash).GetHash();
+}
+
+uint256 VoteMessage(const uint256& chain_id, Role role, const uint256& pro_tx_hash, const uint256& vote_sig_hash)
+{
+    return (Tagged(PURPOSE_VOTE, chain_id, role) << pro_tx_hash << vote_sig_hash).GetHash();
+}
+
+uint256 GovernanceObjectMessage(const uint256& chain_id, const uint256& pro_tx_hash, const uint256& object_sig_hash)
+{
+    return (Tagged(PURPOSE_GOBJECT, chain_id, Role::OPERATOR) << pro_tx_hash << object_sig_hash).GetHash();
+}
+
+uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const uint256& sign_hash)
+{
+    return (Tagged(PURPOSE_MNAUTH, chain_id, Role::OPERATOR) << pro_tx_hash << sign_hash).GetHash();
+}
+
+int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_height, int32_t grace_blocks)
+{
+    const uint256 hash{(HashWriter{} << std::string{"pqmn mnauth height"} << pro_tx_hash << operator_key_height).GetHash()};
+    const int64_t height{int64_t{operator_key_height} + grace_blocks + static_cast<int64_t>(hash.GetUint64(0) % (grace_blocks / 4 + 1))};
+    return static_cast<int32_t>(std::min<int64_t>(height, std::numeric_limits<int32_t>::max()));
+}
+
+bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig)
+{
+    return MlDsaVerify(RoleAlgorithm(role), pubkey, message, RoleContext(role), sig);
+}
+
+std::optional<CSecretKey> CSecretKey::FromSeed(Role role, Span<const uint8_t> seed)
+{
+    CSecretKey key;
+    key.m_role = role;
+    if (!MlDsaKeyGen(RoleAlgorithm(role), seed, key.m_pubkey, key.m_seckey)) return std::nullopt;
+    key.m_seed.assign(seed.begin(), seed.end());
+    key.m_key_id = KeyId(role, key.m_pubkey);
+    return key;
+}
+
+CSecretKey CSecretKey::Generate(Role role)
+{
+    std::vector<uint8_t, secure_allocator<uint8_t>> seed(MLDSA_SEED_SIZE);
+    GetStrongRandBytes(seed);
+    return *FromSeed(role, seed);
+}
+
+bool CSecretKey::Sign(const uint256& message, std::vector<uint8_t>& sig) const
+{
+    if (!IsValid()) return false;
+    return MlDsaSignHedged(RoleAlgorithm(m_role), m_seckey, message, RoleContext(m_role), sig);
+}
+
+bool CKeyEntry::IsWellFormed() const
+{
+    if (!IsValidRole(role)) return false;
+    return pubKey.size() == RolePubKeySize(GetRole()) && pop.size() == RoleSigSize(GetRole());
+}
+
+bool CKeyEntry::VerifyPop(const uint256& chain_id, Anchor anchor_type, const uint256& anchor) const
+{
+    if (!IsWellFormed()) return false;
+    return Verify(GetRole(), pubKey, PopMessage(chain_id, GetRole(), anchor_type, anchor, GetKeyId()), pop);
+}
+
+bool AreKeyEntriesWellFormed(const std::vector<CKeyEntry>& keys)
+{
+    uint8_t last_role{0};
+    for (const auto& entry : keys) {
+        if (!entry.IsWellFormed() || entry.role <= last_role) return false;
+        last_role = entry.role;
+    }
+    return true;
+}
+
+const CKeyEntry* FindKeyEntry(const std::vector<CKeyEntry>& keys, Role role)
+{
+    for (const auto& entry : keys) {
+        if (entry.role == static_cast<uint8_t>(role)) return &entry;
+    }
+    return nullptr;
+}
+
+CKeyEntry MakeKeyEntry(const CSecretKey& key, const uint256& chain_id, Anchor anchor_type, const uint256& anchor)
+{
+    CKeyEntry entry;
+    entry.role = static_cast<uint8_t>(key.GetRole());
+    entry.pubKey = key.PubKey();
+    if (!key.Sign(PopMessage(chain_id, key.GetRole(), anchor_type, anchor, key.GetKeyId()), entry.pop)) {
+        entry.pop.clear();
+    }
+    return entry;
+}
+
+bool CAuth::Verify(Role role, const uint256& key_id, const uint256& message) const
+{
+    if (key_id.IsNull() || pubKey.size() != RolePubKeySize(role) || sig.size() != RoleSigSize(role)) return false;
+    if (KeyId(role, pubKey) != key_id) return false;
+    return pqmn::Verify(role, pubKey, message, sig);
+}
+
+CAuth MakeAuth(const CSecretKey& key, const uint256& message)
+{
+    CAuth auth;
+    auth.pubKey = key.PubKey();
+    if (!key.Sign(message, auth.sig)) auth.sig.clear();
+    return auth;
+}
+
+const uint256& CMnState::KeyIdOf(Role role) const
+{
+    switch (role) {
+    case Role::OWNER:
+        return ownerKeyId;
+    case Role::VOTING:
+        return votingKeyId;
+    case Role::OPERATOR:
+        return operatorKeyId;
+    }
+    return ownerKeyId;
+}
+
+void CMnState::SetKeyId(Role role, const uint256& key_id, int32_t height)
+{
+    switch (role) {
+    case Role::OWNER:
+        ownerKeyId = key_id;
+        return;
+    case Role::VOTING:
+        votingKeyId = key_id;
+        return;
+    case Role::OPERATOR:
+        operatorKeyId = key_id;
+        operatorKeyHeight = height;
+        return;
+    }
+}
+
+std::string CMnState::ToString() const
+{
+    return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s, classicalAuthHeight=%d, "
+                     "operatorKeyHeight=%d)",
+                     ownerKeyId.ToString(), votingKeyId.ToString(), operatorKeyId.ToString(), HexStr(scriptLock),
+                     classicalAuthHeight, operatorKeyHeight);
+}
+
+UniValue CMnState::ToJson() const
+{
+    UniValue obj(UniValue::VOBJ);
+    if (HasOwnerKey()) obj.pushKV("ownerKeyId", ownerKeyId.ToString());
+    if (HasVotingKey()) obj.pushKV("votingKeyId", votingKeyId.ToString());
+    if (HasOperatorKey()) {
+        obj.pushKV("operatorKeyId", operatorKeyId.ToString());
+        obj.pushKV("operatorKeyHeight", operatorKeyHeight);
+    }
+    obj.pushKV("classicalAuthHeight", classicalAuthHeight);
+    if (quorumExcluded) obj.pushKV("quorumExcluded", true);
+    obj.pushKV("withdrawalAddressSet", IsLocked());
+    if (IsLocked()) {
+        obj.pushKV("withdrawalScript", HexStr(scriptLock));
+        if (CTxDestination dest; ExtractDestination(scriptLock, dest)) {
+            obj.pushKV("withdrawalAddress", EncodeDestination(dest));
+        }
+    }
+    return obj;
+}
+
+fs::path SeedDir(const ArgsManager& args)
+{
+    return AbsPathForConfigVal(args, args.GetPathArg("-pqseeddir", fs::PathFromString(DEFAULT_SEED_DIR)));
+}
+
+std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, const fs::path& seed_dir,
+                                            SeedCaller caller, std::string& error)
+{
+    static constexpr std::string_view FILE_PREFIX{"file:"};
+    std::array<char, 2 * MLDSA_SEED_SIZE> hex{};
+    std::string_view hex_view;
+    if (spec.starts_with(FILE_PREFIX)) {
+        const std::string name{spec.substr(FILE_PREFIX.size())};
+        fs::path path{fs::PathFromString(name)};
+        if (caller == SeedCaller::CONFIG && path.is_absolute()) {
+            // the node's operator names any file
+        } else if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos) {
+            // (a colon: on Windows a drive letter in front of a name leaves the directory)
+            error = strprintf("file:<name> names a file in %s, without a path", fs::PathToString(seed_dir));
+            return std::nullopt;
+        } else {
+            path = seed_dir / path;
+        }
+        // For an RPC caller a link is no file of the directory: it may point anywhere. The
+        // node's operator may keep a seed behind one (a mounted secret is a link).
+        std::error_code ec;
+        if (!fs::is_regular_file(caller == SeedCaller::RPC ? fs::symlink_status(path, ec) : fs::status(path, ec))) {
+            error = strprintf("%s is not a regular file", fs::PathToString(path));
+            return std::nullopt;
+        }
+        std::ifstream file{path, std::ios::binary};
+        // room for an end of line of either kind, and to see that nothing follows it
+        std::array<char, 2 * MLDSA_SEED_SIZE + 8> buffer{};
+        file.read(buffer.data(), buffer.size());
+        size_t size{static_cast<size_t>(file.gcount())};
+        while (size > 0 && (buffer[size - 1] == '\n' || buffer[size - 1] == '\r'))
+            --size;
+        const bool whole{file.eof() && size == hex.size()};
+        if (whole) std::copy_n(buffer.begin(), hex.size(), hex.begin());
+        memory_cleanse(buffer.data(), buffer.size());
+        if (!whole) {
+            error = strprintf("%s does not hold a 32-byte seed in hex and nothing else", fs::PathToString(path));
+            return std::nullopt;
+        }
+        hex_view = std::string_view{hex.data(), hex.size()};
+    } else {
+        hex_view = spec;
+    }
+    std::optional<CSecretKey> key;
+    if (hex_view.size() == hex.size() && IsHex(hex_view)) {
+        std::vector<uint8_t, secure_allocator<uint8_t>> seed(MLDSA_SEED_SIZE);
+        for (size_t i{0}; i < seed.size(); ++i) {
+            seed[i] = static_cast<uint8_t>((HexDigit(hex_view[2 * i]) << 4) | HexDigit(hex_view[2 * i + 1]));
+        }
+        key = CSecretKey::FromSeed(role, seed);
+    }
+    memory_cleanse(hex.data(), hex.size());
+    if (!key) error = "a 32-byte seed in hex, or file:<name> of a file in the seed directory that holds one, is expected";
+    return key;
+}
+
+static std::atomic<bool> g_shows_lattice_payloads{false};
+bool ShowsLatticePayloads() { return g_shows_lattice_payloads.load(std::memory_order_relaxed); }
+void SetShowsLatticePayloads(bool shows) { g_shows_lattice_payloads.store(shows, std::memory_order_relaxed); }
+
+std::string WithdrawalConsentMessage(const std::string& chain_name, const uint256& pro_tx_hash, const COutPoint& collateral,
+                                     const CScript& withdrawal_script)
+{
+    CTxDestination dest;
+    const std::string address{ExtractDestination(withdrawal_script, dest) ? EncodeDestination(dest) : HexStr(withdrawal_script)};
+    return strprintf("%s is the withdrawal address of Dash masternode %s (collateral %s:%u, chain %s)", address,
+                     pro_tx_hash.ToString(), collateral.hash.ToString(), collateral.n, chain_name);
+}
+
+bool IsLockDestination(const CScript& script)
+{
+    std::vector<std::vector<unsigned char>> solutions;
+    switch (Solver(script, solutions)) {
+    case TxoutType::PUBKEYHASH:
+    case TxoutType::SCRIPTHASH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace pqmn

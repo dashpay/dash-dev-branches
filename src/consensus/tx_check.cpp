@@ -15,7 +15,16 @@
 
 #include <algorithm>
 
-bool CheckTransaction(const CTransaction& tx, TxValidationState& state, bool attestation_payload)
+unsigned int MaxTxExtraPayload(const CTransaction& tx, const TxPayloadLimits& payload)
+{
+    unsigned int max_payload{MAX_TX_EXTRA_PAYLOAD};
+    if (payload.attestation && tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION) max_payload = MAX_TX_EXTRA_PAYLOAD_ATTESTATION;
+    if (payload.pqmn && tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) max_payload = MAX_TX_EXTRA_PAYLOAD_PQMN;
+    if (payload.pqmn && tx.nType == TRANSACTION_PROVIDER_REGISTER) max_payload += MAX_PROREG_PQMN_SECTION;
+    return max_payload;
+}
+
+bool CheckTransaction(const CTransaction& tx, TxValidationState& state, const TxPayloadLimits& payload)
 {
     bool allowEmptyTxIn = false;
     bool allowEmptyTxOut = false;
@@ -35,9 +44,7 @@ bool CheckTransaction(const CTransaction& tx, TxValidationState& state, bool att
     // Size limits
     if (::GetSerializeSize(TX_NO_WITNESS(tx)) > MAX_LEGACY_BLOCK_SIZE)
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-oversize");
-    if (tx.vExtraPayload.size() > (attestation_payload && tx.nType == TRANSACTION_PROVIDER_UPDATE_ATTESTATION
-                                       ? MAX_TX_EXTRA_PAYLOAD_ATTESTATION
-                                       : MAX_TX_EXTRA_PAYLOAD))
+    if (tx.vExtraPayload.size() > MaxTxExtraPayload(tx, payload))
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
 
     // Check for negative or overflow output values (see CVE-2010-5139)

@@ -185,6 +185,9 @@ public:
 
     void AddNonLockedTx(const CTransactionRef& tx, const CBlockIndex* pindexMined)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks, !cs_timingsTxSeen);
+    //! The block a tracked transaction without a lock was mined in, as its block's notification
+    //! recorded it; nullptr if it is not tracked or not known to be mined
+    [[nodiscard]] const CBlockIndex* GetNonLockedTxMinedBlock(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
     void RemoveNonLockedTx(const uint256& txid, bool retryChildren, bool keepMined = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
     /** Queue every tracked unmined asset unlock for another locking attempt. Whether an unlock
@@ -195,7 +198,8 @@ public:
     instantsend::InstantSendLockPtr AttachISLockToTx(const CTransactionRef& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> RetrieveISConflicts(
-        const uint256& islockHash, const instantsend::InstantSendLock& islock)
+        const uint256& islockHash, const instantsend::InstantSendLock& islock,
+        const std::function<bool(const COutPoint&)>& exempt = {})
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks);
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     /** Whether a transaction other than `txid`, in a block of the chain that has no ChainLock yet, spends the outpoint. */
@@ -217,13 +221,21 @@ public:
     /** Tells of a lock that names `outpoint` for another transaction whether it is to be disregarded. */
     using DisregardLock = std::function<bool(const COutPoint& outpoint, const instantsend::InstantSendLock& islock)>;
     //! The lock on another transaction that spends an input of this one, if it binds that block
-    instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {}) const;
+    /** Inputs for which a lock decides nothing (locked masternode collaterals). Another type than
+     *  DisregardLock, so that neither can be given in the place of the other. */
+    using ExemptInput = std::function<bool(const COutPoint& outpoint)>;
+    //! The lock, if any, on a transaction that spends this outpoint
+    instantsend::InstantSendLockPtr GetLockSpending(const COutPoint& outpoint) const;
+    instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {},
+                                                       const ExemptInput& exempt = {}) const;
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, int switch_height, int block_height,
-                                                       const DisregardLock& disregard = {}) const;
+                                                       const DisregardLock& disregard = {},
+                                                       const ExemptInput& exempt = {}) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
-        const CTransaction& tx, const DisregardLock& disregard = {}) const;
+        const CTransaction& tx, const DisregardLock& disregard = {}, const ExemptInput& exempt = {}) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
-        const CTransaction& tx, int switch_height, int block_height, const DisregardLock& disregard = {}) const;
+        const CTransaction& tx, int switch_height, int block_height, const DisregardLock& disregard = {},
+        const ExemptInput& exempt = {}) const;
     /** What the chain holds at an outpoint that a lock names, as it is before the block in question. */
     enum class LockedOutput {
         NOT_IN_CHAIN, //!< no unspent output: of a transaction that is in no block, or spent

@@ -14,6 +14,7 @@
 #include <validationinterface.h>
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -154,6 +155,8 @@ private:
     void FetchAnswered(NodeId from, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     //! Whether the node has the transaction in its mempool without a lock of BLS24-509
     [[nodiscard]] bool WaitsForBls24Lock(const uint256& txid) const;
+    //! Which outpoints are locked masternode collaterals at the tip; empty if none can be
+    [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter() const;
 
     mutable Mutex cs_relock;
     //! The transactions that wait with a lock of BLS12-381, and which of them this member signs for now

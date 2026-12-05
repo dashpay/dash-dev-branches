@@ -32,6 +32,7 @@
 #include <node/transaction.h>
 #include <node/utxo_snapshot.h>
 #include <merkleblock.h>
+#include <pqmn/deployment.h>
 #include <primitives/transaction.h>
 #include <rpc/pqcl.h>
 #include <rpc/server.h>
@@ -1722,7 +1723,9 @@ RPCHelpMan getblockchaininfo()
 namespace {
 const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
-    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
+    {RPCResult::Type::NUM, "height", /*optional=*/true,
+     "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type "
+     "with \"active\" status)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
     {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status, once the chain has decided it: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
     {RPCResult::Type::OBJ_DYN, "dkg_pose", /*optional=*/true, "only for \"bls24\" on a network with quorum types on BLS24-509: the chain parameter this node was started with for each of them, which every node of the network must share",
@@ -1779,6 +1782,13 @@ const std::vector<RPCResult> RPCHelpForDeployment{
         }},
         {RPCResult::Type::STR, "signalling", /*optional=*/true, "indicates blocks that signalled with a # and blocks that did not with a -"},
     }},
+    {RPCResult::Type::NUM, "registration_height", /*optional=*/true,
+     "(pqmn only) the height from which a masternode registration must carry lattice keys, -1 for never"},
+    {RPCResult::Type::NUM, "selection_height", /*optional=*/true,
+     "(pqmn only) the height from which masternodes without lattice keys are selected for no new quorum (one quorum "
+     "life before the deadline), -1 for never"},
+    {RPCResult::Type::NUM, "deadline_height", /*optional=*/true,
+     "(pqmn only) the height at which masternodes without lattice keys are banned, -1 for never"},
 };
 
 UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signals& ehf_signals, const ChainstateManager& chainman)
@@ -1816,6 +1826,25 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
             continue;
         }
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
+    }
+    // Lattice masternode keys and the predefined withdrawal address, where the chain can have them at all.
+    // With its own heights: the one from which registrations must carry the keys, and the one
+    // at which masternodes without them are banned (-1: never).
+    if (const Consensus::Params& consensus{chainman.GetConsensus()}; blockindex != nullptr && consensus.PqmnCanActivate()) {
+        UniValue rv(UniValue::VOBJ);
+        if (consensus.pqmn.activationHeight != Consensus::PQMNParams::NEVER) {
+            rv.pushKV("type", "buried");
+            rv.pushKV("height", consensus.pqmn.activationHeight);
+            rv.pushKV("active", IsPqmnActiveAfter(blockindex, chainman));
+        } else {
+            UniValue by_bit(UniValue::VOBJ);
+            SoftForkDescPushBack(blockindex, ehf_signals, by_bit, chainman, Consensus::DEPLOYMENT_PQMN);
+            rv = by_bit[DeploymentName(Consensus::DEPLOYMENT_PQMN)];
+        }
+        rv.pushKV("registration_height", consensus.pqmn.registrationHeight);
+        rv.pushKV("selection_height", consensus.PqmnSelectionHeight());
+        rv.pushKV("deadline_height", consensus.pqmn.deadlineHeight);
+        softforks.pushKV(DeploymentName(Consensus::DEPLOYMENT_PQMN), rv);
     }
     return softforks;
 }

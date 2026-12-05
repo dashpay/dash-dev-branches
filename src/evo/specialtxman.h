@@ -14,6 +14,7 @@
 #include <sync.h>
 #include <threadsafety.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -75,6 +76,10 @@ struct SpecialTxRules {
     bool bls24{false};
     //! The quorums on BLS24-509 sign: BLS12-381 is no longer relied on
     bool bls24_signing{false};
+    //! DEPLOYMENT_PQMN: lattice masternode keys and the collateral lock
+    bool pqmn{false};
+    //! A registration must carry the masternode's lattice keys
+    bool pqmn_keys_required{false};
 };
 
 /** The ChainLock a block's coinbase certifies, as far as this node can tell. */
@@ -166,6 +171,32 @@ public:
                               const CDeterministicMNList& prevList, const CCoinsViewCache& view, bool debugLogs,
                               BlockValidationState& state, CDeterministicMNList& mnListRet,
                               CDeterministicMNCPtr* payeeRet = nullptr);
+
+    /** CheckCollateralLockSpends() against the masternode list of pindexPrev: for a
+     *  transaction that would be in the block after it. */
+    bool CheckCollateralLockSpends(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
+                                   TxValidationState& state) const;
+    /** Whether an input of `tx` is a collateral that the masternode list of pindexPrev has as locked. */
+    bool SpendsLockedCollateral(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev) const;
+    /** For the block after pindexPrev: which outpoints are locked collaterals. An InstantSend
+     *  lock decides nothing about such an input: where it may go is its masternode's lock, and
+     *  a quorum's signature must not be able to hold it back. Empty (no outpoint is) where
+     *  DEPLOYMENT_PQMN is not active. */
+    [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
+    //! ::RestrictedCollateral() against the list of pindexPrev; nullopt where the rules are not active
+    [[nodiscard]] std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CBlockIndex* pindexPrev) const;
+    //! The masternodes of the list of pindexPrev whose collateral is one of these outpoints
+    [[nodiscard]] std::vector<uint256> MasternodesOnCollaterals(const std::vector<COutPoint>& outpoints,
+                                                                const CBlockIndex* pindexPrev) const;
+    //! The block of the active chain, at or below `tip`, that first gave the collateral a
+    //! withdrawal address, searched down to `floor_height` (exclusive). There is one such
+    //! block on a chain: an address is replaced and never removed, and a block that replaces
+    //! one is not it. nullptr with `set_below_floor` false: the collateral has no address at
+    //! `tip`. nullptr with it true: it had one at the floor already.
+    [[nodiscard]] const CBlockIndex* FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* tip,
+                                                                   int floor_height, bool& set_below_floor) const;
+    /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
+    bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
 
     /** Return a canonical hash of the deterministic MN list derived at a block. */
     uint256 GetDeterministicMNListHash(gsl::not_null<const CBlockIndex*> pindex) const;
@@ -311,7 +342,7 @@ private:
 template <typename ProTx>
 std::optional<ProTx> GetValidatedPayload(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                                          const Consensus::Params& consensus_params, bool is_v24_active,
-                                         TxValidationState& state);
+                                         TxValidationState& state, bool is_pqmn_active = false);
 
 /** Validates the bestCLSignature / bestCLHeightDiff fields embedded in a CbTx payload. */
 bool CheckCbTxBestChainlock(const CCbTx& cbTx, const CBlockIndex* pindex, const Consensus::Params& consensus_params,
@@ -327,6 +358,9 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
 bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                      const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs);
+bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
+                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                    TxValidationState& state, bool check_sigs);
 bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs);

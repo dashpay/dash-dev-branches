@@ -406,6 +406,13 @@ void CInstantSendManager::AddNonLockedTx(const CTransactionRef& tx, const CBlock
              tx->GetHash().ToString(), pindexMined ? pindexMined->GetBlockHash().ToString() : "");
 }
 
+const CBlockIndex* CInstantSendManager::GetNonLockedTxMinedBlock(const uint256& txid) const
+{
+    LOCK(cs_nonLocked);
+    const auto it{nonLockedTxs.find(txid)};
+    return it == nonLockedTxs.end() ? nullptr : it->second.pindexMined;
+}
+
 void CInstantSendManager::RemoveNonLockedTx(const uint256& txid, bool retryChildren, bool keepMined)
 {
     LOCK(cs_nonLocked);
@@ -502,13 +509,15 @@ void CInstantSendManager::TryEmplacePendingLock(const uint256& hash, const NodeI
 }
 
 std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> CInstantSendManager::RetrieveISConflicts(
-    const uint256& islockHash, const instantsend::InstantSendLock& islock)
+    const uint256& islockHash, const instantsend::InstantSendLock& islock,
+    const std::function<bool(const COutPoint&)>& exempt)
 {
     // Lets first collect all non-locked TXs which conflict with the given ISLOCK
     std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> conflicts;
     {
         LOCK(cs_nonLocked);
         for (const auto& in : islock.inputs) {
+            if (exempt && exempt(in)) continue;
             auto it = nonLockedTxsByOutpoints.find(in);
             if (it != nonLockedTxsByOutpoints.end()) {
                 auto& conflictTxid = it->second;
@@ -801,19 +810,22 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash) const
     return m_set_aside_by_txid.count(txHash) != 0;
 }
 
-instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard) const
+instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard,
+                                                                        const ExemptInput& exempt) const
 {
-    return GetConflictingLock(tx, m_view_switch_height, m_view_tip_height + 1, disregard);
+    return GetConflictingLock(tx, m_view_switch_height, m_view_tip_height + 1, disregard, exempt);
 }
 
 instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, int switch_height,
-                                                                        int block_height, const DisregardLock& disregard) const
+                                                                        int block_height, const DisregardLock& disregard,
+                                                                        const ExemptInput& exempt) const
 {
     if (!IsInstantSendEnabled()) {
         return nullptr;
     }
 
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
+        if (exempt && exempt(outpoint)) continue;
         auto otherIsLock = db.GetInstantSendLockByInput(outpoint);
         if (!otherIsLock) {
             continue;
@@ -826,11 +838,18 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
     }
     if (KeptLocksBind(switch_height, block_height)) {
         for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
+            if (exempt && exempt(outpoint)) continue;
             const auto kept{db.GetKeptLockByInput(outpoint)};
             if (kept != nullptr && kept->txid != tx.GetHash() && !(disregard && disregard(outpoint, *kept))) return kept;
         }
     }
     return nullptr;
+}
+
+instantsend::InstantSendLockPtr CInstantSendManager::GetLockSpending(const COutPoint& outpoint) const
+{
+    if (!IsInstantSendEnabled()) return nullptr;
+    return db.GetInstantSendLockByInput(outpoint);
 }
 
 CInstantSendManager::LockedOutput CInstantSendManager::KindOfLockedOutput(const CScript& script_pub_key)
@@ -948,15 +967,16 @@ void CInstantSendManager::NoteRestsOnEcdsaAlone(const uint256& txid, std::option
 }
 
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
-    const CTransaction& tx, const DisregardLock& disregard) const
+    const CTransaction& tx, const DisregardLock& disregard, const ExemptInput& exempt) const
 {
-    return ConflictingISLockIfAny(tx, m_view_switch_height, m_view_tip_height + 1, disregard);
+    return ConflictingISLockIfAny(tx, m_view_switch_height, m_view_tip_height + 1, disregard, exempt);
 }
 
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
-    const CTransaction& tx, int switch_height, int block_height, const DisregardLock& disregard) const
+    const CTransaction& tx, int switch_height, int block_height, const DisregardLock& disregard,
+    const ExemptInput& exempt) const
 {
-    const auto islock = GetConflictingLock(tx, switch_height, block_height, disregard);
+    const auto islock = GetConflictingLock(tx, switch_height, block_height, disregard, exempt);
     if (!islock) return std::nullopt;
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
