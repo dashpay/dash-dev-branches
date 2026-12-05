@@ -10,11 +10,16 @@
 
 #include <wallet/walletdb.h>
 
+#include <addresstype.h>
+#include <base58.h>
 #include <common/system.h>
 #include <governance/common.h>
 #include <key_io.h>
 #include <protocol.h>
+#include <script/descriptor.h>
 #include <script/script.h>
+#include <script/signingprovider.h>
+#include <script/solver.h>
 #include <serialize.h>
 #include <sync.h>
 #include <util/check.h>
@@ -32,6 +37,7 @@
 #include <wallet/wallet.h>
 #include <validation.h>
 
+#include <array>
 #include <atomic>
 #include <optional>
 #include <string>
@@ -1290,6 +1296,103 @@ static DBErrors LoadDashRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIV
     return result;
 }
 
+//! Test builds before the Bech32m form wrote a post-quantum address as Base58Check of this prefix and the Merkle root
+static constexpr std::array<unsigned char, 2> PQ_BASE58_ADDRESS_PREFIX{181, 91};
+
+static std::optional<std::string> PQAddressFromBase58Form(const std::string& address)
+{
+    std::vector<unsigned char> data;
+    const size_t size{PQ_BASE58_ADDRESS_PREFIX.size() + uint256::size()};
+    if (!DecodeBase58Check(address, data, size) || data.size() != size ||
+        !std::equal(PQ_BASE58_ADDRESS_PREFIX.begin(), PQ_BASE58_ADDRESS_PREFIX.end(), data.begin())) {
+        return std::nullopt;
+    }
+    return EncodeDestination(PQMerkleRoot{uint256{Span{data}.subspan(PQ_BASE58_ADDRESS_PREFIX.size())}});
+}
+
+/**
+ * A wallet of a devnet or regtest chain that a test build before the Bech32m form wrote names
+ * post-quantum addresses in a Base58 form that is no address any more. The records that hold an
+ * address as text are rewritten before they are loaded: the address book (name, purpose,
+ * destdata) and addr() descriptors. Left as they are, the labels of all such addresses would be
+ * loaded as those of one invalid destination, and a descriptor would keep the wallet from loading.
+ * That is why this cannot wait, as other rewriting does, until the wallet is known to be sound.
+ */
+static void RewritePQAddressesInBase58Form(CWallet* pwallet, DatabaseBatch& batch)
+{
+    // The Bech32m form is an address only where the chain's rules schedule post-quantum outputs
+    if (!ArePQOutputsKnown()) return;
+
+    struct Record {
+        DataStream old_key;
+        DataStream key;
+        DataStream value;
+    };
+    std::vector<Record> records;
+    const auto collect = [&](const std::string& type, const std::function<bool(DataStream& key, DataStream& value, Record& record)>& rewritten) {
+        DataStream prefix;
+        prefix << type;
+        std::unique_ptr<DatabaseCursor> cursor{batch.GetNewPrefixCursor(prefix)};
+        if (!cursor) return;
+        DataStream key, value;
+        while (cursor->Next(key, value) == DatabaseCursor::Status::MORE) {
+            Record record;
+            record.old_key = key;
+            std::string record_type;
+            try {
+                key >> record_type;
+                if (rewritten(key, value, record)) records.push_back(std::move(record));
+            } catch (const std::ios_base::failure&) {
+                // The loader that follows says what is wrong with the record
+            }
+        }
+    };
+
+    for (const std::string& type : {DBKeys::NAME, DBKeys::PURPOSE, DBKeys::DESTDATA}) {
+        collect(type, [&](DataStream& key, DataStream& value, Record& record) {
+            std::string address;
+            key >> address;
+            const auto current{PQAddressFromBase58Form(address)};
+            if (!current) return false;
+            // What follows the address in the key (of destdata: the name of the datum) stays
+            record.key << type << *current << MakeByteSpan(key);
+            record.value = value;
+            return true;
+        });
+    }
+    collect(DBKeys::WALLETDESCRIPTOR, [&](DataStream& key, DataStream& value, Record& record) {
+        std::string text;
+        value >> text;
+        const std::string body{text.substr(0, text.find('#'))};
+        if (!body.starts_with("addr(") || !body.ends_with(")")) return false;
+        const auto current{PQAddressFromBase58Form(body.substr(5, body.size() - 6))};
+        if (!current) return false;
+        FlatSigningProvider keys;
+        std::string error;
+        const auto descriptor{Parse("addr(" + *current + ")", keys, error, /*require_checksum=*/false)};
+        if (!descriptor) return false;
+        // The record is kept under the hash of the descriptor's text. The times and the range stay.
+        record.key << DBKeys::WALLETDESCRIPTOR << DescriptorID(*descriptor);
+        record.value << descriptor->ToString() << MakeByteSpan(value);
+        return true;
+    });
+    if (records.empty()) return;
+
+    bool done{batch.TxnBegin()};
+    for (Record& record : records) {
+        // What the wallet already holds under the Bech32m text was written later and stays
+        done = done && (batch.Exists(MakeByteSpan(record.key)) || batch.Write(MakeByteSpan(record.key), MakeByteSpan(record.value))) &&
+               batch.Erase(MakeByteSpan(record.old_key));
+    }
+    if (done && batch.TxnCommit()) {
+        pwallet->WalletLogPrintf("Rewrote %d records that named a post-quantum address in the Base58 form of earlier test builds\n", records.size());
+    } else {
+        batch.TxnAbort();
+        pwallet->WalletLogPrintf("Error: could not rewrite %d records that name a post-quantum address in the Base58 form of earlier test builds. "
+                                 "That form is not an address any more: the labels of such addresses are lost and a descriptor of one is not recognized\n", records.size());
+    }
+}
+
 static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
 {
     AssertLockHeld(pwallet->cs_wallet);
@@ -1407,6 +1510,8 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
             return DBErrors::EXTERNAL_SIGNER_SUPPORT_REQUIRED;
         }
 #endif
+
+        RewritePQAddressesInBase58Form(pwallet, *m_batch);
 
         // Load legacy wallet keys
         result = std::max(LoadLegacyWalletRecords(pwallet, *m_batch, last_client), result);
