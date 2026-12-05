@@ -14,8 +14,10 @@
 #include <cassert>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <utility>
+#include <vector>
 
 #include <relic.h>
 
@@ -36,36 +38,76 @@ constexpr uint8_t FLAG_MASK{FLAG_COMPRESSED | FLAG_INFINITY | FLAG_SIGN};
 //! multiplication or pairing, so both are run on a bounded number of points at a time.
 constexpr size_t SIM_CHUNK{8};
 
-//! The context of one thread, released when the thread ends
-struct ThreadContext {
-    std::unique_ptr<ctx_t> ctx;
-    ~ThreadContext()
-    {
-        if (ctx) core_clean();
-    }
+/**
+ * RELIC keeps its curve parameters and its error state in a context, of about 258 kB, that a thread points at
+ * while it uses the library. A thread has one for as long as it is inside an entry point of this file and no
+ * longer: every entry point begins with a Scope, which takes a context that no thread holds, or makes one, and
+ * gives it back when the outermost of the thread's scopes ends.
+ *
+ * So nothing has to run when a thread ends. A context that belonged to its thread would have to be released
+ * there by the destructor of a thread-local object, and those are not run on every platform this is built for,
+ * nor in an order that other thread-local objects could rely on. What a thread keeps is a count, which has no
+ * destructor. A thread that never gets here has no context, and there are as many contexts as threads were in
+ * here at one time. They are never released: a thread may be inside a call when the process ends.
+ */
+struct Contexts {
+    std::mutex mutex;
+    std::vector<ctx_t*> free;
 };
 
-/**
- * RELIC keeps its curve parameters and its error state in a context of the thread, of about
- * 258 kB. Every entry point of this file goes through here first, which gives the thread a
- * context when it has none and clears a stale error. A thread that never gets here has none.
- */
-void Enter()
+Contexts& AllContexts()
 {
-    thread_local ThreadContext context;
-    if (!context.ctx) {
-        auto ctx{std::make_unique<ctx_t>()};
-        core_set(ctx.get());
-        const bool ok{core_init() == RLC_OK && ep_param_set_any_pairf() == RLC_OK && ep_param_get() == B24_P509 &&
-                      ep_curve_embed() == 24};
-        // Without the curve nothing below is defined
-        assert(ok);
-        context.ctx = std::move(ctx);
-    }
-    (void)err_get_code();
+    static Contexts* const contexts{new Contexts};
+    return *contexts;
 }
 
-//! Whether RELIC reported no error since Enter(). Clears the error.
+//! The scopes of this thread that are open. The outermost holds the thread's context.
+thread_local unsigned t_scopes{0};
+
+class Scope
+{
+public:
+    Scope()
+    {
+        if (t_scopes++ == 0) {
+            ctx_t* ctx{nullptr};
+            {
+                Contexts& contexts{AllContexts()};
+                const std::lock_guard lock{contexts.mutex};
+                if (!contexts.free.empty()) {
+                    ctx = contexts.free.back();
+                    contexts.free.pop_back();
+                }
+            }
+            if (ctx != nullptr) {
+                core_set(ctx);
+            } else {
+                auto made{std::make_unique<ctx_t>()};
+                core_set(made.get());
+                const bool ok{core_init() == RLC_OK && ep_param_set_any_pairf() == RLC_OK &&
+                              ep_param_get() == B24_P509 && ep_curve_embed() == 24};
+                // Without the curve nothing below is defined
+                assert(ok);
+                (void)made.release();
+            }
+        }
+        // An error that an earlier call left is not this one's
+        (void)err_get_code();
+    }
+    ~Scope()
+    {
+        if (--t_scopes != 0) return;
+        ctx_t* const ctx{core_get()};
+        core_set(nullptr);
+        Contexts& contexts{AllContexts()};
+        const std::lock_guard lock{contexts.mutex};
+        contexts.free.push_back(ctx);
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+};
+
+//! Whether RELIC reported no error since the scope began or since this was last asked. Clears the error.
 bool Ok() { return err_get_code() == RLC_OK; }
 
 ep_st* P(G1& point) { return std::launder(reinterpret_cast<ep_st*>(point.Data())); }
@@ -348,27 +390,27 @@ WithoutCurve::~WithoutCurve() { --t_without_curve; }
 
 G1::G1()
 {
-    Enter();
+    const Scope scope;
     m_data.fill(0);
     ep_set_infty(P(*this));
 }
 
 bool G1::IsInfinity() const
 {
-    Enter();
+    const Scope scope;
     return ep_is_infty(P(*this));
 }
 
 bool G1::operator==(const G1& other) const
 {
-    Enter();
+    const Scope scope;
     return ep_cmp(P(*this), P(other)) == RLC_EQ;
 }
 
 bool G1::Decode(Span<const uint8_t> bytes)
 {
     if (!Enabled()) return false;
-    Enter();
+    const Scope scope;
     bool infinity;
     if (!DecodeCurvePoint(*this, bytes, infinity)) return false;
     if (infinity) return true;
@@ -381,7 +423,7 @@ bool G1::Decode(Span<const uint8_t> bytes)
 
 void G1::Encode(uint8_t* out) const
 {
-    Enter();
+    const Scope scope;
     std::memset(out, 0, G1_SIZE);
     if (IsInfinity()) {
         out[0] = FLAG_COMPRESSED | FLAG_INFINITY;
@@ -395,46 +437,46 @@ void G1::Encode(uint8_t* out) const
 
 void G1::Add(const G1& other)
 {
-    Enter();
+    const Scope scope;
     ep_add(P(*this), P(*this), P(other));
 }
 
 void G1::Sub(const G1& other)
 {
-    Enter();
+    const Scope scope;
     ep_sub(P(*this), P(*this), P(other));
 }
 
 void G1::Mul(const uint8_t* scalar)
 {
-    Enter();
+    const Scope scope;
     const Number k{scalar};
     ep_mul(P(*this), P(*this), k.get());
 }
 
 G2::G2()
 {
-    Enter();
+    const Scope scope;
     m_data.fill(0);
     ep4_set_infty(P(*this));
 }
 
 bool G2::IsInfinity() const
 {
-    Enter();
+    const Scope scope;
     return ep4_is_infty(P(*this));
 }
 
 bool G2::operator==(const G2& other) const
 {
-    Enter();
+    const Scope scope;
     return ep4_cmp(P(*this), P(other)) == RLC_EQ;
 }
 
 bool G2::Decode(Span<const uint8_t> bytes)
 {
     if (!Enabled()) return false;
-    Enter();
+    const Scope scope;
     bool infinity;
     if (!DecodeCurvePoint(*this, bytes, infinity)) return false;
     if (infinity) return true;
@@ -447,7 +489,7 @@ bool G2::Decode(Span<const uint8_t> bytes)
 
 void G2::Encode(uint8_t* out) const
 {
-    Enter();
+    const Scope scope;
     std::memset(out, 0, G2_SIZE);
     if (IsInfinity()) {
         out[0] = FLAG_COMPRESSED | FLAG_INFINITY;
@@ -461,27 +503,27 @@ void G2::Encode(uint8_t* out) const
 
 void G2::Add(const G2& other)
 {
-    Enter();
+    const Scope scope;
     ep4_add(P(*this), P(*this), P(other));
 }
 
 void G2::Mul(const uint8_t* scalar)
 {
-    Enter();
+    const Scope scope;
     const Number k{scalar};
     ep4_mul(P(*this), P(*this), k.get());
 }
 
 void G2::MulSecret(const uint8_t* scalar)
 {
-    Enter();
+    const Scope scope;
     const Number k{scalar};
     ep4_mul_lwreg(P(*this), P(*this), k.get());
 }
 
 bool IsSecretScalar(const uint8_t* scalar)
 {
-    Enter();
+    const Scope scope;
     const Number k{scalar};
     Number order;
     Order(order.get());
@@ -500,7 +542,7 @@ bool SecretKeyShare(uint8_t* out, Span<const uint8_t* const> coefficients, const
 
 G2 PublicKeyOf(const uint8_t* secret)
 {
-    Enter();
+    const Scope scope;
     G2 pk;
     ep4_curve_get_gen(P(pk));
     pk.MulSecret(secret);
@@ -509,7 +551,7 @@ G2 PublicKeyOf(const uint8_t* secret)
 
 G1 HashToG1(Span<const uint8_t> message, std::string_view dst)
 {
-    Enter();
+    const Scope scope;
     G1 point;
     ep_map_dst(P(point), message.data(), message.size(), reinterpret_cast<const uint8_t*>(dst.data()), dst.size());
     // The mapping has no failing input
@@ -519,6 +561,7 @@ G1 HashToG1(Span<const uint8_t> message, std::string_view dst)
 
 G1 Sign(const uint8_t* secret, const uint256& hash)
 {
+    const Scope scope;
     G1 sig{HashToG1(hash, SIG_DST)};
     const Number k{secret};
     ep_mul_lwreg(P(sig), P(sig), k.get());
@@ -536,6 +579,7 @@ static std::vector<uint8_t> PossessionMessage(const G2& pk, Span<const uint8_t> 
 
 G1 ProvePossession(const uint8_t* secret, Span<const uint8_t> context)
 {
+    const Scope scope;
     G1 proof{HashToG1(PossessionMessage(PublicKeyOf(secret), context), POP_DST)};
     const Number k{secret};
     ep_mul_lwreg(P(proof), P(proof), k.get());
@@ -550,7 +594,7 @@ bool Verify(const G2& pk, const uint256& hash, const G1& sig)
 
 bool VerifyAggregated(Span<const G2* const> pks, Span<const uint256> hashes, const G1& sig)
 {
-    Enter();
+    const Scope scope;
     if (pks.empty() || pks.size() != hashes.size() || sig.IsInfinity()) return false;
 
     // 1 == e(sig, -g2) * prod e(H(hash_i), pk_i)
@@ -567,14 +611,14 @@ bool VerifyAggregated(Span<const G2* const> pks, Span<const uint256> hashes, con
 
 bool VerifyPossession(const G2& pk, const G1& proof, Span<const uint8_t> context)
 {
-    Enter();
+    const Scope scope;
     if (pk.IsInfinity() || proof.IsInfinity()) return false;
     return PairingProductIsOne({*P(proof), *P(HashToG1(PossessionMessage(pk, context), POP_DST))}, {*P(pk)});
 }
 
 G1 WeightedSum(Span<const G1* const> points, Span<const Scalar> factors)
 {
-    Enter();
+    const Scope scope;
     assert(points.size() == factors.size());
     std::vector<bn_st> numbers{Numbers(factors)};
     G1 sum;
@@ -594,7 +638,7 @@ G1 WeightedSum(Span<const G1* const> points, Span<const Scalar> factors)
 
 G2 WeightedSum(Span<const G2* const> points, Span<const Scalar> factors)
 {
-    Enter();
+    const Scope scope;
     assert(points.size() == factors.size());
     std::vector<bn_st> numbers{Numbers(factors)};
     // RELIC changes its method at this number of points, to the one that BucketSum is
@@ -616,7 +660,7 @@ G2 WeightedSum(Span<const G2* const> points, Span<const Scalar> factors)
 
 bool PublicKeyShare(G2& out, Span<const G2* const> coefficients, const uint256& id)
 {
-    Enter();
+    const Scope scope;
     // No member has id zero: its share would be the quorum key
     if (coefficients.empty() || id.IsNull()) return false;
     // Every coefficient times a power of the id
@@ -637,7 +681,7 @@ bool PublicKeyShare(G2& out, Span<const G2* const> coefficients, const uint256& 
 
 bool Recover(G1& out, Span<const G1* const> shares, Span<const uint256> ids)
 {
-    Enter();
+    const Scope scope;
     if (shares.empty() || shares.size() != ids.size()) return false;
 
     Number order;
@@ -679,7 +723,7 @@ bool Recover(G1& out, Span<const G1* const> shares, Span<const uint256> ids)
 bool RevealedSharesFactors(std::vector<Scalar>& out, size_t coefficients, Span<const uint256> ids,
                            Span<const Scalar> shares, Span<const Scalar> weights)
 {
-    Enter();
+    const Scope scope;
     out.clear();
     if (coefficients == 0 || ids.empty() || ids.size() != shares.size() || ids.size() != weights.size()) return false;
     Number order;
@@ -717,7 +761,7 @@ bool RevealedSharesFactors(std::vector<Scalar>& out, size_t coefficients, Span<c
 
 G2 GeneratorOfG2()
 {
-    Enter();
+    const Scope scope;
     G2 generator;
     ep4_curve_get_gen(P(generator));
     return generator;
@@ -732,7 +776,7 @@ Scalar ScalarFromId(const uint256& id)
 
 bool InSubgroupByOrder(const G1& point)
 {
-    Enter();
+    const Scope scope;
     if (point.IsInfinity() || !ep_on_curve(P(point))) return false;
     Number order;
     Order(order.get());
@@ -743,7 +787,7 @@ bool InSubgroupByOrder(const G1& point)
 
 bool InSubgroupByOrder(const G2& point)
 {
-    Enter();
+    const Scope scope;
     if (point.IsInfinity() || !ep4_on_curve(P(point))) return false;
     Number order;
     Order(order.get());
@@ -754,21 +798,21 @@ bool InSubgroupByOrder(const G2& point)
 
 bool DecodeAnyCurvePoint(G1& out, Span<const uint8_t> bytes)
 {
-    Enter();
+    const Scope scope;
     bool infinity;
     return DecodeCurvePoint(out, bytes, infinity);
 }
 
 bool DecodeAnyCurvePoint(G2& out, Span<const uint8_t> bytes)
 {
-    Enter();
+    const Scope scope;
     bool infinity;
     return DecodeCurvePoint(out, bytes, infinity);
 }
 
 Scalar GroupOrder()
 {
-    Enter();
+    const Scope scope;
     Number order;
     Order(order.get());
     return ToScalar(order);
