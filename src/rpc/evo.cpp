@@ -2757,6 +2757,10 @@ static RPCHelpMan protx_pq_status()
                       {RPCResult::Type::NUM, "deadlineHeight", "At this height masternodes without lattice keys are banned (-1: never)"},
                       {RPCResult::Type::NUM, "total", "Masternodes in the list"},
                       {RPCResult::Type::NUM, "valid", "Of those, not banned"},
+                      {RPCResult::Type::NUM, "validEvo",
+                       "Of the valid, Evo masternodes. The share of a type that has every key (validFullSetEvo of validEvo,\n"
+                       "validFullSetRegular of the rest) is what the selection height is chosen by: at a low share the\n"
+                       "masternodes that registered early are a larger part of every new quorum"},
                       {RPCResult::Type::NUM, "ownerKey", "With a lattice owner key"},
                       {RPCResult::Type::NUM, "votingKey", "With a lattice voting key"},
                       {RPCResult::Type::NUM, "operatorKey", "With a lattice operator key"},
@@ -2772,13 +2776,14 @@ static RPCHelpMan protx_pq_status()
             const ChainstateManager& chainman{EnsureChainman(node)};
             const CBlockIndex* tip{WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip())};
             const CDeterministicMNList mn_list{EnsureActiveEvo(node).dmnman->GetListAtChainTip()};
-            int total{0}, valid{0}, owner{0}, voting{0}, op{0}, full{0}, locked{0}, valid_full{0}, valid_full_regular{0},
-                valid_full_evo{0};
+            int total{0}, valid{0}, valid_evo{0}, owner{0}, voting{0}, op{0}, full{0}, locked{0}, valid_full{0},
+                valid_full_regular{0}, valid_full_evo{0};
             mn_list.ForEachMN(/*onlyValid=*/false, [&](const CDeterministicMN& dmn) {
                 const CDeterministicMNState& state{*dmn.pdmnState};
                 const bool is_full{state.pq.HasFullSet(state.IsShared())};
                 ++total;
                 if (!state.IsBanned()) ++valid;
+                if (!state.IsBanned() && dmn.nType == MnType::Evo) ++valid_evo;
                 if (state.pq.HasOwnerKey()) ++owner;
                 if (state.pq.HasVotingKey()) ++voting;
                 if (state.pq.HasOperatorKey()) ++op;
@@ -2797,6 +2802,7 @@ static RPCHelpMan protx_pq_status()
             obj.pushKV("deadlineHeight", params.deadlineHeight);
             obj.pushKV("total", total);
             obj.pushKV("valid", valid);
+            obj.pushKV("validEvo", valid_evo);
             obj.pushKV("ownerKey", owner);
             obj.pushKV("votingKey", voting);
             obj.pushKV("operatorKey", op);
