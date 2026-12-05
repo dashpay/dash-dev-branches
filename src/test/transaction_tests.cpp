@@ -200,7 +200,9 @@ BOOST_AUTO_TEST_CASE(tx_valid)
             BOOST_CHECK(state.IsValid());
 
             PrecomputedTransactionData txdata(tx);
-            unsigned int verify_flags = ParseScriptFlags(test[2].get_str());
+            // The vectors are authorised by ECDSA alone, which SCRIPT_VERIFY_ECDSA_RETIRED rejects
+            // by design, so it counts as excluded for all of them. pq_script_tests covers it.
+            unsigned int verify_flags = ParseScriptFlags(test[2].get_str()) | SCRIPT_VERIFY_ECDSA_RETIRED;
 
             // Check that the test gives a valid combination of flags (otherwise VerifyScript will throw). Don't edit the flags.
             if (~verify_flags != FillFlags(~verify_flags)) {
@@ -592,7 +594,7 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     t.vout[0].scriptPubKey = GetScriptForRawPubKey(key.GetPubKey());
     CheckIsNotStandard(t, "p2pk");
     std::string reason;
-    BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, g_bare_multi, g_dust, reason, /*permit_p2pk=*/true));
+    BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, g_bare_multi, g_dust, reason, /*pq_active=*/false, /*permit_p2pk=*/true));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

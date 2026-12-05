@@ -113,6 +113,9 @@ add_executable(test_bitcoin
   policyestimator_tests.cpp
   pool_tests.cpp
   pow_tests.cpp
+  pq_script_tests.cpp
+  pqsig_shrincs_tests.cpp
+  pqsig_slhdsa_tests.cpp
   prevector_tests.cpp
   raii_event_tests.cpp
   quorum_proofs_tests.cpp
@@ -183,6 +186,8 @@ target_json_data_sources(test_bitcoin
 target_json_data_sources(test_bitcoin
   data/bip39_vectors.json
   data/proposals_invalid.json
+  data/pqsig_shrincs.json
+  data/pqsig_slhdsa_acvp.json
   data/proposals_valid.json
   data/trivially_invalid.json
   data/trivially_valid.json
@@ -201,6 +206,7 @@ target_link_libraries(test_bitcoin
   leveldb
   minisketch
   secp256k1
+  slhdsa_c
   Boost::headers
   libevent::extra
   $<TARGET_NAME_IF_EXISTS:PkgConfig::dash_sdk_cxx>

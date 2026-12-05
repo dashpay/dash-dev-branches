@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""A post-quantum address in every RPC that takes an address.
+
+On a chain whose rules do not schedule post-quantum outputs, which is every
+chain until a release schedules them, the node answers as it does without
+this code: the string is not an address and the script is not a type.
+
+On a chain where the outputs are active the address is one. Every RPC that
+takes an address gets it and returns a result or an ordinary error; none
+may end the node, which the address index RPCs once did.
+"""
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import time
+from decimal import Decimal
+
+from test_framework.address import byte_to_base58
+from test_framework.authproxy import JSONRPCException
+from test_framework.descriptors import descsum_create
+from test_framework.messages import COIN, CTransaction, CTxOut
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_raises_rpc_error
+
+WINDOW = 10
+PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
+ROOT = bytes(range(32))
+PQ_SCRIPT = "5220" + ROOT.hex()
+# The address of ROOT on the test networks: a two-byte prefix and the Merkle root
+PQ_ADDRESS = byte_to_base58(bytes([91]) + ROOT, 181)
+
+
+class PQAddressRPCTest(BitcoinTestFramework):
+    def add_options(self, parser):
+        self.add_wallet_options(parser, legacy=False)
+
+    def set_test_params(self):
+        self.num_nodes = 3
+        # Node 0 runs with no post-quantum option at all. Nodes 1 and 2 schedule the outputs,
+        # node 2 with the indexes that take addresses.
+        self.extra_args = [[], PQ_ARGS, PQ_ARGS + ["-addressindex", "-spentindex", "-timestampindex", "-txindex", "-reindex"]]
+
+    def skip_test_if_missing_module(self):
+        self.skip_if_no_wallet()
+
+    def setup_network(self):
+        # The first node is on a chain of its own: its rules differ
+        self.setup_nodes()
+        self.wait_until(lambda: self.nodes[2].getblockcount() == self.nodes[1].getblockcount())
+        self.connect_nodes(1, 2)
+
+    def every_address_rpc(self, node, address):
+        """Every RPC that takes an address, called with the given one. Returns {name: result or error}."""
+        now = int(time.time())
+        proposal = {"name": "pq", "type": 1, "start_epoch": now, "end_epoch": now + 10**7, "payment_amount": 1,
+                    "payment_address": address, "url": "https://dash.org"}
+        proposal_hex = json.dumps(proposal).encode().hex()
+        paying = CTransaction()
+        paying.nVersion = 2
+        paying.vout = [CTxOut(COIN, bytes.fromhex(PQ_SCRIPT))]
+        bls = node.bls("generate")["public"]
+        legacy = node.getnewaddress()
+        calls = [
+            ("validateaddress", [address]),
+            ("getaddressinfo", [address]),
+            ("getaddressbalance", [address]),
+            ("getaddressbalance", [{"addresses": [address]}]),
+            ("getaddressutxos", [{"addresses": [address]}]),
+            ("getaddressdeltas", [{"addresses": [address]}]),
+            ("getaddresstxids", [{"addresses": [address]}]),
+            ("getaddressmempool", [{"addresses": [address]}]),
+            ("createrawtransaction", [[], {address: 1}]),
+            ("createpsbt", [[], {address: 1}]),
+            ("walletcreatefundedpsbt", [[], {address: 1}]),
+            ("fundrawtransaction", [paying.serialize().hex()]),
+            ("fundrawtransaction", [node.createrawtransaction([], {legacy: 1}), {"changeAddress": address}]),
+            ("sendtoaddress", [address, 1]),
+            ("sendmany", ["", {address: 1}]),
+            ("send", [{address: 1}]),
+            ("getreceivedbyaddress", [address]),
+            ("listreceivedbyaddress", [0, True, True, address]),
+            ("listunspent", [0, 9999999, [address]]),
+            ("setlabel", [address, "label"]),
+            ("signmessage", [address, "message"]),
+            ("verifymessage", [address, "aW52YWxpZA==", "message"]),
+            ("dumpprivkey", [address]),
+            ("importaddress", [address]),
+            ("getdescriptorinfo", [f"addr({address})"]),
+            ("deriveaddresses", [f"addr({address})#00000000"]),
+            ("scantxoutset", ["start", [f"addr({address})"]]),
+            ("importdescriptors", [[{"desc": f"addr({address})#00000000", "timestamp": "now"}]]),
+            ("generatetoaddress", [1, address]),
+            ("generateblock", [address, []]),
+            ("gobject", ["check", proposal_hex]),
+            ("protx", ["register_fund", address, ["127.0.0.1:19999"], legacy, bls, legacy, 0, legacy]),
+            ("protx", ["register_fund", legacy, ["127.0.0.1:19999"], address, bls, legacy, 0, legacy]),
+            ("protx", ["register_fund", legacy, ["127.0.0.1:19999"], legacy, bls, address, 0, legacy]),
+            ("protx", ["register_fund", legacy, ["127.0.0.1:19999"], legacy, bls, legacy, 0, address]),
+            ("protx", ["register_fund", legacy, ["127.0.0.1:19999"], legacy, bls, legacy, 0, legacy, address]),
+            ("decodescript", [PQ_SCRIPT]),
+            ("decoderawtransaction", [paying.serialize().hex()]),
+        ]
+        results = {}
+        for name, args in calls:
+            key = name if name not in results else f"{name}#{sum(1 for k in results if k.split('#')[0] == name)}"
+            # The framework wants block generation to go through its own helpers; not here
+            kwargs = {"invalid_call": False} if name.startswith("generate") else {}
+            try:
+                results[key] = getattr(node, name)(*args, **kwargs)
+            except JSONRPCException as e:
+                results[key] = e
+            # Whatever the answer was, the node is there to give the next one
+            assert_equal(node.getblockcount(), node.getblockcount())
+        return results
+
+    def run_test(self):
+        dormant, active, indexed = self.nodes
+
+        self.log.info("Without a schedule the node answers as it did before: no such address, no such script type")
+        assert "pq" not in dormant.getdeploymentinfo()["deployments"]
+        assert_equal(dormant.getpqinfo()["active"], False)
+        results = self.every_address_rpc(dormant, PQ_ADDRESS)
+        assert_equal(results["validateaddress"]["isvalid"], False)
+        assert "address" not in results["validateaddress"]
+        assert_equal(results["decodescript"]["type"], "nonstandard")
+        assert "address" not in results["decodescript"]
+        assert_equal(results["decodescript"]["asm"], f"2 {ROOT.hex()}")
+        vout = results["decoderawtransaction"]["vout"][0]["scriptPubKey"]
+        assert_equal(vout["type"], "nonstandard")
+        assert "address" not in vout
+        # The wallet pays the script, as it pays any script it is handed in a raw transaction
+        assert isinstance(results["fundrawtransaction"], dict)
+        # Everything else takes the string for what it is: not an address
+        for name, result in results.items():
+            if name in ("validateaddress", "decodescript", "decoderawtransaction", "fundrawtransaction", "importdescriptors"):
+                continue
+            assert isinstance(result, JSONRPCException), f"{name} returned {result}"
+        assert_equal(results["importdescriptors"][0]["success"], False)
+        assert_equal(results["createrawtransaction"].error["message"], f"Invalid Dash address: {PQ_ADDRESS}")
+        assert_equal(results["createrawtransaction"].error["code"], -5)
+        assert_equal(results["getaddressinfo"].error["code"], -5)
+        assert_equal(results["getaddressbalance"].error, {"code": -5, "message": "Invalid address"})
+        assert_equal(results["sendtoaddress"].error["code"], -5)
+        assert_equal(results["generatetoaddress"].error, {"code": -5, "message": "Error: Invalid address"})
+        # A legacy address gets the errors it always got from the address index RPCs
+        assert_raises_rpc_error(-1, "Address index is not enabled", dormant.getaddressbalance, dormant.getnewaddress())
+        assert_equal(dormant.getblockcount(), 200)
+
+        self.log.info("With a schedule the address is one before activation, and the wallet does not pay it yet")
+        assert_equal(active.getpqinfo()["active"], False)
+        assert_equal(active.validateaddress(PQ_ADDRESS)["isvalid"], True)
+        # A script of that form can be spent by anyone until the outputs are active. Asked about
+        # one, the node says what a node without a schedule says: no type and no address.
+        paying = CTransaction()
+        paying.nVersion = 2
+        paying.vout = [CTxOut(COIN, bytes.fromhex(PQ_SCRIPT))]
+        assert_equal(active.decodescript(PQ_SCRIPT), dormant.decodescript(PQ_SCRIPT))
+        assert_equal(active.decodescript(PQ_SCRIPT)["type"], "nonstandard")
+        assert_equal(active.decoderawtransaction(paying.serialize().hex()), dormant.decoderawtransaction(paying.serialize().hex()))
+        assert "address" not in active.decoderawtransaction(paying.serialize().hex())["vout"][0]["scriptPubKey"]
+        assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", active.sendtoaddress, PQ_ADDRESS, 1)
+        assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generatetoaddress, 1, PQ_ADDRESS, invalid_call=False)
+        assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generateblock, PQ_ADDRESS, [], invalid_call=False)
+
+        self.log.info("With the outputs active, every RPC that takes an address takes this one or says why not")
+        while not active.getpqinfo()["active"]:
+            self.generate(active, 1, sync_fun=lambda: self.sync_blocks([active, indexed]))
+        for node in (active, indexed):
+            results = self.every_address_rpc(node, PQ_ADDRESS)
+            self.sync_blocks([active, indexed])
+            assert_equal(results["validateaddress"]["isvalid"], True)
+            assert_equal(results["validateaddress"]["scriptPubKey"], PQ_SCRIPT)
+            assert_equal(results["getaddressinfo"]["ismine"], False)
+            assert_equal(results["decodescript"]["type"], "pqmerkleroot")
+            assert_equal(results["decodescript"]["address"], PQ_ADDRESS)
+            assert_equal(results["decoderawtransaction"]["vout"][0]["scriptPubKey"]["address"], PQ_ADDRESS)
+            # The address index holds key hashes and script hashes and nothing else
+            for name in ("getaddressbalance", "getaddressbalance#1", "getaddressutxos", "getaddressdeltas", "getaddresstxids"):
+                assert_equal(results[name].error, {"code": -5, "message": "Invalid address"})
+            # This one looks for the index before it looks at the address
+            assert_equal(results["getaddressmempool"].error["code"], -5 if node is indexed else -1)
+            # Paying it works by every route
+            for name in ("createrawtransaction", "createpsbt", "walletcreatefundedpsbt", "fundrawtransaction", "fundrawtransaction#1",
+                         "sendtoaddress", "sendmany", "send", "generatetoaddress", "generateblock", "getdescriptorinfo",
+                         "listunspent", "scantxoutset"):
+                assert not isinstance(results[name], JSONRPCException), f"{name}: {results[name]}"
+            # It is not this wallet's
+            assert_equal(results["getreceivedbyaddress"].error["message"], "Address not found in wallet")
+            # There is no key behind it to sign or to own a masternode with
+            assert_equal(results["signmessage"].error["message"], "Address does not refer to key")
+            assert_equal(results["verifymessage"].error["message"], "Address does not refer to key")
+            for name in ("protx", "protx#1", "protx#2", "protx#3", "protx#4", "dumpprivkey", "importaddress", "setlabel"):
+                assert isinstance(results[name], JSONRPCException) or name == "setlabel", f"{name}: {results[name]}"
+            # A proposal may pay it
+            assert_equal(results["gobject"]["Object status"], "OK")
+        # The descriptor of the address round trips
+        descriptor = descsum_create(f"addr({PQ_ADDRESS})")
+        assert_equal(active.deriveaddresses(descriptor), [PQ_ADDRESS])
+        assert_equal(active.getdescriptorinfo(f"addr({PQ_ADDRESS})")["descriptor"], descriptor)
+        # What was paid to it is found by a scan of the UTXO set
+        self.generate(active, 1, sync_fun=lambda: self.sync_blocks([active, indexed]))
+        scan = indexed.scantxoutset("start", [descriptor])
+        assert scan["total_amount"] > Decimal(3)
+        assert all(u["scriptPubKey"] == PQ_SCRIPT for u in scan["unspents"])
+
+        self.log.info("The scan of a UTXO snapshot that a chain needs before it schedules the outputs finds the same")
+        snapshot = indexed.datadir_path / "utxo.dat"
+        indexed.dumptxoutset(str(snapshot))
+        scanner = self.config["environment"]["SRCDIR"] + "/contrib/pqsig/scan_utxo_snapshot.py"
+        lines = subprocess.run([sys.executable, scanner, str(snapshot)], check=True, capture_output=True, text=True).stdout.splitlines()
+        found = len(scan["unspents"])
+        assert_equal({line.split()[0] for line in lines[:found]}, {f"{u['txid']}:{u['vout']}" for u in scan["unspents"]})
+        assert_equal(sum(Decimal(line.split()[3]) for line in lines[:found]), scan["total_amount"])
+        base = indexed.getbestblockhash()
+        coins = indexed.gettxoutsetinfo()["txouts"]
+        assert_equal(lines[found], f"{found} outputs with an OP_2 <32 bytes> script, {scan['total_amount']:.8f} in all, among {coins} coins at block {base}")
+        # The file does not say which network it is of: the operator is given the block to compare
+        assert f"SCANNED: a snapshot made at block {base}; its newest coin is of height {indexed.getblockcount()}." in lines[found + 1:]
+        # A file that is cut short, or longer than it says, is an error and gives no list
+        whole = snapshot.read_bytes()
+        damaged = indexed.datadir_path / "utxo-damaged.dat"
+        for content, message in ((whole[:-5], f"is cut short: it announces {coins} coins and ends in coin {coins}"),
+                                 (whole[:len(whole) // 2], "is cut short"),
+                                 (whole[:20], "is too short to be a snapshot"),
+                                 (whole + b"\x00", f"is longer than the {coins} coins it announces")):
+            damaged.write_bytes(content)
+            result = subprocess.run([sys.executable, scanner, str(damaged)], capture_output=True, text=True)
+            assert_equal((result.returncode, result.stdout), (1, ""))
+            assert message in result.stderr, result.stderr
+        result = subprocess.run([sys.executable, scanner, str(indexed.datadir_path / "none.dat")], capture_output=True, text=True)
+        assert_equal((result.returncode, result.stdout), (1, ""))
+        assert "cannot read" in result.stderr and "Traceback" not in result.stderr, result.stderr
+        # As one command, which has the node write the snapshot, with the chain, the block and
+        # its height for the operator to compare. Not into a directory that is kept in memory
+        # unless the operator says so.
+        cli = [self.options.bitcoincli, f"-datadir={indexed.datadir_path}"]
+        on_disk = dict(os.environ, TMPDIR=str(indexed.datadir_path))
+        mounts = pathlib.Path("/proc/self/mounts")
+        if mounts.exists() and any(line.split()[1:3] == ["/dev/shm", "tmpfs"] for line in mounts.read_text(encoding="utf8").splitlines()):
+            result = subprocess.run([sys.executable, scanner, "--dump"] + cli, capture_output=True, text=True, env=dict(os.environ, TMPDIR="/dev/shm"))
+            assert_equal((result.returncode, result.stdout), (1, ""))
+            assert "is kept in memory (tmpfs)" in result.stderr, result.stderr
+            on_disk = dict(os.environ, TMPDIR="/dev/shm")
+        dumped = subprocess.run([sys.executable, scanner, "--allow-tmpfs", "--dump"] + cli, check=True, capture_output=True, text=True, env=on_disk).stdout.splitlines()
+        assert_equal(dumped[:found + 1], lines[:found + 1])
+        assert f'SCANNED: chain "regtest", block {base}, height {indexed.getblockcount()}.' in dumped[found + 1:]
+        assert_equal(list(pathlib.Path(on_disk["TMPDIR"]).glob("pq-utxo-scan-*")), [])
+        # A masternode validates and signs nothing while it writes a snapshot: not there
+        answers_anything = [sys.executable, "-c", "pass"]
+        result = subprocess.run([sys.executable, scanner, "--dump"] + answers_anything, capture_output=True, text=True)
+        assert_equal((result.returncode, result.stdout), (1, ""))
+        assert "This node is a masternode" in result.stderr, result.stderr
+        assert_equal(subprocess.run([sys.executable, scanner], capture_output=True).returncode, 2)
+        assert_equal(subprocess.run([sys.executable, scanner, "--dump"], capture_output=True).returncode, 2)
+
+        self.log.info("What the wallet knows of its post-quantum addresses does not depend on how far the node's chain has come")
+        labelled = active.pqgetnewaddress("pqlabel")
+        active.sendtoaddress(labelled, 1)
+        self.generate(active, 1, sync_fun=self.no_op)
+        height = active.getblockcount()
+        # While the node goes through its blocks again, the outputs are not active at its tip
+        self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
+        self.wait_until(lambda: active.getblockcount() == height)
+        assert_equal(list(active.getaddressesbylabel("pqlabel")), [labelled])
+        assert_equal(active.getaddressinfo(labelled)["labels"], ["pqlabel"])
+        assert_equal(active.getreceivedbyaddress(labelled), 1)
+        assert labelled in [entry["address"] for entry in active.listreceivedbyaddress(0, True, True)]
+
+
+if __name__ == '__main__':
+    PQAddressRPCTest().main()

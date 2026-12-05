@@ -1205,6 +1205,11 @@ static RPCHelpMan migratewallet()
 // addresses
 RPCHelpMan getaddressinfo();
 RPCHelpMan getnewaddress();
+RPCHelpMan pqgetnewaddress();
+RPCHelpMan pqgetwalletinfo();
+RPCHelpMan pqkeypoolrefill();
+RPCHelpMan pqsetstateful();
+RPCHelpMan pqsweepreused();
 RPCHelpMan getrawchangeaddress();
 RPCHelpMan setlabel();
 RPCHelpMan listaddressgroupings();
@@ -1293,6 +1298,11 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &getaddressinfo},
         {"wallet", &getbalance},
         {"wallet", &getnewaddress},
+        {"wallet", &pqgetnewaddress},
+        {"wallet", &pqgetwalletinfo},
+        {"wallet", &pqkeypoolrefill},
+        {"wallet", &pqsetstateful},
+        {"wallet", &pqsweepreused},
         {"wallet", &getrawchangeaddress},
         {"wallet", &getreceivedbyaddress},
         {"wallet", &getreceivedbylabel},

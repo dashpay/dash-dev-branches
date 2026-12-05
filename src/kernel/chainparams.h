@@ -88,6 +88,7 @@ public:
         SECRET_KEY,     // BIP16
         EXT_PUBLIC_KEY, // BIP32
         EXT_SECRET_KEY, // BIP32
+        PQ_MERKLEROOT_ADDRESS,
 
         MAX_BASE58_TYPES
     };
@@ -202,6 +203,17 @@ public:
     };
 
     /**
+     * PQOptions holds the post-quantum output settings a devnet or regtest can override.
+     */
+    struct PQOptions {
+        std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
+        std::optional<int> retirement_grace{};
+        std::optional<int> masternode_payout_height{};
+        std::optional<bool> masternode_payouts_with_retirement{};
+        std::optional<std::vector<unsigned char>> test_tripwire_key{};
+    };
+
+    /**
      * DevNetOptions holds configurations for creating a devnet CChainParams.
      */
     struct DevNetOptions {
@@ -219,6 +231,7 @@ public:
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
         std::optional<int> ehf_active_quorum_height{};
+        PQOptions pq{};
     };
 
     /**
@@ -227,6 +240,7 @@ public:
     struct RegTestOptions {
         std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         std::unordered_map<Consensus::BuriedDeployment, int> activation_heights{};
+        PQOptions pq{};
         bool fastprune{false};
         std::optional<DIP3Parameters> dip3_parameters{};
         std::optional<BudgetParameters> budget_parameters{};
@@ -243,6 +257,8 @@ public:
 
 protected:
     CChainParams() {}
+
+    void ApplyPQOptions(const PQOptions& opts);
 
     Consensus::Params consensus;
     MessageStartChars pchMessageStart;

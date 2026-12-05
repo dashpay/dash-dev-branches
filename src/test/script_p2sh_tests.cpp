@@ -20,13 +20,13 @@
 // Helpers (the funding transactions pay to P2PK outputs, which these tests take as standard):
 static bool IsStandardTx(const CTransaction& tx, bool permit_bare_multisig, std::string& reason)
 {
-    return IsStandardTx(tx, std::nullopt, permit_bare_multisig, CFeeRate{DUST_RELAY_TX_FEE}, reason, /*permit_p2pk=*/true);
+    return IsStandardTx(tx, std::nullopt, permit_bare_multisig, CFeeRate{DUST_RELAY_TX_FEE}, reason, /*pq_active=*/false, /*permit_p2pk=*/true);
 }
 
 static bool IsStandardTx(const CTransaction& tx, std::string& reason)
 {
-    return IsStandardTx(tx, std::nullopt, /*permit_bare_multisig=*/true, CFeeRate{DUST_RELAY_TX_FEE}, reason, /*permit_p2pk=*/true) &&
-           IsStandardTx(tx, std::nullopt, /*permit_bare_multisig=*/false, CFeeRate{DUST_RELAY_TX_FEE}, reason, /*permit_p2pk=*/true);
+    return IsStandardTx(tx, std::nullopt, /*permit_bare_multisig=*/true, CFeeRate{DUST_RELAY_TX_FEE}, reason, /*pq_active=*/false, /*permit_p2pk=*/true) &&
+           IsStandardTx(tx, std::nullopt, /*permit_bare_multisig=*/false, CFeeRate{DUST_RELAY_TX_FEE}, reason, /*pq_active=*/false, /*permit_p2pk=*/true);
 }
 
 static std::vector<unsigned char> Serialize(const CScript& s)

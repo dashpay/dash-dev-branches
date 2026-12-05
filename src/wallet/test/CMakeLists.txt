@@ -17,6 +17,7 @@ target_sources(test_bitcoin
     init_tests.cpp
     ismine_tests.cpp
     platformkeys_tests.cpp
+    pqscriptpubkeyman_tests.cpp
     psbt_wallet_tests.cpp
     rpc_util_tests.cpp
     scriptpubkeyman_tests.cpp

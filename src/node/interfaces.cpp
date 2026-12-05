@@ -60,6 +60,8 @@
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pqsig/pqsig.h>
+#include <pqsig/retirement.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <rpc/protocol.h>
@@ -1376,6 +1378,10 @@ public:
     {
         m_notifications->transactionRemovedFromMempool(tx, reason);
     }
+    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override
+    {
+        m_notifications->pqStatefulSignaturesVerified(verified);
+    }
     void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* index) override
     {
         m_notifications->blockConnected(kernel::MakeBlockInfo(index, block.get()));
@@ -1631,6 +1637,25 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->exists(txid);
     }
+    bool leavesMempoolAtEcdsaRetirement(const uint256& txid) override
+    {
+        if (!m_node.mempool) return false;
+        LOCK(m_node.mempool->cs);
+        return m_node.mempool->LeavesAtEcdsaRetirement(txid);
+    }
+    void pqWatchStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys) override
+    {
+        GetMainSignals().WatchPQStatefulKeys(typed_pubkeys);
+    }
+    bool refusedForEcdsaRetirement(const CTransactionRef& tx) override
+    {
+        if (!m_node.mempool) return false;
+        LOCK(::cs_main);
+        // Without the fee limits, which come before the scripts.
+        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true)};
+        return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
+               result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
+    }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;
@@ -1715,6 +1740,25 @@ public:
     bool isInitialBlockDownload() override
     {
         return chainman().IsInitialBlockDownload();
+    }
+    PQState pqState() override
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* const tip{chainman().ActiveChain().Tip()};
+        const pqsig::RetirementState state{GetPQRetirementState(tip, chainman())};
+        const CBlockIndex* const best_header{chainman().m_best_header};
+        const bool initial_download{tip == nullptr || chainman().IsInitialBlockDownload()};
+        const bool peers_reached_tip{chainman().m_pq_peers_reached_tip};
+        const bool blocks_ahead{pqsig::HeadersShowBlocksAhead(tip, best_header, GetTime())};
+        return {.active = state.pq_active,
+                .retirement_scheduled = state.retirement_height.has_value(),
+                .ecdsa_retired = state.ecdsa_retired,
+                .height = tip ? tip->nHeight : -1,
+                .initial_download = initial_download,
+                .peers_reached_tip = peers_reached_tip,
+                .blocks_ahead = blocks_ahead,
+                .synced = !initial_download && peers_reached_tip && !blocks_ahead,
+                .instantsend_cutoff = pqsig::IsInstantSendCutoffAtTip()};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }

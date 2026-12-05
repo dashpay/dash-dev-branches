@@ -42,6 +42,9 @@ struct InstantSendLock;
 namespace node {
 struct NodeContext;
 } // namespace node
+namespace pqsig {
+struct VerifiedStatefulSignature;
+} // namespace pqsig
 
 typedef std::shared_ptr<const CTransaction> CTransactionRef;
 
@@ -245,6 +248,18 @@ public:
     //! Check if transaction is in mempool.
     virtual bool isInMempool(const uint256& txid) = 0;
 
+    //! Whether the transaction is in the mempool and leaves it when ECDSA is retired: it, or a
+    //! mempool transaction it spends from, is one that the retirement makes invalid.
+    virtual bool leavesMempoolAtEcdsaRetirement(const uint256& txid) = 0;
+
+    //! Asks the node to tell of verified signatures under these typed SHRINCS public keys
+    //! (Notifications::pqStatefulSignaturesVerified). It tells of no others.
+    virtual void pqWatchStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys) = 0;
+
+    //! Whether the node refuses the transaction now because ECDSA is retired and an input of
+    //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
+    virtual bool refusedForEcdsaRetirement(const CTransactionRef& tx) = 0;
+
     //! Check if transaction has descendants in mempool.
     virtual bool hasDescendantsInMempool(const uint256& txid) = 0;
 
@@ -304,6 +319,30 @@ public:
     //! Check if in IBD.
     virtual bool isInitialBlockDownload() = 0;
 
+    //! What the active chain says about post-quantum outputs for the next block.
+    struct PQState {
+        //! Post-quantum outputs are active.
+        bool active{false};
+        //! A tripwire proof or a miner lockdown has started the retirement of ECDSA.
+        bool retirement_scheduled{false};
+        //! Spends that rest on ECDSA signatures alone are invalid.
+        bool ecdsa_retired{false};
+        //! Height of the tip, -1 without one.
+        int height{-1};
+        //! The node is in initial block download.
+        bool initial_download{false};
+        //! Since the node started, three peers that it chose itself, in different parts of
+        //! the network, have each shown a block with at least the work of the tip.
+        bool peers_reached_tip{false};
+        //! The node has headers of blocks beyond its tip (pqsig::HeadersShowBlocksAhead).
+        bool blocks_ahead{false};
+        //! None of the three stands in the way: as far as the node can tell, its tip is the chain's.
+        bool synced{false};
+        //! The retirement is so close that masternodes no longer lock transactions it makes invalid.
+        bool instantsend_cutoff{false};
+    };
+    virtual PQState pqState() = 0;
+
     //! Check if shutdown requested.
     virtual bool shutdownRequested() = 0;
 
@@ -326,6 +365,13 @@ public:
         virtual ~Notifications() {}
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
+        //! SHRINCS signatures made with a state that the node verified, each under the key
+        //! named with it, in a transaction that it refused for something other than its
+        //! scripts. The node does this for every such transaction, whatever wallets are
+        //! loaded and whatever they hold, and tells every wallet the same, one signature once
+        //! between two blocks. Called on a background thread and not in order with the other
+        //! notifications.
+        virtual void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}
         virtual void updatedBlockTip() {}

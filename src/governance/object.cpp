@@ -13,6 +13,7 @@
 #include <key_io.h>
 #include <logging.h>
 #include <node/interface_ui.h>
+#include <pqsig/retirement.h>
 #include <tinyformat.h>
 #include <util/moneystr.h>
 #include <util/std23.h>
@@ -188,8 +189,13 @@ bool ValidatePaymentAddress(const UniValue& objJSON, bool fAllowScript, std::str
     }
 
     CTxDestination dest = DecodeDestination(strPaymentAddress);
-    if (!IsValidDestination(dest)) {
+    if (!IsPayableAddressDestination(dest)) {
         strErrorMessages += "payment_address is invalid;";
+        return false;
+    }
+    // An output of this kind can be spent by anyone until post-quantum outputs are active
+    if (std::holds_alternative<PQMerkleRoot>(dest) && !pqsig::AreOutputsActiveAtTip()) {
+        strErrorMessages += "post-quantum payment_address before post-quantum outputs are active;";
         return false;
     }
 

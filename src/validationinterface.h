@@ -12,6 +12,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <vector>
 
 class BlockValidationState;
 class CBlock;
@@ -32,6 +34,9 @@ class Object;
 namespace instantsend {
 struct InstantSendLock;
 } // namespace instantsend
+namespace pqsig {
+struct VerifiedStatefulSignature;
+} // namespace pqsig
 namespace llmq {
 class CRecoveredSig;
 } // namespace llmq
@@ -72,6 +77,12 @@ void CallFunctionInValidationInterfaceQueue(std::function<void ()> func);
  *     promise.get_future().wait();
  */
 void SyncWithValidationInterfaceQueue() LOCKS_EXCLUDED(cs_main);
+/**
+ * Blocks until every CValidationInterface::PQStatefulSignaturesVerified callback that was
+ * queued when it was called has run. Those have a queue of their own, which
+ * SyncWithValidationInterfaceQueue() does not wait for.
+ */
+void SyncWithPQSignaturesQueue() LOCKS_EXCLUDED(cs_main);
 
 /**
  * Implement this to subscribe to events generated in validation
@@ -163,6 +174,20 @@ protected:
      */
     virtual void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) {}
     /**
+     * Notifies listeners of SHRINCS signatures made with a state, each verified under the key
+     * named with it, in the script of an input of a transaction that the mempool refused for
+     * something other than its scripts: another spend of one of its inputs is known (in the
+     * mempool, by an InstantSend lock, or in one of the last blocks), or it breaks a rule of
+     * the mempool. Such a transaction is in no mempool and no block that anyone is shown, and
+     * a signature in it tells a wallet that signs with a state that someone else holds its
+     * key. The node verifies these for every such transaction, whatever is registered here.
+     * One signature is told once between two blocks, however many transactions carry it.
+     *
+     * Called on a background thread, from a queue of its own: not in order with the other
+     * notifications, and nothing that waits for those waits for these.
+     */
+    virtual void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {}
+    /**
      * Notifies listeners of a block being connected.
      * Provides a vector of transactions evicted from the mempool as a result.
      *
@@ -224,6 +249,7 @@ private:
     friend void ::UnregisterValidationInterface(CValidationInterface*);
     friend void ::UnregisterAllValidationInterfaces();
     friend void ::CallFunctionInValidationInterfaceQueue(std::function<void ()> func);
+    friend void ::SyncWithPQSignaturesQueue();
 
 public:
     /** Register a CScheduler to give callbacks which should run in the background (may only be called once) */
@@ -243,6 +269,12 @@ public:
     void SynchronousUpdatedBlockTip(const CBlockIndex *, const CBlockIndex *, bool fInitialDownload);
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence);
     void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t mempool_sequence);
+    void PQStatefulSignaturesVerified(std::vector<pqsig::VerifiedStatefulSignature>&& verified);
+    /**
+     * A listener asks to be told of verified signatures under these typed SHRINCS public keys.
+     * Of signatures under other keys nothing is queued. Keys are only ever added.
+     */
+    void WatchPQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &, const CBlockIndex* pindex);
     void NotifyTransactionLock(const CTransactionRef &tx, const std::shared_ptr<const instantsend::InstantSendLock>& islock);

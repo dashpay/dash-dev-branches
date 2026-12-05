@@ -39,6 +39,8 @@
 #include <policy/policy.h>
 #include <policy/settings.h>
 #include <pow.h>
+#include <pqsig/pqscript.h>
+#include <pqsig/retirement.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -90,6 +92,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 using kernel::CCoinsStats;
@@ -152,7 +155,7 @@ const CBlockIndex* Chainstate::FindForkInGlobalIndex(const CBlockLocator& locato
 bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                        const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
                        bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
-                       std::vector<CScriptCheck>* pvChecks = nullptr)
+                       std::vector<CScriptCheck>* pvChecks = nullptr, bool* rests_on_ecdsa_alone = nullptr)
                        EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 bool CheckFinalTxAtTip(const CBlockIndex& active_chain_tip, const CTransaction& tx)
@@ -344,7 +347,20 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
 }
 
 // Returns the script flags which should be checked for a given block
-static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman);
+static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+/** What of the post-quantum rules applies to the block built on pindexPrev, as one value to compare. */
+static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    if (pindexPrev == nullptr) return {};
+    return pqsig::GetRetirementState(pindexPrev, chainman.GetConsensus(), chainman.VersionBitsCacheFor(pindexPrev),
+                                     chainman.m_blockman.m_pq_tripwire_blocks);
+}
+static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 static void LimitMempoolSize(CTxMemPool& pool, CCoinsViewCache& coins_cache)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main, pool.cs)
@@ -483,6 +499,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
+    // The transactions of the disconnected blocks are back in the mempool or gone, so every
+    // input of a mempool transaction can be found again.
+    if (m_pq_rules_changed) UpdateMempoolForPQRules();
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -686,6 +705,11 @@ private:
         /** Txid. */
         const Txid& m_hash;
         TxValidationState m_state;
+        /** With ECDSA retired, an InstantSend lock that this node holds waits for this
+         * transaction: what conflicts with it in the mempool gives way, once it has passed
+         * every check and is added. Never set while ECDSA is not retired, where what conflicts
+         * gives way in PreChecks as it always did. */
+        bool m_lock_waits{false};
         /** A temporary cache containing serialized transaction data for signature verification.
          * Reused across PolicyScriptChecks and ConsensusScriptChecks. */
         PrecomputedTransactionData m_precomputed_txdata;
@@ -771,6 +795,8 @@ private:
     Chainstate& m_active_chainstate;
     CSpecialTxProcessor& m_special_tx;
     llmq::CInstantSendManager* const m_isman;
+    //! More than one transaction is being looked at: nothing in the mempool gives way to one of them
+    bool m_package{false};
 
 };
 
@@ -838,13 +864,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
-    if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, m_pool.m_permit_p2pk)) {
+    const bool pq_active{GetPQRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman).pq_active};
+    if (m_pool.m_require_standard && !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, m_pool.m_permit_bare_multisig, m_pool.m_dust_relay_feerate, reason, pq_active, m_pool.m_permit_p2pk)) {
         // A transaction that an InstantSend lock waits for, or that is locked, passes the output types this version
         // made nonstandard: masternodes with an older policy lock such transactions, and a lock binds a node only
         // once the node has its transaction.
         const bool lock_binds{(reason == "p2pk" || reason == "bare-multisig") && m_isman != nullptr &&
                               (m_isman->IsWaitingForTx(hash) || m_isman->IsLocked(hash))};
-        if (!lock_binds || !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, /*permit_bare_multisig=*/true, m_pool.m_dust_relay_feerate, reason, /*permit_p2pk=*/true)) {
+        if (!lock_binds || !IsStandardTx(tx, m_pool.m_max_datacarrier_bytes, /*permit_bare_multisig=*/true, m_pool.m_dust_relay_feerate, reason, pq_active, /*permit_p2pk=*/true)) {
             return state.Invalid(TxValidationResult::TX_NOT_STANDARD, reason);
         }
     }
@@ -870,7 +897,43 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx) : std::nullopt; conflictLockOpt.has_value()) {
+    // With ECDSA retired, a lock may bind nothing (CInstantSendManager::IsVoidAtEcdsaRetirement).
+    // To find that out can take a look at every output that the transaction and the unconfirmed
+    // ones below it spend, and at the lock of each of those. A peer asks as often as it sends a
+    // transaction that conflicts with a lock, at no cost to it. So the mempool does not ask where
+    // it has the answer (the lock of a transaction in the mempool stands: that transaction can be
+    // in a block), and elsewhere looks, for one transaction, at a bounded number of outputs and of
+    // outputs that are in no block. A lock that is not found void within that stands: a mempool
+    // may refuse what a block may hold, and a block is judged in full (ConnectBlock).
+    static constexpr size_t MAX_OUTPUTS_FOR_VOID_LOCKS{100};
+    static constexpr size_t MAX_UNCONFIRMED_FOR_VOID_LOCKS{5};
+    size_t looked_up{0};
+    size_t unconfirmed{0};
+    const auto past_limits{[&] { return looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS || unconfirmed > MAX_UNCONFIRMED_FOR_VOID_LOCKS; }};
+    const auto chain_output{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        // Past the limits nothing is looked up, and the answer that comes of it is not used
+        if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
+        CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
+        const bool was_cached{coins.HaveCoinInCache(which)};
+        const Coin& coin{coins.AccessCoin(which)};
+        const auto kind{coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey)};
+        if (!was_cached) coins.Uncache(which);
+        if (kind == llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN) ++unconfirmed;
+        return kind;
+    }};
+    const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+        if (!pqsig::IsEcdsaRetiredAtTip() || m_pool.exists(islock.txid)) return false;
+        const CTransactionRef parent{m_pool.get(outpoint.hash)};
+        if (!(parent ? outpoint.n < parent->vout.size() : chain_output(outpoint) != llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN)) return false;
+        const bool is_void{m_isman->IsVoidAtEcdsaRetirement(islock, chain_output)};
+        if (past_limits()) {
+            LogPrint(BCLog::INSTANTSEND, "%s: the lock of %s was not found void within the limits of the mempool: it stands\n", __func__,
+                     islock.txid.ToString());
+            return false;
+        }
+        return is_void;
+    }};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -878,7 +941,23 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
-    if (m_isman && m_isman->IsWaitingForTx(hash)) {
+    // An InstantSend lock that this node holds may wait for this transaction: what conflicts
+    // with it in the mempool gives way to it. While ECDSA is not retired that happens here, as
+    // it always did: a lock is only ever made for a valid transaction.
+    // With ECDSA retired, the transaction of an old lock can be one that no block can hold,
+    // and whoever kept such a lock could have a node drop the payer's new spend for it as often
+    // as he sent it. From then on what conflicts gives way only when the transaction has
+    // passed every check, its scripts included, and is added (Finalize), and never for one
+    // that is then refused or was only being tried.
+    // In a package nothing gives way then: the other members were checked against a mempool
+    // that still held what would leave, and one of them may spend from it. A member that a lock
+    // waits for is a transaction like any other there, refused if something conflicts with it;
+    // sent alone, it makes that give way.
+    const bool lock_waits{m_isman && m_isman->IsWaitingForTx(hash)};
+    const bool ecdsa_retired{pqsig::IsEcdsaRetiredAtTip()};
+    if (lock_waits && ecdsa_retired && !m_package) {
+        ws.m_lock_waits = true;
+    } else if (lock_waits && !ecdsa_retired) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
         m_pool.removeAssetUnlockConflicts(tx);
@@ -928,11 +1007,14 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         // Two claimants would otherwise inflate the pending withdrawal total and keep InstantSend
         // from locking either. Checked before the quorum signature so a stale instance costs no
         // signature verification.
-        for (const uint256& other_txid : m_pool.GetAssetUnlockTxidsByIndex(opt_unlock->getIndex())) {
-            const CTransactionRef other = m_pool.get(other_txid);
-            const auto other_payload = other ? GetTxPayload<CAssetUnlockPayload>(*other) : std::nullopt;
-            if (!Assume(other_payload) || opt_unlock->getRequestedHeight() <= other_payload->getRequestedHeight()) {
-                return state.Invalid(TxValidationResult::TX_CONFLICT, "assetunlock-stale-instance");
+        // (not for the instance that a lock waits for: the others give way to it)
+        if (!ws.m_lock_waits) {
+            for (const uint256& other_txid : m_pool.GetAssetUnlockTxidsByIndex(opt_unlock->getIndex())) {
+                const CTransactionRef other = m_pool.get(other_txid);
+                const auto other_payload = other ? GetTxPayload<CAssetUnlockPayload>(*other) : std::nullopt;
+                if (!Assume(other_payload) || opt_unlock->getRequestedHeight() <= other_payload->getRequestedHeight()) {
+                    return state.Invalid(TxValidationResult::TX_CONFLICT, "assetunlock-stale-instance");
+                }
             }
         }
     }
@@ -957,6 +1039,26 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             // Otherwise assume this might be an orphan tx for which we just haven't seen parents yet
             return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
         }
+    }
+
+    // With ECDSA retired, a lock binds nothing if it names an output in the chain that is not a
+    // post-quantum output, or an output of a transaction outside the chain whose own lock binds
+    // nothing (CInstantSendManager::IsVoidAtEcdsaRetirement; what that rule takes from a record
+    // of this transaction's scripts is found below, where they are run). A transaction that
+    // such a lock waits for is one that no lock waits for.
+    // That an input spends another kind of output is seen at once, for every input. The locks
+    // of the transactions it spends from are asked within the bounds above; past them the
+    // lock is taken to wait.
+    if (ws.m_lock_waits &&
+        (std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+             return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
+         }) ||
+         (m_isman->LockOfTxIsVoidAtEcdsaRetirement(tx, chain_output) && !past_limits()))) {
+        ws.m_lock_waits = false;
+        const bool conflicts_with_mempool{std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
+            return m_pool.GetConflictTx(txin.prevout) != nullptr;
+        })};
+        if (conflicts_with_mempool) return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
 
     // This is const, but calls into the back end CoinsViews. The CCoinsViewDB at the bottom of the
@@ -997,7 +1099,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         }
     }
 
-    if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view)) {
+    if (m_pool.m_require_standard && !AreInputsStandard(tx, m_view, pq_active)) {
         return state.Invalid(TxValidationResult::TX_INPUTS_NOT_STANDARD, "bad-txns-nonstandard-inputs");
     }
 
@@ -1084,11 +1186,24 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
     if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
-    if (m_pool.existsProviderTxConflict(tx) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
+    // (a provider transaction that a lock waits for has what conflicts with it removed when it is added)
+    if ((!ws.m_lock_waits && m_pool.existsProviderTxConflict(tx)) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
         return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
     }
 
     ws.m_ancestors = *ancestors;
+
+    // What conflicts with a transaction that a lock waits for is removed when it is added, with
+    // everything that spends from it. If this transaction spends from it too, its inputs go
+    // with that: they are as good as missing.
+    if (ws.m_lock_waits && std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
+            const CTransaction* const conflict{m_pool.GetConflictTx(txin.prevout)};
+            if (conflict == nullptr) return false;
+            const auto conflict_it{m_pool.GetIter(conflict->GetHash())};
+            return conflict_it && ws.m_ancestors.count(*conflict_it) > 0;
+        })) {
+        return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+    }
 
 
     // The check above compares operator keys per BLS encoding, so it cannot see a second in-flight
@@ -1162,13 +1277,26 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     const CTransaction& tx = *ws.m_ptx;
     TxValidationState& state = ws.m_state;
 
-    constexpr unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+    // The post-quantum flags are not soft forks of the standard flags, so they are only added
+    // once the next block enforces them.
+    const unsigned int pq_flags{pqsig::ScriptFlagsFor(GetPQRetirementState(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman))};
+    unsigned int scriptVerifyFlags{STANDARD_SCRIPT_VERIFY_FLAGS | pq_flags};
+    if (pq_flags & SCRIPT_VERIFY_PQ) scriptVerifyFlags |= SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ;
 
     // Check input scripts and signatures.
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
-    if (!CheckInputScripts(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata)) {
+    PQFacts facts;
+    if (!CheckInputScripts(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata, nullptr, &facts.rests_on_ecdsa_alone)) {
         return false; // state filled in by CheckInputScripts
     }
+    facts.spends_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [this](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+        return m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
+    });
+    facts.spends_other_than_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [this](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
+        return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
+    });
+    facts.creates_pq = std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return txout.scriptPubKey.IsPayToMerkleRoot(); });
+    ws.m_entry->SetPQFacts(facts);
 
     return true;
 }
@@ -1196,7 +1324,7 @@ bool MemPoolAccept::ConsensusScriptChecks(const ATMPArgs& args, Workspace& ws)
     // There is a similar check in CreateNewBlock() to prevent creating
     // invalid blocks (using TestBlockValidity), however allowing such
     // transactions into the mempool can be exploited as a DoS attack.
-    unsigned int currentBlockScriptVerifyFlags{GetBlockScriptFlags(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
+    unsigned int currentBlockScriptVerifyFlags{GetNextBlockScriptFlags(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
     if (!CheckInputsFromMempoolAndCache(tx, state, m_view, m_pool, currentBlockScriptVerifyFlags,
                                         ws.m_precomputed_txdata, m_active_chainstate.CoinsTip())) {
         LogPrintf("BUG! PLEASE REPORT THIS! CheckInputScripts failed against latest-block but not STANDARD flags %s, %s\n", hash.ToString(), state.ToString());
@@ -1227,8 +1355,25 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     bool validForFeeEstimation = (ws.m_modified_fees != 0) &&
                                  !bypass_limits && !args.m_package_submission && IsCurrentForFeeEstimation(m_active_chainstate) && m_pool.HasNoInputsOf(tx);
 
+    // With ECDSA retired, what conflicts with a transaction that an InstantSend lock waits for
+    // gives way to it now that it has passed every check
+    if (ws.m_lock_waits) {
+        std::vector<uint256> spends_from;
+        spends_from.reserve(ws.m_ancestors.size());
+        for (const auto& ancestor : ws.m_ancestors) spends_from.push_back(ancestor->GetTx().GetHash());
+        m_pool.removeConflicts(tx);
+        m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
+        // What gave way may be something this transaction spends from: a provider update, say,
+        // of the masternode whose collateral it spends. Its inputs went with that, and
+        // ws.m_ancestors points at entries that are gone.
+        if (std::any_of(spends_from.begin(), spends_from.end(), [&](const uint256& txid) { return !m_pool.exists(txid); })) {
+            ws.m_ancestors.clear();
+            return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
+        }
+    }
     // PreChecks admits an asset unlock alongside another claimant of its withdrawal index only
-    // when this one is fresher; the held claimant and its descendants give way now.
+    // when this one is fresher, or when a lock waits for this one; the held claimant and its
+    // descendants give way now.
     m_pool.removeAssetUnlockConflicts(tx);
 
     // Store transaction in memory
@@ -1454,6 +1599,7 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
 PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::vector<CTransactionRef>& txns, ATMPArgs& args)
 {
     AssertLockHeld(cs_main);
+    m_package = true;
 
     // These context-free package limits can be done before taking the mempool lock.
     PackageValidationState package_state;
@@ -1544,6 +1690,7 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
 PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, ATMPArgs& args)
 {
     AssertLockHeld(cs_main);
+    m_package = true;
     // Used if returning a PackageMempoolAcceptResult directly from this function.
     PackageValidationState package_state_quit_early;
 
@@ -1706,6 +1853,277 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 
 } // anon namespace
 
+std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+{
+    AssertLockNotHeld(::cs_main);
+    if (spent_outputs.size() != tx.vin.size()) return std::nullopt;
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
+    // By the rules of the chain but for the retirement of ECDSA, which is what is asked about.
+    // The scripts are run without the lock of the chain: a signature can take a while.
+    const unsigned int flags{WITH_LOCK(::cs_main, return GetNextBlockScriptFlags(chainman.ActiveChain().Tip(), chainman)) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
+    bool any_rests_on_ecdsa_alone{false};
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const CTxOut& txout{txdata.m_spent_outputs[i]};
+        bool rests_on_ecdsa_alone{false};
+        if (!VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
+                          TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL), nullptr, &rests_on_ecdsa_alone)) {
+            return std::nullopt;
+        }
+        any_rests_on_ecdsa_alone |= rests_on_ecdsa_alone;
+    }
+    return any_rests_on_ecdsa_alone;
+}
+
+std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock& block, const CBlockUndo& undo)
+{
+    // The transactions that spend a post-quantum output, each with what keeping its outputs counts
+    std::vector<std::pair<size_t, size_t>> wanted;
+    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
+        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
+        if (coins.size() != block.vtx[i]->vin.size()) continue;
+        if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
+        size_t bytes{0};
+        for (const Coin& coin : coins) bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
+        wanted.emplace_back(bytes, i);
+    }
+    // The smallest first, until the next does not fit. Whoever makes the block can fill it
+    // with outputs of his own; taken in this order they do not push out a payment that is
+    // smaller than they are, and a block has room for only so many transactions.
+    std::sort(wanted.begin(), wanted.end());
+    std::vector<std::pair<COutPoint, CTxOut>> spent;
+    size_t bytes{0};
+    size_t kept{0};
+    for (const auto& [tx_bytes, i] : wanted) {
+        if (tx_bytes > MAX_BYTES_OF_A_BLOCK - bytes) break;
+        bytes += tx_bytes;
+        ++kept;
+        const CTransaction& tx{*block.vtx[i]};
+        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
+        for (size_t j = 0; j < coins.size(); ++j) spent.emplace_back(tx.vin[j].prevout, coins[j].out);
+    }
+    if (kept < wanted.size()) {
+        LogPrintf("%s: the outputs that block %s spends next to post-quantum outputs take more than %u bytes: those of %u of %u transactions are kept, the smallest, and a spend of one of the others again is not looked at\n",
+                  __func__, block.GetHash().ToString(), MAX_BYTES_OF_A_BLOCK, kept, wanted.size());
+    }
+    return spent;
+}
+
+void PQRecentlySpent::BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent)
+{
+    std::vector<COutPoint> outpoints;
+    outpoints.reserve(spent.size());
+    for (auto& [outpoint, output] : spent) {
+        outpoints.push_back(outpoint);
+        m_outputs.insert_or_assign(outpoint, std::move(output));
+    }
+    m_blocks.emplace_back(block, std::move(outpoints));
+    while (m_blocks.size() > MAX_BLOCKS) {
+        for (const COutPoint& outpoint : m_blocks.front().second) m_outputs.erase(outpoint);
+        m_blocks.pop_front();
+    }
+}
+
+void PQRecentlySpent::BlockDisconnected(const uint256& block)
+{
+    // The outputs are in the chain state again. A block that is not the last one here was
+    // connected when nothing was kept.
+    if (m_blocks.empty() || m_blocks.back().first != block) return;
+    for (const COutPoint& outpoint : m_blocks.back().second) m_outputs.erase(outpoint);
+    m_blocks.pop_back();
+}
+
+const CTxOut* PQRecentlySpent::Find(const COutPoint& outpoint) const
+{
+    const auto it{m_outputs.find(outpoint)};
+    return it == m_outputs.end() ? nullptr : &it->second;
+}
+
+namespace {
+/**
+ * The signature checks that passed in CheckRefusedPQSpend. One signature can stand in any
+ * number of transactions (hash type NONE|ANYONECANPAY), and each of them would cost a
+ * verification. It is kept apart from the signature cache of the mempool and of blocks,
+ * which a transaction that is refused neither fills nor empties.
+ */
+class RefusedSpendSignatureCache
+{
+public:
+    bool Contains(const uint256& entry) const { return m_entries.count(entry) > 0; }
+    void Insert(const uint256& entry)
+    {
+        if (!m_entries.insert(entry).second) return;
+        m_order.push_back(entry);
+        if (m_order.size() > MAX_ENTRIES) {
+            m_entries.erase(m_order.front());
+            m_order.pop_front();
+        }
+    }
+
+private:
+    static constexpr size_t MAX_ENTRIES{4096};
+    std::unordered_set<uint256, SaltedTxidHasher> m_entries;
+    std::deque<uint256> m_order;
+};
+
+RefusedSpendSignatureCache g_refused_spend_signatures GUARDED_BY(::cs_main);
+
+/**
+ * Verifies signatures for CheckRefusedPQSpend: a bounded number of them for one transaction,
+ * not counting those known to have passed before, and keeps the SHRINCS signatures made with a
+ * state that passed.
+ */
+class RefusedSpendSignatureChecker final : public TransactionSignatureChecker
+{
+public:
+    struct Shared {
+        RefusedSpendSignatureCache& cache;
+        unsigned int checks_left;
+        bool out_of_checks{false};
+        std::vector<pqsig::VerifiedStatefulSignature> stateful{};
+    };
+
+    RefusedSpendSignatureChecker(const CTransaction* tx, unsigned int in, const CAmount& amount, const PrecomputedTransactionData& txdata, Shared& shared)
+        : TransactionSignatureChecker{tx, in, amount, txdata, MissingDataBehavior::FAIL}, m_shared{shared} {}
+
+protected:
+    bool VerifySignature(const std::vector<unsigned char>& sig, const CPubKey& pubkey, const uint256& sighash) const override
+    {
+        const uint256 entry{(HashWriter{} << uint8_t{0} << sighash << Span{pubkey} << sig).GetSHA256()};
+        return Passes(entry, [&] { return TransactionSignatureChecker::VerifySignature(sig, pubkey, sighash); });
+    }
+
+    bool VerifyPQSignature(uint8_t key_type, Span<const unsigned char> sig, Span<const unsigned char> pubkey, const uint256& sighash) const override
+    {
+        const uint256 id{pqsig::SignatureId(sig)};
+        const uint256 entry{(HashWriter{} << key_type << sighash << pubkey << id).GetSHA256()};
+        if (!Passes(entry, [&] { return TransactionSignatureChecker::VerifyPQSignature(key_type, sig, pubkey, sighash); })) return false;
+        if (key_type == pqsig::KEY_TYPE_SHRINCS && sig.size() <= shrincs::STATEFUL_SIG_SIZE_MAX) {
+            pqsig::VerifiedStatefulSignature verified;
+            verified.pubkey.reserve(1 + pubkey.size());
+            verified.pubkey.push_back(key_type);
+            verified.pubkey.insert(verified.pubkey.end(), pubkey.begin(), pubkey.end());
+            verified.signature.assign(sig.begin(), sig.end());
+            verified.id = id;
+            m_shared.stateful.push_back(std::move(verified));
+        }
+        return true;
+    }
+
+private:
+    Shared& m_shared;
+
+    template <typename Verify>
+    bool Passes(const uint256& entry, Verify&& verify) const
+    {
+        if (m_shared.cache.Contains(entry)) return true;
+        if (m_shared.checks_left == 0) {
+            m_shared.out_of_checks = true;
+            return false;
+        }
+        --m_shared.checks_left;
+        if (!verify()) return false;
+        m_shared.cache.Insert(entry);
+        return true;
+    }
+};
+} // namespace
+
+/**
+ * The mempool refused a transaction. On develop nothing more is looked at in it. But the
+ * payment of a second signer with the keys of a wallet that signs with a state is such a
+ * transaction when the wallet's own payment came first, or when it is refused for a reason of
+ * its own (a fee that this node does not take, a lock time one block ahead), and it is then in
+ * no mempool and no block that the wallet is shown.
+ *
+ * So the node runs the scripts of the inputs of such a transaction that spend a
+ * post-quantum output and may carry a SHRINCS signature made with a state, by the rules of
+ * the next block. It does this for every such transaction, whatever wallets are loaded and
+ * whatever they hold, before anything is told to a wallet: no peer can tell from what a node
+ * does, or how long it takes, which node has the wallet of an address. A script that fails is
+ * scored as CheckInputScripts scores it, which is returned. The SHRINCS signatures made with a
+ * state that verified go to the wallets (CValidationInterface::PQStatefulSignaturesVerified),
+ * which compare them with what they signed and verify nothing.
+ *
+ * Not for a transaction that the node has (in its mempool or in a block), whose scripts it
+ * has run and found failing, or that it could not judge.
+ *
+ * What a transaction that pays no fee can make the node do is bounded: it is done only when
+ * every output the transaction spends is at hand (in the mempool, unspent in the chain, or
+ * spent by one of the last blocks: the signature hash commits to all of them), for a
+ * transaction no larger than a standard one with no more inputs than such a one has when
+ * each carries a signature, and for MAX_SIGNATURE_CHECKS signature checks that did not pass
+ * before. When those are used up the rest is left unlooked at and the transaction is not
+ * scored.
+ */
+static std::optional<TxValidationState> CheckRefusedPQSpend(Chainstate& active_chainstate, const CTxMemPool& pool, const CTransaction& tx, const TxValidationState& refused)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    static constexpr size_t MAX_INPUTS{MAX_STANDARD_TX_SIZE / 148};
+    static constexpr unsigned int MAX_SIGNATURE_CHECKS{4};
+
+    if (!pqsig::AreOutputsActiveAtTip() || tx.IsCoinBase() || tx.GetTotalSize() > MAX_STANDARD_TX_SIZE || tx.vin.size() > MAX_INPUTS) return std::nullopt;
+    const bool judged_by_its_scripts{refused.GetResult() == TxValidationResult::TX_CONSENSUS || refused.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE};
+    const bool node_has_it{refused.GetResult() == TxValidationResult::TX_CONFLICT &&
+                           (refused.GetRejectReason() == "txn-already-in-mempool" || refused.GetRejectReason() == "txn-already-known")};
+    if (!refused.IsInvalid() || judged_by_its_scripts || node_has_it) return std::nullopt;
+    const auto may_carry{[](const CTxIn& txin) { return pqsig::HasPQSpendShape(txin) && pqsig::MayCarryStatefulSignature(txin.scriptSig); }};
+    if (std::none_of(tx.vin.begin(), tx.vin.end(), may_carry)) return std::nullopt;
+
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(tx.vin.size());
+    CCoinsViewCache& coins{active_chainstate.CoinsTip()};
+    for (const CTxIn& txin : tx.vin) {
+        if (const CTransactionRef parent{pool.get(txin.prevout.hash)}) {
+            if (txin.prevout.n >= parent->vout.size()) return std::nullopt;
+            spent_outputs.push_back(parent->vout[txin.prevout.n]);
+            continue;
+        }
+        // Nothing is kept in the cache of the chain state for a transaction that is refused
+        const bool was_cached{coins.HaveCoinInCache(txin.prevout)};
+        const Coin& coin{coins.AccessCoin(txin.prevout)};
+        const bool unspent{!coin.IsSpent()};
+        if (unspent) spent_outputs.push_back(coin.out);
+        if (!was_cached) coins.Uncache(txin.prevout);
+        if (unspent) continue;
+        const CTxOut* recent{active_chainstate.m_pq_recently_spent.Find(txin.prevout)};
+        if (!recent) {
+            // An output nobody knows: its transaction has not arrived, or a block spent it long ago
+            LogPrint(BCLog::MEMPOOL, "%s: %s spends %s, which is not at hand: its scripts are not run\n", __func__, tx.GetHash().ToString(),
+                     txin.prevout.ToStringShort());
+            return std::nullopt;
+        }
+        spent_outputs.push_back(*recent);
+    }
+    PrecomputedTransactionData txdata;
+    txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
+
+    const unsigned int flags{GetNextBlockScriptFlags(active_chainstate.m_chain.Tip(), active_chainstate.m_chainman)};
+    RefusedSpendSignatureChecker::Shared shared{g_refused_spend_signatures, MAX_SIGNATURE_CHECKS};
+    std::optional<TxValidationState> failed;
+    unsigned int scripts_run{0};
+    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+        const CTxOut& spent{txdata.m_spent_outputs[i]};
+        if (!spent.scriptPubKey.IsPayToMerkleRoot() || !may_carry(tx.vin[i])) continue;
+        ScriptError error{SCRIPT_ERR_UNKNOWN_ERROR};
+        ++scripts_run;
+        if (VerifyScript(tx.vin[i].scriptSig, spent.scriptPubKey, flags, RefusedSpendSignatureChecker{&tx, i, spent.nValue, txdata, shared}, &error)) continue;
+        if (!shared.out_of_checks) {
+            // As CheckInputScripts has it for these flags, none of which is a matter of policy
+            failed.emplace();
+            failed->Invalid(error == SCRIPT_ERR_ECDSA_RETIRED ? TxValidationResult::TX_RECENT_CONSENSUS_CHANGE : TxValidationResult::TX_CONSENSUS,
+                            strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(error)));
+        }
+        break;
+    }
+    LogPrint(BCLog::MEMPOOL, "%s: %s: %u scripts run with %u signature checks that had not passed before, %u signatures made with a state verified%s%s\n", __func__,
+             tx.GetHash().ToString(), scripts_run, MAX_SIGNATURE_CHECKS - shared.checks_left, shared.stateful.size(),
+             shared.out_of_checks ? ", the rest left unlooked at" : "", failed ? ", a script failed" : "");
+    // A signature that verified was made by a holder of its key, whatever else the transaction holds
+    if (!shared.stateful.empty()) GetMainSignals().PQStatefulSignaturesVerified(std::move(shared.stateful));
+    return failed;
+}
+
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
                                        int64_t accept_time, bool bypass_limits, bool test_accept)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
@@ -1717,7 +2135,7 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
 
     std::vector<COutPoint> coins_to_uncache;
     auto args = MemPoolAccept::ATMPArgs::SingleAccept(chainparams, accept_time, bypass_limits, coins_to_uncache, test_accept);
-    MempoolAcceptResult result = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+    const auto accept{[&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
         try {
             return MemPoolAccept(pool, active_chainstate).AcceptSingleTransaction(tx, args);
         } catch (const evo::LocalStateError& e) {
@@ -1727,6 +2145,14 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
             state.Error(strprintf("evo-local-unavailable: %s", e.what()));
             return MempoolAcceptResult::Failure(state);
         }
+    }};
+    MempoolAcceptResult result = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_main) {
+        MempoolAcceptResult accepted{accept()};
+        if (accepted.m_result_type == MempoolAcceptResult::ResultType::INVALID) {
+            // Also when the transaction was only being tried
+            if (auto failed{CheckRefusedPQSpend(active_chainstate, pool, *tx, accepted.m_state)}) return MempoolAcceptResult::Failure(*failed);
+        }
+        return accepted;
     }();
     if (result.m_result_type != MempoolAcceptResult::ResultType::VALID || test_accept) {
         if (result.m_result_type != MempoolAcceptResult::ResultType::VALID) {
@@ -2123,8 +2549,7 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txund
 
 bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
-    PrecomputedTransactionData txdata(*ptxTo);
-    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, txdata, cacheStore), &error);
+    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, *txdata, cacheStore), &error, &m_rests_on_ecdsa_alone);
 }
 
 static CuckooCache::cache<uint256, SignatureCacheHasher> g_scriptExecutionCache;
@@ -2171,7 +2596,7 @@ bool InitScriptExecutionCache(size_t max_size_bytes)
 bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                        const CCoinsViewCache& inputs, unsigned int flags, bool cacheSigStore,
                        bool cacheFullScriptStore, PrecomputedTransactionData& txdata,
-                       std::vector<CScriptCheck>* pvChecks)
+                       std::vector<CScriptCheck>* pvChecks, bool* rests_on_ecdsa_alone)
 {
     auto start = Now<SteadyMilliseconds>();
     if (tx.IsCoinBase()) return true;
@@ -2189,12 +2614,27 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
     CSHA256 hasher = g_scriptExecutionCacheHasher;
     hasher.Write(UCharCast(tx.GetHash().begin()), 32).Write((unsigned char*)&flags, sizeof(flags)).Finalize(hashCacheEntry.begin());
     AssertLockHeld(cs_main); //TODO: Remove this requirement by making CuckooCache not require external locks
-    if (g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
+    // A caller that wants to know how the inputs are authorised needs the scripts run.
+    if (!Assume(!rests_on_ecdsa_alone || !pvChecks)) return false;
+    if (rests_on_ecdsa_alone) *rests_on_ecdsa_alone = false;
+    if (!rests_on_ecdsa_alone && g_scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
         return true;
     }
 
-    if (!txdata.m_ready) {
-        txdata.Init(tx, {});
+    const bool pq_enforced{(flags & SCRIPT_VERIFY_PQ) != 0};
+    if (!txdata.m_ready || (pq_enforced && txdata.m_spent_outputs.size() != tx.vin.size())) {
+        // The post-quantum signature hash commits to every output the transaction spends
+        std::vector<CTxOut> spent_outputs;
+        if (pq_enforced) {
+            spent_outputs.reserve(tx.vin.size());
+            for (const CTxIn& txin : tx.vin) {
+                const Coin& coin = inputs.AccessCoin(txin.prevout);
+                assert(!coin.IsSpent());
+                spent_outputs.emplace_back(coin.out);
+            }
+        }
+        txdata = PrecomputedTransactionData{};
+        txdata.Init(tx, std::move(spent_outputs));
     }
 
     for (unsigned int i = 0; i < tx.vin.size(); i++) {
@@ -2238,7 +2678,13 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
             // support, to avoid splitting the network (but this
             // depends on the details of how net_processing handles
             // such errors).
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
+            // A spend that rests on ECDSA alone was valid one block ago for a peer that is
+            // one block behind at the retirement, so it is not a reason to punish the peer.
+            const TxValidationResult result{check.GetScriptError() == SCRIPT_ERR_ECDSA_RETIRED ? TxValidationResult::TX_RECENT_CONSENSUS_CHANGE
+                                                                                                : TxValidationResult::TX_CONSENSUS};
+            return state.Invalid(result, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
+        } else if (rests_on_ecdsa_alone && check.RestsOnEcdsaAlone()) {
+            *rests_on_ecdsa_alone = true;
         }
     }
 
@@ -2448,7 +2894,24 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Chainst
         flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // Post-quantum outputs, and the retirement of ECDSA-only spending
+    flags |= pqsig::ScriptFlagsFor(GetPQRetirementState(pindex->pprev, chainman));
+
     return flags;
+}
+
+/** The consensus script flags of the block that would follow tip, which differ from tip's own
+ *  at the heights where post-quantum outputs activate and where ECDSA is retired. */
+static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    if (pindexPrev == nullptr) return {SCRIPT_VERIFY_NONE, false};
+    return {pqsig::ScriptFlagsFor(GetPQRetirementState(pindexPrev, chainman)), GetSpecialTxRules(pindexPrev, chainman).pq_mn_payouts};
+}
+
+static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman)
+{
+    return (GetBlockScriptFlags(tip, chainman) & ~pqsig::PQScriptFlagsMask()) | pqsig::ScriptFlagsFor(GetPQRetirementState(tip, chainman));
 }
 
 
@@ -2545,7 +3008,11 @@ bool Chainstate::IsBlockValueValid(const CBlock& block, const CBlockIndex* pinde
 
     LogPrint(BCLog::GOBJECT, "block.vtx[0]->GetValueOut() %lld <= nSuperblockMaxValue %lld\n", block.vtx[0]->GetValueOut(), nSuperblockMaxValue);
 
-    if (!IsSuperblockHeight(nBlockHeight, consensus_params)) {
+    // With ECDSA retired there is no superblock: the votes that decide who is paid are
+    // authorised by keys that are taken as broken. The budget stays unminted, as it does for
+    // any superblock that is not triggered.
+    const bool superblocks_suspended{WITH_LOCK(::cs_main, return GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired)};
+    if (!IsSuperblockHeight(nBlockHeight, consensus_params) || superblocks_suspended) {
         // can't possibly be a superblock, so lets just check for block reward limits
         if (!isBlockRewardValueMet) {
             strErrorRet = strprintf("coinbase pays too much at height %d (actual=%d vs limit=%d), exceeded block reward, only regular blocks are allowed at this height",
@@ -2644,7 +3111,7 @@ bool Chainstate::IsBlockPayeeValid(const CBlock& block, const CBlockIndex* pinde
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck)
+                               CCoinsViewCache& view, bool fJustCheck, std::vector<std::pair<COutPoint, CTxOut>>* pq_spent)
 {
     const auto time_start{SteadyClock::now()};
     const CChainParams& params{m_chainman.GetParams()};
@@ -2842,11 +3309,24 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
              Ticks<MillisecondsDouble>(m_chainman.time_process_special) / m_chainman.num_blocks_total);
 
     const bool fV24Active_context{DeploymentActiveAt(*pindex, m_chainman, Consensus::DEPLOYMENT_V24)};
+    const bool pq_active{(flags & SCRIPT_VERIFY_PQ) != 0};
+    const CPubKey pq_tripwire_key{pqsig::TripwirePubKeyFor(params.GetConsensus())};
+    bool pq_tripwire_spent{false};
     for (unsigned int i = 0; i < block.vtx.size(); i++)
     {
         const CTransaction &tx = *(block.vtx[i]);
 
         nInputs += tx.vin.size();
+
+        if (pq_active && !pq_tripwire_spent && !tx.IsCoinBase()) {
+            // A missing input reads as an empty script here and fails CheckTxInputs below.
+            for (const CTxIn& txin : tx.vin) {
+                if (pqsig::IsTripwireScript(view.AccessCoin(txin.prevout).out.scriptPubKey, pq_tripwire_key)) {
+                    pq_tripwire_spent = true;
+                    break;
+                }
+            }
+        }
 
         if (!tx.IsCoinBase())
         {
@@ -2958,9 +3438,22 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        // Where ECDSA is retired for this block, the lock of a transaction that can no longer be
+        // in a block binds nothing. No node takes such a lock for binding, whatever it saw of
+        // the transaction and when (CInstantSendManager::IsVoidAtEcdsaRetirement): no block is
+        // invalid for a node that holds the lock and valid for one that never can.
+        const bool ecdsa_retired{GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired};
+        // A lock is judged by the coins as they were before the block
+        const auto chain_output_before{llmq::CInstantSendManager::ChainOutputBeforeBlock(block, blockundo, [&](const COutPoint& outpoint) {
+            const Coin& coin{view.AccessCoin(outpoint)};
+            return coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey);
+        })};
+        const auto disregard_lock{[&](const COutPoint&, const instantsend::InstantSendLock& islock) {
+            return ecdsa_retired && m_isman->IsVoidAtEcdsaRetirement(islock, chain_output_before);
+        }};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, disregard_lock)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
@@ -3030,6 +3523,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // END DASH
 
+    if (pq_spent) *pq_spent = PQRecentlySpent::OfBlock(block, blockundo);
+
     if (fJustCheck)
         return true;
 
@@ -3049,6 +3544,25 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (!pindex->IsValid(BLOCK_VALID_SCRIPTS)) {
         pindex->RaiseValidity(BLOCK_VALID_SCRIPTS);
         m_blockman.m_dirty_blockindex.insert(pindex);
+    }
+
+    // A valid spend of an output locked to the tripwire key proves an ECDSA forgery. Whether a
+    // block holds one depends only on the block and its ancestors, so the mark is kept on the
+    // block index entry and survives the block leaving the active chain.
+    // The mark is set or cleared each time the block is connected as the new tip, so that it
+    // follows from the chain and the parameters in force and from nothing else, and the block
+    // is recorded as connected by a version that tracks the tripwire. A block of the active
+    // chain that lacks that record is connected again when this version next starts. A block
+    // that is only checked against a copy of the coins (the check of the loaded chain state)
+    // is not recorded: its ancestors may be such blocks. Nothing is recorded of a block for
+    // which the outputs are not active, so where they are not scheduled the block index is
+    // what a version without this code writes.
+    if (pq_active && pqsig::TracksTripwire() && pindex->pprev == m_chain.Tip()) {
+        if (pq_tripwire_spent && !(pindex->nStatus & BLOCK_PQ_TRIPWIRE)) {
+            LogPrintf("%s: block %s at height %d spends a post-quantum tripwire output: ECDSA-only spends are invalid from height %d on this chain unless an earlier trigger applies\n",
+                      __func__, pindex->GetBlockHash().ToString(), pindex->nHeight, pindex->nHeight + params.GetConsensus().nPQRetirementGrace);
+        }
+        m_blockman.SetPQTripwireMark(*pindex, pq_tripwire_spent);
     }
 
     const auto time_8{SteadyClock::now()};
@@ -3343,6 +3857,7 @@ void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
     if (m_mempool) {
         m_mempool->AddTransactionsUpdated(1);
     }
+    pqsig::SetStateAtTip(GetPQRetirementState(pindexNew, m_chainman));
 
     {
         LOCK(g_best_block_mutex);
@@ -3424,6 +3939,7 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        m_pq_recently_spent.BlockDisconnected(pindexDelete->GetBlockHash());
     } catch (const evo::LocalStateError& e) {
         return LocalEvoStateError(m_chainman, e, state);
     }
@@ -3457,6 +3973,7 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
     m_chain.SetTip(*pindexDelete->pprev);
 
     UpdateTip(pindexDelete->pprev);
+    if (PQRulesAfter(pindexDelete, m_chainman) != PQRulesAfter(pindexDelete->pprev, m_chainman)) m_pq_rules_changed = true;
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     if (this == &m_chainman.ActiveChainstate()) {
@@ -3518,6 +4035,146 @@ public:
     }
 };
 
+bool ChainstateManager::DropStalePQTripwireMarks(bilingual_str& error)
+{
+    AssertLockHeld(::cs_main);
+    if (!pqsig::TracksTripwire()) return true;
+
+    // What is recorded of a block (that this version connected it, and whether it holds a
+    // tripwire proof) was found under the rules and parameters of that moment. Under other
+    // ones it says nothing.
+    static const std::string DB_PQ_MARK_PARAMS{"pqtripwiremarkparams"};
+    const uint256 mark_params{pqsig::TripwireMarkParamsHash(GetConsensus())};
+    const bool scheduled{GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE};
+    uint256 stored_mark_params;
+    if (m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params)) {
+        if (stored_mark_params == mark_params) return true;
+    } else if (!scheduled) {
+        // Nothing was ever recorded here, and nothing will be: the block index stays as a
+        // version without this code keeps it
+        return true;
+    }
+    m_blockman.ClearPQTripwireMarks();
+    if (!m_blockman.WriteBlockIndexDB() ||
+        !(scheduled ? m_blockman.m_block_tree_db->Write(DB_PQ_MARK_PARAMS, mark_params) : m_blockman.m_block_tree_db->Erase(DB_PQ_MARK_PARAMS))) {
+        error = _("Failed to write to the block index database");
+        return false;
+    }
+    return true;
+}
+
+bool ChainstateManager::DisconnectPQUntrackedBlocks(bilingual_str& error)
+{
+    AssertLockHeld(::cs_main);
+    if (!pqsig::TracksTripwire()) return true;
+
+    // The retirement of ECDSA is computed from marks on the block index, and the entry of a
+    // block carries its mark only if a version that tracks the tripwire connected the block
+    // under the parameters in force. A block of an active chain for which that is not so was
+    // connected by another version, which follows the same chain without knowing these rules,
+    // or before the parameters changed. Its mark is missing, and so is everything else this
+    // version would have checked in it and in the blocks after it. Such blocks are disconnected
+    // here, before anything asks for the state of the retirement, and connected again by this
+    // version like any block that arrives. That every block of an active chain from the
+    // activation on was connected by this code is thereby a fact about each block, recorded
+    // with it, which no order of versions, parameters, reorganisations or crashes can undo
+    // without it showing here.
+    const Consensus::Params& consensus{GetConsensus()};
+    for (Chainstate* chainstate : GetAll()) {
+        const CBlockIndex* const tip{chainstate->m_chain.Tip()};
+        if (tip == nullptr || !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_PQ)) continue;
+        const int pq_height{VersionBitsCacheFor(tip).StateSinceHeight(tip, consensus, Consensus::DEPLOYMENT_PQ)};
+        int first{std::max(pq_height, 1)};
+        while (first <= tip->nHeight && (chainstate->m_chain[first]->nStatus & BLOCK_PQ_CHECKED)) ++first;
+        if (first > tip->nHeight) continue;
+
+        for (int height = first; height <= tip->nHeight; ++height) {
+            const CBlockIndex* const pindex{chainstate->m_chain[height]};
+            if ((pindex->nStatus & BLOCK_HAVE_DATA) && (pindex->nStatus & BLOCK_HAVE_UNDO)) continue;
+            error = strprintf(_("Post-quantum outputs are active on this chain, and block %s at height %d was connected by a version that does not track the post-quantum tripwire, or under other rules or parameters for the retirement of ECDSA. It has to be connected again, and it is no longer on disk. Restart with %s."),
+                              pindex->GetBlockHash().ToString(), height,
+                              m_blockman.IsPruneMode() ? "-reindex (-reindex-chainstate cannot be used on a pruned node)" : "-reindex-chainstate");
+            return false;
+        }
+
+        LogPrintf("%s: the %d blocks from height %d on were connected by a version that does not track the post-quantum tripwire, or under other rules or parameters for the retirement of ECDSA. They are connected again.\n",
+                  __func__, tip->nHeight - first + 1, first);
+        LOCK(chainstate->MempoolMutex());
+        while (chainstate->m_chain.Height() >= first) {
+            BlockValidationState state;
+            if (!chainstate->DisconnectTip(state, /*disconnectpool=*/nullptr)) {
+                error = strprintf(_("Failed to disconnect block %s: %s"), chainstate->m_chain.Tip()->GetBlockHash().ToString(), state.ToString());
+                return false;
+            }
+            // What is left is done the next time the node starts
+            if (m_interrupt) break;
+        }
+        // The blocks that were disconnected, and whatever else has no less work than the new
+        // tip, compete for the chain again
+        for (auto& [hash, block_index] : m_blockman.m_block_index) {
+            if (block_index.IsValid(BLOCK_VALID_TRANSACTIONS) && block_index.HaveTxsDownloaded()) {
+                chainstate->TryAddBlockIndexCandidate(&block_index);
+            }
+        }
+        if (m_interrupt) return true;
+    }
+    return true;
+}
+
+bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::RetirementState& state)
+{
+    // What only a quorum's BLS signature authorises goes with what only ECDSA authorises
+    const bool quorum_authorised{tx.IsPlatformTransfer() || (tx.IsSpecialTxVersion() && tx.nType == TRANSACTION_MNHF_SIGNAL)};
+    if (state.ecdsa_retired && (facts.rests_on_ecdsa_alone || quorum_authorised)) return true;
+    return !state.pq_active && (facts.spends_pq || facts.creates_pq);
+}
+
+void Chainstate::UpdateMempoolForPQRules()
+{
+    AssertLockHeld(::cs_main);
+    AssertLockHeld(m_mempool->cs);
+
+    // The post-quantum rules of the next block differ from those the mempool was filled under:
+    // post-quantum outputs activate, ECDSA is retired, masternode scripts may become
+    // post-quantum, or a reorganisation undoes one of these. What each transaction has to do
+    // with those rules was recorded when it was accepted, so no script runs here.
+    //
+    //  - With ECDSA retired, an input that rests on ECDSA alone is invalid.
+    //  - Without post-quantum outputs, spending one follows other rules and creating one is
+    //    not standard. The other direction needs nothing: no transaction that spends such an
+    //    output is accepted before the activation, as it cannot leave a clean stack.
+    //  - Provider transactions are judged by rules that name these states, and with ECDSA
+    //    retired an asset unlock is invalid.
+    //
+    // This runs once the mempool is consistent with the tip again.
+    m_pq_rules_changed = false;
+    const CBlockIndex* tip{m_chain.Tip()};
+    const pqsig::RetirementState pq_state{GetPQRetirementState(tip, m_chainman)};
+    const SpecialTxRules special_tx_rules{GetSpecialTxRules(tip, m_chainman)};
+
+    std::vector<CTransactionRef> rejected;
+    for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
+        const CTransaction& tx{entry.GetTx()};
+        bool reject{PQRulesRefuse(tx, entry.GetPQFacts(), pq_state)};
+        if (!reject && IsProviderTx(tx)) {
+            // The signatures were checked when the transaction was accepted, and a reorganisation
+            // has checked them again by now. Only the rules are new. The coins are those of the
+            // chain, as they are when a provider transaction is accepted: a collateral that is
+            // still in the mempool does not count there either.
+            TxValidationState tx_state;
+            reject = !m_special_tx.CheckSpecialTx(tx, tip, special_tx_rules, CoinsTip(), /*check_sigs=*/false, tx_state);
+        }
+        if (reject) rejected.push_back(entry.GetSharedTx());
+    }
+    for (const CTransactionRef& tx : rejected) {
+        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::PQ_RULES);
+    }
+    if (!rejected.empty()) {
+        LogPrintf("Removed %u transactions from the mempool that the post-quantum rules of height %d do not allow\n",
+                  rejected.size(), m_chain.Height() + 1);
+    }
+}
+
 /**
  * Connect a new block to m_chain. pblock is either nullptr or a pointer to a CBlock
  * corresponding to pindexNew, to bypass loading it again from disk.
@@ -3556,8 +4213,11 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
 
         CCoinsViewCache view(&CoinsTip());
         bool rv{false};
+        std::vector<std::pair<COutPoint, CTxOut>> pq_spent;
+        // (PQRecentlySpent: nothing while post-quantum outputs are not active, or the node is catching up)
+        const bool keep_spent{pqsig::AreOutputsActiveAtTip() && !m_chainman.IsInitialBlockDownload()};
         try {
-            rv = ConnectBlock(blockConnecting, state, pindexNew, view);
+            rv = ConnectBlock(blockConnecting, state, pindexNew, view, /*fJustCheck=*/false, keep_spent ? &pq_spent : nullptr);
         } catch (const evo::LocalStateError& e) {
             rv = LocalEvoStateError(m_chainman, e, state);
         }
@@ -3582,6 +4242,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
+        if (keep_spent) m_pq_recently_spent.BlockConnected(pindexNew->GetBlockHash(), std::move(pq_spent));
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;
@@ -3608,6 +4269,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     // Update m_chain & related variables.
     m_chain.SetTip(*pindexNew);
     UpdateTip(pindexNew);
+    if (PQRulesAfter(pindexNew->pprev, m_chainman) != PQRulesAfter(pindexNew, m_chainman)) m_pq_rules_changed = true;
     if (this == &m_chainman.ActiveChainstate()) {
         m_special_tx.ResetPlatformBans(blockConnecting, *pindexNew);
     }
@@ -3812,6 +4474,8 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
         // If any blocks were disconnected, disconnectpool may be non empty.  Add
         // any disconnected transactions back to the mempool.
         MaybeUpdateMempoolForReorg(disconnectpool, true);
+    } else if (m_mempool && m_pq_rules_changed) {
+        UpdateMempoolForPQRules();
     }
     const CBlockIndex* tip{m_chain.Tip()};
     if (m_mempool && tip != pindexOldTip && DeploymentActiveAfter(tip, m_chainman, Consensus::DEPLOYMENT_EHF_ACTIVE_QUORUM)) {
@@ -6309,6 +6973,18 @@ bool ChainstateManager::ActivateSnapshot(
         return false;
     }
 
+    {
+        // The retirement of ECDSA follows from marks that are made when blocks are connected.
+        // A snapshot does not carry them, so a chain state built from one would not know of a
+        // tripwire proof below its base.
+        LOCK(::cs_main);
+        const CBlockIndex* base{m_blockman.LookupBlockIndex(base_blockhash)};
+        if (base && GetPQRetirementState(base, *this).pq_active) {
+            LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
+            return false;
+        }
+    }
+
     int64_t current_coinsdb_cache_size{0};
     int64_t current_coinstip_cache_size{0};
 
@@ -7069,11 +7745,14 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
 
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
+    const pqsig::RetirementState pq_state{WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, chainman))};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
+        .pq_mn_payouts = pqsig::MasternodePayoutsAllowed(pq_state, pindexPrev->nHeight + 1, chainman.GetConsensus()),
+        .ecdsa_retired = pq_state.ecdsa_retired,
     };
 }
 

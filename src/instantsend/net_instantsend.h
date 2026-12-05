@@ -5,6 +5,7 @@
 #ifndef BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
+#include <instantsend/instantsend.h>
 #include <net_processing.h>
 #include <sync.h>
 #include <util/threadinterrupt.h>
@@ -75,6 +76,19 @@ protected:
                                     bool fInitialDownload) override;
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override;
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override;
+    void NoteRestsOnEcdsaAlone(const uint256& txid);
+    /**
+     * Whether an input of the transaction rests on ECDSA signatures alone, as far as this node
+     * can tell: what its mempool recorded when it ran the scripts, or, for a transaction that
+     * the node has only in a block, what the scripts show when they are run now.
+     */
+    std::optional<bool> RestsOnEcdsaAlone(const CTransaction& tx, bool in_mempool) const;
+    /**
+     * What the chain holds at an outpoint, for CInstantSendManager::IsVoidAtEcdsaRetirement.
+     * With held_against, an output that the lock names and that a block without a ChainLock
+     * spends for another transaction counts as it was before that block.
+     */
+    llmq::CInstantSendManager::LockedOutput ChainOutputAtTip(const COutPoint& outpoint, const instantsend::InstantSendLock* held_against = nullptr) const;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;

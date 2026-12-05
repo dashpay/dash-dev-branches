@@ -21,6 +21,7 @@
 #include <policy/feerate.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
+#include <pqsig/retirement.h>
 #include <script/script_error.h>
 #include <serialize.h>
 #include <sync.h>
@@ -36,6 +37,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -45,9 +47,11 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+class CBlockUndo;
 class Chainstate;
 class CChainParams;
 class CMNHFManager;
@@ -262,6 +266,16 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
+ * What the mempool records of a transaction it accepts, for one that is not in the mempool:
+ * whether an input rests on ECDSA signatures alone, found by running the scripts against the
+ * outputs the transaction spends, by the rules of the next block but for the retirement of
+ * ECDSA. Nothing if a script does not verify. For a transaction that a block of this node
+ * holds, whose lock arrives afterwards (CInstantSendManager::IsVoidAtEcdsaRetirement).
+ */
+std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+    LOCKS_EXCLUDED(cs_main);
+
+/**
 * Validate (and maybe submit) a package to the mempool. See doc/policy/packages.md for full details
 * on package validation rules.
 * @param[in]    test_accept     When true, run validation checks but don't submit to mempool.
@@ -332,6 +346,7 @@ private:
     unsigned int nFlags;
     bool cacheStore;
     ScriptError error{SCRIPT_ERR_UNKNOWN_ERROR};
+    bool m_rests_on_ecdsa_alone{false};
     PrecomputedTransactionData *txdata;
 
 public:
@@ -350,12 +365,49 @@ public:
     bool operator()();
 
     ScriptError GetScriptError() const { return error; }
+    /** After a successful check: whether the input is authorised by ECDSA signatures and nothing else. */
+    bool RestsOnEcdsaAlone() const { return m_rests_on_ecdsa_alone; }
 };
 
 // CScriptCheck is used a lot in std::vector, make sure that's efficient
 static_assert(std::is_nothrow_move_assignable_v<CScriptCheck>);
 static_assert(std::is_nothrow_move_constructible_v<CScriptCheck>);
 static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
+
+/**
+ * The outputs that the last blocks of the chain spent, in the transactions among them that
+ * spend a post-quantum output. A transaction that spends such an output again is refused, and
+ * to verify a signature in it (CheckRefusedPQSpend) takes every output it spends, which the
+ * chain state no longer has. Nothing here depends on a wallet, and nothing in consensus or in
+ * what the mempool accepts depends on it. It is empty after a start and for blocks connected
+ * during the initial download, and of one block it keeps no more than MAX_BYTES_OF_A_BLOCK:
+ * what is missing here is a refused spend that is not looked at, and nothing else.
+ */
+class PQRecentlySpent
+{
+public:
+    //! A second signer whose wallet has seen the block of the first spend does not sign; the
+    //! blocks that matter are the ones its payment raced.
+    static constexpr size_t MAX_BLOCKS{6};
+    //! What is kept of one block, counted as the outputs with their outpoints (the memory it
+    //! takes is two to three times that): a block of standard transactions stays under it,
+    //! and a script can be as long as a block has room for. With MAX_BLOCKS it bounds what is
+    //! kept.
+    static constexpr size_t MAX_BYTES_OF_A_BLOCK{2'000'000};
+    static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
+
+    //! What is kept of a block: every output spent by a transaction of it that spends a
+    //! post-quantum output; if that is over MAX_BYTES_OF_A_BLOCK, of the transactions with
+    //! the fewest bytes, as many as fit.
+    static std::vector<std::pair<COutPoint, CTxOut>> OfBlock(const CBlock& block, const CBlockUndo& undo);
+    void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);
+    void BlockDisconnected(const uint256& block);
+    const CTxOut* Find(const COutPoint& outpoint) const;
+
+private:
+    std::deque<std::pair<uint256, std::vector<COutPoint>>> m_blocks;
+    std::unordered_map<COutPoint, CTxOut, SaltedOutpointHasher> m_outputs;
+};
 
 /** Initializes the script-execution cache */
 [[nodiscard]] bool InitScriptExecutionCache(size_t max_size_bytes);
@@ -704,7 +756,11 @@ public:
 
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** pq_spent, if given, receives what PQRecentlySpent keeps of the block. */
+    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false,
+                      std::vector<std::pair<COutPoint, CTxOut>>* pq_spent = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! See PQRecentlySpent
+    PQRecentlySpent m_pq_recently_spent GUARDED_BY(::cs_main);
 
     /** Dash: the coinbase may pay out at most the block reward plus, on a
      *  triggered superblock, the payments governance expects at that height. */
@@ -781,6 +837,10 @@ private:
 
     bool ActivateBestChainStep(BlockValidationState& state, CBlockIndex* pindexMostWork, const std::shared_ptr<const CBlock>& pblock, bool& fInvalidFound, ConnectTrace& connectTrace) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
     bool ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew, const std::shared_ptr<const CBlock>& pblock, ConnectTrace& connectTrace, DisconnectedBlockTransactions& disconnectpool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    /** Drop mempool transactions that the next block rejects, after the post-quantum rules changed. */
+    void UpdateMempoolForPQRules() EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
+    //! The post-quantum rules of the next block changed since the mempool was last checked against them.
+    bool m_pq_rules_changed GUARDED_BY(::cs_main){false};
 
     void InvalidBlockFound(CBlockIndex* pindex, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     CBlockIndex* FindMostWorkChain() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
@@ -1100,6 +1160,12 @@ public:
     /** Best header we've seen so far (used for getheaders queries' starting points). */
     CBlockIndex* m_best_header GUARDED_BY(::cs_main){nullptr};
 
+    //! Since this node started, three peers that it chose itself, in different parts
+    //! of the network, have each shown a block with at least the work of the tip. A node that
+    //! was put back from a copy has nothing else to tell it that the chain it has is the
+    //! chain there is, and one peer may be another copy, or whoever keeps the node behind.
+    std::atomic<bool> m_pq_peers_reached_tip{false};
+
     /** The last header for which a headerTip notification was issued. */
     CBlockIndex* m_last_notified_header GUARDED_BY(::cs_main){nullptr};
 
@@ -1350,10 +1416,38 @@ public:
 
     CCheckQueue<CScriptCheck>& GetCheckQueue() { return m_script_check_queue; }
 
+    /**
+     * Drop the tripwire marks of every block if they were made under another tripwire key or
+     * deployment schedule than the ones in force. Called when the block index is loaded, before
+     * anything reads a mark.
+     */
+    bool DropStalePQTripwireMarks(bilingual_str& error) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+    /**
+     * Disconnect every block of an active chain, from the first for which post-quantum outputs
+     * are active that no version tracking the tripwire connected under the parameters in force,
+     * so that this version connects them again: their tripwire marks are missing, and they were
+     * not checked against the rules this version knows. Called once at start, before anything
+     * asks for the state of the retirement. False, with the reason, if a block that would have
+     * to be connected again is no longer on disk.
+     */
+    bool DisconnectPQUntrackedBlocks(bilingual_str& error) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
     ~ChainstateManager();
 };
 
+/**
+ * Whether a transaction that is in the mempool cannot be in a block under the post-quantum rules
+ * of `state`, going by what was recorded of it when it was accepted. No script is run. Provider
+ * transactions are judged by their own checks in addition.
+ */
+bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::RetirementState& state);
+
 /** Deployment* info via ChainstateManager */
+/** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
+pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
 template<typename DEP>
 bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)
 {

@@ -15,6 +15,7 @@ from test_framework.messages import (
     CTransaction,
     CTxIn,
     CTxOut,
+    from_hex,
     hash256,
     msg_inv,
     msg_isdlock,
@@ -100,6 +101,9 @@ class InstantSendTest(DashTestFramework):
         self.test_provider_tx_not_locked()
         for kind in ("p2pk", "bare-multisig"):
             self.test_lock_binds_a_tx_this_policy_refuses(kind)
+        self.test_package_behind_a_locked_tx_that_the_mempool_has_no_room_for()
+        # (the last one: it spends the collateral of the masternode)
+        self.test_locked_tx_that_spends_from_what_gives_way_to_it()
 
     def test_block_doublespend(self):
         sender = self.nodes[self.sender_idx]
@@ -463,6 +467,149 @@ class InstantSendTest(DashTestFramework):
         assert_equal(node.getbestblockhash(), block)
         self.generate(node, 1)
         assert_equal(isolated.getbestblockhash(), node.getbestblockhash())
+    def test_locked_tx_that_spends_from_what_gives_way_to_it(self):
+        self.log.info("A lock waits for a tx; what gives way to that tx is something it spends from")
+        node = self.nodes[0]
+        mn = self.mninfo[0]
+        target_idx = next(i for i in range(1, self.num_nodes) if i != mn.nodeIdx)
+        target = self.nodes[target_idx]
+        others = [n for i, n in enumerate(self.nodes) if i != target_idx]
+        self.sync_all()
+
+        # The target has a provider update in its mempool that the other nodes have in a block
+        funds_addr = node.getnewaddress()
+        self.wait_for_instantlock(node.sendtoaddress(funds_addr, 1))
+        self.generate(node, 1)
+        update_hex = mn.update_service(node, submit=False, fundsAddr=funds_addr)
+        update_id = node.sendrawtransaction(update_hex)
+        self.bump_mocktime(30)
+        self.sync_mempools()
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.disconnect_nodes(target_idx, i)
+        self.bump_mocktime(10 * 60 + 1, nodes=others)
+        self.generate(node, 2, sync_fun=lambda: self.sync_blocks(others))
+        assert update_id in target.getrawmempool()
+
+        # A locked tx spends the masternode's collateral and the change of that update. Adding
+        # it removes pending updates of the masternode: on the target, one of its own parents.
+        info = node.protx("info", mn.proTxHash)
+        collateral = {"txid": info["collateralHash"], "vout": info["collateralIndex"]}
+        change = next(o for o in node.getrawtransaction(update_id, True)["vout"] if o["scriptPubKey"].get("address") == funds_addr)
+        value = node.gettxout(collateral["txid"], collateral["vout"])["value"] + change["value"] - Decimal("0.001")
+        spend_hex = node.signrawtransactionwithwallet(node.createrawtransaction([collateral, {"txid": update_id, "vout": change["n"]}], {node.getnewaddress(): value}))["hex"]
+        spend_id = node.sendrawtransaction(spend_hex)
+        self.wait_for_instantlock(spend_id, nodes=others)
+        lock = node.getislocks([spend_id])[0]["hex"]
+
+        peer = target.add_p2p_connection(P2PInterface())
+        with target.assert_debug_log([f"ProcessInstantSendLock -- txid={spend_id}"], timeout=30):
+            peer.send_and_ping(from_hex(msg_isdlock(), lock))
+        assert_raises_rpc_error(-25, "bad-txns-inputs-missingorspent", target.sendrawtransaction, spend_hex)
+        assert_equal(target.getrawmempool(), [])
+
+        # The same in a package, with a tx that spends from the locked one behind it
+        assert_equal(target.sendrawtransaction(update_hex), update_id)
+        spent = node.decoderawtransaction(spend_hex)["vout"][0]
+        child_raw = node.createrawtransaction([{"txid": spend_id, "vout": 0}], {node.getnewaddress(): spent["value"] - Decimal("0.001")})
+        child_hex = node.signrawtransactionwithwallet(child_raw, [{"txid": spend_id, "vout": 0, "scriptPubKey": spent["scriptPubKey"]["hex"], "amount": spent["value"]}])["hex"]
+        assert_raises_rpc_error(-26, f"{spend_id} failed: bad-txns-inputs-missingorspent", target.submitpackage, [spend_hex, child_hex])
+        assert_equal(target.getrawmempool(), [])
+        target.disconnect_p2ps()
+
+        # With the block that holds the update, the locked tx is taken
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.connect_nodes(target_idx, i)
+        self.sync_blocks()
+        target.sendrawtransaction(spend_hex)
+        self.wait_for_instantlock(spend_id)
+
+    def test_package_behind_a_locked_tx_that_the_mempool_has_no_room_for(self):
+        self.log.info("A lock waits for a tx that a full mempool refuses on its own; a package has it between a tx that conflicts with it and one that spends from both")
+        node = self.nodes[0]
+        mn = self.mninfo[0]
+        target_idx = next(i for i in range(1, self.num_nodes) if i != mn.nodeIdx)
+        self.sync_all()
+        self.restart_node(target_idx, extra_args=self.extra_args[target_idx] + ["-maxmempool=5", "-datacarriersize=100000"])
+        target = self.nodes[target_idx]
+        others = [n for i, n in enumerate(self.nodes) if i != target_idx]
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.connect_nodes(target_idx, i)
+
+        filler_addresses = [node.getnewaddress() for _ in range(90)]
+        filler_txid = node.sendmany("", {address: 1 for address in filler_addresses})
+        filler_coins = [(o["n"], o["scriptPubKey"]["address"]) for o in node.getrawtransaction(filler_txid, True)["vout"]
+                        if o["scriptPubKey"].get("address") in filler_addresses]
+        # (the wallet is to pay for nothing else with them)
+        node.lockunspent(False, [{"txid": filler_txid, "vout": vout} for vout, _ in filler_coins])
+        address = node.getnewaddress()
+        funding = node.sendtoaddress(address, 10)
+        # (a block takes a tx that is not locked only when it is ten minutes old)
+        self.wait_for_instantlock(filler_txid, funding)
+        self.generate(node, 2)
+        assert node.getrawtransaction(filler_txid, True)["confirmations"] > 0
+        coin = {"txid": funding, "vout": next(o["n"] for o in node.getrawtransaction(funding, True)["vout"] if o["scriptPubKey"].get("address") == address)}
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.disconnect_nodes(target_idx, i)
+        # (a node whose only peer was the target is connected to the others)
+        for i in range(1, self.num_nodes):
+            if i != target_idx and not self.nodes[i].getpeerinfo():
+                self.connect_nodes(i, 0)
+
+        # The target's mempool is full: what it asks of a tx is more than the relay minimum
+        relay_fee = target.getmempoolinfo()["minrelaytxfee"]
+        sent = 0
+        while target.getmempoolinfo()["mempoolminfee"] <= relay_fee * 5:
+            vout, change_address = filler_coins[sent]
+            raw = node.createrawtransaction([{"txid": filler_txid, "vout": vout}],
+                                            [{"data": "01" * 67000}, {change_address: Decimal(1) - Decimal("0.002") * (sent + 1)}])
+            target.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"], 0)
+            sent += 1
+
+        def signed(inputs, amount, parents=()):
+            raw = node.createrawtransaction([{"txid": txid, "vout": 0} if isinstance(txid, str) else txid for txid in inputs], {node.getnewaddress(): amount})
+            prevtxs = [{"txid": parent["txid"], "vout": 0, "scriptPubKey": parent["vout"][0]["scriptPubKey"]["hex"], "amount": parent["vout"][0]["value"]} for parent in parents]
+            tx_hex = node.signrawtransactionwithwallet(raw, prevtxs)["hex"]
+            return tx_hex, node.decoderawtransaction(tx_hex)
+
+        # The target has a spend of the coin and a child of it. Everyone else has another spend
+        # of the coin, with a lock, that pays less than the target asks.
+        conflict_hex, conflict = signed([coin], Decimal("9.99"))
+        child_hex, child = signed([conflict["txid"]], Decimal("9.98"), [conflict])
+        for tx_hex in (conflict_hex, child_hex):
+            target.sendrawtransaction(tx_hex)
+        locked_hex, locked = signed([coin], Decimal("10") - Decimal("0.000004"))
+        node.sendrawtransaction(locked_hex)
+        self.wait_for_instantlock(locked["txid"], nodes=others)
+        peer = target.add_p2p_connection(P2PInterface())
+        with target.assert_debug_log([f"ProcessInstantSendLock -- txid={locked['txid']}"], timeout=30):
+            peer.send_and_ping(from_hex(msg_isdlock(), node.getislocks([locked["txid"]])[0]["hex"]))
+        assert_equal(target.getrawmempool().count(conflict["txid"]) + target.getrawmempool().count(child["txid"]), 2)
+        assert_equal(target.testmempoolaccept([locked_hex])[0]["reject-reason"], "mempool min fee not met")
+
+        # The package: the child, the locked tx, and a tx that spends from both. On its own
+        # the locked tx was refused for its fee, and what conflicts with it has given way.
+        last_hex, last = signed([child["txid"], locked["txid"]], Decimal("19.9"), [child, locked])
+        assert_raises_rpc_error(-26, " failed: bad-txns-inputs-missingorspent", target.submitpackage, [child_hex, locked_hex, last_hex])
+        mempool = target.getrawmempool()
+        assert not any(tx["txid"] in mempool for tx in (conflict, child, locked, last))
+        # Everything the mempool holds spends what is there
+        for txid in mempool:
+            for vin in target.getrawtransaction(txid, True)["vin"]:
+                assert vin["txid"] in mempool or target.gettxout(vin["txid"], vin["vout"], False) is not None
+        target.disconnect_p2ps()
+
+        self.restart_node(target_idx, extra_args=self.extra_args[target_idx])
+        for i in range(self.num_nodes):
+            if i != target_idx:
+                self.connect_nodes(target_idx, i)
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, 1)
+        self.sync_blocks()
+
 
 if __name__ == '__main__':
     InstantSendTest().main()

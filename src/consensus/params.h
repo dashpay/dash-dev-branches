@@ -45,6 +45,8 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_V24,         // Deployment of doubling withdrawal limit, extended addresses
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
+    DEPLOYMENT_PQ,          // Deployment of post-quantum outputs and the ECDSA tripwire
+    DEPLOYMENT_PQ_LOCKDOWN, // Miner signalling that starts the retirement of ECDSA-only spending
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -163,6 +165,24 @@ struct Params {
      *  llmqTypeMnhf mined at or below the parent of the block that includes it. std::numeric_limits<int>::max()
      *  while not scheduled. */
     int EHFActiveQuorumHeight;
+    /** Blocks between the event that starts the retirement of ECDSA (a tripwire proof in a block, or
+     *  DEPLOYMENT_PQ_LOCKDOWN becoming active) and the first block in which a spend that rests on
+     *  ECDSA signatures alone is invalid. At least 1. */
+    int nPQRetirementGrace{4032};
+    /** Height from which a masternode's payout scripts may be post-quantum outputs. Separate from
+     *  DEPLOYMENT_PQ because Dash Platform cannot parse such a masternode list entry until it is
+     *  upgraded. std::numeric_limits<int>::max() while not scheduled. */
+    int PQMasternodePayoutHeight{std::numeric_limits<int>::max()};
+    /** Whether a masternode's payout scripts may also be post-quantum outputs from the moment a
+     *  retirement of ECDSA is foreseen (a tripwire proof in a block, or DEPLOYMENT_PQ_LOCKDOWN
+     *  locked in), whatever PQMasternodePayoutHeight says. Without it, payouts stay ECDSA-only
+     *  through a retirement that comes before that height, and are frozen by it. With it, the
+     *  first such payout reaches a Dash Platform that may not be able to parse it. */
+    bool fPQMasternodePayoutsWithRetirement{false};
+    /** A compressed secp256k1 key that replaces the tripwire key, so that a devnet or a regtest can
+     *  rehearse a break of ECDSA with a key whose private key is known. Empty everywhere else: the
+     *  tripwire key is then the one nobody has the private key of. */
+    std::vector<unsigned char> pqTestTripwirePubKey;
     /** Don't warn about unknown BIP 9 activations below this height.
      * This prevents us from warning about the CSV and DIP activations. */
     int MinBIP9WarningHeight;
