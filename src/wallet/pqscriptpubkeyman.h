@@ -358,6 +358,12 @@ public:
      * permission to sign statefully signs stateless until a scan has covered its script.
      */
     void SetChainPosition(std::function<std::optional<std::pair<int, uint256>>()> position);
+    /**
+     * Where the SHRINCS keys of this wallet are made known, the ones it has and each one it
+     * makes: a node tells a wallet of verified signatures under keys that were made known to
+     * it, and of no others (ObserveVerifiedSignature).
+     */
+    void SetKeyWatcher(std::function<void(const std::vector<pqsig::TypedPubKey>&)> watcher);
     /** The keys that wait for such a scan. */
     std::set<KeyId> KeysWaitingForScan() const;
     /** The height such a scan has to start at or before, or nullopt if nothing waits. */
@@ -529,6 +535,7 @@ private:
     //! The same signature seen again costs a comparison.
     mutable std::map<std::pair<KeyId, uint64_t>, uint256> m_own_signature_ids;
     std::function<std::optional<std::pair<int, uint256>>()> m_chain_position;
+    std::function<void(const std::vector<pqsig::TypedPubKey>&)> m_key_watcher;
     //! The scheme of the records, once it is known (KeyScheme)
     mutable std::optional<PQKeyScheme> m_scheme;
     //! Whether the user was told that this wallet's addresses are of an earlier scheme

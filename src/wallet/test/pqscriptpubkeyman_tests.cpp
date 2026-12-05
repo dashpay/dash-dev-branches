@@ -464,6 +464,28 @@ BOOST_AUTO_TEST_CASE(ready_addresses_serve_a_locked_wallet)
     w.NewAddress(PQAddressType::SHRINCS);
 }
 
+BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
+{
+    // A node tells a wallet of verified signatures under the keys the wallet has named to it
+    // and of no others: the wallet names every SHRINCS key it has, and each one it makes
+    TestWallet w{m_node.chain.get(), 3, true};
+    w.NewAddress(PQAddressType::SHRINCS);
+    w.NewAddress(PQAddressType::SLHDSA);
+    std::set<pqsig::TypedPubKey> named;
+    w.man.SetKeyWatcher([&named](const std::vector<pqsig::TypedPubKey>& keys) { named.insert(keys.begin(), keys.end()); });
+    // The one handed out and the ones that are ready; no key of the other type
+    BOOST_CHECK_EQUAL(named.size(), 1U + TEST_KEYPOOL);
+    for (const auto& key : named) BOOST_CHECK_EQUAL(key.front(), pqsig::KEY_TYPE_SHRINCS);
+    w.NewAddress(PQAddressType::SHRINCS);
+    BOOST_CHECK_EQUAL(named.size(), 2U + TEST_KEYPOOL);
+
+    // A wallet that is opened names the same keys
+    TestWallet again{m_node.chain.get(), 3, false, w.Records(), w.permit_dir};
+    std::set<pqsig::TypedPubKey> named_again;
+    again.man.SetKeyWatcher([&named_again](const std::vector<pqsig::TypedPubKey>& keys) { named_again.insert(keys.begin(), keys.end()); });
+    BOOST_CHECK(named_again == named);
+}
+
 BOOST_AUTO_TEST_CASE(stateless_unless_asked)
 {
     // A wallet signs stateless, and writes nothing about states it does not have

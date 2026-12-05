@@ -270,6 +270,11 @@ public:
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence);
     void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t mempool_sequence);
     void PQStatefulSignaturesVerified(std::vector<pqsig::VerifiedStatefulSignature>&& verified);
+    /**
+     * A listener asks to be told of verified signatures under these typed SHRINCS public keys.
+     * Of signatures under other keys nothing is queued. Keys are only ever added.
+     */
+    void WatchPQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &, const CBlockIndex* pindex);
     void NotifyTransactionLock(const CTransactionRef &tx, const std::shared_ptr<const instantsend::InstantSendLock>& islock);

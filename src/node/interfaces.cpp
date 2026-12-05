@@ -1643,6 +1643,10 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->LeavesAtEcdsaRetirement(txid);
     }
+    void pqWatchStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys) override
+    {
+        GetMainSignals().WatchPQStatefulKeys(typed_pubkeys);
+    }
     bool refusedForEcdsaRetirement(const CTransactionRef& tx) override
     {
         if (!m_node.mempool) return false;

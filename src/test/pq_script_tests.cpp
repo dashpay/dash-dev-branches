@@ -6,6 +6,7 @@
 #include <chain.h>
 #include <chainparams.h>
 #include <core_io.h>
+#include <crypto/common.h>
 #include <hash.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
@@ -39,11 +40,13 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -508,9 +511,17 @@ BOOST_FIXTURE_TEST_CASE(a_verified_signature_is_told_once_between_two_blocks, Te
     }};
     const auto first{std::make_shared<SignatureListener>()};
     RegisterSharedValidationInterface(first);
+    // Of a signature under a key that no listener has asked to hear of nothing is queued,
+    // whoever sends it and however many of them he has
+    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
+    for (uint8_t which = 3; which < 250; ++which) GetMainSignals().PQStatefulSignaturesVerified(verified(which));
+    SyncWithPQSignaturesQueue();
+    BOOST_CHECK_EQUAL(first->told.size(), 0U);
+    GetMainSignals().WatchPQStatefulKeys({std::vector<unsigned char>(49, 1), std::vector<unsigned char>(49, 2)});
     // One signature, in however many refused transactions the node finds it
     for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
     GetMainSignals().PQStatefulSignaturesVerified(verified(2));
+    for (uint8_t which = 3; which < 250; ++which) GetMainSignals().PQStatefulSignaturesVerified(verified(which));
     SyncWithPQSignaturesQueue();
     BOOST_CHECK_EQUAL(first->told.size(), 2U);
     BOOST_CHECK(first->told.at(0) != first->told.at(1));
@@ -533,6 +544,56 @@ BOOST_FIXTURE_TEST_CASE(a_verified_signature_is_told_once_between_two_blocks, Te
 
     UnregisterSharedValidationInterface(first);
     UnregisterSharedValidationInterface(second);
+}
+
+BOOST_FIXTURE_TEST_CASE(no_more_signatures_wait_to_be_told_than_the_bound, TestChain100Setup)
+{
+    // While a listener is busy nothing leaves the queue. What waits there has a bound that
+    // does not depend on what is sent: signatures under one watched key, each another one
+    const std::vector<unsigned char> key(49, 7);
+    GetMainSignals().WatchPQStatefulKeys({key});
+    const auto slow{std::make_shared<SignatureListener>()};
+    RegisterSharedValidationInterface(slow);
+    std::promise<void> release;
+    std::promise<void> entered;
+    // The queue of the other notifications is not what is held up: this one is, by its first entry
+    struct Blocker final : CValidationInterface {
+        std::shared_future<void> wait;
+        std::promise<void>* entered;
+        bool first{true};
+        void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>&) override
+        {
+            if (!std::exchange(first, false)) return;
+            entered->set_value();
+            wait.wait();
+        }
+    };
+    const auto blocker{std::make_shared<Blocker>()};
+    blocker->wait = release.get_future().share();
+    blocker->entered = &entered;
+    RegisterSharedValidationInterface(blocker);
+    const auto signature{[&](uint32_t which) {
+        pqsig::VerifiedStatefulSignature made;
+        made.pubkey = key;
+        made.signature.assign(548, 0);
+        WriteLE32(made.signature.data(), which);
+        made.id = pqsig::SignatureId(made.signature);
+        return std::vector<pqsig::VerifiedStatefulSignature>{made};
+    }};
+    GetMainSignals().PQStatefulSignaturesVerified(signature(0));
+    entered.get_future().wait();
+    constexpr uint32_t SENT{3 * 4096};
+    for (uint32_t which = 1; which <= SENT; ++which) GetMainSignals().PQStatefulSignaturesVerified(signature(which));
+    release.set_value();
+    SyncWithPQSignaturesQueue();
+    // The first, which was being told, and no more than 4,096 that waited behind it
+    BOOST_CHECK_EQUAL(slow->told.size(), 4096U);
+    // One that found no room was not marked as told: it is taken when it is sent again
+    GetMainSignals().PQStatefulSignaturesVerified(signature(SENT));
+    SyncWithPQSignaturesQueue();
+    BOOST_CHECK_EQUAL(slow->told.size(), 4097U);
+    UnregisterSharedValidationInterface(slow);
+    UnregisterSharedValidationInterface(blocker);
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

@@ -533,6 +533,7 @@ void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
     m_scripts.insert_or_assign(entry.script, id);
     if (!entry.record.shrincs.empty()) m_typed_keys[entry.record.shrincs] = id;
     if (!entry.record.slhdsa.empty()) m_typed_keys[entry.record.slhdsa] = id;
+    if (!entry.record.shrincs.empty() && m_key_watcher) m_key_watcher({entry.record.shrincs});
     if (!entry.record.ecdsa.empty()) m_ecdsa_keys[CPubKey{entry.record.ecdsa}.GetID()] = id;
 }
 
@@ -1569,6 +1570,18 @@ std::vector<PQScriptPubKeyMan::AddressInfo> PQScriptPubKeyMan::ListAddresses() c
         out.push_back(std::move(info));
     }
     return out;
+}
+
+void PQScriptPubKeyMan::SetKeyWatcher(std::function<void(const std::vector<pqsig::TypedPubKey>&)> watcher)
+{
+    LOCK(m_wallet_mutex);
+    m_key_watcher = std::move(watcher);
+    if (!m_key_watcher) return;
+    std::vector<pqsig::TypedPubKey> keys;
+    for (const auto& [id, entry] : m_entries) {
+        if (!entry.record.shrincs.empty()) keys.push_back(entry.record.shrincs);
+    }
+    if (!keys.empty()) m_key_watcher(keys);
 }
 
 void PQScriptPubKeyMan::SetChainPosition(std::function<std::optional<std::pair<int, uint256>>()> position)

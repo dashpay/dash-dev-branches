@@ -252,6 +252,10 @@ public:
     //! mempool transaction it spends from, is one that the retirement makes invalid.
     virtual bool leavesMempoolAtEcdsaRetirement(const uint256& txid) = 0;
 
+    //! Asks the node to tell of verified signatures under these typed SHRINCS public keys
+    //! (Notifications::pqStatefulSignaturesVerified). It tells of no others.
+    virtual void pqWatchStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys) = 0;
+
     //! Whether the node refuses the transaction now because ECDSA is retired and an input of
     //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
     virtual bool refusedForEcdsaRetirement(const CTransactionRef& tx) = 0;
