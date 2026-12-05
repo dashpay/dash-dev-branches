@@ -52,9 +52,11 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
 
     def set_test_params(self):
         # node 0 mines; nodes 1 to 5 and the first masternode (node 6) stand at a block each;
-        # the other two masternodes (nodes 7 and 8) are the two members that sign
-        self.set_dash_test_params(9, 3, [["-llmqtestinstantsenddip0024=llmq_test_instantsend",
-                                          f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 9)
+        # the other two masternodes (nodes 7 and 8) are the two members that sign. Node 1 finds
+        # a mined transaction by its index, the others do not.
+        args = [["-llmqtestinstantsenddip0024=llmq_test_instantsend", f"-pqmnactivationheight={PQMN_HEIGHT}"] for _ in range(9)]
+        args[1].append("-txindex=1")
+        self.set_dash_test_params(9, 3, args)
         self.set_dash_llmq_test_params(3, 2)
 
     def skip_test_if_missing_module(self):
@@ -104,6 +106,21 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         assert signed["complete"]
         return signed["hex"]
 
+    def next_block(self, blocks, hashes, *txids):
+        """A block of the miner, which no other node gets, with these transactions of its
+        mempool, which it takes once they are ten minutes old"""
+        node = self.nodes[0]
+        self.bump_mocktime(10 * 60 + 1)
+        hashes.append(self.generate(node, 1, sync_fun=self.no_op)[0])
+        blocks.append(node.getblock(hashes[-1], 0))
+        # (next to the coinbase and the commitments of the quorums' mining window)
+        assert_equal({tx["txid"] for tx in node.getblock(hashes[-1], 2)["tx"] if tx["type"] not in (5, 6)}, set(txids))
+
+    def owner_sets(self, mn, to):
+        node = self.nodes[0]
+        return node.sendrawtransaction(owner_update_raw(node, self.bank, mn, mn.owner_key, lock_address=to, fee=50000,
+                                                        consent=mn.sign_consent(to)))
+
     def walk(self, last_event, port):
         node, bank, wallet = self.nodes[0], self.bank, self.wallet
         standing, members = self.nodes[:7], self.nodes[6:]
@@ -123,17 +140,10 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         blocks, hashes = [], []
 
         def next_block(*txids):
-            """A block of the miner with these transactions of its mempool, which it takes once
-            they are ten minutes old"""
-            self.bump_mocktime(10 * 60 + 1)
-            hashes.append(self.generate(node, 1, sync_fun=self.no_op)[0])
-            blocks.append(node.getblock(hashes[-1], 0))
-            # (next to the coinbase and the commitments of the quorums' mining window)
-            assert_equal({tx["txid"] for tx in node.getblock(hashes[-1], 2)["tx"] if tx["type"] not in (5, 6)}, set(txids))
+            self.next_block(blocks, hashes, *txids)
 
         def owner_sets(to):
-            return node.sendrawtransaction(owner_update_raw(node, bank, mn, mn.owner_key, lock_address=to, fee=50000,
-                                                            consent=mn.sign_consent(to)))
+            return self.owner_sets(mn, to)
 
         mn = self.registered_anew(first, port + 1)
         next_block(mn.pro_tx_hash)
@@ -213,16 +223,82 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
                 assert_equal(n.submitblock(blocks[SETTING]), "conflict-tx-lock")
             assert_equal(n.getbestblockhash(), before_address)
 
+        self.meet(holders, members, signers, blocks[SETTING], pay_txid, [mn, first])
+
+    def mined_payment(self, port):
+        """The payment pays the address that the chain elsewhere gives the collateral, so it is
+        valid there and mined above the block that gave it: a node that has that block learns
+        of the lock only afterwards, and gives the setting block up as every other node does."""
+        node, bank, wallet = self.nodes[0], self.bank, self.wallet
+        members = self.nodes[6:]
+        signers = members[1:]
+        self.log.info("A payment from a collateral to the address it is given elsewhere, mined there above the block that gives it")
+        first = PqMasternode(self, bank, wallet, port)
+        address = wallet.getnewaddress()
+        pay = spend_collaterals(bank, [first], {address: 1000})
+        self.bump_mocktime(1)
+        start = self.generate(node, 1)[0]
+        self.wait_for_chainlocked_block_all_nodes(start)
+        for i in range(7):
+            self.isolate_node(i)
+        blocks, hashes = [], []
+        mn = self.registered_anew(first, port + 1)
+        self.next_block(blocks, hashes, mn.pro_tx_hash)
+        self.next_block(blocks, hashes, self.owner_sets(mn, address))
+        setting = 1
+        pay_txid = node.sendrawtransaction(pay)
+        self.next_block(blocks, hashes, pay_txid)
+        self.next_block(blocks, hashes)
+        assert not mn.listed(node)
+        # node 2 stands at the setting block, node 1 (which has a transaction index) and the
+        # miner past the payment's block
+        heights = {2: setting + 1, 1: len(blocks), 0: len(blocks)}
+        for i, height in heights.items():
+            for block in blocks[:height]:
+                if i != 0:
+                    assert_equal(self.nodes[i].submitblock(block), None)
+            assert_equal(self.nodes[i].getbestblockhash(), hashes[height - 1])
+
+        self.log.info("The two members lock the payment, where the collateral has no address")
+        assert_equal(signers[0].sendrawtransaction(pay), pay_txid)
+        self.wait_for_instantlock(pay_txid, nodes=signers)
+        lock = signers[0].getislocks([pay_txid])[0]
+        for n in signers:
+            assert_equal(n.getbestblockhash(), start)
+            n.setnetworkactive(False)
+
+        # node 1 finds the payment in its block by its index: that is the way it takes
+        self.wait_until(lambda: self.nodes[1].getrawtransaction(pay_txid, True).get("blockhash") == hashes[setting + 1])
+
+        self.log.info("The node at the setting block is given the payment and the lock, the others the lock alone")
+        holders = []
+        for i, height in heights.items():
+            n = self.nodes[i]
+            n.setnetworkactive(True)
+            holder = self.holder_of(n, pay, lock)
+            holders.append(holder)
+            if height <= setting + 1:
+                self.give_tx(holder)
+            with n.assert_debug_log([f"gave collateral {first.collateral_txid}-{first.collateral_vout} a withdrawal address",
+                                     f"invalidating block {hashes[setting]}"],
+                                    unexpected_msgs=[f"invalidating block {h}" for h in hashes if h != hashes[setting]]):
+                holder.announce_lock()
+                self.wait_until(lambda n=n: n.getbestblockhash() == hashes[setting - 1], timeout=60)
+                self.wait_until(lambda n=n: self.locked_on(n, pay_txid), timeout=60)
+            assert pay_txid in n.getrawmempool()
+
+        self.meet(holders, members, signers, blocks[setting], pay_txid, [mn, first])
+
+    def meet(self, holders, members, signers, setting_raw, pay_txid, masternodes):
+        node = self.nodes[0]
         self.log.info("They meet: one chain, on which the payment is mined and its block gets its ChainLock")
         for holder in holders:
             holder.peer_disconnect()
-        for i in range(1, 7):
-            self.connect_nodes(i, 0)
-        for i in (7, 8):
+        for i in range(1, 9):
             self.reconnect_isolated_node(i, 0)
         self.sync_blocks()
         for n in signers:
-            assert_equal(n.submitblock(blocks[SETTING]), "conflict-tx-lock")
+            assert_equal(n.submitblock(setting_raw), "conflict-tx-lock")
         self.bump_mocktime(30)
         self.sync_mempools()
         # the three members talk to each other again before they are asked to sign: what a
@@ -244,7 +320,7 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), tip)
             assert_equal(n.getrawtransaction(pay_txid, 1)["confirmations"], 1)
-            assert not mn.listed(n) and not first.listed(n)
+            assert not any(mn.listed(n) for mn in masternodes)
 
     def run_test(self):
         node = self.nodes[0]
@@ -260,10 +336,11 @@ class PqmnInstantSendTipsTest(NoClockJumpInFlight, DashTestFramework):
             self.generate(node, PQMN_HEIGHT - node.getblockcount())
         assert node.getdeploymentinfo()["deployments"]["pqmn"]["active"]
         self.bank, self.wallet = setup_wallets(self, node)
-        self.fees = fund_fee_addresses(self, self.bank, self.wallet, 4)
+        self.fees = fund_fee_addresses(self, self.bank, self.wallet, 5)
 
         self.walk("spent to its address", 22201)
         self.walk("moved into a new registration", 22211)
+        self.mined_payment(22221)
 
 
 if __name__ == '__main__':

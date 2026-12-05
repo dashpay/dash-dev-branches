@@ -441,7 +441,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     // We don't need the recovered sigs for the inputs anymore. This prevents unnecessary propagation of these sigs.
     // We only need the ISLOCK from now on to detect conflicts
     TruncateRecoveredSigsForInputs(*islock);
-    ResolveBlockConflicts(hash, *islock, /*tx_in_chain=*/found_transaction && minedHeight.has_value());
+    ResolveBlockConflicts(hash, *islock, hashBlock);
 
     if (found_transaction) {
         RemoveMempoolConflictsForLock(hash, *islock);
@@ -458,8 +458,8 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     } else {
         m_peer_manager->PeerRelayInvFiltered(inv, islock->txid);
         m_peer_manager->PeerAskPeersForTransaction(islock->txid);
-        // Whoever relays a lock has its transaction: after a restart no peer has announced it
-        // here. (Where DEPLOYMENT_PQMN is active.)
+        // After a restart no peer has announced the transaction here; the one that relayed its
+        // lock may have it. (Where DEPLOYMENT_PQMN is active.)
         if (from != -1 && Params().GetConsensus().PqmnCanActivate() &&
             WITH_LOCK(::cs_main, return IsPqmnActiveAfter(m_chainman.ActiveChain().Tip(), m_chainman))) {
             m_peer_manager->PeerAskPeerForTransaction(from, islock->txid);
@@ -643,16 +643,16 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
 }
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock,
-                                           bool tx_in_chain)
+                                           const uint256& tx_block_hash)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
 
     // A block that gave a collateral this lock spends a withdrawal address conflicts with the
     // lock as a block with a second spend does, and is found through the masternode lists of
     // the chain. (Nothing of it where DEPLOYMENT_PQMN is not active.)
-    const char* address_stands{nullptr};
+    const char* address_stands_because{nullptr};
     bool pqmn_active{false};
-    if (!tx_in_chain && Params().GetConsensus().PqmnCanActivate()) {
+    if (Params().GetConsensus().PqmnCanActivate()) {
         LOCK(::cs_main);
         Chainstate& chainstate{m_chainman.ActiveChainstate()};
         const CBlockIndex* tip{chainstate.m_chain.Tip()};
@@ -691,6 +691,9 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
                     for (const CTxIn& in : conflicting_tx->vin) spent_in.emplace(in.prevout, block);
                 }
             }
+            // (a locked transaction that is mined spent every input of the lock in its block)
+            const CBlockIndex* tx_block{tx_block_hash.IsNull() ? nullptr : chainstate.m_blockman.LookupBlockIndex(tx_block_hash)};
+            if (tx_block != nullptr && !chainstate.m_chain.Contains(tx_block)) tx_block = nullptr;
             const auto has_address_at_tip{chainstate.m_special_tx.LockedCollateralFilter(tip)};
             const CCoinsViewCache& coins{chainstate.CoinsTip()};
             std::set<const CBlockIndex*> set_blocks;
@@ -709,6 +712,8 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
                     if (const auto spent{spent_in.find(outpoint)}; spent != spent_in.end()) {
                         spend_block = spent->second;
                         last = spend_block->pprev;
+                    } else if (tx_block != nullptr) {
+                        last = tx_block->pprev;
                     } else if (coins.HaveCoin(outpoint) || m_mempool.exists(outpoint.hash)) {
                         continue;
                     } else {
@@ -718,7 +723,7 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
                 bool set_below_floor{false};
                 const CBlockIndex* set_block{chainstate.m_special_tx.FindWithdrawalAddressSetBlock(outpoint, last, search_down,
                                                                                                    floor_height, set_below_floor)};
-                if (set_below_floor) address_stands = floor_is;
+                if (set_below_floor) address_stands_because = floor_is;
                 if (set_block != nullptr && spend_block != nullptr) goes_with.emplace(spend_block, set_block);
                 if (set_block != nullptr && set_blocks.insert(set_block).second) {
                     LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: block %s gave collateral %s a withdrawal "
@@ -732,13 +737,15 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
             // goes with it: it is no block to give up by itself, and what it mined is a
             // conflict of the setting block's.
             for (const auto& [spend_block, set_block] : goes_with) {
-                if (auto spends{conflicts.extract(spend_block)}; !spends.empty()) conflicts[set_block].merge(spends.mapped());
+                const CBlockIndex* root{set_block};
+                for (auto up{goes_with.find(root)}; up != goes_with.end(); up = goes_with.find(root)) root = up->second;
+                if (auto spends{conflicts.extract(spend_block)}; !spends.empty()) conflicts[root].merge(spends.mapped());
             }
         }
     }
-    if (address_stands != nullptr) {
+    if (address_stands_because != nullptr) {
         LogPrintf("NetInstantSend::%s -- txid=%s, islock=%s: spends a collateral whose withdrawal address %s\n", __func__,
-                  islock.txid.ToString(), islockHash.ToString(), address_stands);
+                  islock.txid.ToString(), islockHash.ToString(), address_stands_because);
         m_is_manager.RemoveConflictingLock(islockHash, islock);
         return;
     }
@@ -766,6 +773,7 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
 
     bool hasTxForLock = m_is_manager.HasTxForLock(islockHash);
 
+    bool activateBestChain = false;
     std::vector<CBlockIndex*> given_up;
     for (const auto& p : conflicts) {
         const auto* pindex = p.first;
@@ -781,25 +789,33 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
             // This should not have happened and we are in a state were it's not safe to continue anymore
             assert(false);
         }
-        given_up.push_back(pindex2);
+        if (hasTxForLock) {
+            activateBestChain = true;
+        } else if (pqmn_active) {
+            given_up.push_back(pindex2);
+        } else {
+            LogPrintf("NetInstantSend::%s -- resetting block %s\n", __func__, pindex2->GetBlockHash().ToString());
+            LOCK(::cs_main);
+            m_chainman.ActiveChainstate().ResetBlockFailureFlags(pindex2);
+        }
     }
 
     // The locked transaction may wait here as an orphan, offered while the chain had spent an
-    // input that the blocks just given up have handed back. It is tried now, before anything
-    // can bring those blocks back: with it in the mempool they stay out, as for a lock that
-    // came with its transaction.
-    if (!hasTxForLock && pqmn_active && !given_up.empty()) {
-        hasTxForLock = m_peer_manager->PeerRetryOrphanTransaction(islock.txid);
+    // input that the blocks just given up have handed back. It is tried before anything can
+    // bring those blocks back; once it is in the mempool they stay out.
+    if (!given_up.empty()) {
+        if (m_peer_manager->PeerRetryOrphanTransaction(islock.txid)) {
+            activateBestChain = true;
+        } else {
+            for (CBlockIndex* pindex2 : given_up) {
+                LogPrintf("NetInstantSend::%s -- resetting block %s\n", __func__, pindex2->GetBlockHash().ToString());
+                LOCK(::cs_main);
+                m_chainman.ActiveChainstate().ResetBlockFailureFlags(pindex2);
+            }
+        }
     }
 
-    for (CBlockIndex* pindex2 : given_up) {
-        if (hasTxForLock) continue;
-        LogPrintf("NetInstantSend::%s -- resetting block %s\n", __func__, pindex2->GetBlockHash().ToString());
-        LOCK(::cs_main);
-        m_chainman.ActiveChainstate().ResetBlockFailureFlags(pindex2);
-    }
-
-    if (hasTxForLock && !given_up.empty()) {
+    if (activateBestChain) {
         BlockValidationState state;
         if (!m_chainman.ActiveChainstate().ActivateBestChain(state)) {
             LogPrintf("NetInstantSend::%s -- ActivateBestChain failed: %s\n", __func__, state.ToString());

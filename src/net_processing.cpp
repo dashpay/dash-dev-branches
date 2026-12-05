@@ -7098,7 +7098,9 @@ void PeerManagerImpl::PeerAskPeerForTransaction(NodeId node_id, const uint256& t
 bool PeerManagerImpl::PeerRetryOrphanTransaction(const uint256& txid)
 {
     LOCK(cs_main);
-    if (m_orphanage.SetCandidate(Txid::FromUint256(txid))) ProcessOrphanTx(/*node_id=*/-1);
+    if (m_orphanage.SetCandidate(Txid::FromUint256(txid))) {
+        while (ProcessOrphanTx(/*node_id=*/-1)) {}
+    }
     return m_mempool.exists(txid);
 }
 
