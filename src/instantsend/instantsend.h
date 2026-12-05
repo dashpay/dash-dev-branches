@@ -42,6 +42,8 @@ struct PendingISLockFromPeer {
     bool verified{false};
     //! The height of the tip when the lock began to wait for its transaction
     int parked_height{-1};
+    //! With ECDSA retired: a block of the chain that spent, for another transaction, one of the first outputs the lock names
+    const CBlockIndex* spent_in{nullptr};
 };
 
 struct PendingISLockEntry : PendingISLockFromPeer {
@@ -78,13 +80,32 @@ private:
     // The locks that SetAsideLocksThatWaitedSince took out of pendingNoTxInstantSendLocks, the
     // newest of them, by their hash and by the transaction they are for. They wait on for
     // their transaction as the ones in the queue do, and are not given to peers.
-    Uint256HashMap<instantsend::InstantSendLockPtr> m_set_aside GUARDED_BY(cs_pendingLocks);
+    //
+    // What is kept of one is the same size for every lock, whatever its transaction: the
+    // outputs it names are those its transaction spends, and the transaction gives them back
+    // when it comes (AttachISLockToTx). So no lock costs more to keep than another, and none
+    // is the first to go for its size.
+    struct SetAside {
+        uint8_t version;
+        uint256 txid;
+        uint256 cycle_hash;
+        CBLSLazySignature sig;
+        //! The first WAITING_INPUTS_LOOKED_AT of the outputs it names
+        std::vector<COutPoint> first_inputs;
+        //! A block of the chain that spent one of those for another transaction
+        const CBlockIndex* spent_in{nullptr};
+    };
+    Uint256HashMap<SetAside> m_set_aside GUARDED_BY(cs_pendingLocks);
     std::unordered_multimap<uint256, uint256, StaticSaltedHasher> m_set_aside_by_txid GUARDED_BY(cs_pendingLocks);
     std::deque<uint256> m_set_aside_order GUARDED_BY(cs_pendingLocks);
-    size_t m_set_aside_inputs GUARDED_BY(cs_pendingLocks){0};
     static constexpr size_t MAX_SET_ASIDE{4 * MAX_PENDING_INSTANTSEND_LOCKS};
-    static constexpr size_t MAX_SET_ASIDE_INPUTS{64 * MAX_SET_ASIDE};
+    static constexpr size_t WAITING_INPUTS_LOOKED_AT{16};
     void ForgetSetAside(const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
+    // The locks that ForgetWaitingLocksSpentUnder forgot, the last MAX_SET_ASIDE of them: the
+    // chain has decided against each, under a ChainLock. They count as known, so that one is
+    // not taken again and kept waiting when a peer sends it again.
+    Uint256HashSet m_decided_against GUARDED_BY(cs_pendingLocks);
+    std::deque<uint256> m_decided_against_order GUARDED_BY(cs_pendingLocks);
     // Regtest-only: when false, FetchPendingLocks() hands out nothing so tests can queue a deterministic batch
     bool m_fetch_pending_active GUARDED_BY(cs_pendingLocks){true};
 
@@ -141,7 +162,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
 
     bool IsLocked(const uint256& txHash) const;
-    bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /** Whether a lock waits for this transaction. in_queue: only one of the queue, not one that was set aside. */
+    bool IsWaitingForTx(const uint256& txHash, bool in_queue = false) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     /** Tells of a lock that names `outpoint` for another transaction whether it is to be disregarded. */
     using DisregardLock = std::function<bool(const COutPoint& outpoint, const instantsend::InstantSendLock& islock)>;
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {}) const;
@@ -248,14 +270,27 @@ public:
      * its transaction, so a lock that is set aside is still held. It counts as known, the
      * mempool is told that a lock waits for its transaction (IsWaitingForTx), and it is joined
      * to the transaction when that comes (AttachISLockToTx), exactly as one in the queue. What
-     * differs is what peers get: it is not served to them. No more than name
-     * MAX_SET_ASIDE_INPUTS inputs together are kept (the ones that name the most go first),
-     * and of those the newest MAX_SET_ASIDE; one that is pushed out, and every one at a
-     * restart, is forgotten, and the node is then as one that never received it: it takes
-     * the lock when a peer announces it again.
+     * differs is what peers get: it is not served to them, and it does not make the node
+     * fetch again a transaction that it has refused since the last block
+     * (IsWaitingForTx with in_queue). The newest MAX_SET_ASIDE are kept; one that is pushed
+     * out, and every one at a restart, is forgotten, and the node is then as one that never
+     * received it: it takes the lock when a peer announces it again.
      * A lock that came when the height of the tip was not known begins to wait at tip_height.
      */
     size_t SetAsideLocksThatWaitedSince(int height, int tip_height) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /**
+     * With ECDSA retired: a block of the chain was connected. A lock that waits for its
+     * transaction, in the queue or set aside, and names an output that the block spent for
+     * another transaction, can never bind if the block stays. It is marked, and forgotten
+     * when the block is under a ChainLock (ForgetWaitingLocksSpentUnder): the chain has
+     * decided, for every node alike. Of the outputs a lock names the first
+     * WAITING_INPUTS_LOOKED_AT are looked at.
+     */
+    void NoteSpentByBlock(const CBlock& block, const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /** The same for a lock that came when such a block was in the chain already, without a ChainLock yet. */
+    void NoteSpentBeforeItCame(const uint256& hash, const instantsend::InstantSendLock& islock)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks, !cs_nonLocked);
+    size_t ForgetWaitingLocksSpentUnder(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
 

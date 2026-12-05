@@ -596,11 +596,12 @@ class PQRetiredLocksTest(DashTestFramework):
         sent_again(rounds[0], by_peer_of=2, with_block_from=REBUILT, label="a rebuilt node")
 
         self.log.info("A lock that waits for a payment that can never come does not wait for good")
+        # The output it names was spent through its other leaf, in a block that is under a
+        # ChainLock now: the chain has decided, and the lock is forgotten on both nodes
         waiting = rounds[0]["locks"][1]
-        assert_equal([self.serves_lock(self.nodes[index], waiting) for index in (2, REBUILT)], [True, True])
-        self.mine(node, LOCK_WAITS + 1)
         for index in (2, REBUILT):
             self.nodes[index].syncwithvalidationinterfacequeue()
+            assert "a block under a ChainLock spent what it names for another transaction: forgotten" in self.nodes[index].debug_log_path.read_text(encoding="utf-8")
             assert_equal(self.serves_lock(self.nodes[index], waiting), False)
             # and is not taken up when it is sent again
             taken_up = self.lock_processed(self.nodes[index], rounds[0]["payments"][1])
@@ -613,7 +614,7 @@ class PQRetiredLocksTest(DashTestFramework):
             self.nodes[index].disconnect_p2ps()
 
         self.log.info("150 blocks later no node remembers them: they are sent to nodes that were never rebuilt, and nothing follows")
-        self.mine(node, 150 - LOCK_WAITS - 1)
+        self.mine(node, 150)
         self.one_chain()
         sent_again(rounds[1], by_peer_of=3, with_block_from=4, label="150 blocks later")
 
@@ -1252,12 +1253,52 @@ class PQRetiredLocksTest(DashTestFramework):
         self.sync_blocks(timeout=60)
         for n in self.nodes:
             assert n.getrawtransaction(respent, True)["confirmations"] > 0
+
+        self.log.info("A lock is set aside on a node, and a reorganisation takes the retirement back: the lock is still held there, joined to its payment, and binds when the retirement has come again")
+        holders = [node] + masternodes
+        self.cut_off(REBUILT)
+        pay, pay_hex, other_hex, lock_hex = self.locked_payment(coins[1][1], holders)
+        self.send_lock(late, lock_hex, pay)
+        for _ in range(LOCK_WAITS + 1):
+            self.bump_mocktime(1)
+            late.submitblock(node.getblock(self.generate(node, 1, sync_fun=lambda: self.sync_blocks(holders))[0], 0))
+        assert any(f"txid={pay}" in line and "set aside" in line for line in late.debug_log_path.read_text(encoding="utf-8").splitlines())
+        assert_equal((self.serves_lock(late, lock_hex), self.is_locked(late, pay)), (False, None))
+        # Every node gives up the chain from the last block before the retirement on, and the
+        # other block at that height, which the first part left behind
+        boundary = node.getblockhash(retirement - 1)
+        for n in self.nodes:
+            n.invalidateblock(boundary)
+            n.invalidateblock(last_of_grace)
+        assert_equal([n.getblockcount() for n in self.nodes], [retirement - 2] * len(self.nodes))
+        assert_equal((node.getpqinfo()["ecdsa_retired"], late.getpqinfo()["ecdsa_retired"]), (False, False))
+        late.sendrawtransaction(pay_hex)
+        self.wait_until(lambda: self.is_locked(late, pay), timeout=30)
+        assert_equal(self.has_lock(late, pay), True)
+        # The retirement comes again, on another branch: the node holds what the others hold
+        self.reconnect(REBUILT)
+        self.bump_mocktime(10 * 60 + 1)
+        self.mine(node, 3)
+        assert_equal((node.getpqinfo()["ecdsa_retired"], late.getpqinfo()["ecdsa_retired"]), (True, True))
+        for n in (node, late):
+            assert_equal((self.is_locked(n, pay), self.has_lock(n, pay), n.testmempoolaccept([other_hex])[0].get("reject-reason")),
+                         (True, True, "tx-txlock-conflict"))
+        node.prioritisetransaction(pay, COIN)
+        self.mine(node)
+        assert pay in node.getblock(node.getbestblockhash())["tx"]
+
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
         # Masternodes sign a ChainLock over a transaction without a lock when they have known it for ten minutes
         self.bump_mocktime(10 * 60 + 1)
         self.mine(node)
-        self.one_chain()
+        # One chain under a ChainLock. (What every node gave up above is the one refused branch.)
+        tip = node.getbestblockhash()
+        self.sync_blocks()
+        self.wait_for_chainlocked_block_all_nodes(tip, timeout=60)
+        for n in self.nodes:
+            assert_equal(n.getbestblockhash(), tip)
+            assert_equal(n.getpqinfo(), node.getpqinfo())
 
 
 if __name__ == '__main__':

@@ -472,6 +472,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         }
     } else {
         m_is_manager.AddPendingISLock(hash, islock, from);
+        if (ecdsa_retired) m_is_manager.NoteSpentBeforeItCame(hash, *islock);
     }
 
     // This will also add children TXs to pendingRetryTxs
@@ -732,6 +733,8 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
     }
 
     m_is_manager.CacheTipHeight(pindex);
+    // What the chain has decided against a lock that waits for its transaction
+    if (pqsig::IsEcdsaRetiredAtTip()) m_is_manager.NoteSpentByBlock(*pblock, pindex);
 
     if (m_mn_sync.IsBlockchainSynced()) {
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
@@ -881,6 +884,8 @@ void NetInstantSend::HandleFullyConfirmedBlock(const CBlockIndex* pindex)
     if (!m_is_manager.IsInstantSendEnabled()) {
         return;
     }
+
+    if (pqsig::IsEcdsaRetiredAtTip()) m_is_manager.ForgetWaitingLocksSpentUnder(pindex);
 
     auto removeISLocks = m_is_manager.RemoveConfirmedInstantSendLocks(pindex);
     for (const auto& [islockHash, islock] : removeISLocks) {

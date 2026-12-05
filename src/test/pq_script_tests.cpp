@@ -650,13 +650,20 @@ BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside
     const auto known{[&](const Waiting& waiting) { return isman.AlreadyHave(CInv{MSG_ISDLOCK, waiting.hash}); }};
     const auto set_aside{[&] { return isman.SetAsideLocksThatWaitedSince(/*height=*/1000, /*tip_height=*/1000); }};
 
+    // What comes back for a transaction is the lock as it came
+    const auto joined{[&](const Waiting& waiting) {
+        const auto islock{isman.AttachISLockToTx(waiting.tx)};
+        return islock != nullptr && ::SerializeHash(*islock) == waiting.hash && islock->inputs == waiting.islock->inputs;
+    }};
+
     // Set aside, a lock is known, waits for its transaction and is joined to it, as before
     const Waiting first{waits(2)};
     const Waiting second{waits(1)};
-    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()));
+    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()) && isman.IsWaitingForTx(first.tx->GetHash(), /*in_queue=*/true));
     BOOST_CHECK_EQUAL(set_aside(), 2U);
-    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()));
-    BOOST_CHECK(isman.AttachISLockToTx(first.tx) == first.islock);
+    // (but it does not make the node fetch a transaction again that it has just refused)
+    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()) && !isman.IsWaitingForTx(first.tx->GetHash(), /*in_queue=*/true));
+    BOOST_CHECK(joined(first));
     BOOST_CHECK(known(first) && !isman.IsWaitingForTx(first.tx->GetHash()));
     BOOST_CHECK(isman.AttachISLockToTx(first.tx) == nullptr);
     BOOST_CHECK(known(second) && isman.IsWaitingForTx(second.tx->GetHash()));
@@ -671,29 +678,72 @@ BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside
     BOOST_CHECK(isman.AttachISLockToTx(second.tx) == nullptr);
     BOOST_CHECK(known(later.front()) && known(later.back()));
 
-    // And no more than name 64 * 4096 inputs together. A lock names as many as its
-    // transaction has, and the ones that name the most go first: a few locks of large
-    // transactions do not push out the many of small ones.
+    // A lock is kept at the same size whatever its transaction, so no lock is the first to
+    // go for the number of outputs it names: 300 of 2000 inputs each push out the 300 oldest,
+    // as 300 of one input would, and are kept themselves.
     std::vector<Waiting> large;
-    for (int i = 0; i < 131; ++i) large.push_back(waits(2000));
-    BOOST_CHECK_EQUAL(set_aside(), 131U);
-    // 4096 + 131 * 2000 inputs were 3952 too many: two of the large ones went. Then there
-    // were 129 locks more than 4096: the oldest went, which are of the first round (the
-    // locks that are set aside at one block have no order among them).
-    BOOST_CHECK_EQUAL(std::count_if(large.begin(), large.end(), known), 129);
-    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 129);
-    BOOST_CHECK(std::all_of(later.begin() + 1024, later.end(), known));
-    const auto kept{std::find_if(large.begin(), large.end(), known)};
-    BOOST_REQUIRE(kept != large.end());
-    BOOST_CHECK(isman.AttachISLockToTx(kept->tx) == kept->islock);
-    BOOST_CHECK(isman.AttachISLockToTx(later.back().tx) == later.back().islock);
-    // Many more large ones push out one another, and none of the small ones
     for (int i = 0; i < 300; ++i) large.push_back(waits(2000));
     BOOST_CHECK_EQUAL(set_aside(), 300U);
+    BOOST_CHECK(std::all_of(large.begin(), large.end(), known));
+    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 300);
     BOOST_CHECK(std::all_of(later.begin() + 1024, later.end(), known));
-    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 129);
-    // (129 of them set aside, and the one that was joined above)
-    BOOST_CHECK_EQUAL(std::count_if(large.begin(), large.end(), known), 130);
+    // Its transaction gives a lock its outputs back
+    BOOST_CHECK(joined(large.front()));
+    BOOST_CHECK(joined(later.back()));
+    // A lock that names other outputs than its transaction spends is for nothing
+    Waiting other_outputs{waits(3)};
+    BOOST_CHECK_EQUAL(set_aside(), 1U);
+    const CTransactionRef same_txid{other_outputs.tx};
+    {
+        // (a lock with the transaction's txid and the outputs of another: made by hand)
+        auto islock{std::make_shared<instantsend::InstantSendLock>()};
+        islock->txid = same_txid->GetHash();
+        islock->inputs = {COutPoint{uint256{3}, 1}, COutPoint{uint256{3}, 2}, COutPoint{uint256{3}, 3}};
+        Waiting forged{same_txid, islock, ::SerializeHash(*islock)};
+        isman.AttachISLockToTx(same_txid);
+        isman.AddPendingISLock(forged.hash, forged.islock, /*from=*/0);
+        BOOST_CHECK_EQUAL(set_aside(), 1U);
+        BOOST_CHECK(known(forged));
+        BOOST_CHECK(isman.AttachISLockToTx(same_txid) == nullptr);
+        BOOST_CHECK(!known(forged) && !isman.IsWaitingForTx(same_txid->GetHash()));
+    }
+
+    // A block of the chain spends, for another transaction, an output that a waiting lock
+    // names: when that block is under a ChainLock the lock can never bind, and goes. One in
+    // the queue too. A lock whose own transaction the block holds stays, and so does one
+    // whose output was spent by a block that the ChainLock is not above.
+    CBlockIndex parent, spending, on_another_branch;
+    parent.nHeight = 1000;
+    spending.nHeight = on_another_branch.nHeight = 1001;
+    spending.pprev = on_another_branch.pprev = &parent;
+    const Waiting spent_set_aside{waits(3)};
+    const Waiting spent_beyond_what_is_looked_at{waits(40)};
+    const Waiting mined_itself{waits(2)};
+    const Waiting spent_elsewhere{waits(2)};
+    BOOST_CHECK_EQUAL(set_aside(), 4U);
+    const Waiting spent_in_queue{waits(2)};
+    const auto spending_block{[](const std::vector<COutPoint>& outpoints, const CTransactionRef& with = nullptr) {
+        CBlock block;
+        block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
+        CMutableTransaction other;
+        for (const COutPoint& outpoint : outpoints) other.vin.emplace_back(outpoint);
+        other.vout.emplace_back(1, CScript{} << OP_TRUE);
+        block.vtx.push_back(MakeTransactionRef(other));
+        if (with) block.vtx.push_back(with);
+        return block;
+    }};
+    isman.NoteSpentByBlock(spending_block({spent_set_aside.islock->inputs[2], spent_beyond_what_is_looked_at.islock->inputs[39],
+                                           spent_in_queue.islock->inputs[0]}, mined_itself.tx), &spending);
+    isman.NoteSpentByBlock(spending_block({spent_elsewhere.islock->inputs[0]}), &on_another_branch);
+    BOOST_CHECK(isman.IsWaitingForTx(spent_set_aside.tx->GetHash()) && isman.IsWaitingForTx(spent_in_queue.tx->GetHash()));
+    BOOST_CHECK_EQUAL(isman.ForgetWaitingLocksSpentUnder(&parent), 0U);
+    BOOST_CHECK_EQUAL(isman.ForgetWaitingLocksSpentUnder(&spending), 2U);
+    // (they count as known still, so that they are not taken again; nothing waits for their transactions)
+    BOOST_CHECK(known(spent_set_aside) && !isman.IsWaitingForTx(spent_set_aside.tx->GetHash()));
+    BOOST_CHECK(known(spent_in_queue) && !isman.IsWaitingForTx(spent_in_queue.tx->GetHash()));
+    BOOST_CHECK(isman.AttachISLockToTx(spent_set_aside.tx) == nullptr && isman.AttachISLockToTx(spent_in_queue.tx) == nullptr);
+    BOOST_CHECK(known(spent_beyond_what_is_looked_at) && known(mined_itself) && known(spent_elsewhere));
+    BOOST_CHECK(joined(mined_itself));
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

@@ -2527,8 +2527,10 @@ bool PeerManagerImpl::AlreadyHave(const CInv& inv)
             // masternode would not be able to exploit this to spam the network with specially
             // crafted invalid DSTX-es and potentially cause high load cheaply, because
             // corresponding checks in ProcessMessage won't let it to send DSTX-es too often.
+            // (Not for a lock that was set aside, which happens only with ECDSA retired: a
+            // transaction that was refused since the last block is not fetched again for it.)
             bool fIgnoreRecentRejects = inv.IsMsgDstx() ||
-                                        m_isman.IsWaitingForTx(inv.hash) ||
+                                        m_isman.IsWaitingForTx(inv.hash, /*in_queue=*/true) ||
                                         m_isman.IsLocked(inv.hash);
 
             return (!fIgnoreRecentRejects && m_recent_rejects.contains(inv.hash)) ||
