@@ -268,7 +268,8 @@ struct Params {
     [[nodiscard]] bool Bls24CommitmentPenalises(const LLMQParams& params, int height, int switch_height) const
     {
         if (const auto it{bls24DkgPoSeAfterSwitch.find(params.type)}; it != bls24DkgPoSeAfterSwitch.end()) {
-            return switch_height != 0 && height >= switch_height + it->second;
+            // Not their sum: a network may name any number of blocks, also one that means never
+            return switch_height != 0 && height >= switch_height && height - switch_height >= it->second;
         }
         if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
             return it->second >= 0 && height >= it->second;

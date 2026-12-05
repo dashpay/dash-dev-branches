@@ -184,6 +184,12 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000000, /*switch_height=*/0), false);
         BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 800, /*switch_height=*/0), !params.bls24);
         if (params.bls24) BOOST_CHECK_EQUAL(consensus.Bls24DkgPoSeHeight(params), -1);
+        // The largest number of blocks a network can name means never, at every height
+        consensus.bls24DkgPoSeAfterSwitch[params.type] = std::numeric_limits<int>::max();
+        for (const int height : {800, 1'000'000, std::numeric_limits<int>::max()}) {
+            BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, height, /*switch_height=*/500), false);
+        }
+        consensus.bls24DkgPoSeAfterSwitch[params.type] = 300;
         if (!params.bls24) continue;
         count++;
         // Each has the shape of the type whose name it extends
