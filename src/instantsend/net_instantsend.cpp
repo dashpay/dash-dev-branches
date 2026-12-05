@@ -648,17 +648,29 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
     std::vector<const CBlockIndex*> set_blocks;
     {
         LOCK(::cs_main);
-        const Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        Chainstate& chainstate{m_chainman.ActiveChainstate()};
         const CBlockIndex* tip{chainstate.m_chain.Tip()};
         if (tip != nullptr) {
             int floor_height{std::max(0, tip->nHeight - Params().GetConsensus().nInstantSendKeepLock)};
+            // A chainstate that began with a UTXO snapshot disconnects no block at or below
+            // its base and has no list below it: what stood there stands
+            if (const CBlockIndex* base{chainstate.SnapshotBase()}; base != nullptr) {
+                floor_height = std::max(floor_height, base->nHeight);
+            }
             for (const CBlockIndex* index{tip}; index != nullptr && index->nHeight > floor_height; index = index->pprev) {
                 if (m_chainlocks.HasChainLock(index->nHeight, index->GetBlockHash())) {
                     floor_height = index->nHeight;
                     break;
                 }
             }
+            const auto has_address_at_tip{chainstate.m_special_tx.LockedCollateralFilter(tip)};
+            const CCoinsViewCache& coins{chainstate.CoinsTip()};
             for (const COutPoint& outpoint : islock.inputs) {
+                // An address is never taken from a coin that is unspent: one that is there and
+                // has none at the tip had none below it either. That is every input of nearly
+                // every lock, and the lists below the tip are read for none of them.
+                const bool at_tip{has_address_at_tip && has_address_at_tip(outpoint)};
+                if (!at_tip && coins.HaveCoin(outpoint)) continue;
                 bool set_below_floor{false};
                 const CBlockIndex* set_block{
                     chainstate.m_special_tx.FindWithdrawalAddressSetBlock(outpoint, tip, floor_height, set_below_floor)};

@@ -1181,6 +1181,10 @@ const CBlockIndex* CSpecialTxProcessor::FindWithdrawalAddressSetBlock(const COut
         if (last->pprev == nullptr || last->nHeight <= floor_height) return nullptr;
         last = last->pprev;
     }
+    if (last->nHeight <= floor_height) {
+        set_below_floor = true;
+        return nullptr;
+    }
     const CBlockIndex* set_block{last};
     while (set_block->pprev != nullptr && set_block->nHeight - 1 > floor_height && has_address(set_block->pprev)) {
         set_block = set_block->pprev;

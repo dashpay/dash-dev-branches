@@ -25,6 +25,7 @@
 #include <limits>
 
 #ifndef WIN32
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -326,18 +327,26 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         // judged by what was opened. The node's operator may keep a seed behind a link (a
         // mounted secret is one) and answers for who can read it.
         const bool for_rpc{caller == SeedCaller::RPC};
-        struct stat info;
-        if (for_rpc && (stat(fs::PathToString(seed_dir).c_str(), &info) != 0 || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
-            error = strprintf("the seed directory %s must exist and be writable by its owner only",
-                              fs::PathToString(seed_dir));
-            return std::nullopt;
-        }
         // (O_NONBLOCK: a FIFO of that name does not hold the caller)
-        const int fd{open(fs::PathToString(path).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (for_rpc ? O_NOFOLLOW : 0))};
+        constexpr int FLAGS{O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY};
+        int fd{-1};
+        struct stat info;
+        if (for_rpc) {
+            const int dir_fd{open(fs::PathToString(seed_dir).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+            const bool dir_ok{dir_fd >= 0 && fstat(dir_fd, &info) == 0 && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0};
+            if (dir_ok) fd = openat(dir_fd, name.c_str(), FLAGS | O_NOFOLLOW);
+            if (dir_fd >= 0) close(dir_fd);
+            if (!dir_ok) {
+                error = strprintf("the seed directory %s must exist and be writable by its owner only",
+                                  fs::PathToString(seed_dir));
+                return std::nullopt;
+            }
+        } else {
+            fd = open(fs::PathToString(path).c_str(), FLAGS);
+        }
         if (fd < 0) return refuse("is not a regular file");
-        const bool regular{fstat(fd, &info) == 0 && S_ISREG(info.st_mode)};
         const char* fault{nullptr};
-        if (!regular) {
+        if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
             fault = "is not a regular file";
         } else if (for_rpc && info.st_nlink != 1) {
             fault = "has another name (a hard link)";
@@ -346,12 +355,16 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         } else if (for_rpc && (info.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
             fault = "is accessible to its group or to others (chmod 600)";
         }
-        if (fault == nullptr) {
-            ssize_t got;
-            while (size < buffer.size() && (got = read(fd, buffer.data() + size, buffer.size() - size)) > 0) {
+        while (fault == nullptr && size < buffer.size()) {
+            const ssize_t got{read(fd, buffer.data() + size, buffer.size() - size)};
+            if (got > 0) {
                 size += static_cast<size_t>(got);
+            } else if (got == 0) {
+                at_end = true;
+                break;
+            } else if (errno != EINTR) {
+                fault = "could not be read";
             }
-            at_end = size < buffer.size();
         }
         close(fd);
         if (fault != nullptr) {

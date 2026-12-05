@@ -55,13 +55,13 @@ class VoteSender(P2PInterface):
     def __init__(self):
         super().__init__()
         self.objects_asked = []
-        self.votes_asked = set()
+        self.votes_asked = []
 
     def on_govsync(self, message):
         self.objects_asked.append(message.hash)
 
     def on_getdata(self, message):
-        self.votes_asked.update(inv.hash for inv in message.inv if inv.type == MSG_GOVERNANCE_OBJECT_VOTE)
+        self.votes_asked.extend(inv.hash for inv in message.inv if inv.type == MSG_GOVERNANCE_OBJECT_VOTE)
 
 
 class PqmnOrphanVotesTest(DashTestFramework):
@@ -91,8 +91,9 @@ class PqmnOrphanVotesTest(DashTestFramework):
 
     def kept(self, peer, vote, inv_hash, parent):
         """Whether the node keeps the vote: it then asks for the object the vote is for"""
+        asked_before = peer.votes_asked.count(inv_hash)
         peer.send_message(msg_inv([CInv(MSG_GOVERNANCE_OBJECT_VOTE, inv_hash)]))
-        self.wait_until(lambda: inv_hash in peer.votes_asked, timeout=30)
+        self.wait_until(lambda: peer.votes_asked.count(inv_hash) > asked_before, timeout=30)
         peer.send_message(msg_govobjvote(vote))
         peer.sync_with_ping()
         return parent in peer.objects_asked
@@ -116,7 +117,12 @@ class PqmnOrphanVotesTest(DashTestFramework):
         self.log.info("A peer sends a month-old vote of a masternode's voting key for each place of the key's share: all are kept")
         month_ago = self.mocktime - 30 * 24 * 3600
         for i in range(SHARE):
-            assert self.kept(peer, *self.vote_of(mn, key, month_ago + 10 + i))
+            newest = self.vote_of(mn, key, month_ago + 10 + i)
+            assert self.kept(peer, *newest)
+
+        self.log.info("A vote that is in the share already, sent again, moves nothing out of it")
+        self.kept(peer, *newest)
+        assert not self.kept(peer, *self.vote_of(mn, key, month_ago + 5))  # the share is still full, and this is older than all of it
 
         self.log.info("A vote the key signs now takes the place of the oldest of them, and an older one gets none")
         assert self.kept(peer, *self.vote_of(mn, key, self.mocktime))

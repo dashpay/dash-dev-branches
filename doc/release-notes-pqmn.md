@@ -96,8 +96,8 @@ Seeds:
   the node's seed directory (`pqseeds` in the data directory of the network, or `-pqseeddir`).
   The name is a file name and nothing else: no path, no `..`. On Linux and macOS the file
   must be a regular file with one name (no link of either kind), must belong to the user the
-  node runs as and be readable by nobody else (`chmod 600`), and the directory must be
-  writable by its owner only (`chmod 700`): a seed that others can read, or a directory in
+  node runs as and be accessible to nobody else (`chmod 600`), and the directory must not be
+  writable by its group or by others (`chmod 700` or `755`): a seed that others can read, or a directory in
   which others can put a file, is refused with the reason. `-masternodepqkey` in the node's
   own configuration also takes `file:<absolute path>`, and a file it names in either form
   may be a link and have other permissions (a mounted secret is a link that belongs to

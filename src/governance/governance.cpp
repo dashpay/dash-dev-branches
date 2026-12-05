@@ -66,9 +66,18 @@ bool IsLatticeSigned(const CGovernanceVote& vote) { return vote.GetSignatureSize
 bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, const CDeterministicMNList& tip_mn_list,
                       const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
 {
-    if (IsLatticeSigned(orphan_vote.vote)) {
+    const auto& parent = orphan_vote.vote.GetParentHash();
+    if (const auto cached{cache.Find(parent, orphan_vote)}) {
+        // Only an unexpired vote that still verifies against the current key may suppress a new one
+        const bool usable{cached->expiration >= Now<NodeSeconds>() &&
+                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote), pq_keys)};
+        if (usable && cached->vote.GetTimestamp() >= orphan_vote.vote.GetTimestamp()) return false;
+        // (it takes the place of the vote it supersedes, in the same share)
+        cache.Erase(parent, *cached);
+    } else if (IsLatticeSigned(orphan_vote.vote)) {
         // A share that is full keeps its newest votes: whoever sends a key's old votes again
-        // (anyone can, they are signed) takes no room from a vote the key signs now
+        // (anyone can, they are signed) takes no room from a vote the key signs now. A vote
+        // that is in the cache already was answered above and moves nothing here.
         const bool by_voting_key{UsesVotingKey(orphan_vote.vote)};
         size_t of_key{0};
         const auto& items{cache.GetItemList()};
@@ -86,14 +95,6 @@ bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, con
             const governance::OrphanVote oldest_vote{oldest->value};
             cache.Erase(oldest_parent, oldest_vote);
         }
-    }
-    const auto& parent = orphan_vote.vote.GetParentHash();
-    if (const auto cached{cache.Find(parent, orphan_vote)}) {
-        // Only an unexpired vote that still verifies against the current key may suppress a new one
-        const bool usable{cached->expiration >= Now<NodeSeconds>() &&
-                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote), pq_keys)};
-        if (usable && cached->vote.GetTimestamp() >= orphan_vote.vote.GetTimestamp()) return false;
-        cache.Erase(parent, *cached);
     }
     return cache.Insert(parent, orphan_vote);
 }
