@@ -83,12 +83,49 @@ FUZZ_TARGET(pqmn_verify)
     FuzzedDataProvider provider{buffer.data(), buffer.size()};
     const auto role{provider.PickValueInArray({pqmn::Role::OWNER, pqmn::Role::VOTING, pqmn::Role::OPERATOR})};
     const uint256 message{ConsumeUInt256(provider)};
-    // A key and a signature of the right sizes, so that the verifier itself reads them
-    std::vector<uint8_t> pubkey{provider.ConsumeBytes<uint8_t>(pqmn::RolePubKeySize(role))};
-    pubkey.resize(pqmn::RolePubKeySize(role));
-    std::vector<uint8_t> sig{provider.ConsumeRemainingBytes<uint8_t>()};
-    sig.resize(pqmn::RoleSigSize(role));
-    (void)pqmn::Verify(role, pubkey, message, sig);
+    if (provider.ConsumeBool()) {
+        // A key and a signature of the right sizes that nobody made: the verifier reads them and
+        // refuses at its first check
+        std::vector<uint8_t> pubkey{provider.ConsumeBytes<uint8_t>(pqmn::RolePubKeySize(role))};
+        pubkey.resize(pqmn::RolePubKeySize(role));
+        std::vector<uint8_t> sig{provider.ConsumeRemainingBytes<uint8_t>()};
+        sig.resize(pqmn::RoleSigSize(role));
+        (void)pqmn::Verify(role, pubkey, message, sig);
+        return;
+    }
+    // A signature that is valid, and then changed in a few places: this is what reaches the
+    // verifier's later checks (the hint, the norm of the response, the challenge)
+    std::vector<uint8_t> seed{provider.ConsumeBytes<uint8_t>(32)};
+    seed.resize(32);
+    const auto key{pqmn::CSecretKey::FromSeed(role, seed)};
+    assert(key.has_value());
+    std::vector<uint8_t> pubkey{key->PubKey()};
+    std::vector<uint8_t> sig;
+    assert(key->Sign(message, sig));
+    assert(pqmn::Verify(role, pubkey, message, sig));
+
+    const std::vector<uint8_t> valid_sig{sig};
+    const std::vector<uint8_t> valid_pubkey{pubkey};
+    uint256 changed_message{message};
+    LIMITED_WHILE(provider.remaining_bytes() > 0, 16)
+    {
+        const uint8_t mask{provider.ConsumeIntegral<uint8_t>()};
+        switch (provider.ConsumeIntegralInRange<int>(0, 2)) {
+        case 0:
+            sig[provider.ConsumeIntegralInRange<size_t>(0, sig.size() - 1)] ^= mask;
+            break;
+        case 1:
+            pubkey[provider.ConsumeIntegralInRange<size_t>(0, pubkey.size() - 1)] ^= mask;
+            break;
+        case 2:
+            changed_message.data()[provider.ConsumeIntegralInRange<size_t>(0, uint256::size() - 1)] ^= mask;
+            break;
+        }
+    }
+    const bool verified{pqmn::Verify(role, pubkey, changed_message, sig)};
+    // One signature is valid for a key and a message, and no other encoding of it is
+    if (verified) assert(sig == valid_sig && pubkey == valid_pubkey && changed_message == message);
+    if (sig == valid_sig && pubkey == valid_pubkey && changed_message == message) assert(verified);
 }
 
 FUZZ_TARGET(pqmn_provider_payloads)
