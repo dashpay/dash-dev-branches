@@ -846,6 +846,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         funder.lockunspent(True)
         for part in (fundings[:17], fundings[17:34], fundings[34:]):
             self.generateblock(node, self.dest, part, sync_fun=self.no_op)
+        # (a wallet that has not heard of the node's tip yet signs without a state, and these blocks are large)
+        node.syncwithvalidationinterfacequeue()
+        self.wait_until(lambda: "stateful_waiting" not in big_wallet.pqgetwalletinfo())
         long_outputs = long_outputs[:451]
         raw = big_wallet.createrawtransaction([big_coins[0]] + long_outputs, {self.dest: Decimal("2.19")})
         large = big_wallet.signrawtransactionwithwallet(raw)["hex"]
