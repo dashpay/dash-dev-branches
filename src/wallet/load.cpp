@@ -157,6 +157,7 @@ void StartWallets(WalletContext& context)
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
     context.scheduler->scheduleEvery([&context] { MaybeSweepReusedPQCoins(context); }, 2s);
+    context.scheduler->scheduleEvery([&context] { MaybeScanForPQStatefulKeys(context); }, 1min);
 }
 
 void FlushWallets(WalletContext& context)

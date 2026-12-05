@@ -64,6 +64,7 @@
 #include <util/result.h>
 #include <util/strencodings.h>
 #include <util/string.h>
+#include <util/thread.h>
 #include <util/time.h>
 #include <util/translation.h>
 #ifdef USE_BDB
@@ -206,6 +207,7 @@ bool RemoveWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet
     interfaces::Chain& chain = wallet->chain();
     std::string name = wallet->GetName();
     WITH_LOCK(wallet->cs_wallet, wallet->WriteBestBlock());
+    wallet->StopPQStatefulScan();
     wallet->LeavePQSignatureLedger();
 
     // Unregister with the validation interface which also drops shared pointers.
@@ -2636,6 +2638,38 @@ bool CWallet::ScanForPQStatefulKeys()
     if (!reserver.reserve()) return false;
     WalletLogPrintf("Looking through the chain from block %d on for the post-quantum addresses made after stateful signing was turned on\n", start_height);
     return ScanForWalletTransactions(start_hash, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false).status == ScanResult::SUCCESS;
+}
+
+void CWallet::MaybeStartPQStatefulScan()
+{
+    if (!HaveChain() || IsScanning() || !chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) return;
+    if (m_pq_scan_running.exchange(true)) return;
+    if (WITH_LOCK(cs_wallet, return !m_pq_spk_man || m_pq_spk_man->KeysWaitingForScan().empty())) {
+        m_pq_scan_running = false;
+        return;
+    }
+    // (the one before has ended, or the flag would not have been free)
+    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
+    m_pq_scan_thread = std::thread{&util::TraceThread, "pqscan", [this] {
+        ScanForPQStatefulKeys();
+        m_pq_scan_running = false;
+    }};
+}
+
+void CWallet::StopPQStatefulScan()
+{
+    // (a scan that starts takes back an abort that came before it started)
+    while (m_pq_scan_running) {
+        AbortRescan();
+        UninterruptibleSleep(10ms);
+    }
+    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
+}
+
+void MaybeScanForPQStatefulKeys(WalletContext& context)
+{
+    if (!context.args->GetBoolArg("-pqautoscan", true)) return;
+    for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) pwallet->MaybeStartPQStatefulScan();
 }
 
 bool CWallet::CanTxBeResent(const CWalletTx& wtx) const

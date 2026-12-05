@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <thread>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -550,6 +551,9 @@ private:
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
     //! How far this wallet has read what the node recorded of signatures under named keys
     uint64_t m_pq_ledger_sequence GUARDED_BY(cs_wallet){0};
+    //! The scan that MaybeStartPQStatefulScan started, and whether it still runs
+    std::thread m_pq_scan_thread;
+    std::atomic<bool> m_pq_scan_running{false};
     //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
     //! of them: all of them once the wallet is loaded.
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
@@ -672,6 +676,7 @@ public:
     {
         // Should not have slots connected at this point.
         assert(NotifyUnload.empty());
+        StopPQStatefulScan();
     }
 
     /** Interface to assert chain access */
@@ -967,6 +972,15 @@ public:
     std::optional<std::string> PQCannotSignReason(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Runs that scan, to the tip. False if there is nothing to scan, another scan runs, or it did not complete. */
     bool ScanForPQStatefulKeys();
+    /**
+     * Starts that scan in a thread of its own if keys wait for it, no scan runs, and the node
+     * has an index of block filters, with which the scan reads a filter for a block and only
+     * the blocks that match. Without the index it would read every block, which is left to
+     * the user (rescanblockchain).
+     */
+    void MaybeStartPQStatefulScan();
+    /** Stops such a scan and waits for its thread: the wallet is being unloaded. */
+    void StopPQStatefulScan();
     /** Set the next time this wallet should resend transactions to 1-3hours from now, ~2 hours on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
     /** Return true if all conditions for periodically resending transactions are met. */
@@ -1489,6 +1503,9 @@ public:
  * their transactions. Actual rebroadcast schedule is managed by the wallets themselves.
  */
 void MaybeResendWalletTxs(WalletContext& context);
+
+/** Called periodically by the schedule thread: each wallet whose post-quantum keys wait for a scan starts it, if the node has an index of block filters. */
+void MaybeScanForPQStatefulKeys(WalletContext& context);
 
 /** RAII object to check and reserve a wallet rescan */
 class WalletRescanReserver

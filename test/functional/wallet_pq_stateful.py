@@ -117,7 +117,8 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.num_nodes = 3
         # The third node prunes, to have a wallet it cannot load
         # and the second has an index of block filters, with which a wallet scans by itself
-        self.extra_args = [PQ_ARGS, PQ_ARGS + ["-blockfilterindex=1"], PQ_ARGS + ["-prune=1", "-fastprune", "-txindex=0"]]
+        # (the second node's wallets look through the chain when they are loaded or asked to, and not by themselves, until the last part)
+        self.extra_args = [PQ_ARGS, PQ_ARGS + ["-blockfilterindex=1", "-pqautoscan=0"], PQ_ARGS + ["-prune=1", "-fastprune", "-txindex=0"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -1679,6 +1680,34 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             assert f'Wallet "twin": Two different messages were signed with SHRINCS state 0 of {twin_address}' in told
             n.stderr.seek(0)
             n.stderr.truncate()
+
+        self.a_wallet_looks_through_the_chain_by_itself(node, other)
+
+    def a_wallet_looks_through_the_chain_by_itself(self, node, other):
+        self.log.info("With an index of block filters a wallet looks through the chain for its late addresses by itself, within a minute: no load and no call")
+        for name in other.listwallets():
+            other.unloadwallet(name)
+        self.restart_node(1, extra_args=PQ_ARGS + ["-blockfilterindex=1"])
+        self.connect_nodes(0, 1)
+        self.connect_nodes(1, 2)
+        ready = 5  # (-pqkeypool, its default)
+        own = self.stateful_wallet(other, "scansitself")
+        self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
+        scans = other.debug_log_path.read_text().count("fast variant using block filters")
+        addresses = [own.pqgetnewaddress() for _ in range(4 * ready)]
+        coins = [self.fund(address, 1, sync=False)[0] for address in addresses]
+        self.generate(node, 1, sync_fun=lambda: self.sync_blocks(self.nodes[:2]))
+        self.filters_synced(other)
+        # (the scheduler would get there within a minute: it is moved forward)
+        other.mockscheduler(61)
+        self.wait_until(lambda: "stateful_scan_waiting" not in own.pqgetwalletinfo(), timeout=120)
+        assert_greater_than(other.debug_log_path.read_text().count("fast variant using block filters"), scans)
+        sizes = [len(shrincs_signature(other, self.spend(own, coin))) for coin in coins]
+        stateless = sum(1 for size in sizes if size > SHRINCS_LAST_STATEFUL_SIG)
+        self.log.info(f"RESULT scansitself: {len(coins)} addresses, {ready} ready: after the scan that the wallet runs by itself "
+                      f"{stateless} of {len(coins)} payments sign without a state ({sum(sizes)} bytes of signatures, {sum(sizes) // len(coins)} for a payment)")
+        assert_equal(stateless, 0)
+        own.unloadwallet()
 
 
 if __name__ == '__main__':
