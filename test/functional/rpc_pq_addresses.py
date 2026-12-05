@@ -16,6 +16,7 @@ may end the node, which the address index RPCs once did.
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import time
@@ -118,6 +119,10 @@ class PQAddressRPCTest(BitcoinTestFramework):
             # Whatever the answer was, the node is there to give the next one
             assert_equal(node.getblockcount(), node.getblockcount())
         return results
+
+    def wallet_file(self, node, name):
+        """The file of a wallet of this node, which is in the directory for wallets if the node has one."""
+        return next(path for path in (base / name / "wallet.dat" for base in (node.wallets_path, node.chain_path)) if path.exists())
 
     def run_test(self):
         dormant, active, indexed = self.nodes
@@ -307,6 +312,34 @@ class PQAddressRPCTest(BitcoinTestFramework):
         avoids.sendtoaddress(address=funder.getnewaddress(), amount=8, avoid_reuse=False)
         assert sum(u["amount"] for u in avoids.listunspent(0) if u.get("address") == paid_twice) < 6
         avoids.unloadwallet()
+
+        self.log.info("A wallet file with copies of a key's record at indexes no wallet reaches is loaded without them, and a payment to the key's address is taken as any other")
+        active.createwallet("farindex")
+        damaged = active.get_wallet_rpc("farindex")
+        address = damaged.pqgetnewaddress()
+        damaged.unloadwallet()
+        prefix = b"\x05pqkey"
+        database = sqlite3.connect(self.wallet_file(active, "farindex"))
+        try:
+            key_records = [(bytes(key), bytes(value)) for key, value in database.execute("SELECT key, value FROM main") if bytes(key).startswith(prefix)]
+            first_key, first_record = next((key, value) for key, value in key_records if key[len(prefix) + 1:] == bytes(4))
+            for index in (2**32 - 1, 2**31):
+                database.execute("INSERT INTO main (key, value) VALUES (?, ?)", (first_key[:len(prefix) + 1] + index.to_bytes(4, "little"), first_record))
+            database.commit()
+        finally:
+            database.close()
+        with active.assert_debug_log([f"address {2**32 - 1}: no wallet has that many addresses", f"address {2**31}: no wallet has that many addresses"]):
+            active.loadwallet("farindex")
+        funder.sendtoaddress(address, 1)
+        # The wallet goes through the payment and answers: it does not count up to an index that is not there
+        self.wait_until(lambda: damaged.getbalances()["mine"]["untrusted_pending"] == 1, timeout=30)
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal(damaged.getbalance(), 1)
+        # and the coin is with the record that signs for it
+        (coin,) = damaged.listunspent()
+        assert damaged.signrawtransactionwithwallet(damaged.createrawtransaction([coin], {funder.getnewaddress(): Decimal("0.999")}))["complete"]
+        assert_equal(damaged.pqgetnewaddress() == address, False)
+        damaged.unloadwallet()
 
 
 if __name__ == '__main__':

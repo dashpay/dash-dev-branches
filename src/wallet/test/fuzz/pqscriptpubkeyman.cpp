@@ -16,6 +16,8 @@
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
 
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -47,7 +49,10 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     LIMITED_WHILE(provider.ConsumeBool(), 30)
     {
         const auto type{static_cast<PQAddressType>(provider.ConsumeIntegral<uint8_t>())};
-        const uint32_t index{provider.ConsumeIntegralInRange<uint32_t>(0, 4)};
+        // Mostly the first few, where records meet each other, and the ends of what an index can be
+        const uint32_t index{provider.ConsumeBool() ? provider.ConsumeIntegralInRange<uint32_t>(0, 4)
+                                                    : provider.PickValueInArray<uint32_t>({PQ_MAX_KEY_INDEX - 1, PQ_MAX_KEY_INDEX, PQ_MAX_KEY_INDEX + 1,
+                                                                                           std::numeric_limits<uint32_t>::max() - 1, std::numeric_limits<uint32_t>::max()})};
         CallOneOf(
             provider,
             [&] {

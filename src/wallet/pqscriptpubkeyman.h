@@ -44,6 +44,9 @@ std::string FormatPQAddressType(PQAddressType type);
 
 /** How many unused addresses of a type in use are kept ready, as a locked wallet cannot derive more. */
 inline constexpr unsigned int DEFAULT_PQ_KEYPOOL_SIZE{5};
+//! The last index a key of an address type can have. No wallet comes near it: a record beyond
+//! it in a wallet file was not written by this software, and is not taken.
+inline constexpr uint32_t PQ_MAX_KEY_INDEX{0x7fffffff};
 /** The unbalanced tree depth of the wallet's SHRINCS keys: 256 stateful signatures per key. */
 inline constexpr uint8_t PQ_WALLET_SHRINCS_DEPTH{255};
 /**

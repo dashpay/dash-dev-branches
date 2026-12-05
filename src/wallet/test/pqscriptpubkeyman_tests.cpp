@@ -34,6 +34,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1760,6 +1761,58 @@ BOOST_AUTO_TEST_CASE(malformed_records_are_not_loaded)
     Spend spend{loaded.man, dest};
     BOOST_CHECK(spend.Verifies());
     BOOST_CHECK_EQUAL(spend.LargestSignature(), shrincs::STATELESS_SIG_SIZE + 1);
+}
+
+BOOST_AUTO_TEST_CASE(a_record_at_an_index_no_wallet_reaches_is_not_loaded)
+{
+    // Whoever can write a wallet file can put a copy of a key's record at any index. At the
+    // last index a 32-bit number has, the loop that marks the addresses up to one that
+    // received coins never ended: it held the wallet's locks on the thread that tells every
+    // wallet of blocks, and the node stopped connecting blocks (review 9).
+    TestWallet w{m_node.chain.get(), 8, false};
+    const CTxDestination dest{w.NewAddress(PQAddressType::SHRINCS)};
+    const CScript script{GetScriptForDestination(dest)};
+    PQKeyRecord record;
+    BOOST_REQUIRE(w.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(PQAddressType::SHRINCS), uint32_t{0})), record));
+    const size_t keys{w.man.ListAddresses().size()};
+
+    // Beyond the last index a key can have, a record is left out: the script stays with the
+    // record that can sign for it, and the wallet is as it was
+    for (const uint32_t index : {std::numeric_limits<uint32_t>::max(), PQ_MAX_KEY_INDEX + 1}) {
+        TestWallet loaded{m_node.chain.get(), 8, false, w.Records(), w.permit_dir};
+        loaded.man.LoadKey(PQAddressType::SHRINCS, index, record);
+        loaded.man.LoadState(PQAddressType::SHRINCS, index, PQKeyState{});
+        BOOST_CHECK_EQUAL(loaded.man.ListAddresses().size(), keys);
+        BOOST_CHECK_EQUAL(loaded.Info(dest).index, 0U);
+        WalletBatch batch{loaded.wallet.GetDatabase()};
+        BOOST_CHECK(loaded.man.MarkUnusedAddresses(batch, script, std::nullopt).empty());
+        BOOST_CHECK(Spend(loaded.man, dest).Verifies());
+        BOOST_CHECK(loaded.NewAddress(PQAddressType::SHRINCS) != dest);
+    }
+
+    // At the last index a key can have, a record is taken, and a payment to its script marks
+    // the addresses between: the keys the wallet has are gone through, not the numbers
+    // between, of which there are two thousand million
+    {
+        TestWallet loaded{m_node.chain.get(), 8, false, w.Records(), w.permit_dir};
+        loaded.man.LoadKey(PQAddressType::SHRINCS, PQ_MAX_KEY_INDEX, record);
+        BOOST_CHECK_EQUAL(loaded.man.ListAddresses().size(), keys + 1);
+        WalletBatch batch{loaded.wallet.GetDatabase()};
+        BOOST_CHECK_EQUAL(loaded.man.MarkUnusedAddresses(batch, script, std::nullopt).size(), keys);
+        // No address is left of that type, and the wallet says so
+        const auto none_left{loaded.man.GetNewPQDestination(PQAddressType::SHRINCS)};
+        BOOST_CHECK(!none_left);
+        BOOST_CHECK(util::ErrorString(none_left).original.find("every post-quantum address of this type") != std::string::npos);
+    }
+
+    // A count of addresses handed out that is beyond every index says that none is left, and no more
+    {
+        TestWallet loaded{m_node.chain.get(), 8, false, w.Records(), w.permit_dir};
+        loaded.man.LoadNextIndex(PQAddressType::SHRINCS, std::numeric_limits<uint32_t>::max());
+        BOOST_CHECK(!loaded.man.GetNewPQDestination(PQAddressType::SHRINCS));
+        BOOST_CHECK(loaded.Info(dest).handed_out);
+        BOOST_CHECK(Spend(loaded.man, dest).Verifies());
+    }
 }
 
 BOOST_AUTO_TEST_CASE(a_key_made_after_the_permission_waits_for_a_scan)

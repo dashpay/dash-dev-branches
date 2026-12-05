@@ -538,6 +538,14 @@ void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
 void PQScriptPubKeyMan::LoadKey(PQAddressType type, uint32_t index, const PQKeyRecord& record)
 {
     LOCK(m_wallet_mutex);
+    if (index > PQ_MAX_KEY_INDEX) {
+        // A script that is this wallet's has its record at the index its keys were made for.
+        // A copy of that record at an index no wallet reaches would take the script from it,
+        // and nothing could be signed for it there: left out, the coins stay with the record
+        // that can sign.
+        LogPrintf("PQScriptPubKeyMan: ignoring a key record for %s address %u: no wallet has that many addresses\n", FormatPQAddressType(type), index);
+        return;
+    }
     Entry entry;
     entry.record = record;
     if (!BuildEntry(entry, type)) {
@@ -552,6 +560,7 @@ void PQScriptPubKeyMan::LoadKey(PQAddressType type, uint32_t index, const PQKeyR
 void PQScriptPubKeyMan::LoadState(PQAddressType type, uint32_t index, const PQKeyState& state)
 {
     LOCK(m_wallet_mutex);
+    if (index > PQ_MAX_KEY_INDEX) return;
     PQKeyState& loaded{m_states[{type, index}]};
     loaded = state;
     // No version writes more than a key has states. A larger number says "none left" and no
@@ -564,12 +573,14 @@ void PQScriptPubKeyMan::LoadState(PQAddressType type, uint32_t index, const PQKe
 void PQScriptPubKeyMan::LoadNextIndex(PQAddressType type, uint32_t next)
 {
     LOCK(m_wallet_mutex);
-    m_next_index[type] = next;
+    // (one past the last index says that none is left)
+    m_next_index[type] = std::min(next, PQ_MAX_KEY_INDEX + 1);
 }
 
 void PQScriptPubKeyMan::LoadUsedState(PQAddressType type, uint32_t index, uint64_t state, const PQUsedState& used)
 {
     LOCK(m_wallet_mutex);
+    if (index > PQ_MAX_KEY_INDEX) return;
     m_used[{type, index}][state] = used;
 }
 
@@ -847,6 +858,11 @@ bool PQScriptPubKeyMan::TopUpType(PQAddressType type, unsigned int count, biling
     const uint32_t next{m_next_index.count(type) ? m_next_index[type] : 0};
     m_names_held_back = true;
     for (uint32_t index = next; ReadyCount(type) < count; ++index) {
+        if (index > PQ_MAX_KEY_INDEX) {
+            error = _("This wallet has made every post-quantum address of this type that it can");
+            SendNames();
+            return false;
+        }
         if (m_entries.count({type, index})) continue;
         if (!GenerateKey(batch, type, index, error)) {
             if (error.empty()) error = _("Failed to generate a post-quantum key");
@@ -961,9 +977,8 @@ std::vector<WalletDestination> PQScriptPubKeyMan::MarkUnusedAddresses(WalletBatc
         EndStateful(strprintf("%s address %u received coins before this wallet handed it out: another wallet holds this seed", FormatPQAddressType(type), index),
                     /*another_signer=*/true);
     }
-    for (uint32_t i = next; i <= index; ++i) {
-        const auto entry_it = m_entries.find({type, i});
-        if (entry_it == m_entries.end()) continue;
+    // (the keys this wallet has between the two, however far apart they are)
+    for (auto entry_it = m_entries.lower_bound({type, next}); entry_it != m_entries.end() && entry_it->first.first == type && entry_it->first.second <= index; ++entry_it) {
         CTxDestination dest;
         ExtractDestination(entry_it->second.script, dest);
         result.push_back({dest, std::nullopt});
