@@ -528,11 +528,19 @@ bool PQScriptPubKeyMan::BuildEntry(Entry& entry, PQAddressType type) const
 
 void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
 {
-    m_scripts.insert_or_assign(entry.script, id);
-    if (!entry.record.shrincs.empty()) m_typed_keys[entry.record.shrincs] = id;
-    if (!entry.record.slhdsa.empty()) m_typed_keys[entry.record.slhdsa] = id;
+    // A wallet makes each key once, so each of these is new. Where a file holds a record a
+    // second time under another index, the lowest index has the script and the keys, in
+    // whatever order the records are read: a copy further up takes nothing over, and a
+    // payment to the address does not carry the wallet's next index up to it.
+    const auto lowest_has{[&id](auto& map, const auto& key) {
+        const auto [it, is_new]{map.try_emplace(key, id)};
+        if (!is_new && id < it->second) it->second = id;
+    }};
+    lowest_has(m_scripts, entry.script);
+    if (!entry.record.shrincs.empty()) lowest_has(m_typed_keys, entry.record.shrincs);
+    if (!entry.record.slhdsa.empty()) lowest_has(m_typed_keys, entry.record.slhdsa);
     if (!entry.record.shrincs.empty()) NameKey(id, entry.record.shrincs);
-    if (!entry.record.ecdsa.empty()) m_ecdsa_keys[CPubKey{entry.record.ecdsa}.GetID()] = id;
+    if (!entry.record.ecdsa.empty()) lowest_has(m_ecdsa_keys, CPubKey{entry.record.ecdsa}.GetID());
 }
 
 void PQScriptPubKeyMan::LoadKey(PQAddressType type, uint32_t index, const PQKeyRecord& record)

@@ -1826,15 +1826,37 @@ BOOST_AUTO_TEST_CASE(a_record_at_an_index_no_wallet_reaches_is_not_loaded)
         BOOST_CHECK(loaded.NewAddress(PQAddressType::SHRINCS) != dest);
     }
 
-    // At the last index a key can have, a record is taken, and a payment to its script marks
-    // the addresses between: the keys the wallet has are gone through, not the numbers
-    // between, of which there are two thousand million
-    {
+    // A copy of the record at an index that a key can have takes nothing over: the lowest
+    // index has the script and the keys, in whatever order the records are read, and a
+    // payment to the address does not carry the wallet's next index up to the copy
+    for (const uint32_t index : {uint32_t{7}, PQ_MAX_KEY_INDEX}) {
         TestWallet loaded{m_node.chain.get(), 8, false, w.Records(), w.permit_dir};
-        loaded.man.LoadKey(PQAddressType::SHRINCS, PQ_MAX_KEY_INDEX, record);
+        loaded.man.LoadKey(PQAddressType::SHRINCS, index, record);
+        BOOST_CHECK_EQUAL(loaded.Info(dest).index, 0U);
+        WalletBatch batch{loaded.wallet.GetDatabase()};
+        BOOST_CHECK(loaded.man.MarkUnusedAddresses(batch, script, std::nullopt).empty());
+        BOOST_CHECK(Spend(loaded.man, dest).Verifies());
+        BOOST_CHECK(loaded.NewAddress(PQAddressType::SHRINCS) != dest);
+
+        TestWallet copy_first{m_node.chain.get(), 8, false};
+        copy_first.man.LoadKey(PQAddressType::SHRINCS, index, record);
+        copy_first.man.LoadKey(PQAddressType::SHRINCS, 0, record);
+        BOOST_CHECK_EQUAL(copy_first.Info(dest).index, 0U);
+    }
+
+    // The record of another key at the last index a key can have is taken, and a payment to
+    // its script marks the addresses between: the keys the wallet has are gone through, not
+    // the numbers between, of which there are two thousand million
+    {
+        TestWallet another{m_node.chain.get(), 9, false};
+        const CScript far_script{GetScriptForDestination(another.NewAddress(PQAddressType::SHRINCS))};
+        PQKeyRecord far_record;
+        BOOST_REQUIRE(another.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(PQAddressType::SHRINCS), uint32_t{0})), far_record));
+        TestWallet loaded{m_node.chain.get(), 8, false, w.Records(), w.permit_dir};
+        loaded.man.LoadKey(PQAddressType::SHRINCS, PQ_MAX_KEY_INDEX, far_record);
         BOOST_CHECK_EQUAL(loaded.man.ListAddresses().size(), keys + 1);
         WalletBatch batch{loaded.wallet.GetDatabase()};
-        BOOST_CHECK_EQUAL(loaded.man.MarkUnusedAddresses(batch, script, std::nullopt).size(), keys);
+        BOOST_CHECK_EQUAL(loaded.man.MarkUnusedAddresses(batch, far_script, std::nullopt).size(), keys);
         // No address is left of that type, and the wallet says so
         const auto none_left{loaded.man.GetNewPQDestination(PQAddressType::SHRINCS)};
         BOOST_CHECK(!none_left);
