@@ -16,7 +16,6 @@ from .blocktools import create_block, create_coinbase
 from .messages import CInv, CTxOut, hash256, msg_inv, msg_tx, ser_string, tx_from_hex, uint256_from_str
 from .p2p import P2PInterface
 from .script import CScript
-from .util import p2p_port
 
 ROLE_OWNER = 1
 ROLE_VOTING = 2
@@ -124,8 +123,9 @@ class NoClockJumpInFlight:
             return
         self.wait_until(lambda: not waiting(), timeout=2, do_assert=False)
         for index, peer in waiting():
-            # the peers that nodes of the framework ask for blocks are the ones they connected to
-            other = next((j for j in range(len(self.nodes)) if peer["addr"].endswith(f":{p2p_port(j)}")), None)
+            # (a node of the framework names itself in what it says of its version, whichever
+            # of the two connected to the other)
+            other = next((j for j in range(len(self.nodes)) if f"(testnode{j})" in peer["subver"]), None)
             if other is not None:
                 self.disconnect_nodes(index, other)
                 self.connect_nodes(index, other)
