@@ -7175,8 +7175,16 @@ bool ChainstateManager::ActivateSnapshot(
         // tripwire proof below its base.
         LOCK(::cs_main);
         const CBlockIndex* base{m_blockman.LookupBlockIndex(base_blockhash)};
-        if (base && GetPQRetirementState(base, *this).pq_active) {
+        // Asked as the witness rule is. Where a signal of the masternodes starts the
+        // deployment, a base whose blocks are not connected yet may have no answer.
+        switch (base ? GetWitnessRule(base, *this) : WitnessRule::INACTIVE) {
+        case WitnessRule::INACTIVE:
+            break;
+        case WitnessRule::ACTIVE:
             LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
+            return false;
+        case WitnessRule::UNKNOWN:
+            LogPrintf("[snapshot] refusing a snapshot: whether post-quantum outputs are active at its base is not known before the blocks below it are connected, and it does not carry the state of the post-quantum tripwire\n");
             return false;
         }
     }
