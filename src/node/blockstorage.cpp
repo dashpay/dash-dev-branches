@@ -922,7 +922,9 @@ bool BlockManager::LoadBlockIndexDB()
             return false;
         }
     }
-    m_block_tree_db->ReadFlag("prunedwitnessfiles", m_have_pruned_witnesses);
+    bool have_pruned_witnesses{false};
+    m_block_tree_db->ReadFlag("prunedwitnessfiles", have_pruned_witnesses);
+    m_have_pruned_witnesses = have_pruned_witnesses;
     m_block_tree_db->ReadFlag("forgotblockdata", m_have_forgotten_block_data);
 
     // Check whether we have ever pruned block & undo files

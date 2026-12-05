@@ -1850,6 +1850,9 @@ void PeerManagerImpl::InitializeNode(CNode& node, ServiceFlags our_services) {
     if (NetPermissions::HasFlag(node.m_permission_flags, NetPermissionFlags::BloomFilter)) {
         our_services = static_cast<ServiceFlags>(our_services | NODE_BLOOM);
     }
+    if (!m_chainman.m_blockman.KeepsAllWitnesses()) {
+        our_services = static_cast<ServiceFlags>(our_services & ~NODE_WITNESS);
+    }
 
     PeerRef peer = std::make_shared<Peer>(nodeid, our_services);
     {

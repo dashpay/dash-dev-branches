@@ -18,6 +18,7 @@
 #include <util/fs.h>
 #include <util/hasher.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -400,7 +401,13 @@ public:
      * files, or built its index from files that lack some. Kept in the block tree database.
      * Such a node is not one that keeps all witnesses (NODE_WITNESS).
      */
-    bool m_have_pruned_witnesses = false;
+    std::atomic<bool> m_have_pruned_witnesses{false};
+    /**
+     * Whether the node has the witnesses of every block it has, and keeps them: what it says to
+     * peers with NODE_WITNESS. Not while it builds its index from files, when it does not know
+     * yet whether those have every witness.
+     */
+    [[nodiscard]] bool KeepsAllWitnesses() const { return GetWitnessPruneDepth() == 0 && !m_have_pruned_witnesses && !fReindex; }
     /** Whether the data of a block was ever given up to have it fetched again. Kept in the block tree database. */
     bool m_have_forgotten_block_data = false;
     void NoteWitnessesDropped() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

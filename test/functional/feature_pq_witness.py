@@ -686,6 +686,33 @@ class PQWitnessTest(BitcoinTestFramework):
         assert_equal((info["pruned"], info["keepwitnesses"]), (True, MIN_BLOCKS_TO_KEEP))
         assert "WITNESS" not in late.getnetworkinfo()["localservicesnames"]
 
+        self.log.info("A node says that it keeps every witness only when it has every witness")
+        # The one that built its index from files that had them all says so again
+        assert "WITNESS" in keeper.getnetworkinfo()["localservicesnames"]
+        assert_equal(keeper.add_p2p_connection(P2PInterface()).nServices & NODE_WITNESS, NODE_WITNESS)
+        # The one that dropped witnesses is told to keep them from now on, and to build its
+        # index again. The files do not have what it dropped, and it finds that out while it
+        # reads them: at no time does it say that it has every witness
+        keep_all = [a for a in self.extra_args[2] if not a.startswith("-prunewitness")]
+        with pruner.assert_debug_log(["bad-witness-missing"], timeout=240):
+            self.restart_node(2, extra_args=keep_all + ["-reindex"])
+        info = pruner.getblockchaininfo()
+        assert_equal((info["keepwitnesses"], info["allwitnesses"]), (0, False))
+        assert "WITNESS" not in pruner.getnetworkinfo()["localservicesnames"]
+        assert_equal(pruner.add_p2p_connection(P2PInterface()).nServices & NODE_WITNESS, 0)
+        # nor after it has fetched them again: it would take another index built from files
+        # that have every one
+        self.connect_nodes(2, 1)
+        self.connect_nodes(2, 0)
+        self.sync_blocks(self.net())
+        self.restart_node(2, extra_args=keep_all)
+        assert_equal(pruner.getblockchaininfo()["allwitnesses"], False)
+        assert "WITNESS" not in pruner.getnetworkinfo()["localservicesnames"]
+        self.restart_node(2, extra_args=keep_all + ["-reindex"])
+        self.wait_until(lambda: pruner.getbestblockhash() == node.getbestblockhash(), timeout=240)
+        assert_equal(pruner.getblockchaininfo()["allwitnesses"], True)
+        assert "WITNESS" in pruner.getnetworkinfo()["localservicesnames"]
+
 
 if __name__ == '__main__':
     PQWitnessTest().main()

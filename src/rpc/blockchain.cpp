@@ -1623,7 +1623,7 @@ RPCHelpMan getblockchaininfo()
     if (IsTxWitnessKnown()) {
         const int keep_witnesses{chainman.m_blockman.GetWitnessPruneDepth()};
         obj.pushKV("keepwitnesses", keep_witnesses);
-        obj.pushKV("allwitnesses", keep_witnesses == 0 && !chainman.m_blockman.m_have_pruned_witnesses);
+        obj.pushKV("allwitnesses", chainman.m_blockman.KeepsAllWitnesses());
     }
     if (chainman.m_blockman.IsPruneMode()) {
         bool has_tip_data = tip.nStatus & BLOCK_HAVE_DATA;

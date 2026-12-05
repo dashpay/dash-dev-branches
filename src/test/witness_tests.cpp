@@ -588,6 +588,20 @@ BOOST_AUTO_TEST_CASE(orphans_are_bounded_as_standard_transactions_are)
     BOOST_CHECK(!legacy.AddTx(MakeTransactionRef(at_limit), /*peer=*/1));
 }
 
+BOOST_FIXTURE_TEST_CASE(a_node_that_builds_its_index_does_not_say_it_keeps_all_witnesses, TestingSetup)
+{
+    node::BlockManager& blockman{m_node.chainman->m_blockman};
+    BOOST_CHECK(blockman.KeepsAllWitnesses());
+    // It does not know what its files have until it has read them
+    node::fReindex = true;
+    BOOST_CHECK(!blockman.KeepsAllWitnesses());
+    node::fReindex = false;
+    BOOST_CHECK(blockman.KeepsAllWitnesses());
+    // and once it has been without a witness it does not say so again
+    WITH_LOCK(::cs_main, blockman.NoteWitnessesDropped());
+    BOOST_CHECK(!blockman.KeepsAllWitnesses());
+}
+
 BOOST_AUTO_TEST_CASE(the_commitment_to_a_witness)
 {
     const std::vector<valtype> stack{valtype(549, 0x44), valtype{1, 2, 3}, valtype{}, valtype{0xd1}};

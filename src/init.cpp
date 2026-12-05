@@ -2466,8 +2466,9 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     } else {
         LogPrintf("Setting NODE_NETWORK on non-prune mode\n");
         nLocalServices = ServiceFlags(nLocalServices | NODE_NETWORK);
-        if (IsTxWitnessKnown() && chainman.m_blockman.GetWitnessPruneDepth() == 0 && !chainman.m_blockman.m_have_pruned_witnesses) {
-            // Said by a node that has every block and has never dropped a witness
+        if (IsTxWitnessKnown() && chainman.m_blockman.GetWitnessPruneDepth() == 0) {
+            // Said by a node that has every block and is to keep every witness, for as long as
+            // it has never been without one: BlockManager::KeepsAllWitnesses()
             nLocalServices = ServiceFlags(nLocalServices | NODE_WITNESS);
         }
     }
