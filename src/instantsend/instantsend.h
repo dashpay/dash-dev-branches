@@ -136,8 +136,9 @@ public:
         const uint256& islockHash, const instantsend::InstantSendLock& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks);
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    /** Whether a transaction other than `txid`, in a block of the chain that has no ChainLock yet, spends the outpoint. */
-    bool IsSpentByUnlockedBlockTx(const COutPoint& outpoint, const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
+    /** The transaction other than `txid` that spends the outpoint in a block of the chain which has no ChainLock yet, and that block. */
+    std::optional<std::pair<const CBlockIndex*, CTransactionRef>> UnlockedBlockTxSpending(const COutPoint& outpoint, const uint256& txid) const
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
 
     bool IsLocked(const uint256& txHash) const;
     bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);

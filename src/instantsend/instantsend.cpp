@@ -416,13 +416,14 @@ std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> CInstant
     return conflicts;
 }
 
-bool CInstantSendManager::IsSpentByUnlockedBlockTx(const COutPoint& outpoint, const uint256& txid) const
+std::optional<std::pair<const CBlockIndex*, CTransactionRef>> CInstantSendManager::UnlockedBlockTxSpending(const COutPoint& outpoint, const uint256& txid) const
 {
     LOCK(cs_nonLocked);
     const auto it{nonLockedTxsByOutpoints.find(outpoint)};
-    if (it == nonLockedTxsByOutpoints.end() || it->second == txid) return false;
+    if (it == nonLockedTxsByOutpoints.end() || it->second == txid) return std::nullopt;
     const auto jt{nonLockedTxs.find(it->second)};
-    return jt != nonLockedTxs.end() && jt->second.pindexMined != nullptr && jt->second.tx != nullptr;
+    if (jt == nonLockedTxs.end() || jt->second.pindexMined == nullptr || jt->second.tx == nullptr) return std::nullopt;
+    return std::pair{jt->second.pindexMined, jt->second.tx};
 }
 
 bool CInstantSendManager::HasTxForLock(const uint256& islockHash) const

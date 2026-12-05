@@ -19,7 +19,9 @@
 #include <llmq/signhash.h>
 #include <llmq/signing.h>
 #include <masternode/sync.h>
+#include <node/blockstorage.h>
 #include <node/interface_ui.h>
+#include <undo.h>
 #include <util/thread.h>
 #include <validation.h>
 
@@ -478,9 +480,12 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     // We only need the ISLOCK from now on to detect conflicts
     TruncateRecoveredSigsForInputs(*islock);
     // With ECDSA retired, a lock that waits for its transaction has no record of what the
-    // transaction rests on, and acts on nothing: no block is held against it. It gets its
-    // record, or not, when the transaction is in the mempool, and acts from then.
-    if (!ecdsa_retired || found_transaction) ResolveBlockConflicts(hash, *islock);
+    // transaction rests on. One that a quorum signed which was formed when the retirement was
+    // already set needs none to be taken at its word, as every lock is before a retirement:
+    // its signers made no lock for a transaction that the retirement makes invalid. Any other
+    // lock acts on nothing until its transaction is here: it may be an old one that binds nothing.
+    const bool at_its_word{!ecdsa_retired || found_transaction || SignedSinceRetirementWasSet(*islock)};
+    if (at_its_word) ResolveBlockConflicts(hash, *islock, /*without_record=*/ecdsa_retired && !found_transaction);
 
     if (found_transaction) {
         RemoveMempoolConflictsForLock(hash, *islock);
@@ -567,15 +572,52 @@ llmq::CInstantSendManager::LockedOutput NetInstantSend::ChainOutputAtTip(const C
     // A block of the chain that is held against a lock spends what the lock names. The lock is
     // judged by the chain as it was before that block, as it is when the block is connected:
     // the output was there, and what kind it was is in the transaction that made it.
-    if (std::find(held_against->inputs.begin(), held_against->inputs.end(), outpoint) == held_against->inputs.end() ||
-        !m_is_manager.IsSpentByUnlockedBlockTx(outpoint, held_against->txid)) {
+    if (std::find(held_against->inputs.begin(), held_against->inputs.end(), outpoint) == held_against->inputs.end()) {
         return llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN;
+    }
+    const auto spender{m_is_manager.UnlockedBlockTxSpending(outpoint, held_against->txid)};
+    if (!spender) return llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN;
+    // The block has it, in what it keeps to be undone with: a node needs no index of
+    // transactions for this, and a node that prunes has the undo data of a block this young
+    if (const auto spent{OutputSpentInBlock(*spender->first, *spender->second, outpoint)}) {
+        return llmq::CInstantSendManager::KindOfLockedOutput(spent->scriptPubKey);
     }
     uint256 block_hash;
     const CTransactionRef made{GetTransaction(nullptr, nullptr, outpoint.hash, block_hash, m_chainman.m_blockman)};
     // Without the transaction the node cannot say, and holds no block against the lock
     if (made == nullptr || block_hash.IsNull() || outpoint.n >= made->vout.size()) return llmq::CInstantSendManager::LockedOutput::OTHER;
     return llmq::CInstantSendManager::KindOfLockedOutput(made->vout[outpoint.n].scriptPubKey);
+}
+
+bool NetInstantSend::SignedSinceRetirementWasSet(const instantsend::InstantSendLock& islock) const
+{
+    // The lock names the first block of the cycle in which its quorum was formed, and a lock
+    // that names another cycle than its quorum's is not taken (ProcessPendingInstantSendLocks).
+    // That block is of this chain, at or after the block from which the retirement counts:
+    // whoever signed for this quorum had that block, and with it the cutoff.
+    LOCK(::cs_main);
+    const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
+    const CBlockIndex* const cycle{m_chainman.m_blockman.LookupBlockIndex(islock.cycleHash)};
+    if (tip == nullptr || cycle == nullptr || !m_chainman.ActiveChain().Contains(cycle)) return false;
+    const auto retirement_height{GetPQRetirementState(tip, m_chainman).retirement_height};
+    return retirement_height.has_value() && cycle->nHeight >= *retirement_height - Params().GetConsensus().nPQRetirementGrace;
+}
+
+std::optional<CTxOut> NetInstantSend::OutputSpentInBlock(const CBlockIndex& index, const CTransaction& spender, const COutPoint& outpoint) const
+{
+    CBlock block;
+    CBlockUndo undo;
+    if (!m_chainman.m_blockman.ReadBlockFromDisk(block, index) || !m_chainman.m_blockman.UndoReadFromDisk(undo, index)) return std::nullopt;
+    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
+        if (block.vtx[i]->GetHash() != spender.GetHash()) continue;
+        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
+        if (coins.size() != block.vtx[i]->vin.size()) return std::nullopt;
+        for (size_t j = 0; j < coins.size(); ++j) {
+            if (block.vtx[i]->vin[j].prevout == outpoint) return coins[j].out;
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_t, uint64_t mempool_sequence)
@@ -741,18 +783,24 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
     HandleFullyConfirmedBlock(pindex);
 }
 
-void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
+void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock, bool without_record)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
     if (conflicts.empty()) return;
     // With ECDSA retired a block is held against a lock only if the lock binds by the rule
     // that the block was judged by when it was connected. A node that holds no block against
     // a lock decides as one that does not have the lock.
-    if (pqsig::IsEcdsaRetiredAtTip() &&
-        m_is_manager.IsVoidAtEcdsaRetirement(islock, [&](const COutPoint& outpoint) { return ChainOutputAtTip(outpoint, &islock); })) {
-        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: binds nothing with ECDSA retired, no block is held against it\n",
-                 __func__, islock.txid.ToString(), islockHash.ToString());
-        return;
+    // (without_record: a lock that waits for its transaction, and is taken at its word for
+    // the quorum that signed it. What the chain shows is asked of it like of any other.)
+    if (pqsig::IsEcdsaRetiredAtTip()) {
+        const auto before_the_block{[&](const COutPoint& outpoint) { return ChainOutputAtTip(outpoint, &islock); }};
+        const bool binds_nothing{without_record ? llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(islock, before_the_block)
+                                                : m_is_manager.IsVoidAtEcdsaRetirement(islock, before_the_block)};
+        if (binds_nothing) {
+            LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: binds nothing with ECDSA retired, no block is held against it\n",
+                     __func__, islock.txid.ToString(), islockHash.ToString());
+            return;
+        }
     }
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block

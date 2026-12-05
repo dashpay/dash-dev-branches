@@ -41,6 +41,8 @@ GRACE = 12
 ANYONE_SCRIPT = bytes([0x52, 0x20]) + TaggedHash("DashPQ/leaf", bytes([0xd0, 1, 0x51]))
 ANYONE_SPEND = bytes(CScript([bytes([0x51]), bytes([0xd1])]))
 REBUILT = 1
+# (with --blockfirst) the node that prunes
+PRUNED = 5
 MSG_ISDLOCK = 31
 # How many blocks a lock waits for its transaction once ECDSA is retired
 LOCK_WAITS = 24
@@ -54,6 +56,28 @@ RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone afte
 NOT_JUDGED_IN_FULL = "was not found void within the limits of the mempool: it stands"
 
 
+class Announcer(P2PInterface):
+    """Announces a transaction and then its lock, as a node of the base version does, and gives what it is asked for"""
+    def __init__(self, tx_hex, lock_hex):
+        super().__init__()
+        self.tx, self.lock = tx_from_hex(tx_hex), from_hex(msg_isdlock(), lock_hex)
+        self.tx.rehash()
+        self.lock_hash = uint256_from_str(hash256(self.lock.serialize()))
+        self.asked_for = []
+
+    def announce(self):
+        self.send_message(msg_inv([CInv(1, self.tx.sha256), CInv(MSG_ISDLOCK, self.lock_hash)]))
+
+    def on_getdata(self, message):
+        for inv in message.inv:
+            if inv.hash == self.tx.sha256:
+                self.asked_for.append("transaction")
+                self.send_message(msg_tx(self.tx))
+            elif inv.hash == self.lock_hash:
+                self.asked_for.append("lock")
+                self.send_message(self.lock)
+
+
 class PQRetiredLocksTest(DashTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser)
@@ -65,6 +89,8 @@ class PQRetiredLocksTest(DashTestFramework):
                             help="A fourth part: after the retirement a node gets a valid payment in a block and its lock afterwards, and is offered a branch without that block")
         parser.add_argument("--package", action="store_true",
                             help="A fifth part: after the retirement a package holds a payment that a lock waits for, between what conflicts with it and what spends from both")
+        parser.add_argument("--blockfirst", action="store_true",
+                            help="A seventh part: a block spends an output, and the lock of another spend of it comes afterwards, in every order with its payment: with ECDSA retired a node does what it does before the retirement")
         parser.add_argument("--waited", action="store_true",
                             help="A sixth part: a lock reaches two nodes at different heights, and its payment both of them later: what they hold does not depend on when each learned of the lock, before the retirement and after it")
 
@@ -79,8 +105,12 @@ class PQRetiredLocksTest(DashTestFramework):
         ]
         # The second node gets no transaction it was not there for: it does not ask for the mempools of the others.
         # One part of the test has a third node that is no masternode.
-        nodes = 8 if "--waited" in sys.argv else 7 if "--latelock" in sys.argv else 6
-        self.set_dash_test_params(nodes, 4, [self.pq_args, self.pq_args + ["-syncmempool=0"]] + [self.pq_args] * (nodes - 2))
+        nodes = 11 if "--blockfirst" in sys.argv else 8 if "--waited" in sys.argv else 7 if "--latelock" in sys.argv else 6
+        args = [self.pq_args, self.pq_args + ["-syncmempool=0"]] + [self.pq_args] * (nodes - 2)
+        if "--blockfirst" in sys.argv:
+            # One of the nodes prunes, and so has no index of transactions
+            args[PRUNED] = self.pq_args + ["-prune=1", "-fastprune", "-txindex=0"]
+        self.set_dash_test_params(nodes, 4, args)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -157,6 +187,8 @@ class PQRetiredLocksTest(DashTestFramework):
             self.a_package_with_a_payment_that_a_lock_waits_for(coins)
         elif self.options.waited:
             self.a_lock_that_waited_longer_at_one_node_than_at_another(coins)
+        elif self.options.blockfirst:
+            self.a_lock_that_comes_after_a_block_that_spent_its_output(coins)
         else:
             self.one_chain_after_the_retirement(coins)
 
@@ -433,9 +465,21 @@ class PQRetiredLocksTest(DashTestFramework):
             assert_equal(n.getrawtransaction(previous, True)["confirmations"], 1)
 
     def cut_off(self, index):
+        # Not the framework's disconnect_nodes: it finds a peer by "testnode1" in its name, which
+        # is in "testnode10" too, and this test runs eleven nodes
+        def peers(n, other):
+            return [peer["id"] for peer in n.getpeerinfo() if "(testnode{})".format(other) in peer["subver"]]
+        n = self.nodes[index]
         for i in range(len(self.nodes)):
-            if i != index:
-                self.disconnect_nodes(index, i)
+            if i == index:
+                continue
+            for peer_id in peers(n, i):
+                try:
+                    n.disconnectnode(nodeid=peer_id)
+                except JSONRPCException as e:
+                    if e.error["code"] != -29:  # RPC_CLIENT_NODE_NOT_CONNECTED
+                        raise
+            self.wait_until(lambda: not peers(n, i) and not peers(self.nodes[i], index), timeout=10)
 
     def without_chainlocks(self, without):
         self.nodes[0].sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800 if without else 0)
@@ -527,7 +571,11 @@ class PQRetiredLocksTest(DashTestFramework):
             for lock in r["locks"]:
                 peer.send_and_ping(from_hex(msg_isdlock(), lock))
             self.bump_mocktime(1)
-            time.sleep(3)
+            time.sleep(2)
+            # And the payments themselves, which a node refuses for the input that the block spent
+            for raw in r["raw"]:
+                peer.send_and_ping(msg_tx(tx_from_hex(raw)))
+            time.sleep(1)
             holder.syncwithvalidationinterfacequeue()
             holder.disconnect_p2ps()
             # No node holds the block against a lock that binds nothing
@@ -689,6 +737,39 @@ class PQRetiredLocksTest(DashTestFramework):
         assert locked["txid"] in node.getblock(node.getbestblockhash())["tx"]
         self.one_chain()
 
+    def send_lock(self, n, lock_hex, txid):
+        taken_up = self.lock_processed(n, txid)
+        peer = n.add_p2p_connection(P2PInterface())
+        peer.send_and_ping(from_hex(msg_isdlock(), lock_hex))
+        self.wait_until(lambda: self.lock_processed(n, txid) > taken_up, timeout=30)
+        n.disconnect_p2ps()
+
+    def locked_payment(self, coin, holders):
+        """A payment that the holders have locked and no miner takes, another spend of its coin, and the lock"""
+        node = self.nodes[0]
+        pay_hex, other_hex = self.spend_again(coin), self.spend_again(coin)
+        pay = node.sendrawtransaction(pay_hex)
+        node.prioritisetransaction(pay, -COIN)
+        self.wait_for_lock_on(holders, pay)
+        return pay, pay_hex, other_hex, node.getislocks([pay])[0]["hex"]
+
+    def is_locked(self, n, txid):
+        try:
+            return n.getrawtransaction(txid, True)["instantlock"]
+        except JSONRPCException:
+            return None
+
+    def announced_by_a_peer(self, n, pay, pay_hex, lock_hex):
+        peer = n.add_p2p_connection(Announcer(pay_hex, lock_hex))
+        peer.announce()
+
+        def arrived():
+            self.bump_mocktime(3)
+            return self.is_locked(n, pay)
+        self.wait_until(arrived, timeout=60)
+        n.disconnect_p2ps()
+        return sorted(peer.asked_for)
+
     def a_lock_that_waited_longer_at_one_node_than_at_another(self, coins):
         """Nothing a node decides about whether a lock binds may depend on when that node learned of the
         lock or of its transaction. A lock whose payment spends post-quantum outputs alone binds after
@@ -717,26 +798,10 @@ class PQRetiredLocksTest(DashTestFramework):
                     self.nodes[index].submitblock(raw)
                     assert_equal(self.nodes[index].getbestblockhash(), block)
 
-        def send_lock(n, lock_hex, txid):
-            taken_up = self.lock_processed(n, txid)
-            peer = n.add_p2p_connection(P2PInterface())
-            peer.send_and_ping(from_hex(msg_isdlock(), lock_hex))
-            self.wait_until(lambda: self.lock_processed(n, txid) > taken_up, timeout=30)
-            n.disconnect_p2ps()
+        send_lock, is_locked = self.send_lock, self.is_locked
 
         def locked_payment(coin):
-            """A payment that the holders have locked and no miner takes, another spend of its coin, and the lock"""
-            pay_hex, other_hex = self.spend_again(coin), self.spend_again(coin)
-            pay = node.sendrawtransaction(pay_hex)
-            node.prioritisetransaction(pay, -COIN)
-            self.wait_for_lock_on(holders, pay)
-            return pay, pay_hex, other_hex, node.getislocks([pay])[0]["hex"]
-
-        def is_locked(n, txid):
-            try:
-                return n.getrawtransaction(txid, True)["instantlock"]
-            except JSONRPCException:
-                return None
+            return self.locked_payment(coin, holders)
 
         def lock_at_two_heights(coin, retired):
             assert_equal(node.getpqinfo()["ecdsa_retired"], retired)
@@ -792,37 +857,7 @@ class PQRetiredLocksTest(DashTestFramework):
         after = lock_at_two_heights(pq_coins[1], retired=True)
         assert_equal(after, before | {"given to a peer that asks": (False, True)})
 
-        class Announcer(P2PInterface):
-            """Announces a transaction and then its lock, as a node of the base version does, and gives what it is asked for"""
-            def __init__(self, tx_hex, lock_hex):
-                super().__init__()
-                self.tx, self.lock = tx_from_hex(tx_hex), from_hex(msg_isdlock(), lock_hex)
-                self.tx.rehash()
-                self.lock_hash = uint256_from_str(hash256(self.lock.serialize()))
-                self.asked_for = []
-
-            def announce(self):
-                self.send_message(msg_inv([CInv(1, self.tx.sha256), CInv(MSG_ISDLOCK, self.lock_hash)]))
-
-            def on_getdata(self, message):
-                for inv in message.inv:
-                    if inv.hash == self.tx.sha256:
-                        self.asked_for.append("transaction")
-                        self.send_message(msg_tx(self.tx))
-                    elif inv.hash == self.lock_hash:
-                        self.asked_for.append("lock")
-                        self.send_message(self.lock)
-
-        def announced_by_a_peer(n, pay, pay_hex, lock_hex):
-            peer = n.add_p2p_connection(Announcer(pay_hex, lock_hex))
-            peer.announce()
-
-            def arrived():
-                self.bump_mocktime(3)
-                return is_locked(n, pay)
-            self.wait_until(arrived, timeout=60)
-            n.disconnect_p2ps()
-            return sorted(peer.asked_for)
+        announced_by_a_peer = self.announced_by_a_peer
 
         self.log.info("The payment comes as a node sends it: announced, and its lock announced right after it")
         a = self.nodes[early]
@@ -875,6 +910,195 @@ class PQRetiredLocksTest(DashTestFramework):
         self.mine(node)
         # One chain, ChainLocked. (The blocks with the other spends were refused by the two nodes
         # and given up by their miner: those are the only refused blocks.)
+        tip = node.getbestblockhash()
+        self.wait_for_chainlocked_block_all_nodes(tip, timeout=60)
+        assert_equal([n.getbestblockhash() for n in self.nodes], [tip] * len(self.nodes))
+        assert_equal(node.getrawmempool(), [])
+
+    def a_lock_that_comes_after_a_block_that_spent_its_output(self, coins):
+        """A block spends an output, and the lock of another spend of it comes afterwards. One node
+        has lock and payment before the block and refuses the block. The others have the block
+        first, or the lock without the payment first, and get the rest in every order.
+
+        Before the retirement the base version's rule is in force: a node gives the block up when
+        the lock comes, without marking it invalid, and has the lock if the payment then enters its
+        mempool. With ECDSA retired the same holds, field by field, for a lock of a quorum that was
+        formed when the retirement was already set: its signers made no lock for a transaction that
+        the retirement makes invalid, so it is taken at its word without its payment. A lock of an
+        older quorum can be one that binds nothing, and acts on nothing until its payment is here."""
+        node = self.nodes[0]
+        first, late, miner, wire, lock_first = 1, 2, 3, 4, 6
+        apart = (first, late, miner, wire, PRUNED, lock_first)
+        block_lock_payment, block_lock_rpc = ("block", "lock", "payment"), ("block", "lock", "payment by RPC")
+        block_lock, block_payment_lock, lock_block_payment = ("block", "lock"), ("block", "payment", "lock"), ("lock", "block", "payment")
+        orders_of = {1: {late: block_lock_payment, wire: block_payment_lock, PRUNED: block_lock_payment, lock_first: lock_block_payment},
+                     2: {late: block_lock_rpc, wire: block_lock, PRUNED: block_payment_lock, lock_first: lock_block_payment}}
+        holders = [node] + [mn.get_node(self) for mn in self.mninfo]
+        for index in apart:
+            force_finish_mnsync(self.nodes[index])
+        pq_coins = [coins[i][1] for i in range(3)]
+        for _ in range(4):
+            address = node.pqgetnewaddress()
+            pq_coins.append(self.coin_of(node.sendtoaddress(address, 3), address))
+        self.mine(node)
+        pq_coins = iter(pq_coins)
+
+        binds = {"locked": True, "has the lock": True, "another spend of the coin": "tx-txlock-conflict", "is before the block": True,
+                 "the block, tried again": "invalid"}
+        without_the_lock = {"locked": None, "has the lock": False, "the block, tried again": "active"}
+        gave_the_block_up = dict(without_the_lock, **{"another spend of the coin": "txn-already-in-mempool", "is before the block": True})
+        kept_the_block = dict(without_the_lock, **{"another spend of the coin": "txn-already-known", "is before the block": False})
+
+        def expected(taken_at_its_word, order):
+            """What a node ends with. taken_at_its_word: the base version's rule, which is also the
+            rule with ECDSA retired for a lock of a quorum formed since the retirement was set."""
+            if not taken_at_its_word:
+                return kept_the_block
+            if order in (block_lock_payment, block_lock_rpc):
+                return binds
+            if order == lock_block_payment:
+                # Nothing makes a node look at a waiting lock again when a block comes
+                return kept_the_block
+            # block_lock: the payment never comes, and the block is back when it is tried again.
+            # block_payment_lock: the payment was refused for its spent input before the lock came,
+            # and the base version does not offer it to the mempool again.
+            return gave_the_block_up
+
+        def held(n, pay, other_hex, parent, blocks):
+            """What a node holds of the payment and its lock, where it is, and what it does with
+            the block when it tries it again (which a node does when the next block comes)"""
+            seen = {"locked": self.is_locked(n, pay), "has the lock": self.has_lock(n, pay),
+                    "another spend of the coin": n.testmempoolaccept([other_hex])[0].get("reject-reason"),
+                    "is before the block": n.getbestblockhash() == parent}
+            n.reconsiderblock(blocks[0])
+            seen["the block, tried again"] = next(tip["status"] for tip in n.getchaintips() if tip["hash"] in blocks)
+            return seen
+
+        def block_then_lock(taken_at_its_word, since_the_retirement_was_set, depth):
+            for index in apart:
+                self.cut_off(index)
+            a, c = self.nodes[first], self.nodes[miner]
+            pay, pay_hex, other_hex, lock_hex = self.locked_payment(next(pq_coins), holders)
+            if since_the_retirement_was_set is not None:
+                info = node.getpqinfo()
+                cycle_height = node.getblock(node.getislocks([pay])[0]["cycleHash"])["height"]
+                assert_equal(cycle_height >= info["retirement_height"] - GRACE, since_the_retirement_was_set)
+            self.send_lock(a, lock_hex, pay)
+            a.sendrawtransaction(pay_hex)
+            self.wait_until(lambda: self.is_locked(a, pay), timeout=30)
+            # A miner that never heard of the payment or its lock takes the other spend, and builds on it
+            other = c.sendrawtransaction(other_hex)
+            self.bump_mocktime(10 * 60 + 1)
+            parent = c.getbestblockhash()
+            blocks = []
+            for _ in range(depth):
+                blocks.append(self.generate(c, 1, sync_fun=self.no_op)[0])
+                self.bump_mocktime(1)
+            assert other in c.getblock(blocks[0])["tx"]
+            raws = [c.getblock(block, 0) for block in blocks]
+            assert_equal(a.submitblock(raws[0]), REFUSED_FOR_A_LOCK)
+            for raw in raws[1:]:
+                a.submitblock(raw)
+            assert_equal(held(a, pay, other_hex, parent, blocks), binds)
+            for index, order in orders_of[depth].items():
+                n = self.nodes[index]
+                label = f"{', '.join(order)}{' (pruning)' if index == PRUNED else ''}"
+                want = expected(taken_at_its_word, order)
+                peer = n.add_p2p_connection(Announcer(pay_hex, lock_hex))
+                # Each is sent when the node has what came before it
+                for which in order:
+                    if which == "block":
+                        for raw in raws:
+                            assert_equal(n.submitblock(raw), None)
+                        assert_equal(n.getbestblockhash(), blocks[-1])
+                    elif which == "lock":
+                        taken_up = self.lock_processed(n, pay)
+                        peer.send_message(peer.lock)
+                        self.wait_until(lambda: self.lock_processed(n, pay) > taken_up, timeout=30)
+                        if order[0] == "block" and order[1] == "lock":
+                            # Whether the node gives the block up for the lock alone
+                            self.wait_until(lambda: n.getbestblockhash() == parent, timeout=10 if taken_at_its_word else 2, do_assert=False)
+                            assert_equal(n.getbestblockhash() == parent, taken_at_its_word)
+                    elif which == "payment":
+                        peer.send_and_ping(msg_tx(peer.tx))
+                    else:
+                        if taken_at_its_word:
+                            assert_equal(n.sendrawtransaction(pay_hex), pay)
+                        else:
+                            assert_raises_rpc_error(-25, "bad-txns-inputs-missingorspent", n.sendrawtransaction, pay_hex)
+                    n.syncwithvalidationinterfacequeue()
+                self.wait_until(lambda: self.is_locked(n, pay), timeout=30 if want["locked"] else 3, do_assert=False)
+                seen = held(n, pay, other_hex, parent, blocks)
+                self.log.info(f"  {depth} deep; {label}: {seen}")
+                assert_equal(seen, want)
+                n.disconnect_p2ps()
+            # One chain again: the miner gives its blocks up, and the payment is mined
+            for index in apart:
+                self.reconnect(index)
+            c.invalidateblock(blocks[0])
+            node.prioritisetransaction(pay, COIN)
+            self.bump_mocktime(1)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            assert_equal(len(set(n.getbestblockhash() for n in self.nodes)), 1)
+
+        def restarted_after_the_block():
+            for index in apart:
+                self.cut_off(index)
+            n, c = self.nodes[late], self.nodes[miner]
+            pay, pay_hex, other_hex, lock_hex = self.locked_payment(next(pq_coins), holders)
+            c.sendrawtransaction(other_hex)
+            self.bump_mocktime(10 * 60 + 1)
+            parent = c.getbestblockhash()
+            block = self.generate(c, 1, sync_fun=self.no_op)[0]
+            assert_equal(n.submitblock(c.getblock(block, 0)), None)
+            # (what the node has of the chain is on disk before it stops)
+            n.gettxoutsetinfo()
+            self.restart_node(late, extra_args=self.pq_args + ["-syncmempool=0"])
+            force_finish_mnsync(n)
+            assert_equal(n.getbestblockhash(), block)
+            peer = n.add_p2p_connection(Announcer(pay_hex, lock_hex))
+            taken_up = self.lock_processed(n, pay)
+            peer.send_message(peer.lock)
+            self.wait_until(lambda: self.lock_processed(n, pay) > taken_up, timeout=30)
+            peer.send_and_ping(msg_tx(peer.tx))
+            n.syncwithvalidationinterfacequeue()
+            time.sleep(2)
+            seen = held(n, pay, other_hex, parent, [block])
+            n.disconnect_p2ps()
+            for index in apart:
+                self.reconnect(index)
+            c.invalidateblock(block)
+            node.prioritisetransaction(pay, COIN)
+            self.bump_mocktime(1)
+            self.generate(node, 1, sync_fun=self.sync_blocks)
+            self.log.info(f"  a node restarted after the block: {seen}")
+            # Which blocks spent what, for other transactions than a lock's, a node knows of the
+            # blocks it has connected since it started: it holds nothing against this one.
+            # (It does not have the block's transactions at hand either, after its start.)
+            assert_equal(seen, dict(kept_the_block, **{"another spend of the coin": "missing-inputs"}))
+
+        self.log.info("Before the retirement: the base version's rule")
+        assert not node.getpqinfo()["ecdsa_retired"]
+        for depth in (1, 2):
+            block_then_lock(True, None, depth)
+        restarted_after_the_block()
+
+        self.spend_tripwire()
+        self.mine(node)
+        self.mine(node, node.getpqinfo()["retirement_height"] - 1 - node.getblockcount())
+        assert node.getpqinfo()["ecdsa_retired"]
+        self.log.info("With ECDSA retired, a lock of a quorum from before the retirement was set: nothing is given up for it without its payment")
+        block_then_lock(False, False, 1)
+
+        self.mine_cycle_quorum()
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash(), timeout=60)
+        self.log.info("With ECDSA retired, a lock of a quorum formed since: as before the retirement")
+        for depth in (1, 2):
+            block_then_lock(True, True, depth)
+        restarted_after_the_block()
+
+        # One chain, ChainLocked
+        self.mine(node)
         tip = node.getbestblockhash()
         self.wait_for_chainlocked_block_all_nodes(tip, timeout=60)
         assert_equal([n.getbestblockhash() for n in self.nodes], [tip] * len(self.nodes))

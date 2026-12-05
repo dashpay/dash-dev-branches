@@ -86,6 +86,15 @@ protected:
      * spends for another transaction counts as it was before that block.
      */
     llmq::CInstantSendManager::LockedOutput ChainOutputAtTip(const COutPoint& outpoint, const instantsend::InstantSendLock* held_against = nullptr) const;
+    //! The output that `spender`, a transaction of the block, spent at `outpoint`, from the block's undo data
+    std::optional<CTxOut> OutputSpentInBlock(const CBlockIndex& index, const CTransaction& spender, const COutPoint& outpoint) const;
+
+    /**
+     * Whether the quorum that signed the lock was formed in a cycle that began when the
+     * retirement of ECDSA was already set, by the chain as it is. The members of such a quorum
+     * signed no lock for a transaction that the retirement makes invalid.
+     */
+    bool SignedSinceRetirementWasSet(const instantsend::InstantSendLock& islock) const;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;
@@ -115,7 +124,7 @@ private:
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
         const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
+    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock, bool without_record = false);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 
