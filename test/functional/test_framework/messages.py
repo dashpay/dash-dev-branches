@@ -1338,12 +1338,14 @@ class CProRegTx:
         return r
 
 
+CBTX_EXT_CLSIG_SCHEME = 1 << 0
 CBTX_EXT_BLOCK_SIZE_STATE = 1 << 2
 
 
 class CCbTx:
     __slots__ = ("nVersion", "nHeight", "merkleRootMNList", "merkleRootQuorums", "bestCLHeightDiff", "bestCLSignature", "assetLockedAmount",
-                 "merkleRootAssetUnlocks", "extensions", "blockSizeControl", "blockSizeBuffer", "blockSizeCounted")
+                 "merkleRootAssetUnlocks", "extensions", "bestCLScheme", "bestCLProof", "bls24SwitchHeight",
+                 "blockSizeControl", "blockSizeBuffer", "blockSizeCounted")
 
     def __init__(self, version=None, height=None, merkleRootMNList=None, merkleRootQuorums=None, bestCLHeightDiff=None, bestCLSignature=None, assetLockedAmount=None):
         self.set_null()
@@ -1372,6 +1374,9 @@ class CCbTx:
         self.assetLockedAmount = 0
         self.merkleRootAssetUnlocks = 0
         self.extensions = 0
+        self.bestCLScheme = 0
+        self.bestCLProof = b""
+        self.bls24SwitchHeight = 0
         self.blockSizeControl = 0
         self.blockSizeBuffer = 0
         self.blockSizeCounted = 0
@@ -1392,7 +1397,11 @@ class CCbTx:
                         # A mask of extensions, then the fields of each in ascending bit order.
                         # Only bit 2, the block size state, is known: any other cannot be read.
                         self.extensions = int.from_bytes(f.read(1), "little")
-                        assert self.extensions & ~CBTX_EXT_BLOCK_SIZE_STATE == 0
+                        assert self.extensions & ~(CBTX_EXT_CLSIG_SCHEME | CBTX_EXT_BLOCK_SIZE_STATE) == 0
+                        if self.extensions & CBTX_EXT_CLSIG_SCHEME:
+                            self.bestCLScheme = int.from_bytes(f.read(1), "little")
+                            self.bestCLProof = deser_string(f)
+                            self.bls24SwitchHeight = int.from_bytes(f.read(4), "little")
                         if self.extensions & CBTX_EXT_BLOCK_SIZE_STATE:
                             self.blockSizeControl = int.from_bytes(f.read(8), "little")
                             self.blockSizeBuffer = int.from_bytes(f.read(8), "little")
@@ -1413,6 +1422,10 @@ class CCbTx:
                     r += ser_uint256(self.merkleRootAssetUnlocks)
                     if self.nVersion >= 5:
                         r += self.extensions.to_bytes(1, "little")
+                        if self.extensions & CBTX_EXT_CLSIG_SCHEME:
+                            r += self.bestCLScheme.to_bytes(1, "little")
+                            r += ser_string(self.bestCLProof)
+                            r += self.bls24SwitchHeight.to_bytes(4, "little")
                         if self.extensions & CBTX_EXT_BLOCK_SIZE_STATE:
                             r += self.blockSizeControl.to_bytes(8, "little")
                             r += self.blockSizeBuffer.to_bytes(8, "little")

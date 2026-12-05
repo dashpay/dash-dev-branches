@@ -38,6 +38,7 @@ class PQRetirementTest(BitcoinTestFramework):
         self.pq_args = [
             f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
             f"-pqretirementgrace={GRACE}",
+            "-permitp2pk=1",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
         ]
         self.extra_args = [self.pq_args] * 5

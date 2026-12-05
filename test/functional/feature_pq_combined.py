@@ -56,12 +56,20 @@ class PqCombinedTest(PQCLTestFramework):
 
     def setup_network(self):
         self.options.scheme = "mldsa65"
+        self.pqmn_height = PQMN_HEIGHT
+        self.bls24_height = BLS24_HEIGHT
         self.pqcl_height = PQCL_HEIGHT_EARLY if self.options.early else PQCL_HEIGHT
         self.enforce_height = (PQCL_HEIGHT if self.options.early else PQCL_HEIGHT) + ENFORCE_AFTER
-        common = [
-            f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
-            f"-pqmnactivationheight={PQMN_HEIGHT}",
-            f"-bls24activationheight={BLS24_HEIGHT}",
+        for args in self.extra_args:
+            args.append(f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0")
+            args.extend(self.schedule())
+        super().setup_network()
+
+    def schedule(self):
+        """The options that schedule the three features: the same on every node"""
+        return [
+            f"-pqmnactivationheight={self.pqmn_height}",
+            f"-bls24activationheight={self.bls24_height}",
             f"-bls24switchdelay={SWITCH_DELAY}",
             # ChainLocks and EHF signals move, to llmq_test_bls24: the other roles stay
             "-llmqinstantsenddip0024bls24=none",
@@ -70,9 +78,6 @@ class PqCombinedTest(PQCLTestFramework):
             f"-pqclparams=mldsa65:{QUORUM_SIZE}:{THRESHOLD}:{CYCLE}:{self.enforce_height}",
             "-debug=pqcl", "-debug=chainlocks",
         ]
-        for args in self.extra_args:
-            args.extend(common)
-        super().setup_network()
 
     @staticmethod
     def short(obj):
@@ -123,14 +128,39 @@ class PqCombinedTest(PQCLTestFramework):
         self.mine_transactions()
         return addresses
 
+    def update_service(self, mn, fee):
+        """The masternode's service is updated: refused by its key of BLS12-381, sent by its key on BLS24-509"""
+        node = self.nodes[0]
+        seed = self.pq[mn.proTxHash]["operator"].seed
+        assert_raises_rpc_error(-8, "operatorKey must be its secret key", node.protx, "update_service", mn.proTxHash,
+                                [f"127.0.0.1:{mn.nodePort}"], mn.keyOperator, "", fee[0], True, seed)
+        return node.protx("update_service", mn.proTxHash, [f"127.0.0.1:{mn.nodePort}"], self.bls24_keys[mn.proTxHash]["secret"],
+                          "", fee[1], True, seed)
+
+    #: Whether the masternodes were given their lattice and BLS24-509 operator secrets before the keys are registered
+    keys_in_conf = False
+
+    def make_keys(self):
+        """Every masternode's lattice keys and its operator key on BLS24-509, made once"""
+        if hasattr(self, "pq"):
+            return
+        node = self.nodes[0]
+        self.pq = {mn.proTxHash: {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING),
+                                  "operator": PqKey(node, ROLE_OPERATOR)} for mn in self.mninfo}
+        self.bls24_keys = {mn.proTxHash: node.bls24("generate") for mn in self.mninfo}
+
+    def key_lines(self, mn):
+        """What a masternode's dash.conf gets"""
+        return [f"masternodepqkey={self.pq[mn.proTxHash]['operator'].seed}",
+                f"masternodebls24privkey={self.bls24_keys[mn.proTxHash]['secret']}"]
+
     def register_lattice_keys(self):
         node = self.nodes[0]
         self.log.info("Every masternode registers its lattice owner, voting and operator keys and a withdrawal address")
         fees = self.fund(len(self.mninfo))
-        self.pq = {}
+        self.make_keys()
         for mn, fee in zip(self.mninfo, fees):
-            keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
-            self.pq[mn.proTxHash] = keys
+            keys = self.pq[mn.proTxHash]
             result = node.protx("pq_register", mn.proTxHash, {role: key.seed for role, key in keys.items()},
                                 node.getnewaddress(), "", fee)
             assert "txid" in result, result
@@ -140,12 +170,18 @@ class PqCombinedTest(PQCLTestFramework):
             keys = self.pq[mn.proTxHash]
             assert_equal((state["ownerKeyId"], state["votingKeyId"], state["operatorKeyId"], state["withdrawalAddressSet"]),
                          (keys["owner"].key_id_hex, keys["voting"].key_id_hex, keys["operator"].key_id_hex, True))
-            status = mn.get_node(self).masternode("status")["pqOperatorKey"]
-            assert status["missing"] and status["status"].startswith("MISSING"), status
-        self.restart_masternodes({mn.proTxHash: f"masternodepqkey={self.pq[mn.proTxHash]['operator'].seed}" for mn in self.mninfo})
+            if not self.keys_in_conf:
+                status = mn.get_node(self).masternode("status")["pqOperatorKey"]
+                assert status["missing"] and status["status"].startswith("MISSING"), status
+        if not self.keys_in_conf:
+            self.restart_masternodes({mn.proTxHash: self.key_lines(mn)[0] for mn in self.mninfo})
         for mn in self.mninfo:
             status = mn.get_node(self).masternode("status")["pqOperatorKey"]
             assert_equal((status["missing"], status["status"]), (False, "ok"))
+            if self.keys_in_conf:
+                # A connection made before the key was mined is kept for a while on the BLS key alone: a new one shows both
+                self.disconnect_nodes(mn.nodeIdx, 0)
+                self.connect_nodes(mn.nodeIdx, 0)
             self.wait_until(lambda: any(peer.get("verified_proregtx_hash") == mn.proTxHash and peer.get("verified_pq_operator_key")
                                         for peer in node.getpeerinfo()))
         counts = node.protx("pq_status")
@@ -155,15 +191,13 @@ class PqCombinedTest(PQCLTestFramework):
         node = self.nodes[0]
         self.log.info("Every masternode registers an operator key on BLS24-509")
         fees = self.fund(len(self.mninfo))
-        self.bls24_keys = {}
         for mn, fee in zip(self.mninfo, fees):
-            key = node.bls24("generate")
-            self.bls24_keys[mn.proTxHash] = key
-            node.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, fee)
+            node.protx("update_bls24_key", mn.proTxHash, self.bls24_keys[mn.proTxHash]["secret"], mn.keyOperator, fee)
         self.mine_bls24_key_changes(self.mninfo)
         for mn in self.mninfo:
             assert_equal(node.protx("info", mn.proTxHash)["state"]["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
-        self.restart_masternodes({mn.proTxHash: f"masternodebls24privkey={self.bls24_keys[mn.proTxHash]['secret']}" for mn in self.mninfo})
+        if not self.keys_in_conf:
+            self.restart_masternodes({mn.proTxHash: self.key_lines(mn)[1] for mn in self.mninfo})
         for mn in self.mninfo:
             # the lattice operator key still authenticates the masternode beside the new key
             self.wait_until(lambda: any(peer.get("verified_proregtx_hash") == mn.proTxHash and peer.get("verified_pq_operator_key")
@@ -191,19 +225,22 @@ class PqCombinedTest(PQCLTestFramework):
         self.mine_quorum()
         self.chainlocked_tip()
         self.activate_by_name("v24", expected_activation_height=V24_HEIGHT)
+        self.run_sequence()
 
+    def run_sequence(self):
+        node = self.nodes[0]
         self.log.info("Lattice masternode keys")
-        self.mine_to(PQMN_HEIGHT)
+        self.mine_to(self.pqmn_height)
         deployments = node.getdeploymentinfo()["deployments"]
         assert_equal((deployments["pqmn"]["active"], deployments["bls24"]["active"], deployments["pqcl"]["active"]), (True, False, False))
         self.register_lattice_keys()
         self.one_chain()
         self.mine_quorum()
         self.chainlocked_tip()
-        assert_greater_than(BLS24_HEIGHT, node.getblockcount())
+        assert_greater_than(self.bls24_height, node.getblockcount())
 
         self.log.info("Quorums on BLS24-509")
-        self.mine_to(BLS24_HEIGHT)
+        self.mine_to(self.bls24_height)
         assert node.getdeploymentinfo()["deployments"]["bls24"]["active"]
         self.chainlocked_tip(SCHEME_BLS12_381)
         self.register_bls24_keys()
@@ -274,10 +311,7 @@ class PqCombinedTest(PQCLTestFramework):
         self.log.info("A masternode with every key updates its service by its key on BLS24-509 and its lattice key")
         mn = self.mninfo[0]
         fee = self.fund(2)
-        assert_raises_rpc_error(-8, "operatorKey must be its secret key", node.protx, "update_service", mn.proTxHash,
-                                [f"127.0.0.1:{mn.nodePort}"], mn.keyOperator, "", fee[0], True, self.pq[mn.proTxHash]["operator"].seed)
-        update = node.protx("update_service", mn.proTxHash, [f"127.0.0.1:{mn.nodePort}"], self.bls24_keys[mn.proTxHash]["secret"],
-                            "", fee[1], True, self.pq[mn.proTxHash]["operator"].seed)
+        update = self.update_service(mn, fee)
         mined = self.mine_transactions()
         assert update in node.getblock(mined)["tx"]
         self.one_chain()
