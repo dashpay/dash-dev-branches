@@ -1579,6 +1579,12 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
             if (llmq.bls24) dkg_pose.pushKV(std::string{llmq.name}, chainman.GetConsensus().Bls24DkgPoSeHeight(llmq));
         }
         rv.pushKV("dkg_pose", dkg_pose);
+        UniValue after_switch(UniValue::VOBJ);
+        for (const auto& llmq : chainman.GetConsensus().llmqs) {
+            const auto& blocks{chainman.GetConsensus().bls24DkgPoSeAfterSwitch};
+            if (const auto it{blocks.find(llmq.type)}; it != blocks.end()) after_switch.pushKV(std::string{llmq.name}, it->second);
+        }
+        if (!after_switch.empty()) rv.pushKV("dkg_pose_after_switch", after_switch);
     }
     rv.pushKV("bip9", bip9);
 
@@ -1697,6 +1703,10 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::OBJ_DYN, "dkg_pose", /*optional=*/true, "only for \"bls24\" on a network with quorum types on BLS24-509: the chain parameter this node was started with for each of them, which every node of the network must share",
     {
         {RPCResult::Type::NUM, "name", "the height from which a mined commitment of the quorum type PoSe-penalises the members it leaves out, or -1 for never; no such commitment penalises below \"signing_height\""},
+    }},
+    {RPCResult::Type::OBJ_DYN, "dkg_pose_after_switch", /*optional=*/true, "only for \"bls24\", if the network counts that height from the switch for a quorum type (such a type has -1 in \"dkg_pose\")",
+    {
+        {RPCResult::Type::NUM, "name", "the number of blocks after \"signing_height\" from which a mined commitment of the quorum type PoSe-penalises the members it leaves out"},
     }},
     {RPCResult::Type::OBJ, "bls24_switch", /*optional=*/true, "only for \"bls24\" with \"active\" status: what the switch to the quorums on BLS24-509 waits for",
     {

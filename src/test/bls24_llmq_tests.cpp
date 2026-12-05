@@ -152,24 +152,34 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         const bool measured{params.size <= 12};
         BOOST_CHECK_EQUAL(params.dkgPoSePenalty, !params.bls24 || measured);
         for (const bool bls24_signing : {false, true}) {
-            BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, bls24_signing, /*height=*/1000),
+            BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, bls24_signing, /*height=*/1000, /*switch_height=*/500),
                               params.bls24 ? measured && bls24_signing : !bls24_signing);
         }
         // A network turns the penalty of a type on BLS24-509 on from a height, or off, and that of no other type.
         // No height that it names makes such a type penalise before the quorums on BLS24-509 sign.
         consensus.bls24DkgPoSeHeights[params.type] = 1000;
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 999), false);
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000), params.bls24);
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 999), !params.bls24);
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000),
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 999, /*switch_height=*/500), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000, /*switch_height=*/500), params.bls24);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 999, /*switch_height=*/500), !params.bls24);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000, /*switch_height=*/500),
                           !params.bls24);
         consensus.bls24DkgPoSeHeights[params.type] = 0;
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000),
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000, /*switch_height=*/500),
                           !params.bls24);
         consensus.bls24DkgPoSeHeights[params.type] = -1;
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000000), false);
-        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000000),
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000000, /*switch_height=*/500), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 1000000, /*switch_height=*/500),
                           !params.bls24);
+        // Or from a number of blocks after the switch that the chain decides, for a network that knows no height of
+        // its switch when its release is made: not before that block, and never on a chain that has decided none
+        consensus.bls24DkgPoSeHeights.erase(params.type);
+        consensus.bls24DkgPoSeAfterSwitch[params.type] = 300;
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 799, /*switch_height=*/500), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 800, /*switch_height=*/500), params.bls24);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 800, /*switch_height=*/501), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, 1000000, /*switch_height=*/0), false);
+        BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/false, 800, /*switch_height=*/0), !params.bls24);
+        if (params.bls24) BOOST_CHECK_EQUAL(consensus.Bls24DkgPoSeHeight(params), -1);
         if (!params.bls24) continue;
         count++;
         // Each has the shape of the type whose name it extends

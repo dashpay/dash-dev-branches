@@ -258,8 +258,18 @@ struct Params {
     //! and a height here, and nothing else about the type changes. Whatever is named here, no such commitment
     //! penalises below the switch that its block's chain decided (llmq::CommitmentPenalisesMembers).
     std::map<LLMQType, int> bls24DkgPoSeHeights;
-    [[nodiscard]] bool Bls24CommitmentPenalises(const LLMQParams& params, int height) const
+    //! The same counted from the switch that the block's chain decided, in blocks: for a network whose
+    //! deployment is signalled, which knows no height of its switch when its release is made, and whose first
+    //! cycles on BLS24-509 are to be counted before a member is penalised for them. A type is named in one of
+    //! the two.
+    std::map<LLMQType, int> bls24DkgPoSeAfterSwitch;
+    //! `switch_height`: the height from which the quorums on BLS24-509 sign on the block's chain, 0 if it has
+    //! decided none
+    [[nodiscard]] bool Bls24CommitmentPenalises(const LLMQParams& params, int height, int switch_height) const
     {
+        if (const auto it{bls24DkgPoSeAfterSwitch.find(params.type)}; it != bls24DkgPoSeAfterSwitch.end()) {
+            return switch_height != 0 && height >= switch_height + it->second;
+        }
         if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
             return it->second >= 0 && height >= it->second;
         }
@@ -272,6 +282,8 @@ struct Params {
     //! harness to compare.
     [[nodiscard]] int Bls24DkgPoSeHeight(const LLMQParams& params) const
     {
+        // Counted from the switch, there is no height before a chain has decided one
+        if (bls24DkgPoSeAfterSwitch.count(params.type) != 0) return -1;
         if (const auto it{bls24DkgPoSeHeights.find(params.type)}; it != bls24DkgPoSeHeights.end()) {
             return it->second >= 0 ? it->second : -1;
         }

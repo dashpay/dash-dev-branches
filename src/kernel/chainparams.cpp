@@ -220,17 +220,26 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
         const size_t colon{entry.rfind(':')};
         int32_t height{0};
         const auto it{std::ranges::find_if(consensus.llmqs, [&](const auto& llmq) { return llmq.name == entry.substr(0, colon); })};
-        if (colon == std::string::npos || !ParseInt32(entry.substr(colon + 1), &height) || it == consensus.llmqs.end() || !it->bls24) {
-            throw std::runtime_error("Invalid -bls24dkgpose: <name of a quorum on BLS24-509>:<height>, a negative height for never.");
+        //! "+<blocks>": counted from the switch
+        const bool after_switch{colon != std::string::npos && entry.size() > colon + 1 && entry[colon + 1] == '+'};
+        if (colon == std::string::npos || !ParseInt32(entry.substr(colon + 1), &height) || it == consensus.llmqs.end() ||
+            !it->bls24 || (after_switch && height < 0)) {
+            throw std::runtime_error("Invalid -bls24dkgpose: <name of a quorum on BLS24-509>:<height>, a negative height for never, or +<blocks> after the switch.");
         }
-        consensus.bls24DkgPoSeHeights[it->type] = height;
+        consensus.bls24DkgPoSeHeights.erase(it->type);
+        consensus.bls24DkgPoSeAfterSwitch.erase(it->type);
+        (after_switch ? consensus.bls24DkgPoSeAfterSwitch : consensus.bls24DkgPoSeHeights)[it->type] = height;
     }
     // What this node will apply, given or not: nodes of one network must agree on it
     for (const auto& llmq : consensus.llmqs) {
         if (!llmq.bls24) continue;
         const int height{consensus.Bls24DkgPoSeHeight(llmq)};
+        const auto after_switch{consensus.bls24DkgPoSeAfterSwitch.find(llmq.type)};
         LogPrintf("DKG penalty of %s: %s\n", llmq.name,
-                  height < 0 ? "never" : strprintf("from height %d, and not below the switch to BLS24-509", height));
+                  after_switch != consensus.bls24DkgPoSeAfterSwitch.end()
+                      ? strprintf("from %d blocks after the switch to BLS24-509", after_switch->second)
+                  : height < 0 ? "never"
+                               : strprintf("from height %d, and not below the switch to BLS24-509", height));
     }
 }
 

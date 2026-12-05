@@ -61,7 +61,8 @@ DKG_INTERVAL = 24
 V24_HEIGHT = 300
 ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
 SWITCH_DELAY = 6 * DKG_INTERVAL
-DKG_PENALTY_HEIGHT = 46 * DKG_INTERVAL
+# The penalty of the type on BLS24-509 is counted from the switch, whose height the chain decides
+DKG_PENALTY_AFTER_SWITCH = 20 * DKG_INTERVAL
 
 LLMQ_TEST = 100
 LLMQ_TEST_V17 = 102
@@ -183,7 +184,7 @@ class Bls24QuorumsTest(DashTestFramework):
             "-llmqplatformbls24=none",
             # The DKG penalty of the type that locks the chain is turned on by a height, as a
             # network turns it on for a shape it has measured
-            f"-bls24dkgpose=llmq_test_bls24:{DKG_PENALTY_HEIGHT}",
+            f"-bls24dkgpose=llmq_test_bls24:+{DKG_PENALTY_AFTER_SWITCH}",
         ]
         self.set_dash_test_params(6, 5, [args] * 6)
 
@@ -1665,17 +1666,21 @@ class Bls24QuorumsTest(DashTestFramework):
         node = self.nodes[0]
         left_out = self.mninfo[0]
         penalty = lambda: node.protx("info", left_out.proTxHash)["state"]["PoSePenalty"]
-        self.log.info("A commitment on BLS24-509 penalises the member it leaves out from the height the network names for its type")
-        assert_greater_than(DKG_PENALTY_HEIGHT, node.getblockcount() + 3 * DKG_INTERVAL)
+        self.log.info("A commitment on BLS24-509 penalises the member it leaves out from as many blocks after the switch as the network names for its type")
+        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        assert_equal(info["dkg_pose_after_switch"], {"llmq_test_bls24": DKG_PENALTY_AFTER_SWITCH})
+        assert_equal(info["dkg_pose"]["llmq_test_bls24"], -1)
+        penalty_height = self.switch_height + DKG_PENALTY_AFTER_SWITCH
+        assert_greater_than(penalty_height, node.getblockcount() + 3 * DKG_INTERVAL)
         assert_equal(penalty(), 0)
         mined_at = self.mine_quorum_without(left_out)
-        assert_greater_than(DKG_PENALTY_HEIGHT, mined_at)
+        assert_greater_than(penalty_height, mined_at)
         assert_equal(penalty(), 0)
-        while node.getblockcount() < DKG_PENALTY_HEIGHT:
+        while node.getblockcount() < penalty_height:
             self.bump_mocktime(1)
-            self.generate(node, min(10, DKG_PENALTY_HEIGHT - node.getblockcount()), sync_fun=self.sync_blocks)
+            self.generate(node, min(10, penalty_height - node.getblockcount()), sync_fun=self.sync_blocks)
         mined_at = self.mine_quorum_without(left_out)
-        assert_greater_than(mined_at, DKG_PENALTY_HEIGHT)
+        assert_greater_than(mined_at, penalty_height)
         # Two thirds of what bans, less one for each block since
         assert_greater_than(penalty(), 0)
         for mn in self.mninfo[1:]:

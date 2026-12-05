@@ -72,9 +72,11 @@ Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* p
 //! never before it: until the switch the DKGs of both curves run side by side, and a member that misses one round
 //! would be penalised by each.
 [[nodiscard]] inline bool CommitmentPenalisesMembers(const Consensus::Params& consensus,
-                                                     const Consensus::LLMQParams& params, bool bls24_signing, int height)
+                                                     const Consensus::LLMQParams& params, bool bls24_signing, int height,
+                                                     int switch_height)
 {
-    return params.bls24 ? bls24_signing && consensus.Bls24CommitmentPenalises(params, height) : !bls24_signing;
+    return params.bls24 ? bls24_signing && consensus.Bls24CommitmentPenalises(params, height, switch_height)
+                        : !bls24_signing;
 }
 //! The height from which the deployment is active, which it has to be for the block after pindexPrev
 int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pindexPrev);
