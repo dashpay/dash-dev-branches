@@ -600,6 +600,9 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             return;
         }
         m_is_manager.WriteNewISLock(hash, islock, minedHeight, kept);
+        if (islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) {
+            WITH_LOCK(cs_relock, m_relock.Locked(islock->txid));
+        }
     } else {
         m_is_manager.AddPendingISLock(hash, islock, from);
     }
@@ -809,34 +812,30 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
 
 void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
 {
-    // Between the block that decides the switch and the switch, the quorums on BLS24-509 lock again
-    // every transaction that waits with a lock of BLS12-381 alone, so that the lock that still
-    // binds at the switch exists long before it. Which those are is listed here at each block, in
-    // the order of their hashes, the same on every member; the work thread takes them in that
-    // order, a few at a time (RelockStep).
+    // One rule for what is listed: a transaction of this node's mempool that has inputs to lock and no lock of
+    // BLS24-509, from the block that decides the switch until one window after the switch.
     //
-    // Every node lists what it has no lock of BLS24-509 for, and asks its peers for those locks (FetchStep): a
-    // lock that it could not hold, that it held and lost at a restart, or that never reached it, is one that its
-    // peers have. From the switch on, for one window more, it lists what still has a lock of BLS12-381 alone.
-    // At any height it lists the transactions whose unverified lock it dropped with its source (ListAgain).
-    // Every entry is a transaction of this node's own mempool.
+    // Every node asks its peers for the locks of what it lists (FetchStep): a lock that it could not hold, that it
+    // held and lost at a restart, that came before its transaction or never reached it, is one that its peers
+    // have. At any height it also lists the transactions whose unverified lock it dropped with its source
+    // (ListAgain).
+    //
+    // Until the switch the quorum members sign for what they list (RelockStep): for a transaction that waits
+    // with a lock of BLS12-381 alone, so that the lock that still binds at the switch exists long before it, and
+    // behind those for one that has no lock, whose signing began on the other curve and ended with it.
     m_listed_waiting_at = GetTime<std::chrono::seconds>().count();
-    std::vector<uint256> relock;
+    std::vector<uint256> relock_locked, relock_unlocked;
     std::vector<uint256> fetch;
     const int switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindex)};
     if (switch_height != 0 && pindex->nHeight + 1 < switch_height + Params().GetConsensus().nBls24SwitchWindow) {
-        const bool before_switch{pindex->nHeight + 1 < switch_height};
+        const bool signs{m_signer != nullptr && pindex->nHeight + 1 < switch_height};
         for (const auto& info : m_mempool.infoAll()) {
             const auto islock{m_is_manager.GetInstantSendLockByTxid(info.tx->GetHash())};
             if (islock != nullptr && islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION) continue;
-            if (islock != nullptr) {
-                fetch.push_back(info.tx->GetHash());
-                if (before_switch && m_signer != nullptr) relock.push_back(info.tx->GetHash());
-            } else if (before_switch && instantsend::HasLockInputs(*info.tx)) {
-                fetch.push_back(info.tx->GetHash());
-            }
+            if (islock == nullptr && !instantsend::HasLockInputs(*info.tx)) continue;
+            fetch.push_back(info.tx->GetHash());
+            if (signs) (islock != nullptr ? relock_locked : relock_unlocked).push_back(info.tx->GetHash());
         }
-        std::sort(relock.begin(), relock.end());
     }
     LOCK(cs_relock);
     for (auto it = m_list_again.begin(); it != m_list_again.end();) {
@@ -849,7 +848,7 @@ void NetInstantSend::ListWaitingForBls24(const CBlockIndex* pindex)
     }
     std::sort(fetch.begin(), fetch.end());
     fetch.erase(std::unique(fetch.begin(), fetch.end()), fetch.end());
-    m_relock.SetList(std::move(relock));
+    m_relock.SetList(pindex->GetBlockHash(), relock_locked, relock_unlocked);
     m_fetch_queue = std::move(fetch);
     // On from where the last list was left: a list that is made anew every minute is longer than a minute's requests
     m_fetch_next = std::upper_bound(m_fetch_queue.begin(), m_fetch_queue.end(), m_fetch_cursor) - m_fetch_queue.begin();
@@ -940,15 +939,20 @@ void NetInstantSend::RelockStep()
     if (m_relock.Idle()) return;
 
     m_relock.Step(
-        GetTime<std::chrono::seconds>().count(),
-        [&](const uint256& txid) {
-            const auto islock{m_is_manager.GetInstantSendLockByTxid(txid)};
-            return islock != nullptr && islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION &&
-                   m_mempool.exists(txid);
-        },
-        [&](const uint256& txid) -> size_t {
+        GetTime<std::chrono::seconds>().count(), [&](const uint256& txid) { return WaitsForBls24Lock(txid); },
+        [&](const uint256& txid, uint256& parent) -> size_t {
             const CTransactionRef tx{m_mempool.get(txid)};
-            if (tx == nullptr || !m_signer->Relock(*tx)) return 0;
+            if (tx == nullptr) return 0;
+            if (!m_signer->Relock(*tx)) {
+                // Not while a parent in the mempool has no lock that is final: when that lock comes
+                for (const CTxIn& in : tx->vin) {
+                    if (WaitsForBls24Lock(in.prevout.hash)) {
+                        parent = in.prevout.hash;
+                        break;
+                    }
+                }
+                return 0;
+            }
             // An input lock for each input and the lock itself
             return instantsend::GetLockInputs(*tx).size() + 1;
         });

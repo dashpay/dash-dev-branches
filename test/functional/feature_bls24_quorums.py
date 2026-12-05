@@ -673,6 +673,20 @@ class Bls24QuorumsTest(DashTestFramework):
                 assert not self.is_locked(apart, lock["txid"])
         for txid in many:
             self.lagging.sendrawtransaction(node.getrawtransaction(txid))
+        # And two that have no lock at all when the deciding block comes: they reach the masternodes while spork 2
+        # has transactions locked only when they are mined, and nothing signs for a transaction a second time
+        def spork_2_is(value):
+            # Not the nodes that are kept apart, which sign nothing
+            node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", value)
+            self.wait_until(lambda: all(n.spork("show")["SPORK_2_INSTANTSEND_ENABLED"] == value for n in connected))
+        spork_2_is(1)
+        self.unlocked_at_decision = [self.pay_from_confirmed(node.getnewaddress(), 1) for _ in range(2)]
+        self.sync_mempools(connected)
+        spork_2_is(0)
+        self.bump_mocktime(30)
+        for txid in self.unlocked_at_decision:
+            node.prioritisetransaction(txid, -COIN)
+            assert_equal(node.getislocks([txid]), ["None"])
         assert_equal(node.getblockcount(), decision_height - 1)
         assert node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]["ready"]
 
@@ -717,8 +731,8 @@ class Bls24QuorumsTest(DashTestFramework):
         assert self.is_locked(self.behind, txid)
         self.refuses_block_with(self.behind, spend)
 
-        self.log.info("What waits with a lock of BLS12-381 is locked again by the quorums on BLS24-509, a few at a time")
-        waiting = txids + many
+        self.log.info("What waits with a lock of BLS12-381 is locked again by the quorums on BLS24-509, a few at a time, and behind it what waits with no lock")
+        waiting = txids + many + self.unlocked_at_decision
 
         def locked_again():
             self.bump_mocktime(1)
@@ -915,7 +929,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.sync_blocks(everyone)
 
         # The transactions that were locked and held back are mined now
-        for txid in waiting:
+        for txid in waiting + self.unlocked_at_decision:
             node.prioritisetransaction(txid, COIN)
         self.generate(node, 1, sync_fun=lambda: self.sync_blocks(everyone))
         assert_equal(node.getrawmempool(), [])

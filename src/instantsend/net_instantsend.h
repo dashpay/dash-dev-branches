@@ -104,7 +104,8 @@ private:
     //! The locks signed by one quorum type
     void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
+    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
     //! Lists what waits in the mempool without a lock of BLS24-509 once the chain has decided the switch: for the
     //! signer to lock again, and for every node to ask its peers for the locks it has not got

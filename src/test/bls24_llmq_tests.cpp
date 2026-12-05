@@ -931,103 +931,285 @@ BOOST_AUTO_TEST_CASE(instantsend_kept_lock_index)
     }
 }
 
+namespace {
+/** Quorum members with a walk each through the transactions that wait (the real instantsend::RelockWalk), and a
+ *  model of what is around it. A member that signs for a transaction casts its share at once; a signing session
+ *  lives SESSION_LIFE from its last share; a threshold of shares in one session makes the lock `latency` later,
+ *  and every member has it `propagation` after that. Nothing passes between the members but those locks and the
+ *  blocks. Time is in ticks of half a second; each member's clock is `ahead` seconds off. */
+struct RelockModel {
+    static constexpr int64_t TICKS_A_SECOND{2};
+    static constexpr int64_t SESSION_LIFE{60 * TICKS_A_SECOND};
+    struct Session {
+        int64_t last_share{-1};
+        std::vector<bool> signers;
+        int count{0};
+    };
+
+    const int threshold;
+    const size_t sessions_of_a_tx;
+    const int64_t latency;
+    const int64_t propagation;
+    std::vector<int64_t> ahead;
+    std::vector<instantsend::RelockWalk> walks;
+    std::vector<uint256> all;
+    Uint256HashMap<Session> sessions;
+    Uint256HashMap<int64_t> locked_at;
+    Uint256HashSet known;
+    std::deque<std::pair<int64_t, uint256>> on_the_way;
+    //! parent of a transaction that cannot be signed for before the parent's lock is known
+    Uint256HashMap<uint256> parents;
+    int64_t tick{0};
+    size_t starts{0};
+    size_t most_open{0};
+    size_t most_open_of_all_tips{0};
+
+    RelockModel(int members, int threshold_in, size_t sessions_in, double latency_seconds, double propagation_seconds) :
+        threshold{threshold_in},
+        sessions_of_a_tx{sessions_in},
+        latency{static_cast<int64_t>(latency_seconds * TICKS_A_SECOND)},
+        propagation{static_cast<int64_t>(propagation_seconds * TICKS_A_SECOND)},
+        ahead(members, 0),
+        walks(members)
+    {
+    }
+
+    [[nodiscard]] std::vector<uint256> Waiting() const
+    {
+        std::vector<uint256> waiting;
+        for (const uint256& txid : all) {
+            if (known.count(txid) == 0) waiting.push_back(txid);
+        }
+        return waiting;
+    }
+
+    //! Every member lists what waits at this tip
+    void Tip(const uint256& tip)
+    {
+        const auto waiting{Waiting()};
+        for (auto& walk : walks)
+            walk.SetList(tip, waiting, {});
+    }
+
+    void Step(size_t m)
+    {
+        walks[m].Step(
+            tick / TICKS_A_SECOND + ahead[m], [&](const uint256& txid) { return known.count(txid) == 0; },
+            [&](const uint256& txid, uint256& parent) -> size_t {
+                if (const auto it{parents.find(txid)}; it != parents.end() && known.count(it->second) == 0) {
+                    parent = it->second;
+                    return 0;
+                }
+                ++starts;
+                Session& session{sessions[txid]};
+                if (session.last_share < 0 || tick - session.last_share >= SESSION_LIFE) {
+                    session.signers.assign(walks.size(), false);
+                    session.count = 0;
+                }
+                session.last_share = tick;
+                if (!session.signers[m]) {
+                    session.signers[m] = true;
+                    ++session.count;
+                }
+                if (session.count >= threshold && locked_at.emplace(txid, tick + latency).second) {
+                    on_the_way.emplace_back(tick + latency + propagation, txid);
+                }
+                return sessions_of_a_tx;
+            });
+        most_open = std::max(most_open, walks[m].OpenSessions());
+        most_open_of_all_tips = std::max(most_open_of_all_tips, walks[m].OpenSessionsOfAllTips());
+    }
+
+    void Tick()
+    {
+        while (!on_the_way.empty() && on_the_way.front().first <= tick) {
+            const uint256 txid{on_the_way.front().second};
+            on_the_way.pop_front();
+            known.insert(txid);
+            for (auto& walk : walks)
+                walk.Locked(txid);
+        }
+        for (size_t m{0}; m < walks.size(); m++)
+            Step(m);
+        ++tick;
+    }
+
+    //! Runs with a block every `block_seconds`, which member m has (m % 5) ticks after the first. Returns the
+    //! seconds after which every member had every lock, or -1.
+    int64_t Run(int64_t limit_seconds, int64_t block_seconds)
+    {
+        std::vector<std::pair<int64_t, size_t>> tips_on_the_way;
+        uint256 tip;
+        while (tick < limit_seconds * TICKS_A_SECOND) {
+            if (tick % (block_seconds * TICKS_A_SECOND) == 0) {
+                tip = InsecureRand256();
+                for (size_t m{0}; m < walks.size(); m++)
+                    tips_on_the_way.emplace_back(tick + static_cast<int64_t>(m % 5), m);
+            }
+            const auto waiting{tips_on_the_way.empty() ? std::vector<uint256>{} : Waiting()};
+            std::erase_if(tips_on_the_way, [&](const auto& arrival) {
+                if (arrival.first > tick) return false;
+                walks[arrival.second].SetList(tip, waiting, {});
+                return true;
+            });
+            Tick();
+            if (known.size() == all.size()) return tick / TICKS_A_SECOND;
+        }
+        return -1;
+    }
+};
+} // namespace
+
 BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
 {
-    // Four members, each with its own walk through the transactions that wait (instantsend::RelockWalk), and what
-    // a lock takes: three of them signing for the transaction within the life of a signing session of each
-    // other. Nothing passes between the members but the locks that come of it.
+    // Four members of which three have to sign, and sixty transactions of one input
     using instantsend::RelockWalk;
-    constexpr int64_t SESSION_LIFE{60};
-    constexpr size_t SESSIONS_OF_A_TX{2};
-    // Ten seconds into a period of the clock
-    constexpr int64_t START{RelockWalk::RETRY_SECONDS * 1000 + 10};
     std::vector<uint256> all;
     for (int i{0}; i < 60; i++)
         all.push_back(InsecureRand256());
-    std::sort(all.begin(), all.end());
-
-    struct Outcome {
-        size_t locked_before_first_retry{0};
-        int64_t all_locked_after{-1};
+    const uint256 tip{InsecureRand256()};
+    const auto model = [&] {
+        RelockModel made{4, 3, 2, 0, 0};
+        made.all = all;
+        return made;
     };
-    // first_lists: what each member has heard of when the walk begins; three seconds later, and every minute
-    // from then, each lists everything that still waits. ahead: how far each member's clock is ahead.
-    const auto run = [&](const std::array<std::vector<uint256>, 4>& first_lists, const std::array<int64_t, 4>& ahead) {
-        std::array<RelockWalk, 4> walks;
-        std::array<std::map<uint256, int64_t>, 4> signed_at;
-        std::set<uint256> locked;
-        Outcome outcome;
-        for (size_t m{0}; m < 4; m++)
-            walks[m].SetList(first_lists[m]);
-        for (int64_t elapsed{0}; elapsed < 400; elapsed++) {
-            if (elapsed == RelockWalk::RETRY_SECONDS) outcome.locked_before_first_retry = locked.size();
-            if (elapsed % 60 == 3) {
-                std::vector<uint256> waiting;
-                for (const uint256& txid : all) {
-                    if (locked.count(txid) == 0) waiting.push_back(txid);
-                }
-                for (auto& walk : walks)
-                    walk.SetList(waiting);
-            }
-            for (size_t m{0}; m < 4; m++) {
-                walks[m].Step(
-                    START + elapsed + ahead[m], [&](const uint256& txid) { return locked.count(txid) == 0; },
-                    [&](const uint256& txid) {
-                        signed_at[m][txid] = elapsed;
-                        return SESSIONS_OF_A_TX;
-                    });
-                BOOST_REQUIRE(walks[m].OpenSessions() <= RelockWalk::SESSION_BUDGET);
-            }
-            for (const uint256& txid : all) {
-                if (locked.count(txid) != 0) continue;
-                const auto signers{std::count_if(signed_at.begin(), signed_at.end(), [&](const auto& member) {
-                    const auto it{member.find(txid)};
-                    return it != member.end() && elapsed - it->second < SESSION_LIFE;
-                })};
-                if (signers >= 3) locked.insert(txid);
-            }
-            if (locked.size() == all.size()) {
-                outcome.all_locked_after = elapsed;
-                break;
-            }
-        }
-        return outcome;
+    const auto run_to = [](RelockModel& m, int64_t seconds) {
+        while (m.tick < seconds * RelockModel::TICKS_A_SECOND && m.known.size() < m.all.size())
+            m.Tick();
+        return m.known.size() == m.all.size() ? m.tick / RelockModel::TICKS_A_SECOND : int64_t{-1};
     };
 
-    // Members that begin with the same list lock everything in the time it takes to walk it
-    const Outcome together{run({all, all, all, all}, {0, 0, 0, 0})};
-    BOOST_CHECK(together.all_locked_after >= 0 && together.all_locked_after < 30);
+    // Members that begin with the same list lock everything in the time it takes to go through it
+    RelockModel together{model()};
+    together.Tip(tip);
+    const int64_t together_after{run_to(together, 400)};
+    BOOST_CHECK(together_after >= 0 && together_after < 30);
+    BOOST_CHECK(together.most_open <= RelockWalk::SESSION_BUDGET);
 
-    // Two members have heard of every other transaction first, and two of the rest: each pair fills its budget
-    // with transactions that the other pair has not started, and no transaction has its three signers. That is
-    // where members stayed for good while a transaction kept its place until it was locked. Now each gives its
-    // places up when the sessions have run out, all four go on from the same point of the list, and everything
-    // is locked a few seconds later.
-    std::vector<uint256> even, odd, low, high;
-    for (size_t i{0}; i < all.size(); i++) {
+    // No member's time of day is in it: with clocks that are seconds, an hour and a day apart the run is the same
+    // run, to the number of times a member signed
+    for (const auto& ahead : {std::vector<int64_t>{0, 2, 4, 7}, std::vector<int64_t>{7, 0, 53, 57},
+                              std::vector<int64_t>{0, 3600, -7200, 86400}}) {
+        RelockModel apart_clocks{model()};
+        apart_clocks.ahead = ahead;
+        apart_clocks.Tip(tip);
+        BOOST_CHECK_EQUAL(run_to(apart_clocks, 400), together_after);
+        BOOST_CHECK_EQUAL(apart_clocks.starts, together.starts);
+    }
+
+    // Two members have heard of every other transaction first, and two of the rest: each pair fills its sessions
+    // with transactions that the other pair has not signed for, and no transaction has its three signers. Three
+    // seconds later all four list everything. That is where members stayed for good while a transaction kept its
+    // place until it was locked. A place is held for HOLD_SECONDS: then each pair signs for what the other began
+    // with, whose sessions are still open, and everything is locked a few seconds later.
+    std::vector<uint256> even, odd;
+    for (size_t i{0}; i < all.size(); i++)
         (i % 2 == 0 ? even : odd).push_back(all[i]);
-        (i < all.size() / 2 ? low : high).push_back(all[i]);
-    }
-    const Outcome apart{run({even, even, odd, odd}, {0, 0, 0, 0})};
-    BOOST_CHECK_EQUAL(apart.locked_before_first_retry, 0U);
-    BOOST_CHECK(apart.all_locked_after >= RelockWalk::RETRY_SECONDS &&
-                apart.all_locked_after < RelockWalk::RETRY_SECONDS + 30);
+    RelockModel apart{model()};
+    for (size_t m{0}; m < 4; m++)
+        apart.walks[m].SetList(tip, m < 2 ? even : odd, {});
+    run_to(apart, 3);
+    apart.Tip(tip);
+    BOOST_CHECK_EQUAL(run_to(apart, RelockWalk::HOLD_SECONDS), -1);
+    BOOST_CHECK_EQUAL(apart.known.size(), 0U);
+    const int64_t apart_after{run_to(apart, 400)};
+    BOOST_CHECK(apart_after >= RelockWalk::HOLD_SECONDS && apart_after < RelockWalk::HOLD_SECONDS + 10);
+    BOOST_CHECK(apart.most_open > RelockWalk::SESSION_BUDGET && apart.most_open <= RelockWalk::MAX_OPEN);
 
-    // The same with the lower half of the list and the upper: members that were one stretch of the list behind
-    // each other, which a walk that only went on from where each member was would keep them
-    const Outcome behind{run({low, low, high, high}, {0, 0, 0, 0})};
-    BOOST_CHECK_EQUAL(behind.locked_before_first_retry, 0U);
-    BOOST_CHECK(behind.all_locked_after >= RelockWalk::RETRY_SECONDS &&
-                behind.all_locked_after < RelockWalk::RETRY_SECONDS + 30);
+    // A transaction that only two of the four have is signed for by those, given up, and signed for again each
+    // time they are through the list, two sessions for a minute at a time; a new tip changes nothing for it
+    RelockModel short_of_signers{model()};
+    std::vector<uint256> with_one_more{all};
+    const uint256 extra{InsecureRand256()};
+    with_one_more.push_back(extra);
+    for (size_t m{0}; m < 4; m++)
+        short_of_signers.walks[m].SetList(tip, m < 2 ? with_one_more : all, {});
+    const int64_t without_it{run_to(short_of_signers, 400)};
+    BOOST_CHECK(without_it >= 0 && without_it <= together_after + 2);
+    const size_t starts_then{short_of_signers.starts};
+    for (int64_t until{without_it + 10 * RelockWalk::RETRY_SECONDS};
+         short_of_signers.tick < until * RelockModel::TICKS_A_SECOND;)
+        short_of_signers.Tick();
+    BOOST_CHECK(short_of_signers.starts - starts_then >= 2 * 8 && short_of_signers.starts - starts_then <= 2 * 11);
+    BOOST_CHECK(short_of_signers.most_open <= RelockWalk::SESSION_BUDGET);
 
-    // And with clocks that are seconds apart, across the start of a period
-    for (const auto& ahead : {std::array<int64_t, 4>{0, 2, 4, 7}, std::array<int64_t, 4>{7, 0, 53, 57}}) {
-        const Outcome skewed{run({even, even, odd, odd}, ahead)};
-        BOOST_CHECK(skewed.all_locked_after >= 0 && skewed.all_locked_after < 3 * RelockWalk::RETRY_SECONDS);
-        const Outcome skewed_together{run({all, all, all, all}, ahead)};
-        BOOST_CHECK(skewed_together.all_locked_after >= 0 &&
-                    skewed_together.all_locked_after < 3 * RelockWalk::RETRY_SECONDS);
+    // A member that was not there when the others began is where they are at once: at the first that wait
+    RelockModel late{model()};
+    for (size_t m{0}; m < 3; m++)
+        late.walks[m].SetList(tip, all, {});
+    // Three of the four lock; the fourth lists what waits ten seconds in, and no session of it is one that runs out
+    run_to(late, 1);
+    late.walks[3].SetList(tip, late.Waiting(), {});
+    const size_t starts_before{late.starts};
+    const int64_t late_after{run_to(late, 400)};
+    BOOST_CHECK(late_after >= 0 && late_after <= together_after + 2);
+    BOOST_CHECK(late.starts > starts_before);
+
+    // A transaction whose parent waits for its own lock takes no session, and is signed for when that lock comes
+    RelockModel chain{model()};
+    for (size_t i{1}; i < chain.all.size(); i++)
+        chain.parents.emplace(chain.all[i], chain.all[i - 1]);
+    chain.Tip(tip);
+    const int64_t chain_after{run_to(chain, 400)};
+    BOOST_CHECK(chain_after >= 0 && chain_after <= 60);
+    BOOST_CHECK_EQUAL(chain.starts, 4 * chain.all.size());
+
+    // Blocks that come in a burst: what was signed for under a tip stays open and is counted, so that a member
+    // opens no more than MAX_OPEN sessions however many tips it is given. Nothing locks here: one member alone.
+    RelockModel burst{model()};
+    for (int tips{0}; tips < 10; tips++) {
+        burst.walks[0].SetList(InsecureRand256(), all, {});
+        burst.Step(0);
+        BOOST_CHECK(burst.walks[0].OpenSessions() <= RelockWalk::SESSION_BUDGET);
+        BOOST_CHECK(burst.walks[0].OpenSessionsOfAllTips() <= RelockWalk::MAX_OPEN);
     }
+    // One that is signed for again under a later tip is the same sessions, counted once
+    BOOST_CHECK_EQUAL(burst.walks[0].OpenSessionsOfAllTips(), RelockWalk::MAX_OPEN);
+    BOOST_CHECK(burst.starts >= RelockWalk::MAX_OPEN / 2);
+
+    // The transactions that have a lock of BLS12-381 come before those that have none
+    RelockWalk classes;
+    std::vector<uint256> order;
+    classes.SetList(tip, {all.begin(), all.begin() + 4}, {all.begin() + 4, all.begin() + 30});
+    classes.Step(
+        0, [](const uint256&) { return true; },
+        [&](const uint256& txid, uint256&) {
+            order.push_back(txid);
+            return size_t{2};
+        });
+    BOOST_REQUIRE_EQUAL(order.size(), RelockWalk::SESSION_BUDGET / 2);
+    for (size_t i{0}; i < order.size(); i++) {
+        BOOST_CHECK_EQUAL(std::find(all.begin(), all.begin() + 4, order[i]) != all.begin() + 4, i < 4);
+        // each part in the order of the tip
+        if (i > 0 && i != 4) BOOST_CHECK(RelockWalk::Place(tip, order[i - 1]) < RelockWalk::Place(tip, order[i]));
+    }
+}
+
+BOOST_AUTO_TEST_CASE(locking_again_at_scale_with_clocks_apart)
+{
+    // The quorum that locks on mainnet, 45 of 60, and 20,000 transactions of two inputs that wait: a lock one
+    // second after its 45th share, known to the members half a second later, a block every ten minutes. With
+    // the members' clocks apart by what the sixth review stalled the walk of the round before with (a quarter
+    // of the members three seconds ahead), by minutes, and by a day, the run is the run with equal clocks.
+    const auto run = [](int members, int threshold, size_t txs, const std::vector<int64_t>& ahead) {
+        FastRandomContext rng{uint256{42}};
+        RelockModel model{members, threshold, 3, 1.0, 0.5};
+        for (size_t i{0}; i < txs; i++)
+            model.all.push_back(rng.rand256());
+        for (size_t m{0}; m < ahead.size(); m++)
+            model.ahead[m] = ahead[m];
+        SeedInsecureRand(SeedRand::ZEROS);
+        const int64_t after{model.Run(/*limit_seconds=*/12 * 3600, /*block_seconds=*/600)};
+        BOOST_CHECK(model.most_open <= instantsend::RelockWalk::SESSION_BUDGET);
+        return std::make_pair(after, model.starts);
+    };
+    const auto equal{run(60, 45, 20000, {})};
+    // Eight transactions at a time, each for a second and a half
+    BOOST_CHECK(equal.first > 0 && equal.first < 20000 * 2 / 8);
+    BOOST_CHECK(run(60, 45, 20000, std::vector<int64_t>(16, 3)) == equal);
+    std::vector<int64_t> half(30, 120);
+    half.resize(45, 86400);
+    BOOST_CHECK(run(60, 45, 20000, half) == equal);
 }
 
 BOOST_AUTO_TEST_CASE(ehf_signal_version_2)
