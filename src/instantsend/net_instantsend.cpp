@@ -1084,9 +1084,11 @@ void NetInstantSend::AskForLockedTxs()
     // A member signs again for what is in its mempool. A transaction that was shown as final and that too many of
     // the members do not have (a mempool that was not kept over a restart, a lock that came without its
     // transaction) would never be locked again, whatever the order of the others. So from the block that decides
-    // the switch until the switch a member goes through the locks of BLS12-381 that it has, a part at a time,
+    // the switch until the switch a masternode goes through the locks of BLS12-381 that it has, a part at a time,
     // and asks a peer for the transaction of each that is neither in its mempool nor in its chain: MISSING_ASK
     // transactions every MISSING_SECONDS at most, each request one of the node's requests for transactions.
+    // Every masternode, and not only the members of the quorums that sign now: the quorums change inside the
+    // window, and a masternode that is no member at the deciding block may be one of the next cycle's.
     if (m_signer == nullptr || !m_mn_sync.IsBlockchainSynced()) return;
     const int64_t now{RelockSeconds()};
     uint256 cursor;

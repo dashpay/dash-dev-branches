@@ -2548,4 +2548,77 @@ BOOST_FIXTURE_TEST_CASE(commitments_asked_of_inbound_peers_at_one_tip, Bls24Acti
     connman->ClearTestNodes();
 }
 
+BOOST_FIXTURE_TEST_CASE(transactions_asked_of_a_peer_keep_the_limits_of_requests, Bls24ActiveChainSetup)
+{
+    // A masternode asks peers for the transactions of the locks it holds without them (AskForLockedTxs), each as
+    // an announcement by the peer that the node makes up itself. Such a request keeps what holds for what a peer
+    // announces: a peer with a hundred requests outstanding is asked two seconds later than one with none.
+    LOCK(NetEventsInterface::g_msgproc_mutex);
+    auto* const connman{static_cast<ConnmanTestMsg*>(m_node.connman.get())};
+    PeerManager* const peerman{m_node.peerman.get()};
+    SetMockTime(GetTime());
+
+    const auto connect = [&](NodeId id) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        struct in_addr in;
+        in.s_addr = htonl(0xa0b0d001 + static_cast<uint32_t>(id));
+        CNode* node{new CNode{id, /*sock=*/nullptr, CAddress{CService{CNetAddr{in}, Params().GetDefaultPort()}, NODE_NONE},
+                              /*nKeyedNetGroupIn=*/0, /*nLocalHostNonceIn=*/0, CAddress(), /*addrNameIn=*/"",
+                              ConnectionType::OUTBOUND_FULL_RELAY, /*inbound_onion=*/false}};
+        connman->AddTestNode(*node);
+        connman->Handshake(*node, /*successfully_connected=*/true, ServiceFlags(NODE_NETWORK),
+                           ServiceFlags(NODE_NETWORK), PROTOCOL_VERSION, /*relay_txs=*/true);
+        node->fPauseSend = false;
+        return node;
+    };
+    //! Whether the node has asked the peer for the transaction
+    const auto asked_for = [&](CNode* node, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(NetEventsInterface::g_msgproc_mutex) {
+        peerman->SendMessages(node);
+        LOCK(node->cs_vSend);
+        return std::ranges::any_of(node->vSendMsg, [&](const CSerializedNetMsg& msg) {
+            if (msg.m_type != NetMsgType::GETDATA) return false;
+            std::vector<CInv> asked;
+            DataStream{msg.data} >> asked;
+            return std::ranges::any_of(asked, [&](const CInv& inv) { return inv.type == MSG_TX && inv.hash == txid; });
+        });
+    };
+
+    CNode* const idle{connect(0)};
+    CNode* const busy{connect(1)};
+    // More than a hundred commitments that the busy peer announced are asked of it, and it sends none
+    std::vector<CInv> announced;
+    for (uint8_t i{1}; i <= 120; i++) {
+        uint256 hash;
+        *hash.begin() = i;
+        *(hash.begin() + 1) = 0xcc;
+        announced.emplace_back(MSG_QUORUM_FINAL_COMMITMENT, hash);
+    }
+    (void)connman->ReceiveMsgFrom(*busy, NetMsg::Make(NetMsgType::INV, announced));
+    connman->ProcessMessagesOnce(*busy);
+    peerman->SendMessages(busy);
+    {
+        LOCK(busy->cs_vSend);
+        BOOST_CHECK(std::ranges::any_of(busy->vSendMsg, [](const CSerializedNetMsg& msg) { return msg.m_type == NetMsgType::GETDATA; }));
+    }
+
+    uint256 of_idle, of_busy;
+    *of_idle.begin() = 0xa1;
+    *of_busy.begin() = 0xa2;
+    BOOST_CHECK(peerman->PeerAskPeerForTransaction(idle->GetId(), of_idle));
+    BOOST_CHECK(peerman->PeerAskPeerForTransaction(busy->GetId(), of_busy));
+    BOOST_CHECK(asked_for(idle, of_idle));
+    BOOST_CHECK(!asked_for(busy, of_busy));
+    SetMockTime(GetTime() + 1);
+    BOOST_CHECK(!asked_for(busy, of_busy));
+    SetMockTime(GetTime() + 1);
+    BOOST_CHECK(asked_for(busy, of_busy));
+    // A peer that is gone is asked for nothing
+    BOOST_CHECK(!peerman->PeerAskPeerForTransaction(/*peer=*/77, of_busy));
+    SetMockTime(0);
+
+    for (CNode* node : connman->TestNodes()) {
+        peerman->FinalizeNode(*node);
+    }
+    connman->ClearTestNodes();
+}
+
 BOOST_AUTO_TEST_SUITE_END()

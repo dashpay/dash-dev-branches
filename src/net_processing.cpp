@@ -7476,8 +7476,12 @@ bool PeerManagerImpl::PeerAskPeerForTransaction(NodeId peer, const uint256& txid
 {
     LOCK(cs_main);
     if (State(peer) == nullptr) return false;
-    WITH_LOCK(m_object_request_mutex, m_object_request.ReceivedInv(peer, CInv(MSG_TX, txid), /*preferred=*/true,
-                                                                   GetTime<std::chrono::microseconds>()));
+    LOCK(m_object_request_mutex);
+    // The limits of what a peer announces hold for what this node takes as announced by it (AddObjectAnnouncement)
+    if (m_object_request.Count(peer) >= MAX_PEER_OBJECT_ANNOUNCEMENTS) return true;
+    auto request_at{GetTime<std::chrono::microseconds>()};
+    if (m_object_request.CountInFlight(peer) >= MAX_PEER_OBJECT_REQUEST_IN_FLIGHT) request_at += OVERLOADED_PEER_OBJECT_DELAY;
+    m_object_request.ReceivedInv(peer, CInv(MSG_TX, txid), /*preferred=*/true, request_at);
     return true;
 }
 

@@ -145,7 +145,8 @@ public:
      *  one that has none, or that does not know the request, answers notfound. False if the peer has left. */
     virtual bool PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint256>& txids) = 0;
     /** Ask this peer for a transaction, as if it had announced it: the request is one of the node's requests for
-     *  transactions, with their limits and their turn. False if the peer has left. */
+     *  transactions, with their turn and with the limits of what one peer announces (as many kept for a peer, and
+     *  the delay of a peer with many requests under way). False if the peer has left. */
     virtual bool PeerAskPeerForTransaction(NodeId peer, const uint256& txid) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;
