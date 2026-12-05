@@ -1774,6 +1774,77 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
         }
     }
 
+    // One that the others were past before takes no place so, whatever it spends: it stands behind in the order.
+    // And it gives its place to one that they were not past, whatever that one spends.
+    {
+        std::vector<uint256> ordered{all.begin(), all.begin() + 19};
+        std::sort(ordered.begin(), ordered.end(), [&](const uint256& a, const uint256& b) {
+            return RelockWalk::Place(basis, a) < RelockWalk::Place(basis, b);
+        });
+        //! Four that spend a hundred times what the others do, and fourteen or fifteen others
+        const std::vector<uint256> heavy{ordered.begin(), ordered.begin() + 4};
+        const std::vector<uint256> light{ordered.begin() + 4, ordered.end()};
+        std::set<uint256> locked;
+        const auto list = [&](size_t lights) {
+            std::vector<std::pair<uint256, uint64_t>> listed;
+            for (const uint256& txid : heavy)
+                listed.emplace_back(txid, 300);
+            for (size_t i{0}; i < lights; i++) {
+                if (locked.count(light[i]) == 0) listed.emplace_back(light[i], 3);
+            }
+            return listed;
+        };
+        RelockWalk past;
+        // Six sessions a transaction: four are signed for in the life of a session, twelve are open at most
+        const auto step = [&](int64_t now) {
+            past.Step(
+                now, [&](const uint256& txid) { return locked.count(txid) == 0; },
+                [](const uint256&, uint256&) { return size_t{6}; });
+        };
+        const auto placed = [&](const std::vector<uint256>& txids) {
+            return std::count_if(txids.begin(), txids.end(), [&](const uint256& txid) { return past.HasPlace(txid); });
+        };
+        const auto passed = [&](const std::vector<uint256>& txids) {
+            return std::count_if(txids.begin(), txids.end(), [&](const uint256& txid) { return past.PassedOver(txid); });
+        };
+        // The member signs for the four, then for the next four, of which three are locked: the others have
+        // been past the four, and they are passed over for the light ones that wait
+        const int64_t life{RelockWalk::RETRY_SECONDS};
+        past.SetList(basis, {}, list(14));
+        step(0);
+        BOOST_CHECK_EQUAL(placed(heavy), 4);
+        step(life);
+        BOOST_CHECK_EQUAL(placed(light), 4);
+        for (size_t i{0}; i < 3; i++) {
+            locked.insert(light[i]);
+            past.Locked(light[i]);
+        }
+        step(life + 1);
+        BOOST_CHECK_EQUAL(passed(heavy), 4);
+        // The member goes through its list, eleven light ones, and the four have their turn again, behind
+        // them: one finds room. The next finds none, and no light one gives its place up for it, a hundred
+        // times the coin age or not.
+        step(2 * life + 1);
+        step(3 * life + 1);
+        BOOST_CHECK_EQUAL(placed(light), 11);
+        past.SetList(basis, {}, list(14));
+        for (int64_t now{3 * life + 2}; now < 3 * life + 5; now++) {
+            step(now);
+            BOOST_CHECK_EQUAL(placed(heavy), 1);
+            BOOST_CHECK_EQUAL(placed(light), 11);
+            BOOST_CHECK_EQUAL(passed(light), 0);
+            BOOST_CHECK_EQUAL(past.OpenSessions(), RelockWalk::MAX_OPEN);
+        }
+        // One more that the others were not past comes, which spends as little as the other light ones: the
+        // one of the four that has a place gives it up, and no light one does
+        past.SetList(basis, {}, list(15));
+        step(3 * life + 5);
+        BOOST_CHECK_EQUAL(placed(heavy), 0);
+        BOOST_CHECK_EQUAL(passed(light), 0);
+        step(4 * life + 5);
+        BOOST_CHECK(past.HasPlace(light[14]));
+    }
+
     // The sessions that are open: a member begins no transaction while MAX_OPEN are, so with transactions of four
     // inputs, five sessions each, one fewer and those of one transaction can be
     {

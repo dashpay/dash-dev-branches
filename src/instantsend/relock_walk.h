@@ -43,6 +43,10 @@ namespace instantsend {
  *    members, which members sign for and never lock. It cannot make them for the first places: a hash can be
  *    tried until it is small, the value and the age of a coin cannot, and a place before a waiting transaction
  *    takes more coin age for each session than that transaction spends.
+ *  - A transaction with no lock that a member signed for gives its place, without a lock, to one that stands
+ *    before it in that order and needs the place: to one that spends more coin age, or, if the others were
+ *    past it before, to one they were not past. It is passed over until the member is through its list, and
+ *    stands behind nothing for it afterwards.
  *  - A member signs for the first transactions of that order that still wait and that it has not passed over,
  *    as many as fit SESSION_BUDGET. A transaction leaves when its lock comes, which every member sees, and the
  *    next of the order takes its place. Members with the same basis are at the same transactions, whenever
@@ -346,12 +350,19 @@ public:
                 }
             }
             const bool been_past{most != m_placed.end()};
-            if (const auto wanted{ListedWeight(for_txid)}; !been_past && wanted) {
-                // Or, of those with no lock, the one that spends the least coin age, for one that spends more: it
-                // stands behind that one in the order of every member, whenever each of them listed it
+            if (const auto wanted{ListedWeight(for_txid)}; !been_past && wanted && m_left_behind.count(for_txid) == 0) {
+                // Or, of those with no lock, the one that stands last behind this one in the order of every
+                // member, whenever each of them listed it: one that the others were past before, or else the
+                // one that spends the least coin age, for one that spends more. One that the others were past
+                // takes no place so.
+                bool last_behind{false};
                 uint64_t least{*wanted};
                 for (auto it = m_placed.begin(); it != m_placed.end(); ++it) {
-                    if (const auto weight{ListedWeight(it->first)}; weight && *weight < least) {
+                    const auto weight{ListedWeight(it->first)};
+                    if (!weight) continue;
+                    const bool behind{m_left_behind.count(it->first) != 0};
+                    if (behind ? !last_behind || *weight < least : !last_behind && *weight < least) {
+                        last_behind = behind;
                         least = *weight;
                         most = it;
                     }
