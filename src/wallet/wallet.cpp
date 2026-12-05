@@ -1114,6 +1114,12 @@ void CWallet::MarkDirty()
     fAnonymizableTallyCachedNonDenom = false;
 }
 
+//! The destination that is marked as spent from for avoid_reuse: a legacy one, or a post-quantum address
+static bool ExtractDestinationForReuse(const CScript& script, CTxDestination& dest)
+{
+    return ExtractLegacyDestination(script, dest) || (ExtractDestination(script, dest) && std::holds_alternative<PQMerkleRoot>(dest));
+}
+
 void CWallet::SetSpentKeyState(WalletBatch& batch, const uint256& hash, unsigned int n, bool used, std::set<CTxDestination>& tx_destinations)
 {
     AssertLockHeld(cs_wallet);
@@ -1121,7 +1127,7 @@ void CWallet::SetSpentKeyState(WalletBatch& batch, const uint256& hash, unsigned
     if (!srctx) return;
 
     CTxDestination dst;
-    if (ExtractLegacyDestination(srctx->tx->vout[n].scriptPubKey, dst)) {
+    if (ExtractDestinationForReuse(srctx->tx->vout[n].scriptPubKey, dst)) {
         if (IsMine(dst)) {
             if (used != IsAddressPreviouslySpent(dst)) {
                 if (used) {
@@ -1137,7 +1143,7 @@ bool CWallet::IsSpentKey(const CScript& scriptPubKey) const
 {
     AssertLockHeld(cs_wallet);
     CTxDestination dest;
-    if (!ExtractLegacyDestination(scriptPubKey, dest)) {
+    if (!ExtractDestinationForReuse(scriptPubKey, dest)) {
         return false;
     }
     if (IsAddressPreviouslySpent(dest)) {
@@ -3408,7 +3414,7 @@ void CWallet::MarkDestinationsDirty(const std::set<CTxDestination>& destinations
         if (wtx.m_is_cache_empty) continue;
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
             CTxDestination dst;
-            if (ExtractLegacyDestination(wtx.tx->vout[i].scriptPubKey, dst) && destinations.count(dst)) {
+            if (ExtractDestinationForReuse(wtx.tx->vout[i].scriptPubKey, dst) && destinations.count(dst)) {
                 wtx.MarkDirty();
                 break;
             }

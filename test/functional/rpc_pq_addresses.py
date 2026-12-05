@@ -272,6 +272,40 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(active.getreceivedbyaddress(labelled), 1)
         assert labelled in [entry["address"] for entry in active.listreceivedbyaddress(0, True, True)]
 
+        self.log.info("A wallet that avoids reuse marks a post-quantum address as spent from, and leaves what arrives there later")
+        active.createwallet(wallet_name="avoids", avoid_reuse=True)
+        avoids = active.get_wallet_rpc("avoids")
+        funder = active.get_wallet_rpc(self.default_wallet_name)
+        paid_twice = avoids.pqgetnewaddress()
+        first, second = (funder.sendtoaddress(paid_twice, 1), funder.sendtoaddress(paid_twice, 2))
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal(sorted((u["amount"], u["reused"]) for u in avoids.listunspent()), [(1, False), (2, False)])
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (3, 0))
+        coin = next({"txid": u["txid"], "vout": u["vout"]} for u in avoids.listunspent() if u["txid"] == first)
+        spend = avoids.signrawtransactionwithwallet(avoids.createrawtransaction([coin], {funder.getnewaddress(): Decimal("0.999")}))
+        assert spend["complete"]
+        active.sendrawtransaction(spend["hex"])
+        # The other coin at that address is one at a reused address from the moment the wallet has the spend
+        assert_equal([(u["txid"], u["amount"], u["reused"]) for u in avoids.listunspent(0)], [(second, 2, True)])
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (0, 2))
+        assert_equal(avoids.getbalance(), 0)
+        assert_equal(avoids.getbalance(avoid_reuse=False), 2)
+        # It is not spent unless the caller says so, and neither is what arrives there afterwards
+        assert_raises_rpc_error(-6, "Insufficient funds", avoids.sendtoaddress, funder.getnewaddress(), 1)
+        funder.sendtoaddress(paid_twice, 4)
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal(sorted((u["amount"], u["reused"]) for u in avoids.listunspent()), [(2, True), (4, True)])
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (0, 6))
+        # An address that was not spent from is not touched by any of that
+        fresh = avoids.pqgetnewaddress()
+        funder.sendtoaddress(fresh, 5)
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (5, 6))
+        assert_equal([u["reused"] for u in avoids.listunspent() if u["address"] == fresh], [False])
+        avoids.sendtoaddress(address=funder.getnewaddress(), amount=1, avoid_reuse=False)
+        avoids.unloadwallet()
+
 
 if __name__ == '__main__':
     PQAddressRPCTest().main()
