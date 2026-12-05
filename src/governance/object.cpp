@@ -200,7 +200,7 @@ bool ValidatePaymentAddress(const UniValue& objJSON, bool fAllowScript, std::str
     }
     // The hash of a proposal covers the text of its address, and a Bech32m address reads the
     // same in upper case: one proposal has one text
-    if (std::holds_alternative<PQMerkleRoot>(dest) && EncodeDestination(dest) != strPaymentAddress) {
+    if (governance::CanonicalPaymentAddress(strPaymentAddress) != strPaymentAddress) {
         strErrorMessages += "post-quantum payment_address must be in lower case;";
         return false;
     }
@@ -983,6 +983,12 @@ void CGovernanceObject::UpdateSentinelVariables(const CDeterministicMNList& tip_
 }
 
 namespace governance {
+std::string CanonicalPaymentAddress(const std::string& address)
+{
+    const CTxDestination dest{DecodeDestination(address)};
+    return std::holds_alternative<PQMerkleRoot>(dest) ? EncodeDestination(dest) : address;
+}
+
 bool ValidateProposal(const std::string& strDataHex, std::string& strErrorOut,
                       bool fCheckExpiration, bool fAllowScript)
 {

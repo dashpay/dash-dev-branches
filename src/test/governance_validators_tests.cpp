@@ -16,6 +16,7 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <boost/test/unit_test.hpp>
 
@@ -133,6 +134,7 @@ BOOST_AUTO_TEST_CASE(post_quantum_payment_address_has_one_spelling)
     const std::string invalid{"payment_address is invalid;Invalid payment address;"};
 
     // On a chain whose rules do not schedule post-quantum outputs it is no address in either case
+    BOOST_CHECK_EQUAL(governance::CanonicalPaymentAddress(ToUpper(address)), ToUpper(address));
     BOOST_CHECK(validate(address) == std::make_pair(false, invalid));
     BOOST_CHECK(validate(ToUpper(address)) == std::make_pair(false, invalid));
 
@@ -151,6 +153,13 @@ BOOST_AUTO_TEST_CASE(post_quantum_payment_address_has_one_spelling)
     BOOST_CHECK(validate(address) == std::make_pair(true, std::string{}));
     BOOST_CHECK(validate(ToUpper(address)) == std::make_pair(false, std::string{"post-quantum payment_address must be in lower case;Invalid payment address;"}));
     BOOST_CHECK(validate("XpG61qAVhdyN7AqVZQsHfJL7AEk4dPVinc") == std::make_pair(true, std::string{}));
+
+    // What a dialog makes of an address that was typed or read from a QR code
+    BOOST_CHECK_EQUAL(governance::CanonicalPaymentAddress(ToUpper(address)), address);
+    BOOST_CHECK_EQUAL(governance::CanonicalPaymentAddress(address), address);
+    for (const std::string& other : std::vector<std::string>{"XpG61qAVhdyN7AqVZQsHfJL7AEk4dPVinc", "XPG61QAVHDYN7AQVZQSHFJL7AEK4DPVINC", " " + address, "Ds" + address.substr(2), "not an address", ""}) {
+        BOOST_CHECK_EQUAL(governance::CanonicalPaymentAddress(other), other);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
