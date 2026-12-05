@@ -736,6 +736,7 @@ class PQRetiredLocksTest(DashTestFramework):
         assert conflict["txid"] in mempool and child["txid"] in mempool
 
         self.log.info("In a package nothing gives way: one with the locked payment is refused, and the mempool is as it was")
+
         def refused_whole(package, failed_txid, reason):
             before = sorted(target.getrawmempool())
             fee_before = target.getmempoolinfo()["mempoolminfee"]

@@ -141,7 +141,6 @@
 #include <llmq/net_signing.h>
 #include <llmq/observer.h>
 #include <llmq/options_args.h>
-#include <llmq/signing.h>
 #include <masternode/meta.h>
 #include <masternode/sync.h>
 #include <masternode/utils.h>

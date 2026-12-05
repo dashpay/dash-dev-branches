@@ -434,10 +434,10 @@ BOOST_AUTO_TEST_CASE(payload_extensions)
     BOOST_CHECK_EQUAL(check(version4, CCbTx::EXT_BLOCK_SIZE_STATE), "bad-cbtx-version");
     for (int value{0}; value < 256; ++value) {
         const auto mask{static_cast<uint8_t>(value)};
-        const bool known{(mask & ~CCbTx::KNOWN_EXTENSIONS) == 0};
+        const bool known{(mask & ~CCbTx::ExtensionsOnChain()) == 0};
         const size_t fields{(mask & CCbTx::EXT_BLOCK_SIZE_STATE) != 0 ? size_t{1} : size_t{0}};
         if (!known) {
-            // The length of what follows an unknown bit is unknown: no payload with one is read
+            // The length of what follows a bit that no deployment of this chain owns is unknown: no payload with one is read
             for (size_t n{0}; n < 4; ++n) BOOST_CHECK_MESSAGE(!decode(with(mask, n)).has_value(), value);
             continue;
         }
