@@ -12,6 +12,7 @@
 #include <chain.h>
 #include <checkqueue.h>
 #include <consensus/amount.h>
+#include <consensus/consensus.h>
 #include <deploymentstatus.h>
 #include <evo/types.h>
 #include <kernel/chainparams.h>
@@ -390,12 +391,19 @@ public:
     //! A second signer whose wallet has seen the block of the first spend does not sign; the
     //! blocks that matter are the ones its payment raced.
     static constexpr size_t MAX_BLOCKS{6};
-    //! What is kept of one block, counted as the outputs with their outpoints (the memory it
-    //! takes is two to three times that): a block of standard transactions stays under it,
-    //! and a script can be as long as a block has room for. With MAX_BLOCKS it bounds what is
-    //! kept.
-    static constexpr size_t MAX_BYTES_OF_A_BLOCK{2'000'000};
     static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
+    //! What is kept of one block, counted as the outputs with their outpoints (the memory it
+    //! takes is two to three times that). With MAX_BLOCKS it bounds what is kept.
+    //!
+    //! No block of standard transactions reaches it, so that nobody but a miner decides what
+    //! is kept. An input is at least 41 bytes of a block and its signature. Of the outputs
+    //! that a standard transaction makes, the one with the longest script for the bytes that
+    //! spending it takes is a bare multisig of one of three keys of 65 bytes: a script of 201
+    //! bytes, counted here as 246, spent with 114 bytes, a ratio of 2.16. (For a shorter
+    //! signature the signer grinds, 2**40 tries for each input to get past 9/4.) A block of
+    //! those inputs alone, which it cannot be, would count 2.16 times its size. Longer
+    //! scripts are in outputs that only a miner puts into a block.
+    static constexpr size_t MAX_BYTES_OF_A_BLOCK{size_t{MaxBlockSize()} * 9 / 4};
 
     //! What is kept of a block: every output spent by a transaction of it that spends a
     //! post-quantum output; if that is over MAX_BYTES_OF_A_BLOCK, of the transactions with

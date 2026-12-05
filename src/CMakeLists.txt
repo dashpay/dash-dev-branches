@@ -458,6 +458,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   pqattest/protx_check.cpp
   pqattest/quorum.cpp
   pqattest/signer.cpp
+  pqsig/ledger.cpp
   pqsig/retirement.cpp
   rest.cpp
   rpc/blockchain.cpp

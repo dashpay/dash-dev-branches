@@ -120,6 +120,22 @@ BOOST_AUTO_TEST_CASE(DoS_mapOrphans)
         BOOST_CHECK(!orphanage.AddTx(MakeTransactionRef(tx), i));
     }
 
+    // An orphan is put before the peer that gave it again
+    {
+        const CTransactionRef orphan{orphanage.RandomOrphan()};
+        orphanage.AddToWorkSet(InsecureRand256());
+        for (NodeId peer = 0; peer < 50; peer++) BOOST_CHECK(!orphanage.HaveTxToReconsider(peer));
+        orphanage.AddToWorkSet(orphan->GetHash());
+        int peers_with_work{0};
+        for (NodeId peer = 0; peer < 50; peer++) {
+            if (!orphanage.HaveTxToReconsider(peer)) continue;
+            ++peers_with_work;
+            BOOST_CHECK(orphanage.GetTxToReconsider(peer) == orphan);
+            BOOST_CHECK(!orphanage.HaveTxToReconsider(peer));
+        }
+        BOOST_CHECK_EQUAL(peers_with_work, 1);
+    }
+
     // Test EraseOrphansFor:
     for (NodeId i = 0; i < 3; i++)
     {

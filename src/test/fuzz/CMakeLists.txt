@@ -82,6 +82,7 @@ add_executable(fuzz
   pq.cpp
   pqattest.cpp
   pqmn.cpp
+  pq_ledger.cpp
   prevector.cpp
   primitives_transaction.cpp
   process_message.cpp

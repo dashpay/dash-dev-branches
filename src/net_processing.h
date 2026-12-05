@@ -148,6 +148,9 @@ public:
      *  transactions, with their turn and with the limits of what one peer announces (as many kept for a peer, and
      *  the delay of a peer with many requests under way). False if the peer has left. */
     virtual bool PeerAskPeerForTransaction(NodeId peer, const uint256& txid) = 0;
+    /** Offers a transaction that waits among the orphans to the mempool again, when the peer
+     *  that gave it is next served. */
+    virtual void PeerReconsiderOrphan(const uint256& txid) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;
 };

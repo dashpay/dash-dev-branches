@@ -65,6 +65,7 @@
 #include <util/result.h>
 #include <util/strencodings.h>
 #include <util/string.h>
+#include <util/thread.h>
 #include <util/time.h>
 #include <util/translation.h>
 #ifdef USE_BDB
@@ -207,6 +208,8 @@ bool RemoveWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet
     interfaces::Chain& chain = wallet->chain();
     std::string name = wallet->GetName();
     WITH_LOCK(wallet->cs_wallet, wallet->WriteBestBlock());
+    wallet->StopPQStatefulScan();
+    wallet->LeavePQSignatureLedger();
 
     // Unregister with the validation interface which also drops shared pointers.
     wallet->m_chain_notifications_handler.reset();
@@ -1112,6 +1115,12 @@ void CWallet::MarkDirty()
     fAnonymizableTallyCachedNonDenom = false;
 }
 
+//! The destination that is marked as spent from for avoid_reuse: a legacy one, or a post-quantum address
+static bool ExtractDestinationForReuse(const CScript& script, CTxDestination& dest)
+{
+    return ExtractLegacyDestination(script, dest) || (ExtractDestination(script, dest) && std::holds_alternative<PQMerkleRoot>(dest));
+}
+
 void CWallet::SetSpentKeyState(WalletBatch& batch, const uint256& hash, unsigned int n, bool used, std::set<CTxDestination>& tx_destinations)
 {
     AssertLockHeld(cs_wallet);
@@ -1119,7 +1128,7 @@ void CWallet::SetSpentKeyState(WalletBatch& batch, const uint256& hash, unsigned
     if (!srctx) return;
 
     CTxDestination dst;
-    if (ExtractLegacyDestination(srctx->tx->vout[n].scriptPubKey, dst)) {
+    if (ExtractDestinationForReuse(srctx->tx->vout[n].scriptPubKey, dst)) {
         if (IsMine(dst)) {
             if (used != IsAddressPreviouslySpent(dst)) {
                 if (used) {
@@ -1135,7 +1144,7 @@ bool CWallet::IsSpentKey(const CScript& scriptPubKey) const
 {
     AssertLockHeld(cs_wallet);
     CTxDestination dest;
-    if (!ExtractLegacyDestination(scriptPubKey, dest)) {
+    if (!ExtractDestinationForReuse(scriptPubKey, dest)) {
         return false;
     }
     if (IsAddressPreviouslySpent(dest)) {
@@ -1841,15 +1850,31 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcce
     }
 }
 
-void CWallet::pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified)
+void CWallet::pqSignatureLedgerChanged()
+{
+    ReadPQSignatureLedger();
+}
+
+void CWallet::ReadPQSignatureLedger()
 {
     // The payment of a second signer with this wallet's keys looks like this when ours came
     // first: it is refused, and is in no mempool and no block the wallet is shown. The node
-    // has verified these signatures, for every node alike; the wallet compares each with what
-    // it signed with that key and state, and verifies nothing that anyone can make.
+    // has verified its signatures, for every node alike, and recorded for which message each
+    // verified; the wallet compares that with what it signed with that key and state, and
+    // verifies nothing. However long the wallet was busy, what the node recorded is there.
     LOCK(cs_wallet);
-    if (!m_pq_spk_man) return;
-    for (const auto& seen : verified) m_pq_spk_man->ObserveVerifiedSignature(seen);
+    if (!m_pq_spk_man || !HaveChain() || !m_pq_spk_man->IsLoadCommitted()) return;
+    for (const auto& seen : chain().pqSignatureLedgerSince(m_pq_ledger_sequence)) {
+        m_pq_spk_man->ObserveVerifiedSignature(seen);
+        m_pq_ledger_sequence = seen.sequence;
+    }
+}
+
+void CWallet::LeavePQSignatureLedger()
+{
+    ReadPQSignatureLedger();
+    LOCK(cs_wallet);
+    if (m_pq_spk_man) m_pq_spk_man->UnnameKeys();
 }
 
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {
@@ -2638,6 +2663,55 @@ bool CWallet::ScanForPQStatefulKeys()
     return ScanForWalletTransactions(start_hash, start_height, /*max_height=*/{}, reserver, /*fUpdate=*/true, /*save_progress=*/false).status == ScanResult::SUCCESS;
 }
 
+void CWallet::MaybeStartPQStatefulScan()
+{
+    if (!HaveChain() || IsScanning() || !chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) return;
+    if (WITH_LOCK(cs_wallet, return !m_pq_spk_man || m_pq_spk_man->KeysWaitingForScan().empty())) return;
+    LOCK(m_pq_scan_mutex);
+    if (m_pq_scan_stopped || m_pq_scan_running) return;
+    // The one before has ended. If it did not complete (another scan held the wallet, a block
+    // could not be read), the next is tried after one call more than the time before.
+    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
+    switch (m_pq_scan_outcome.exchange(PQScanOutcome::NONE)) {
+    case PQScanOutcome::FAILED:
+        m_pq_scan_failures = std::min(m_pq_scan_failures + 1, 60);
+        m_pq_scan_skip = m_pq_scan_failures;
+        break;
+    case PQScanOutcome::COMPLETED:
+        m_pq_scan_failures = 0;
+        break;
+    case PQScanOutcome::NONE:
+        break;
+    }
+    if (m_pq_scan_skip > 0) {
+        --m_pq_scan_skip;
+        return;
+    }
+    m_pq_scan_running = true;
+    m_pq_scan_thread = std::thread{&util::TraceThread, "pqscan", [this] {
+        m_pq_scan_outcome = ScanForPQStatefulKeys() ? PQScanOutcome::COMPLETED : PQScanOutcome::FAILED;
+        m_pq_scan_running = false;
+    }};
+}
+
+void CWallet::StopPQStatefulScan()
+{
+    LOCK(m_pq_scan_mutex);
+    m_pq_scan_stopped = true;
+    // (a scan that starts takes back an abort that came before it started)
+    while (m_pq_scan_running) {
+        AbortRescan();
+        UninterruptibleSleep(10ms);
+    }
+    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
+}
+
+void MaybeScanForPQStatefulKeys(WalletContext& context)
+{
+    if (!context.args->GetBoolArg("-pqautoscan", true)) return;
+    for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) pwallet->MaybeStartPQStatefulScan();
+}
+
 bool CWallet::CanTxBeResent(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
@@ -3357,7 +3431,7 @@ void CWallet::MarkDestinationsDirty(const std::set<CTxDestination>& destinations
         if (wtx.m_is_cache_empty) continue;
         for (unsigned int i = 0; i < wtx.tx->vout.size(); i++) {
             CTxDestination dst;
-            if (ExtractLegacyDestination(wtx.tx->vout[i].scriptPubKey, dst) && destinations.count(dst)) {
+            if (ExtractDestinationForReuse(wtx.tx->vout[i].scriptPubKey, dst) && destinations.count(dst)) {
                 wtx.MarkDirty();
                 break;
             }
@@ -4148,6 +4222,7 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
     NotifyWalletLoading(context, walletInstance);
 
     if (chain && !AttachChain(walletInstance, *chain, rescan_required, error, warnings)) {
+        walletInstance->LeavePQSignatureLedger();
         walletInstance->m_chain_notifications_handler.reset(); // Reset this pointer so that the wallet will actually be unloaded
         return nullptr;
     }
@@ -4360,6 +4435,9 @@ void CWallet::postInitProcess()
     // Add wallet transactions that aren't already in a block to mempool
     // Do this here as mempool requires genesis block to be loaded
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
+
+    // What the node recorded of this wallet's keys before the wallet could compare it
+    ReadPQSignatureLedger();
 
     // Update wallet transactions with current mempool transactions.
     LOCK(cs_wallet);
@@ -5467,9 +5545,9 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
                 return take(candidate);
             });
         });
-    // The node tells of verified signatures under the keys a wallet has made known to it
-    m_pq_spk_man->SetKeyWatcher([this](const std::vector<pqsig::TypedPubKey>& keys) {
-        if (HaveChain()) chain().pqWatchStatefulKeys(keys);
+    // The node records what it verifies of signatures under the keys a wallet has named to it
+    m_pq_spk_man->SetKeyNamer([this](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
+        if (HaveChain()) chain().pqNameStatefulKeys(keys, name);
     });
     m_pq_spk_man->SetChainPosition([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::optional<std::pair<int, uint256>> {
         if (!HaveChain() || m_last_block_processed_height < 0) return std::nullopt;

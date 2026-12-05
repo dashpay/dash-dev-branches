@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 class CBlockIndex;
@@ -47,6 +48,9 @@ class CInstantSendManager;
 class CQuorum;
 class CQuorumManager;
 } // namespace llmq
+namespace node {
+class BlockManager;
+} // namespace node
 
 class NetInstantSend final : public NetHandler, public CValidationInterface
 {
@@ -102,6 +106,28 @@ protected:
      * spends for another transaction counts as it was before that block.
      */
     llmq::CInstantSendManager::LockedOutput ChainOutputAtTip(const COutPoint& outpoint, const instantsend::InstantSendLock* held_against = nullptr) const;
+    //! The outputs that one transaction of a block spent, from the block's undo data; what was read last is kept
+    class SpentInBlock
+    {
+    public:
+        //! The output that `spender`, a transaction of the block, spent at `outpoint`
+        std::optional<CTxOut> Get(const node::BlockManager& blockman, const CBlockIndex& index, const CTransaction& spender,
+                                  const COutPoint& outpoint) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
+    private:
+        Mutex m_mutex;
+        const CBlockIndex* m_index GUARDED_BY(m_mutex){nullptr};
+        uint256 m_spender GUARDED_BY(m_mutex);
+        std::vector<std::pair<COutPoint, CTxOut>> m_outputs GUARDED_BY(m_mutex);
+    };
+    mutable SpentInBlock m_spent_in_block;
+
+    /**
+     * Whether the quorum that signed the lock was formed in a cycle that began when the
+     * retirement of ECDSA was already set, by the chain as it is. The members of such a quorum
+     * signed no lock for a transaction that the retirement makes invalid.
+     */
+    bool SignedSinceRetirementWasSet(const instantsend::InstantSendLock& islock) const;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override
@@ -222,7 +248,7 @@ private:
                                                   const std::vector<instantsend::PendingISLockEntry>& pend)
         EXCLUSIVE_LOCKS_REQUIRED(!m_cl_floor_mutex, !cs_relock);
 
-    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
+    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock, bool without_record = false);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 

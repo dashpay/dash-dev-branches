@@ -121,6 +121,7 @@ BASE_SCRIPTS = [
     'feature_pq_retired_locks.py --descriptors --reorg',
     'feature_pq_retired_locks.py --descriptors --replay',
     'feature_pq_retired_locks.py --descriptors --latelock',
+    'feature_pq_retired_locks.py --descriptors --blockfirst',
     'feature_pq_retired_locks.py --descriptors --package',
     'feature_pq_retired_locks.py --descriptors --waited',
     'feature_pq_downgrade.py --descriptors',

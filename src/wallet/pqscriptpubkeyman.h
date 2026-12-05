@@ -375,11 +375,17 @@ public:
      */
     void SetChainPosition(std::function<std::optional<std::pair<int, uint256>>()> position);
     /**
-     * Where the SHRINCS keys of this wallet are made known, the ones it has and each one it
-     * makes: a node tells a wallet of verified signatures under keys that were made known to
-     * it, and of no others (ObserveVerifiedSignature).
+     * Where the SHRINCS keys of this wallet are named, the ones it has and each one it makes,
+     * and where a name is taken back (the second argument false): a node records what it
+     * verifies of signatures made with a state under keys that were named to it, and of no
+     * others (ObserveVerifiedSignature). A key that is known to have signed twice is no
+     * longer named: there is nothing more to learn of it.
      */
-    void SetKeyWatcher(std::function<void(const std::vector<pqsig::TypedPubKey>&)> watcher);
+    void SetKeyNamer(std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> namer);
+    /** Takes back every name this wallet gave: it is being unloaded. */
+    void UnnameKeys();
+    /** Whether the wallet is loaded as far as it has to be to compare what a node recorded. */
+    bool IsLoadCommitted() const;
     /** The keys that wait for such a scan. */
     std::set<KeyId> KeysWaitingForScan() const;
     /** The height such a scan has to start at or before, or nullopt if nothing waits. */
@@ -435,13 +441,14 @@ public:
      */
     void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CTxIn& txin);
     /**
-     * The same for a signature that the node verified under the key in a transaction it then
-     * refused, which is what the transaction of a second signer is when ours came first. The
-     * node verifies such signatures for every transaction alike, whatever wallets it has, and
-     * hands over only what verified: nothing is verified here that a stranger chose. Returns
-     * whether the key is one of this wallet's.
+     * The same for what a node recorded of a signature that it verified under the key in a
+     * transaction it then refused, which is what the transaction of a second signer is when
+     * ours came first. The node verifies such signatures for every transaction alike,
+     * whatever wallets it has, and records the message each verified for: for a state this
+     * wallet signed with, that message is compared with the one on record, and nothing is
+     * verified here. Returns whether the key is one of this wallet's.
      */
-    bool ObserveVerifiedSignature(const pqsig::VerifiedStatefulSignature& seen);
+    bool ObserveVerifiedSignature(const pqsig::LedgerEntry& seen);
 
     /** Whether the next SHRINCS signature of a key that has states left would be stateful. */
     bool IsStatefulAllowed() const;
@@ -561,7 +568,10 @@ private:
     //! The same signature seen again costs a comparison.
     mutable std::map<std::pair<KeyId, uint64_t>, uint256> m_own_signature_ids;
     std::function<std::optional<std::pair<int, uint256>>()> m_chain_position;
-    std::function<void(const std::vector<pqsig::TypedPubKey>&)> m_key_watcher;
+    std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> m_key_namer;
+    //! The keys this wallet has named and not taken back
+    std::set<pqsig::TypedPubKey> m_named_keys;
+    void NameKey(const KeyId& id, const pqsig::TypedPubKey& pubkey);
     //! The scheme of the records, once it is known (KeyScheme)
     mutable std::optional<PQKeyScheme> m_scheme;
     //! Whether the user was told that this wallet's addresses are of an earlier scheme
@@ -595,7 +605,9 @@ private:
     void MarkReused(WalletBatch& batch, const KeyId& id, uint64_t state);
     void MarkSignedKeysReused(WalletBatch& batch);
     /** A stateful signature of one of our keys that is known to be valid, at the state it names. signature_id is pqsig::SignatureId(signature). */
-    void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature, const uint256& signature_id);
+    //! verified_message: the message that a node verified the signature for, where one did
+    void NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature, const uint256& signature_id,
+                       const uint256* verified_message = nullptr);
     /** A spend of one of our keys whose signature is not at hand: any state of the key may be used up. */
     void NoteUnseenSignature(WalletBatch& batch, const KeyId& id);
     std::map<KeyId, bool> m_unseen_signature_logged;

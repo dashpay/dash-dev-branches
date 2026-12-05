@@ -2316,9 +2316,10 @@ std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock&
         for (const Coin& coin : coins) bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
         wanted.emplace_back(bytes, i);
     }
-    // The smallest first, until the next does not fit. Whoever makes the block can fill it
-    // with outputs of his own; taken in this order they do not push out a payment that is
-    // smaller than they are, and a block has room for only so many transactions.
+    // The smallest first, until the next does not fit. Only whoever makes the block can go
+    // over the bound, with outputs that are not standard; taken in this order they do not
+    // push out a payment that is smaller than they are, and a block has room for only so
+    // many transactions.
     std::sort(wanted.begin(), wanted.end());
     std::vector<std::pair<COutPoint, CTxOut>> spent;
     size_t bytes{0};
@@ -2434,6 +2435,7 @@ protected:
             verified.pubkey.insert(verified.pubkey.end(), pubkey.begin(), pubkey.end());
             verified.signature.assign(sig.begin(), sig.end());
             verified.id = id;
+            verified.message = sighash;
             m_shared.stateful.push_back(std::move(verified));
         }
         return true;
@@ -2471,8 +2473,8 @@ private:
  * whatever they hold, before anything is told to a wallet: no peer can tell from what a node
  * does, or how long it takes, which node has the wallet of an address. A script that fails is
  * scored as CheckInputScripts scores it, which is returned. The SHRINCS signatures made with a
- * state that verified go to the wallets (CValidationInterface::PQStatefulSignaturesVerified),
- * which compare them with what they signed and verify nothing.
+ * state that verified, under keys that wallets named, are recorded (pqsig::SignatureLedger)
+ * for the wallets to read, which compare them with what they signed and verify nothing.
  *
  * Not for a transaction that the node has (in its mempool or in a block), whose scripts it
  * has run and found failing, or that it could not judge.
@@ -2549,7 +2551,7 @@ static std::optional<TxValidationState> CheckRefusedPQSpend(Chainstate& active_c
              tx.GetHash().ToString(), scripts_run, MAX_SIGNATURE_CHECKS - shared.checks_left, shared.stateful.size(),
              shared.out_of_checks ? ", the rest left unlooked at" : "", failed ? ", a script failed" : "");
     // A signature that verified was made by a holder of its key, whatever else the transaction holds
-    if (!shared.stateful.empty()) GetMainSignals().PQStatefulSignaturesVerified(std::move(shared.stateful));
+    if (!shared.stateful.empty()) GetMainSignals().PQStatefulSignaturesVerified(shared.stateful);
     return failed;
 }
 

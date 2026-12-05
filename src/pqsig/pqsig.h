@@ -105,6 +105,26 @@ struct VerifiedStatefulSignature {
     std::vector<uint8_t> signature;
     //! SignatureId(signature)
     uint256 id;
+    //! What the signature verified for: the signature hash of the input
+    uint256 message;
+};
+
+/**
+ * One line of what a node has recorded of the signatures made with a state under the keys that
+ * wallets named to it (SignatureLedger): the first message that a signature verified for under
+ * a key and a state, or a second, different one.
+ */
+struct LedgerEntry {
+    //! The typed public key
+    std::vector<uint8_t> pubkey;
+    uint64_t state;
+    uint256 message;
+    //! The name of the signature that was verified for it
+    uint256 signature_id;
+    //! Whether another message was recorded under this key and state before
+    bool second;
+    //! Its place among the changes of the ledger
+    uint64_t sequence;
 };
 
 } // namespace pqsig
