@@ -2740,6 +2740,64 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_base_chainlock, CreditWindowSet
     BOOST_CHECK(normal.special_tx->GetCoinbaseChainlock(above).status != CoinbaseChainlock::Status::UNAVAILABLE);
 }
 
+//! A chain on which the adaptive block size rules are in force from height 150, ten blocks
+//! after v24, grown until what the coinbases around height 155 say is no longer remembered
+//! (the newest 64 to 128 are).
+struct BlockSizeSnapshotSetup : public TestChainSetup {
+    BlockSizeSnapshotSetup() :
+        TestChainSetup{124,
+                       ChainType::REGTEST,
+                       {"-dip3params=109:120", "-testactivationheight=v19@130", "-testactivationheight=v20@130",
+                        "-testactivationheight=mn_rr@141", "-vbparams=v24:0:9999999999:140:1:1:1:5:0",
+                        "-adaptiveblocksize=150:8000000:20:20"}}
+    {
+        mineBlocks(170);
+    }
+};
+
+BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_block_size_state, BlockSizeSnapshotSetup)
+{
+    const Consensus::AdaptiveBlockSizeParams& params{Params().GetConsensus().adaptive_blocksize};
+    const CBlockIndex* base{Ancestor(m_node, 155)};
+    CBlock base_block;
+    BOOST_REQUIRE(m_node.chainman->m_blockman.ReadBlockFromDisk(base_block, *base));
+
+    // Carry a coinbase with a state of its own: seeding does not prove it, only the load gates do.
+    const Consensus::BlockSizeState carried{params.control_floor + 123'456'789, params.buffer_floor + 987'654};
+    constexpr uint32_t COUNTED{1'500'000};
+    CMutableTransaction coinbase{*base_block.vtx[0]};
+    {
+        auto cbtx{*Assert(DecodeCbTxPayload(*base_block.vtx[0]))};
+        BOOST_REQUIRE(cbtx.nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
+        cbtx.blockSizeControl = carried.control;
+        cbtx.blockSizeBuffer = carried.buffer;
+        cbtx.blockSizeCounted = COUNTED;
+        SetTxPayload(coinbase, cbtx);
+    }
+    const auto seeded{EmptyEvoState(m_node, base)};
+    {
+        LOCK(::cs_main);
+        auto tx{seeded->evodb->BeginTransaction()};
+        BOOST_REQUIRE(seeded->special_tx->SeedBaseCoinbase(base, CTransaction{coinbase}));
+        tx->Commit();
+    }
+    const AbsentBodies absent{m_node, base->nHeight - 1, base->nHeight};
+
+    LOCK(::cs_main);
+    const SpecialTxRules rules{GetSpecialTxRules(base, *m_node.chainman)};
+    BOOST_REQUIRE(rules.adaptive_blocksize);
+    // The limit of B + 1 follows from the carried coinbase alone.
+    const auto state{seeded->special_tx->GetBlockSizeState(base, rules)};
+    BOOST_REQUIRE(state.has_value());
+    BOOST_CHECK(*state == Consensus::NextBlockSizeState(params, carried, COUNTED));
+    BOOST_CHECK(*state != Consensus::InitialBlockSizeState(params));
+    // Below the base nothing is carried, and without the body there is no state to be had:
+    // unavailable, never the initial state.
+    BOOST_CHECK_THROW(seeded->special_tx->GetBlockSizeState(base->pprev, rules), BlockDataUnavailableError);
+    auto& normal{m_node.chainman->ActiveEvo()};
+    BOOST_CHECK_THROW(normal.special_tx->GetBlockSizeState(base, rules), BlockDataUnavailableError);
+}
+
 
 /**
  * The 102-block activation chain with only LLMQ_TEST configured, and the
