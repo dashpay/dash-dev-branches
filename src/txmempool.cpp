@@ -1374,11 +1374,13 @@ void CTxMemPool::removeLockedCollateralSpends(const CDeterministicMNList& tip_li
     AssertLockHeld(cs);
     if (mapNextTx.empty()) return;
     std::vector<CTransactionRef> stale;
+    std::vector<std::pair<COutPoint, pqmn::CMnState>> owned;
     tip_list.ForEachMN(/*onlyValid=*/false, [&](const CDeterministicMN& dmn) {
-        const pqmn::CMnState& pq{dmn.pdmnState->pq};
-        if (!pq.HasOwnerKey()) return;
-        const auto it{mapNextTx.find(dmn.collateralOutpoint)};
-        if (it == mapNextTx.end()) return;
+        if (dmn.pdmnState->pq.HasOwnerKey()) owned.emplace_back(dmn.collateralOutpoint, dmn.pdmnState->pq);
+    });
+    for (const auto& [outpoint, pq] : owned) {
+        const auto it{mapNextTx.find(outpoint)};
+        if (it == mapNextTx.end()) continue;
         const CTransaction& spender{*it->second};
         TxValidationState state;
         bool valid{CheckCollateralLockSpends(spender, tip_list, state)};
@@ -1396,7 +1398,7 @@ void CTxMemPool::removeLockedCollateralSpends(const CDeterministicMNList& tip_li
             }
         }
         if (!valid) stale.push_back(get(spender.GetHash()));
-    });
+    }
     for (const auto& tx : stale) {
         if (tx) removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
     }
