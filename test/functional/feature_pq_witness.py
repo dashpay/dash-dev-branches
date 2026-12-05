@@ -25,14 +25,17 @@ import urllib.parse
 
 from test_framework.key import TaggedHash
 from test_framework.messages import (
+    BlockTransactions,
     BlockTransactionsRequest,
     CBlock,
+    CBlockHeader,
     CInv,
     COIN,
     COutPoint,
     CTransaction,
     CTxIn,
     CTxOut,
+    HeaderAndShortIDs,
     MAX_BLOCK_WEIGHT,
     MAX_BLOCK_WITNESS_SIZE,
     MSG_BLOCK,
@@ -43,13 +46,17 @@ from test_framework.messages import (
     from_hex,
     hash256,
     msg_block,
+    msg_blocktxn,
+    msg_cmpctblock,
     msg_getblocktxn,
     msg_getdata,
+    msg_headers,
+    msg_sendcmpct,
     msg_tx,
     tx_from_hex,
     witness_commitment_script,
 )
-from test_framework.p2p import P2PInterface
+from test_framework.p2p import P2PInterface, p2p_lock
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
@@ -99,6 +106,13 @@ class TxAndBlockCollector(P2PInterface):
         self.send_and_ping(msg_getdata([CInv(inv_type, inv_hash)]))
         self.wait_until(lambda: len(got) == before + 1)
         return got[-1]
+
+
+class PeerBeforeWitnesses(P2PInterface):
+    """A peer that speaks the last protocol version without witnesses."""
+    def peer_connect_send_version(self, services):
+        super().peer_connect_send_version(services)
+        self.on_connection_send_msg.nVersion = 70242
 
 
 class PQWitnessTest(BitcoinTestFramework):
@@ -314,6 +328,40 @@ class PQWitnessTest(BitcoinTestFramework):
         without = full.serialize(with_witness=False)
         assert_equal(keeper.submitblock(without.hex()), "bad-witness-missing")
         assert next_hash not in [tip["hash"] for tip in keeper.getchaintips() if tip["status"] == "invalid"]
+        not_invalid = lambda: next_hash not in [tip["hash"] for tip in keeper.getchaintips() if tip["status"] == "invalid"]  # noqa: E731
+
+        # A peer of the version before witnesses that announces the block is not asked for it.
+        # The block it sends anyway is the only form it has: it changes nothing, and neither
+        # the peer nor the block is the worse for it.
+        full.rehash()
+        for tx in full.vtx:
+            tx.rehash()
+        old = keeper.add_p2p_connection(PeerBeforeWitnesses())
+        old.send_and_ping(msg_headers([CBlockHeader(full)]))
+        assert "getdata" not in old.last_message
+        old.send_and_ping(msg_block(from_hex(CBlock(), without.hex())))
+        old.sync_with_ping()
+        assert "getdata" not in old.last_message
+        assert keeper.getbestblockhash() != next_hash
+        assert not_invalid()
+
+        # A peer of this version sends the block in compact form. The transaction the node asks
+        # for comes back without its witness: the node asks for the whole block, with witnesses.
+        compact_peer = keeper.add_p2p_connection(P2PInterface())
+        compact_peer.send_and_ping(msg_sendcmpct(announce=True, version=1))
+        compact = HeaderAndShortIDs()
+        compact.initialize_from_block(full, prefill_list=[0])
+        compact_peer.send_and_ping(msg_cmpctblock(compact.to_p2p()))
+        with p2p_lock:
+            assert_equal(compact_peer.last_message["getblocktxn"].block_txn_request.to_absolute(), [1])
+        answer = msg_blocktxn()
+        answer.block_transactions = BlockTransactions(full.sha256, [stripped(spend)])
+        compact_peer.send_and_ping(answer)
+        assert keeper.getbestblockhash() != next_hash
+        compact_peer.wait_for_getdata([full.sha256])
+        assert_equal(compact_peer.last_message["getdata"].inv[0].type, MSG_WITNESS_BLOCK)
+        assert not_invalid()
+
         cheat = keeper.add_p2p_connection(P2PInterface())
         with keeper.assert_debug_log(["mutated block"]):
             cheat.send_message(msg_block(from_hex(CBlock(), without.hex())))
