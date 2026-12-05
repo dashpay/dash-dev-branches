@@ -581,7 +581,7 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
     std::sort(sorted.begin(), sorted.end());
     const bool distinct{std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()};
     const auto in_parts = [&](const std::vector<CBLSSecretKey>& of) {
-        const auto check{CBLSRevealedShares::Make(*vvec, member_ids, of)};
+        const auto check{CBLSRevealedShares::Make(*vvec, member_ids, of, CBLSWorker::RevealedSharesFactors(member_ids.size()))};
         assert(check.has_value());
         const size_t all{check->Points()};
         assert(all == threshold + 1);

@@ -331,8 +331,8 @@ static RPCArg GetRpcArg(const std::string& strParamName)
     return it->second;
 }
 
-static RPCArg PqKeysArg();
-static std::vector<pqmn::CKeyEntry> ParsePqKeys(const UniValue& value, pqmn::Anchor anchor_type, const uint256& anchor);
+[[maybe_unused]] static RPCArg PqKeysArg();
+[[maybe_unused]] static std::vector<pqmn::CKeyEntry> ParsePqKeys(const UniValue& value, pqmn::Anchor anchor_type, const uint256& anchor);
 static std::optional<pqmn::CSecretKey> ParseOptionalPqSeed(const UniValue& value, pqmn::Role role, const std::string& name);
 
 static CBLSSecretKey ParseBLSSecretKey(const std::string& hexKey, const std::string& paramName)
@@ -357,7 +357,7 @@ static CBLSSecretKey ParseBls24SecretKey(const std::string& hexKey, const std::s
 
 //! An operator key by its length: of BLS24-509, which a masternode that registered such a key is
 //! operated with, or of BLS12-381
-static CBLSSecretKey ParseOperatorSecretKey(const std::string& hexKey, const std::string& paramName)
+[[maybe_unused]] static CBLSSecretKey ParseOperatorSecretKey(const std::string& hexKey, const std::string& paramName)
 {
     return hexKey.size() == 2 * CBLSSecretKey::SizeFor(BLSCurve::Bls24_509) ? ParseBls24SecretKey(hexKey, paramName)
                                                                            : ParseBLSSecretKey(hexKey, paramName);
@@ -3829,7 +3829,9 @@ void RegisterEvoRPCCommands(CRPCTable& t)
         {"evo", &protx_pq_pop},
         {"evo", &protx_pq_pop_registration},
         {"evo", &protx_pq_sign},
+#ifdef ENABLE_WALLET
         {"evo", &protx_pq_withdrawal_consent},
+#endif // ENABLE_WALLET
         {"evo", &protx_pq_key},
         {"evo", &protx_pq_status},
         {"hidden", &evodb_verify},

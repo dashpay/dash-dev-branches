@@ -133,6 +133,8 @@ public:
     //! one at 46 points and a seventh more at 241 (bench_dash, DkgVerifyJustification10InTwoParts), and takes half
     //! the time.
     static constexpr size_t REVEALED_SHARES_MIN_PART{16};
+    //! Random factors for CBLSRevealedShares::Make(): fresh ones for every check, told to nobody
+    [[nodiscard]] static std::vector<uint8_t> RevealedSharesFactors(size_t shares);
     /** Whether each of the shares that a dealer has revealed is the value, at the id it is for, of the polynomial
      *  the dealer's verification vector commits to: what a justification claims. One equation for all of them
      *  (CBLSRevealedShares), summed in as many parts as there are workers and the vector has points for. The

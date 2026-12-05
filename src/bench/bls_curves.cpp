@@ -206,7 +206,7 @@ void DkgVerifyJustification(benchmark::Bench& bench, BLSCurve curve, size_t size
     }
     bench.minEpochIterations(1).run([&] {
         if (curve == BLSCurve::Bls24_509) {
-            const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares)};
+            const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares, CBLSWorker::RevealedSharesFactors(ids.size()))};
             assert(check);
             const bool ok{CBLSRevealedShares::Holds(std::array{check->SumOf(0, check->Points())})};
             assert(ok);
@@ -247,7 +247,7 @@ void DkgVerifyJustification10InTwoParts(benchmark::Bench& bench, BLSCurve curve,
         shares.push_back(quorum.Share(i));
     }
     bench.minEpochIterations(1).run([&] {
-        const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares)};
+        const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares, CBLSWorker::RevealedSharesFactors(ids.size()))};
         assert(check);
         const size_t half{check->Points() / 2};
         const bool ok{CBLSRevealedShares::Holds(std::array{check->SumOf(0, half), check->SumOf(half, check->Points())})};

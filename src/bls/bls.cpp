@@ -654,12 +654,11 @@ struct CBLSRevealedShares::Data {
     std::vector<bls24::Scalar> factors;
 };
 
-#ifndef BUILD_BITCOIN_INTERNAL
-// Draws random factors: like MakeNewKey(), not part of the consensus library
 std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
-                                                           Span<const CBLSSecretKey> shares)
+                                                           Span<const CBLSSecretKey> shares, Span<const uint8_t> random_factors)
 {
     if (vvec.empty() || ids.empty() || ids.size() != shares.size()) return std::nullopt;
+    if (random_factors.size() != ids.size() * FACTOR_BYTES) return std::nullopt;
     auto data{std::make_shared<Data>()};
     data->points.reserve(vvec.size() + 1);
     for (const CBLSPublicKey& coefficient : vvec) {
@@ -681,7 +680,8 @@ std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublic
             // One share needs no factor: the equation is the share's own
             weight.back() = 1;
         } else {
-            GetRandBytes(Span{weight}.last(16));
+            const auto factor{random_factors.subspan(i * FACTOR_BYTES, FACTOR_BYTES)};
+            std::copy(factor.begin(), factor.end(), Span{weight}.last(FACTOR_BYTES).begin());
         }
     }
     if (!bls24::RevealedSharesFactors(data->factors, vvec.size(), id_numbers, share_numbers, weights))
@@ -691,7 +691,6 @@ std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublic
     check.m_data = std::move(data);
     return check;
 }
-#endif // BUILD_BITCOIN_INTERNAL
 
 size_t CBLSRevealedShares::Points() const { return m_data->points.size(); }
 

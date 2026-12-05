@@ -518,8 +518,8 @@ public:
 
 /**
  * Shares of one polynomial that its dealer has revealed, checked against the dealer's verification vector in one
- * equation (bls24::RevealedSharesFactors). Each share gets a random factor of 128 bits that is drawn here and
- * told to nobody: shares that are all values of the polynomial pass whatever the factors, so that no two nodes
+ * equation (bls24::RevealedSharesFactors). Each share gets a random factor of 128 bits that the caller draws and
+ * tells nobody: shares that are all values of the polynomial pass whatever the factors, so that no two nodes
  * differ about them, and a set with one that is not passes with a probability of at most 2^-128. The work is
  * one sum of as many points as the vector has and one more, however many shares there are, and it can be done
  * in parts side by side. Only for objects of BLS24-509.
@@ -529,10 +529,13 @@ class CBLSRevealedShares
 public:
     using Sum = std::shared_ptr<const bls24::G2>;
 
-    //! No value unless the vector, the ids and the shares are valid objects of BLS24-509 and there is a share
-    //! for every id
+    //! The bytes of one share's random factor
+    static constexpr size_t FACTOR_BYTES{16};
+
+    //! No value unless the vector, the ids and the shares are valid objects of BLS24-509, there is a share
+    //! for every id and FACTOR_BYTES random bytes for every share (CBLSWorker::RevealedSharesFactors())
     static std::optional<CBLSRevealedShares> Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
-                                                  Span<const CBLSSecretKey> shares);
+                                                  Span<const CBLSSecretKey> shares, Span<const uint8_t> random_factors);
 
     [[nodiscard]] size_t Points() const;
     //! The sum of the points from begin up to end, each times its factor

@@ -347,7 +347,6 @@ static bool rest_block(const CoreContext& context,
     case RESTResponseFormat::BINARY: {
         DataStream ssBlock;
         ssBlock << (RPCSerializationWithoutWitness() ? TX_NO_WITNESS : TX_WITH_WITNESS)(block);
-        std::string binaryBlock = ssBlock.str();
         req->WriteHeader("Content-Type", "application/octet-stream");
         req->WriteReply(HTTP_OK, ssBlock);
         return true;

@@ -1548,7 +1548,7 @@ BOOST_AUTO_TEST_CASE(revealed_shares_in_one_equation)
     worker.Stop();
 
     // The sum in parts, wherever it is cut, and the generator's part alone
-    const auto check{CBLSRevealedShares::Make(*vvec, ids, shares)};
+    const auto check{CBLSRevealedShares::Make(*vvec, ids, shares, CBLSWorker::RevealedSharesFactors(ids.size()))};
     BOOST_REQUIRE(check);
     BOOST_CHECK_EQUAL(check->Points(), THRESHOLD + 1);
     for (const size_t cut : {size_t{1}, THRESHOLD / 3, THRESHOLD}) {

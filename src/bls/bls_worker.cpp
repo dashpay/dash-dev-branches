@@ -759,11 +759,20 @@ std::vector<bool> CBLSWorker::VerifyContributionShares(const CBLSId& forId, Span
     return AsyncVerifyContributionShares(forId, vvecs, skShares, parallel, aggregated).get();
 }
 
+std::vector<uint8_t> CBLSWorker::RevealedSharesFactors(size_t shares)
+{
+    std::vector<uint8_t> factors(shares * CBLSRevealedShares::FACTOR_BYTES);
+    for (size_t i{0}; i < shares; i++) {
+        GetRandBytes(Span{factors}.subspan(i * CBLSRevealedShares::FACTOR_BYTES, CBLSRevealedShares::FACTOR_BYTES));
+    }
+    return factors;
+}
+
 bool CBLSWorker::VerifyRevealedShares(Span<const CBLSId> forIds, const BLSVerificationVectorPtr& vvec,
                                       Span<const CBLSSecretKey> skShares)
 {
     if (vvec == nullptr || !VerifyVerificationVector(*vvec)) return false;
-    const auto check{CBLSRevealedShares::Make(*vvec, forIds, skShares)};
+    const auto check{CBLSRevealedShares::Make(*vvec, forIds, skShares, RevealedSharesFactors(forIds.size()))};
     if (!check) return false;
 
     const size_t points{check->Points()};

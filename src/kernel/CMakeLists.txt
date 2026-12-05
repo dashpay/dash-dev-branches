@@ -96,6 +96,16 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../policy/policy.cpp
   ../policy/settings.cpp
   ../pow.cpp
+  ../pqattest/attkey.cpp
+  ../pqattest/deployment.cpp
+  ../pqattest/protx.cpp
+  ../pqattest/protx_check.cpp
+  ../pqmn/keys.cpp
+  ../pqsig/ledger.cpp
+  ../pqsig/pqscript.cpp
+  ../pqsig/pqsig.cpp
+  ../pqsig/retirement.cpp
+  ../pqsig/shrincs.cpp
   ../primitives/block.cpp
   ../primitives/transaction.cpp
   ../protocol.cpp
@@ -160,6 +170,10 @@ target_link_libraries(bitcoinkernel
     Boost::headers
     blst
     relic_bls24
+    slhdsa_c
+    dash_mldsa44
+    dash_pqattest
+    dash_pqmn
     leveldb
     univalue
     secp256k1
