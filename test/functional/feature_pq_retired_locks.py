@@ -492,7 +492,7 @@ class PQRetiredLocksTest(DashTestFramework):
         # (the wallet is not to pay for them with the coins of this test)
         prepared = [coin for pair in coins for coin in pair]
         node.lockunspent(False, prepared)
-        two_leaf_coins = [self.coin_of(node.sendtoaddress(two_leaf, 3), two_leaf) for _ in range(2)]
+        two_leaf_coins = [self.coin_of(node.sendtoaddress(two_leaf, 3), two_leaf) for _ in range(3)]
         node.lockunspent(True, prepared)
         self.bump_mocktime(10 * 60 + 1)
         self.mine(node)
@@ -506,8 +506,12 @@ class PQRetiredLocksTest(DashTestFramework):
             # While no retirement is in sight the wallet spends that address through its ECDSA leaf
             assert len(node.decoderawtransaction(by_ecdsa_leaf)["vin"][0]["scriptSig"]["hex"]) < 1000
             rounds.append({"payments": [mixed, node.sendrawtransaction(by_ecdsa_leaf)], "coins": [pq_coin, two_leaf_coin]})
-        doomed = [txid for r in rounds for txid in r["payments"]]
+        # And one whose output nobody spends again: its lock will wait without end
+        parked_raw = self.spend_again(two_leaf_coins[2])
+        parked = node.sendrawtransaction(parked_raw)
+        doomed = [txid for r in rounds for txid in r["payments"]] + [parked]
         self.wait_for_instantlock(*doomed, timeout=60)
+        parked_lock = node.getislocks([parked])[0]["hex"]
         for r in rounds:
             r["locks"] = [node.getislocks([txid])[0]["hex"] for txid in r["payments"]]
             r["raw"] = [node.getrawtransaction(txid) for txid in r["payments"]]
@@ -524,6 +528,17 @@ class PQRetiredLocksTest(DashTestFramework):
             n.syncwithvalidationinterfacequeue()
             assert_equal([self.has_lock(n, txid) for txid in doomed], [False] * len(doomed))
         self.one_chain()
+
+        def asked_for_when_announced(announcer):
+            """How often the node asks the peer for the payment when the peer announces it once more"""
+            before = announcer.asked_for.count("transaction")
+            announcer.send_message(msg_inv([CInv(1, announcer.tx.sha256)]))
+            for _ in range(4):
+                announcer.sync_with_ping()
+                self.bump_mocktime(3)
+                time.sleep(0.5)
+            announcer.sync_with_ping()
+            return announcer.asked_for.count("transaction") - before
 
         def sent_again(r, by_peer_of, with_block_from, label):
             """Whoever kept the locks sends them and the payments to one node after the payer has
@@ -593,6 +608,21 @@ class PQRetiredLocksTest(DashTestFramework):
         self.wait_until(lambda: all(n.getbestblockhash() == node.getbestblockhash() for n in self.nodes), timeout=120)
         for index in (REBUILT, 2):
             force_finish_mnsync(self.nodes[index])
+
+        self.log.info("A lock waits for a payment through an ECDSA leaf, which can never come: while it is in the queue a node asks for the payment whenever a peer announces it")
+        keeper = self.nodes[REBUILT]
+        taken_up = self.lock_processed(keeper, parked)
+        announcer = keeper.add_p2p_connection(Announcer(parked_raw, parked_lock))
+        announcer.send_and_ping(announcer.lock)
+        self.wait_until(lambda: self.lock_processed(keeper, parked) > taken_up)
+        keeper.syncwithvalidationinterfacequeue()
+        assert_equal(self.serves_lock(keeper, parked_lock), True)
+        # (as the base version does for a lock that waits: the payment is refused each time, for its scripts, and nobody is scored)
+        assert_equal([asked_for_when_announced(announcer), asked_for_when_announced(announcer)], [1, 1])
+        assert_equal(keeper.testmempoolaccept([parked_raw])[0]["reject-reason"], RETIRED)
+        assert announcer.is_connected
+        keeper.disconnect_p2ps()
+
         sent_again(rounds[0], by_peer_of=2, with_block_from=REBUILT, label="a rebuilt node")
 
         self.log.info("A lock that waits for a payment that can never come does not wait for good")
@@ -616,6 +646,19 @@ class PQRetiredLocksTest(DashTestFramework):
         self.log.info("150 blocks later no node remembers them: they are sent to nodes that were never rebuilt, and nothing follows")
         self.mine(node, 150)
         self.one_chain()
+
+        self.log.info("The lock whose output nobody spent was set aside: the node has it, and asks for its payment as for any payment it has refused, once after a block")
+        assert_equal(self.serves_lock(keeper, parked_lock), False)
+        taken_up = self.lock_processed(keeper, parked)
+        announcer = keeper.add_p2p_connection(Announcer(parked_raw, parked_lock))
+        announcer.send_and_ping(announcer.lock)
+        self.bump_mocktime(1)
+        time.sleep(1)
+        assert_equal(self.lock_processed(keeper, parked), taken_up)
+        assert_equal([asked_for_when_announced(announcer), asked_for_when_announced(announcer), asked_for_when_announced(announcer)], [1, 0, 0])
+        assert announcer.is_connected
+        keeper.disconnect_p2ps()
+        assert_equal([self.has_lock(n, parked) for n in self.nodes], [False] * len(self.nodes))
         sent_again(rounds[1], by_peer_of=3, with_block_from=4, label="150 blocks later")
 
     def a_package_with_a_payment_that_a_lock_waits_for(self, coins):
