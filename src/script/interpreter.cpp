@@ -2042,6 +2042,10 @@ static bool VerifyPQMerkleRootSpend(const CScript& scriptSig, const CScriptWitne
     if (!EvalScript(stack, script, flags, checker, SigVersion::PQ_LEAF, execdata, serror)) return false;
     if (stack.size() != 1) return set_error(serror, SCRIPT_ERR_CLEANSTACK);
     if (!CastToBool(stack.back())) return set_error(serror, SCRIPT_ERR_EVAL_FALSE);
+    if ((flags & SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS) &&
+        int64_t{execdata.m_ecdsa_sig_checks} * PQ_STANDARD_WEIGHT_PER_ECDSA_CHECK > PQ_INPUT_BASE_WEIGHT + static_cast<int64_t>(witness_size)) {
+        return set_error(serror, SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS);
+    }
     return set_success(serror);
 }
 

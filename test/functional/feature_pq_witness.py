@@ -23,7 +23,7 @@ import re
 import time
 import urllib.parse
 
-from test_framework.key import TaggedHash
+from test_framework.key import ECKey, TaggedHash
 from test_framework.messages import (
     BlockTransactions,
     BlockTransactionsRequest,
@@ -53,10 +53,26 @@ from test_framework.messages import (
     msg_headers,
     msg_sendcmpct,
     msg_tx,
+    ser_string_vector,
     tx_from_hex,
     witness_commitment_script,
 )
 from test_framework.p2p import P2PInterface, p2p_lock
+from test_framework.script import (
+    CScript,
+    OP_0,
+    OP_1,
+    OP_2DUP,
+    OP_CHECKSIG,
+    OP_CHECKSIGVERIFY,
+    OP_DROP,
+    OP_ENDIF,
+    OP_IF,
+    OP_SWAP,
+    PQSignatureHash,
+    SIGHASH_ALL,
+    pq_output_script,
+)
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
@@ -390,18 +406,31 @@ class PQWitnessTest(BitcoinTestFramework):
         self.whole = whole
 
         self.block_limits()
+        self.signature_work_of_a_block()
         self.fees_follow_the_virtual_size()
         self.old_witnesses_are_dropped()
         self.a_late_node_finds_the_witnesses()
         self.an_index_built_again()
 
     def pay_drop_script(self, node, count, value):
+        return self.pay_script(node, DROP_SCRIPT, count, value)
+
+    def pay_script(self, node, script, count, value):
         paying = CTransaction()
         paying.nVersion = 2
-        paying.vout = [CTxOut(int(value * COIN), DROP_SCRIPT) for _ in range(count)]
+        paying.vout = [CTxOut(int(value * COIN), script) for _ in range(count)]
         funded = node.signrawtransactionwithwallet(node.fundrawtransaction(paying.serialize().hex())["hex"])["hex"]
         txid = node.sendrawtransaction(funded)
-        return [(txid, i) for i, out in enumerate(tx_from_hex(funded).vout) if out.scriptPubKey == DROP_SCRIPT]
+        return [(txid, i) for i, out in enumerate(tx_from_hex(funded).vout) if out.scriptPubKey == script]
+
+    def coins_of_script(self, script, count, value):
+        """Outputs with the script, confirmed, as (txid, vout, CTxOut)."""
+        coins = []
+        for start in range(0, count, 200):
+            coins += self.pay_script(self.nodes[0], script, min(200, count - start), value)
+            self.mine()
+        assert_equal(len(coins), count)
+        return [(txid, vout, CTxOut(int(value * COIN), script)) for txid, vout in coins]
 
     def ballast(self, node):
         """A transaction of the wallet without a witness: 95 kB of data in its outputs."""
@@ -493,6 +522,99 @@ class PQWitnessTest(BitcoinTestFramework):
         mined = self.mine()[0]
         mined_block = node.getblock(mined, 1)
         assert_greater_than(MAX_BLOCK_WITNESS_SIZE + 1, mined_block["size"] - mined_block["strippedsize"])
+        self.mine()
+        assert_equal(node.getrawmempool(), [])
+
+    def signature_work_of_a_block(self):
+        node, keeper, pruner, _ = self.nodes
+        self.log.info("The witness of a spend counts against the signature operations of its block: the checks of its leaf, and one for each 400 bytes")
+        limit = node.getblocktemplate({"rules": ["pq"]})["sigoplimit"]
+        assert_equal(limit, 40000)
+        value = Decimal("0.01")
+        p2pkh = bytes.fromhex(self.dest_script)
+        assert_equal(CScript(p2pkh).GetSigOpCount(False), 1)
+
+        def spend(coins, witness_of, outputs=1):
+            tx = CTransaction()
+            tx.nVersion = 2
+            tx.vin = [CTxIn(COutPoint(int(txid, 16), vout)) for txid, vout, _ in coins]
+            total = sum(out.nValue for _, _, out in coins) - 100000
+            tx.vout = [CTxOut(total // outputs, p2pkh) for _ in range(outputs)]
+            for i in range(len(coins)):
+                tx.vin[i].set_witness(witness_of(tx, i))
+            tx.rehash()
+            return tx
+
+        # A leaf with 180 checks in a branch that is not run. They count as the checks of a
+        # script behind a script hash always did: by what the script has, not by what runs
+        idle_leaf = bytes([OP_0, OP_IF] + [OP_CHECKSIG] * 180 + [OP_ENDIF, OP_1])
+        idle = self.coins_of_script(pq_output_script(idle_leaf), 222 + 15 * 20 + 23, value)
+        idle_witness = [idle_leaf, CONTROL]
+        assert_greater_than(400, len(ser_string_vector(idle_witness)))
+        per_input = 180
+
+        def idle_spend(coins, outputs=1):
+            return spend(coins, lambda tx, i: idle_witness, outputs)
+
+        # What the block has beside these spends: its coinbase
+        probe = from_hex(CBlock(), self.generateblock(node, node.getnewaddress(), [], False, sync_fun=self.no_op)["hex"])
+        coinbase_sigops = sum(CScript(out.scriptPubKey).GetSigOpCount(False) for out in probe.vtx[0].vout)
+        room = limit - 222 * per_input - coinbase_sigops
+        assert_greater_than(room, 0)
+        assert_greater_than(per_input, room)
+        # One signature operation over the limit, by one more output that counts for one
+        over = idle_spend(idle[:222], outputs=room + 1)
+        assert_raises_rpc_error(-25, "bad-blk-sigops", self.generateblock, node, node.getnewaddress(), [over.serialize().hex()])
+        # At the limit
+        at_limit = idle_spend(idle[:222], outputs=room)
+        block_hash = self.generateblock(node, node.getnewaddress(), [at_limit.serialize().hex()], sync_fun=lambda: self.sync_all(self.net()))["hash"]
+        assert_equal(keeper.getbestblockhash(), block_hash)
+        self.log.info(f"  a block with {222 * per_input + room + coinbase_sigops} signature operations, {222 * per_input} of them in witnesses")
+
+        self.log.info("One signature checked a hundred times in a leaf: valid, counted a hundred times, and not relayed")
+        key = ECKey()
+        key.generate()
+        typed_key = key.get_pubkey().get_bytes()
+        repeating_leaf = bytes(CScript([OP_SWAP, OP_DROP, typed_key] + [OP_2DUP, OP_CHECKSIGVERIFY] * 99 + [OP_CHECKSIG]))
+        repeating = self.coins_of_script(pq_output_script(repeating_leaf), 792, value)
+
+        def repeating_spend(coins):
+            spent = [out for _, _, out in coins]
+            # The first item is there for the validation budget, which asks for 50 bytes of witness for a check
+            return spend(coins, lambda tx, i: [bytes(4700), key.sign_ecdsa(PQSignatureHash(tx, i, spent, repeating_leaf, typed_key[0])) + bytes([SIGHASH_ALL]), repeating_leaf, CONTROL])
+
+        # The block of review 1: 792 inputs in 11 transactions, 79,200 verifications of an
+        # ECDSA signature in 4 MB of witnesses. It was valid; it counts for 88,704 operations
+        worst = [repeating_spend(repeating[i:i + 72]) for i in range(0, 792, 72)]
+        assert_greater_than(MAX_BLOCK_WITNESS_SIZE, sum(witness_bytes(tx) for tx in worst))
+        assert_greater_than(sum(witness_bytes(tx) for tx in worst), 3900000)
+        counted = len(ser_string_vector(worst[0].vin[0].scriptWitness.stack)) // 400 + 100
+        assert_equal(counted, 112)
+        assert_raises_rpc_error(-25, "bad-blk-sigops", self.generateblock, node, node.getnewaddress(), [tx.serialize().hex() for tx in worst])
+        # Such a spend is valid in a block, and is not relayed: an input is relayed if it has
+        # the weight of 42 bytes without a witness for each ECDSA signature it verifies
+        assert_equal(node.testmempoolaccept([worst[0].serialize().hex()])[0]["reject-reason"], "bad-txns-too-many-sigops")
+        one = repeating_spend(repeating[:8])
+        assert_equal(node.testmempoolaccept([one.serialize().hex()])[0]["reject-reason"],
+                     "non-mandatory-script-verify-flag (More ECDSA signature checks than a standard post-quantum spend of its size makes)")
+        self.generateblock(node, node.getnewaddress(), [one.serialize().hex()], sync_fun=lambda: self.sync_all(self.net()))
+        assert_equal(node.gettxout(one.hash, 0)["confirmations"], 1)
+
+        self.log.info("The mempool and the miner count the same")
+        # 23 inputs of 180 are more than a transaction is relayed with
+        assert_equal(node.testmempoolaccept([idle_spend(idle[222:245]).serialize().hex()])[0]["reject-reason"], "bad-txns-too-many-sigops")
+        in_pool = [idle_spend(idle[245 + i:265 + i]) for i in range(0, 300, 20)]
+        for tx in in_pool:
+            node.sendrawtransaction(tx.serialize().hex())
+        # Its size for fees is what its signature operations make it, as for any transaction
+        tx_sigops = 20 * per_input + 1  # and one for its output
+        assert_equal(node.getmempoolentry(in_pool[0].hash)["vsize"], tx_sigops * 20)
+        template = node.getblocktemplate({"rules": ["pq"]})
+        assert_equal([t["sigops"] for t in template["transactions"]], [tx_sigops] * len(template["transactions"]))
+        assert_equal(len(template["transactions"]), (limit - coinbase_sigops) // tx_sigops)
+        assert_greater_than(len(in_pool), len(template["transactions"]))
+        mined = node.getblock(self.mine()[0], 1)
+        assert_equal(len(mined["tx"]), 1 + len(template["transactions"]))
         self.mine()
         assert_equal(node.getrawmempool(), [])
 

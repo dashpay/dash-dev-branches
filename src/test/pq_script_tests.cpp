@@ -5,6 +5,8 @@
 #include <addresstype.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <coins.h>
+#include <consensus/tx_verify.h>
 #include <core_io.h>
 #include <crypto/common.h>
 #include <hash.h>
@@ -392,8 +394,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 7);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "993bfa406b57e5b8b2dfff8464197bc99e655048b4be259deacce912539bc941");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 8);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "c537479cf5dbd0cb7a1bf07aefaad678ff9c229581348e675f68a63579136b3b");
 }
 
 BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
@@ -1670,6 +1672,138 @@ struct SpendsOfEveryKind {
     }
 };
 
+BOOST_AUTO_TEST_CASE(what_a_witness_counts_for_against_the_signature_operations_of_a_block)
+{
+    const ShrincsKey shrincs_key = MakeShrincsKey(1);
+    const SlhDsaKey slh_key = MakeSlhDsaKey(2);
+    const CKey ecdsa_key = MakeEcdsaKey(3);
+    const MlDsaKey mldsa_key = MakeMlDsaKey(4);
+    const pqsig::TypedPubKey ecdsa{pqsig::TypedEcdsaPubKey(ecdsa_key.GetPubKey())};
+
+    const pqsig::ScriptTree ecdsa_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa}));
+    const pqsig::ScriptTree shrincs_tree = SingleLeaf(pqsig::AllOfLeafScript({shrincs_key.typed}));
+    const pqsig::ScriptTree slh_tree = SingleLeaf(pqsig::AllOfLeafScript({slh_key.typed}));
+    const pqsig::ScriptTree mldsa_tree = SingleLeaf(pqsig::AllOfLeafScript({mldsa_key.typed}));
+    const pqsig::ScriptTree hybrid_tree = SingleLeaf(pqsig::AllOfLeafScript({ecdsa, shrincs_key.typed}));
+    // One ECDSA signature checked a hundred times: 2 bytes of leaf for a check, and the
+    // validation budget asks for 50 bytes of witness for each, which the first item is for
+    CScript repeating;
+    repeating << OP_SWAP << OP_DROP << ecdsa;
+    for (int i = 0; i < 99; ++i) repeating << OP_2DUP << OP_CHECKSIGVERIFY;
+    repeating << OP_CHECKSIG;
+    const pqsig::ScriptTree repeating_tree = SingleLeaf(repeating);
+    const pqsig::ScriptTree hashlock_tree = SingleLeaf(CScript{} << OP_SHA256 << OP_SIZE << 32 << OP_EQUALVERIFY << OP_DROP << OP_TRUE);
+    // Either of two keys: one check is made, and two are counted, as for a script hash
+    const pqsig::ScriptTree either_tree = SingleLeaf(CScript{} << OP_IF << ecdsa << OP_CHECKSIG << OP_ELSE << shrincs_key.typed << OP_CHECKSIG << OP_ENDIF);
+    const CScript p2pkh{GetScriptForDestination(PKHash(ecdsa_key.GetPubKey()))};
+
+    SpendContext ctx{{PQOutput(ecdsa_tree), PQOutput(shrincs_tree), PQOutput(shrincs_tree), PQOutput(slh_tree), PQOutput(mldsa_tree), PQOutput(hybrid_tree),
+                      PQOutput(repeating_tree), PQOutput(hashlock_tree), PQOutput(either_tree), CTxOut{COIN, p2pkh}}};
+    SetSpend(ctx.tx.vin[0], {EcdsaSig(ctx, 0, LeafHash(ecdsa_tree.leaves[0]), ecdsa_key)}, ecdsa_tree.leaves[0]);
+    SetSpend(ctx.tx.vin[1], {ShrincsSig(ctx, 1, LeafHash(shrincs_tree.leaves[0]), shrincs_key, 0)}, shrincs_tree.leaves[0]);
+    SetSpend(ctx.tx.vin[2], {ShrincsSig(ctx, 2, LeafHash(shrincs_tree.leaves[0]), shrincs_key, std::nullopt)}, shrincs_tree.leaves[0]);
+    SetSpend(ctx.tx.vin[3], {SlhDsaSig(ctx, 3, LeafHash(slh_tree.leaves[0]), slh_key)}, slh_tree.leaves[0]);
+    SetSpend(ctx.tx.vin[4], {MlDsaSig(ctx, 4, LeafHash(mldsa_tree.leaves[0]), mldsa_key)}, mldsa_tree.leaves[0]);
+    const auto& hl{hybrid_tree.leaves[0]};
+    SetSpend(ctx.tx.vin[5], {ShrincsSig(ctx, 5, LeafHash(hl), shrincs_key, 1), EcdsaSig(ctx, 5, LeafHash(hl), ecdsa_key)}, hl);
+    const auto& rl{repeating_tree.leaves[0]};
+    SetSpend(ctx.tx.vin[6], {valtype(4700, 0), EcdsaSig(ctx, 6, LeafHash(rl), ecdsa_key)}, rl);
+    SetSpend(ctx.tx.vin[7], {valtype(700, 1)}, hashlock_tree.leaves[0]);
+    const auto& el{either_tree.leaves[0]};
+    SetSpend(ctx.tx.vin[8], {EcdsaSig(ctx, 8, LeafHash(el), ecdsa_key), valtype{1}}, el);
+    // (the last input is of another kind, and has no witness)
+
+    // Every one of them is valid in a block
+    constexpr unsigned int BLOCK_FLAGS{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ};
+    for (size_t in = 0; in < 9; ++in) {
+        BOOST_CHECK_MESSAGE(ctx.Verify(in, BLOCK_FLAGS) == SCRIPT_ERR_OK, "input " << in << ": " << ScriptErrorString(ctx.Verify(in, BLOCK_FLAGS)));
+    }
+
+    // The checks its leaf can make, and one for each 400 bytes of the witness: no scheme asks
+    // for more work to verify a byte of signature than an ECDSA verification for 400
+    struct Expected {
+        unsigned int checks;
+        unsigned int counted;
+    };
+    const std::vector<Expected> expected{
+        {1, 1},     // an ECDSA key: 111 to 113 bytes
+        {1, 2},     // a SHRINCS signature made with a state: 607 bytes
+        {1, 15},    // a stateless one: 5,836
+        {1, 20},    // SLH-DSA: 7,899
+        {1, 10},    // ML-DSA-44: 3,747
+        {2, 3},     // an ECDSA and a SHRINCS key
+        {100, 112}, // the signature that is checked a hundred times
+        {0, 1},     // no check at all, and 700 bytes
+        {2, 2},     // either of two keys
+    };
+    unsigned int sum{0};
+    for (size_t in = 0; in < expected.size(); ++in) {
+        const CScriptWitness& witness{ctx.tx.vin[in].scriptWitness};
+        BOOST_CHECK_MESSAGE(CountPQLeafSigChecks(witness) == expected[in].checks, "input " << in << ": " << CountPQLeafSigChecks(witness) << " checks");
+        BOOST_CHECK_MESSAGE(GetPQWitnessSigOpCount(witness) == expected[in].counted, "input " << in << ": counted " << GetPQWitnessSigOpCount(witness) << " for " << WitnessSize(ctx.tx.vin[in]) << " bytes");
+        BOOST_CHECK_EQUAL(GetPQWitnessSigOpCount(witness), expected[in].checks + WitnessSize(ctx.tx.vin[in]) / PQ_WITNESS_BYTES_PER_SIGOP);
+        sum += expected[in].counted;
+    }
+    // What is not the witness of a post-quantum spend counts for nothing
+    BOOST_CHECK_EQUAL(GetPQWitnessSigOpCount(CScriptWitness{}), 0U);
+    CScriptWitness one_item;
+    one_item.stack = {valtype(3, OP_CHECKSIG)};
+    BOOST_CHECK_EQUAL(CountPQLeafSigChecks(one_item), 0U);
+    // and a leaf that does not parse to its end counts for what parses
+    CScriptWitness broken;
+    broken.stack = {valtype{OP_CHECKSIG, OP_CHECKSIGVERIFY, 0x4c}, valtype{0xd1}};
+    BOOST_CHECK_EQUAL(CountPQLeafSigChecks(broken), 2U);
+
+    // In a transaction: beside what its other scripts count for, where post-quantum outputs
+    // are active, and only for the inputs that spend one
+    CCoinsView no_coins;
+    CCoinsViewCache view{&no_coins};
+    for (size_t in = 0; in < ctx.tx.vin.size(); ++in) view.AddCoin(ctx.tx.vin[in].prevout, Coin{ctx.spent[in], 1, false}, false);
+    const CTransaction tx{ctx.tx};
+    BOOST_CHECK_EQUAL(GetLegacySigOpCount(tx), 0U);
+    BOOST_CHECK_EQUAL(GetTransactionSigOpCount(tx, view, SCRIPT_VERIFY_P2SH), 0U);
+    BOOST_CHECK_EQUAL(GetPQSpendSigOpCount(tx, view), sum);
+    BOOST_CHECK_EQUAL(sum, 166U);
+    BOOST_CHECK_EQUAL(GetTransactionSigOpCount(tx, view, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ), sum);
+    {
+        CMutableTransaction with_output{ctx.tx};
+        with_output.vout.emplace_back(COIN, p2pkh);
+        BOOST_CHECK_EQUAL(GetTransactionSigOpCount(CTransaction{with_output}, view, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_PQ), sum + 1);
+        // A witness on an input of another kind is not counted (and makes the input invalid)
+        with_output.vin[9].scriptWitness = ctx.tx.vin[6].scriptWitness;
+        BOOST_CHECK_EQUAL(GetPQSpendSigOpCount(CTransaction{with_output}, view), sum);
+    }
+
+    // Relay: an input has to weigh 168 for each ECDSA signature its leaf verified, which is
+    // 42 bytes of an input without a witness. Every spend above is relayed but the one that
+    // checks its signature a hundred times in 5,300 units of weight
+    constexpr unsigned int RELAY_FLAGS{STANDARD_PQ_SCRIPT_VERIFY_FLAGS | SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS};
+    for (size_t in = 0; in < 9; ++in) {
+        BOOST_CHECK_MESSAGE(ctx.Verify(in, RELAY_FLAGS) == (in == 6 ? SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS : SCRIPT_ERR_OK), "input " << in << ": " << ScriptErrorString(ctx.Verify(in, RELAY_FLAGS)));
+    }
+    BOOST_CHECK(STANDARD_NOT_MANDATORY_VERIFY_FLAGS & SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS);
+    BOOST_CHECK(!(pqsig::PQScriptFlagsMask() & SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS));
+    // A leaf that needs the signatures of several ECDSA keys brings a key and a signature for
+    // each, 107 bytes or more: up to four such keys are relayed, and from six on none is (five
+    // are when their signatures are not the shortest)
+    for (const size_t keys : {size_t{2}, size_t{4}, size_t{6}}) {
+        std::vector<CKey> ecdsa_keys;
+        std::vector<pqsig::TypedPubKey> typed;
+        for (size_t i = 0; i < keys; ++i) {
+            ecdsa_keys.push_back(MakeEcdsaKey(10 + i));
+            typed.push_back(pqsig::TypedEcdsaPubKey(ecdsa_keys.back().GetPubKey()));
+        }
+        const pqsig::ScriptTree all_of_tree = SingleLeaf(pqsig::AllOfLeafScript(typed));
+        SpendContext all_of{{PQOutput(all_of_tree)}};
+        std::vector<valtype> sigs;
+        for (size_t i = keys; i-- > 0;) sigs.push_back(EcdsaSig(all_of, 0, LeafHash(all_of_tree.leaves[0]), ecdsa_keys[i]));
+        SetSpend(all_of.tx.vin[0], sigs, all_of_tree.leaves[0]);
+        BOOST_CHECK(all_of.Verify(0, BLOCK_FLAGS) == SCRIPT_ERR_OK);
+        BOOST_CHECK_MESSAGE(all_of.Verify(0, RELAY_FLAGS) == (keys <= 4 ? SCRIPT_ERR_OK : SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS), keys << " keys: " << ScriptErrorString(all_of.Verify(0, RELAY_FLAGS)));
+        BOOST_CHECK_EQUAL(CountPQLeafSigChecks(all_of.tx.vin[0].scriptWitness), keys);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
 {
     const SpendsOfEveryKind kinds;
@@ -1928,6 +2062,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
     {6, "6a3597a81873eb3f092d4c3d6b30f6936381475337b1594a5f3646570b1a1740"},
     {7, "2862ef1deb174d2973f3713004595b76bf6a27c81e90390b5f8c944b20264c7e"},
+    {8, "ad01df20c5bebceb9183aa3096c43d3748c2c010cc10a9bf2e98ef184b1ddd0e"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -2030,6 +2165,8 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
             verdicts << (err == SCRIPT_ERR_OK) << (err == SCRIPT_ERR_ECDSA_RETIRED) << (with_nothing.Verify(in, flags) == SCRIPT_ERR_OK);
         }
     }
+    // What each of those spends counts for against the signature operations of its block
+    for (const CTxIn& in : kinds.spends->tx.vin) verdicts << GetPQWitnessSigOpCount(in.scriptWitness);
 
     // Which InstantSend locks bind once ECDSA is retired: a block that spends what a binding
     // lock names for another transaction is invalid until a ChainLock says otherwise

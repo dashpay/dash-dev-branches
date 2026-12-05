@@ -230,6 +230,24 @@ bool CScript::IsPayToMerkleRoot() const
             (*this)[1] == PQ_MERKLE_ROOT_SIZE);
 }
 
+unsigned int CountPQLeafSigChecks(const CScriptWitness& witness)
+{
+    if (witness.stack.size() < 2) return 0;
+    const std::vector<unsigned char>& leaf{witness.stack[witness.stack.size() - 2]};
+    const CScript script{leaf.begin(), leaf.end()};
+    unsigned int checks{0};
+    opcodetype opcode;
+    for (CScript::const_iterator pc{script.begin()}; pc < script.end() && script.GetOp(pc, opcode);) {
+        if (opcode == OP_CHECKSIG || opcode == OP_CHECKSIGVERIFY) ++checks;
+    }
+    return checks;
+}
+
+unsigned int GetPQWitnessSigOpCount(const CScriptWitness& witness)
+{
+    return CountPQLeafSigChecks(witness) + static_cast<unsigned int>(::GetSerializeSize(witness.stack) / PQ_WITNESS_BYTES_PER_SIGOP);
+}
+
 bool CScript::IsWitnessCommitment() const
 {
     return size() == WITNESS_COMMITMENT_SIZE && (*this)[0] == OP_RETURN && (*this)[1] == WITNESS_HASH_SIZE;

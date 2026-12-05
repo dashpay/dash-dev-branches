@@ -112,6 +112,8 @@ std::string ScriptErrorString(const ScriptError serror)
             return "Post-quantum leaf version reserved for upgrades";
         case SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_KEY_TYPE:
             return "Public key type reserved for upgrades";
+        case SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS:
+            return "More ECDSA signature checks than a standard post-quantum spend of its size makes";
         case SCRIPT_ERR_ECDSA_RETIRED:
             return "Spend relies on ECDSA alone after ECDSA was retired";
         case SCRIPT_ERR_WITNESS_UNEXPECTED:

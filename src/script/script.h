@@ -72,6 +72,22 @@ static const int64_t PQ_VALIDATION_COST_MLDSA44 = 250;
 // A check against a key type that is not defined yet. Types defined later cost at least this.
 static const int64_t PQ_VALIDATION_COST_UNKNOWN = 50;
 
+// The witness of a post-quantum spend counts against the signature operations of its block:
+// one for each signature check its leaf can make, and one for each this many bytes. A check
+// that is not an ECDSA check needs a signature that cannot be copied, and no scheme takes more
+// work to verify a byte of signature than SLH-DSA, where an ECDSA verification's worth of work
+// comes with every 443 bytes.
+static const unsigned int PQ_WITNESS_BYTES_PER_SIGOP = 400;
+
+// Relay policy: the weight a post-quantum input has for each ECDSA signature its leaf verified,
+// at least. It is what the input of the rules before witnesses has that verifies the most
+// signatures for its size and is standard: one of fifteen keys behind a script hash, up to
+// fifteen verifications in 632 bytes, 42 bytes each. A witness byte weighs a quarter, and a
+// small signature can be checked again and again in a leaf.
+static const int64_t PQ_STANDARD_WEIGHT_PER_ECDSA_CHECK = 168;
+// The weight of a post-quantum input outside its witness: outpoint, the commitment to the witness, sequence
+static const int64_t PQ_INPUT_BASE_WEIGHT = 4 * (36 + 1 + WITNESS_COMMITMENT_SIZE + 4);
+
 // Threshold for nLockTime: below this value it is interpreted as block number,
 // otherwise as UNIX timestamp.
 static const unsigned int LOCKTIME_THRESHOLD = 500000000; // Tue Nov  5 00:53:20 1985 UTC
@@ -609,6 +625,16 @@ struct CScriptWitness
 
     std::string ToString() const;
 };
+
+/**
+ * The signature checks the leaf of a post-quantum spend can make: the OP_CHECKSIG and
+ * OP_CHECKSIGVERIFY in the item before the last of its witness. A leaf has no loop and no
+ * multi-signature opcode, so no execution of it makes more.
+ */
+unsigned int CountPQLeafSigChecks(const CScriptWitness& witness);
+
+/** What the witness of a post-quantum spend counts for against the signature operations of a block. */
+unsigned int GetPQWitnessSigOpCount(const CScriptWitness& witness);
 
 /** A reference to a CScript: the Hash160 of its serialization */
 class CScriptID : public BaseHash<uint160>

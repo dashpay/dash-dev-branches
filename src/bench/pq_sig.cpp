@@ -82,15 +82,18 @@ CKey BenchEcdsaKey()
     return key;
 }
 
-/** A transaction whose every input spends a post-quantum output with one leaf and one key. */
+/** A transaction whose every input spends a post-quantum output with one leaf: one that checks one key, unless another is given. */
 struct BenchSpend {
     std::vector<CTxOut> spent;
     CMutableTransaction tx;
     PrecomputedTransactionData txdata;
+    //! What each witness has below the signature
+    std::vector<std::vector<unsigned char>> below_signature;
 
-    BenchSpend(const pqsig::TypedPubKey& typed, size_t inputs, uint32_t salt = 0)
+    BenchSpend(const pqsig::TypedPubKey& typed, size_t inputs, uint32_t salt = 0) : BenchSpend{pqsig::AllOfLeafScript({typed}), inputs, salt} {}
+
+    BenchSpend(const CScript& leaf, size_t inputs, uint32_t salt = 0)
     {
-        const CScript leaf{pqsig::AllOfLeafScript({typed})};
         const auto tree{pqsig::BuildScriptTree({leaf})};
         assert(tree);
         tx.nVersion = 2;
@@ -116,7 +119,8 @@ struct BenchSpend {
             assert(hashed);
             std::vector<unsigned char> sig{sign(sighash, i)};
             sig.push_back(SIGHASH_ALL);
-            tx.vin[i].scriptWitness.stack = {sig, std::vector<unsigned char>{m_leaf.script.begin(), m_leaf.script.end()}, m_leaf.control};
+            tx.vin[i].scriptWitness.stack = below_signature;
+            tx.vin[i].scriptWitness.stack.insert(tx.vin[i].scriptWitness.stack.end(), {sig, std::vector<unsigned char>{m_leaf.script.begin(), m_leaf.script.end()}, m_leaf.control});
             tx.vin[i].scriptSig = WitnessCommitmentScript(tx.vin[i].scriptWitness);
         }
     }
@@ -325,6 +329,37 @@ void PQVerifyInputEcdsaLeaf(benchmark::Bench& bench)
 }
 
 /**
+ * One input whose leaf verifies one ECDSA signature a hundred times: the spend that asks for
+ * the most verifications for its bytes. A check takes two bytes of leaf, and the validation
+ * budget asks for fifty bytes of witness for each, which the first item of the witness is
+ * for. It counts for 112 of the signature operations of a block (a hundred checks, and one
+ * for each 400 bytes), so a block has room for 357 of it.
+ */
+void PQVerifyInputEcdsaRepeated(benchmark::Bench& bench)
+{
+    const EccGuard ecc;
+    const CKey key{BenchEcdsaKey()};
+    CScript leaf;
+    leaf << OP_SWAP << OP_DROP << pqsig::TypedEcdsaPubKey(key.GetPubKey());
+    for (int i = 0; i < 99; ++i) leaf << OP_2DUP << OP_CHECKSIGVERIFY;
+    leaf << OP_CHECKSIG;
+    BenchSpend spend{leaf, 1};
+    spend.below_signature = {std::vector<unsigned char>(4700)};
+    spend.SignInputs(pqsig::KEY_TYPE_ECDSA_EVEN | (key.GetPubKey()[0] & 1), [&](const uint256& sighash, size_t) {
+        std::vector<unsigned char> sig;
+        const bool ok{key.Sign(sighash, sig)};
+        assert(ok);
+        return sig;
+    });
+    assert(CountPQLeafSigChecks(spend.tx.vin[0].scriptWitness) == 100);
+    assert(GetPQWitnessSigOpCount(spend.tx.vin[0].scriptWitness) == 112);
+    bench.unit("input").run([&] {
+        const bool ok{spend.Verify(0)};
+        assert(ok);
+    });
+}
+
+/**
  * The script checks of a block of the largest size, filled with the spends
  * that need the most signature checks for their bytes: first-use SHRINCS
  * signatures. Every input has its own signature, and every transaction is as
@@ -382,4 +417,5 @@ BENCHMARK(PQVerifyInputShrincsStateless, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputSlhDsa, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputMlDsa, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputEcdsaLeaf, benchmark::PriorityLevel::HIGH);
+BENCHMARK(PQVerifyInputEcdsaRepeated, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyBlockOfShrincsSpends, benchmark::PriorityLevel::LOW);

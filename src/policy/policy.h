@@ -120,7 +120,8 @@ static constexpr unsigned int PQ_DUST_SPEND_SIZE{227};
 
 /** For convenience, standard but not mandatory verify flags. */
 static constexpr unsigned int STANDARD_NOT_MANDATORY_VERIFY_FLAGS{(STANDARD_SCRIPT_VERIFY_FLAGS & ~MANDATORY_SCRIPT_VERIFY_FLAGS) |
-                                                                    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ};
+                                                                    SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ |
+                                                                    SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS};
 
 /** Used as the flags parameter to sequence and nLocktime checks in non-consensus code. */
 static constexpr unsigned int STANDARD_LOCKTIME_VERIFY_FLAGS{LOCKTIME_VERIFY_SEQUENCE};

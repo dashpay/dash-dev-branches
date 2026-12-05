@@ -122,6 +122,11 @@ enum : uint32_t {
     // upgrades. Never a mandatory flag.
     SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ = (1U << 19),
 
+    // Discourage a post-quantum spend whose leaf verified more ECDSA signatures than an input
+    // of its weight verifies under the rules before witnesses (PQ_STANDARD_WEIGHT_PER_ECDSA_CHECK).
+    // Never a mandatory flag. (Bit 20 is left for the key type that a chain may leave off.)
+    SCRIPT_VERIFY_DISCOURAGE_DENSE_PQ_CHECKS = (1U << 21),
+
     // Constants to point to the highest flag in use. Add new flags above this line.
     //
     SCRIPT_VERIFY_END_MARKER
