@@ -120,6 +120,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
+        self.skip_if_no_wallet_tool()
 
     def stateful_wallet(self, node, name):
         node.createwallet(name)
