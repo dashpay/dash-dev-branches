@@ -1816,7 +1816,7 @@ BOOST_AUTO_TEST_CASE(what_a_witness_counts_for_against_the_signature_operations_
         const pqsig::ScriptTree all_of_tree = SingleLeaf(pqsig::AllOfLeafScript(typed));
         SpendContext all_of{{PQOutput(all_of_tree)}};
         std::vector<valtype> sigs;
-        for (size_t i = keys; i-- > 0;) sigs.push_back(EcdsaSig(all_of, 0, LeafHash(all_of_tree.leaves[0]), ecdsa_keys[i]));
+        for (auto key = ecdsa_keys.rbegin(); key != ecdsa_keys.rend(); ++key) sigs.push_back(EcdsaSig(all_of, 0, LeafHash(all_of_tree.leaves[0]), *key));
         SetSpend(all_of.tx.vin[0], sigs, all_of_tree.leaves[0]);
         BOOST_CHECK(all_of.Verify(0, BLOCK_FLAGS) == SCRIPT_ERR_OK);
         BOOST_CHECK_MESSAGE(all_of.Verify(0, RELAY_FLAGS) == (keys <= 4 ? SCRIPT_ERR_OK : SCRIPT_ERR_DISCOURAGE_DENSE_PQ_CHECKS), keys << " keys: " << ScriptErrorString(all_of.Verify(0, RELAY_FLAGS)));

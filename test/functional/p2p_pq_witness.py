@@ -52,7 +52,6 @@ DROP_SCRIPT = bytes([0x52, 0x20]) + TaggedHash("DashPQ/leaf", bytes([0xd0, len(D
 CONTROL = bytes([0xd1])
 FEE = 200000
 
-TRANSACTION_QUORUM_COMMITMENT = 6
 TRANSACTION_MNHF_SIGNAL = 7
 TRANSACTION_ASSET_UNLOCK = 9
 
@@ -200,10 +199,11 @@ class PQWitnessRelayTest(BitcoinTestFramework):
             return block
 
         # An asset unlock with one output begins, after its version, with the two bytes that
-        # mark the extended serialization; a quorum commitment and an EHF signal need no output
+        # mark the extended serialization. The third type that needs no inputs, the quorum
+        # commitment, is left to witness_tests: below DIP0003 a block with one stops a Debug
+        # build at an Assume in RemoveMineableCommitmentsForBlock, with or without this branch
         txs = [without_inputs(TRANSACTION_ASSET_UNLOCK, 1), without_inputs(TRANSACTION_ASSET_UNLOCK, 2),
-               without_inputs(TRANSACTION_QUORUM_COMMITMENT, 0), without_inputs(TRANSACTION_QUORUM_COMMITMENT, 1),
-               without_inputs(TRANSACTION_MNHF_SIGNAL, 1)]
+               without_inputs(TRANSACTION_MNHF_SIGNAL, 0), without_inputs(TRANSACTION_MNHF_SIGNAL, 1)]
         assert_equal(txs[0].serialize()[:6].hex(), "020009000001")
         block = block_with(txs)
         assert_equal(node.submitblock(block.serialize().hex()), None)
