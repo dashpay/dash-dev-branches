@@ -654,6 +654,8 @@ struct CBLSRevealedShares::Data {
     std::vector<bls24::Scalar> factors;
 };
 
+#ifndef BUILD_BITCOIN_INTERNAL
+// Draws random factors: like MakeNewKey(), not part of the consensus library
 std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
                                                            Span<const CBLSSecretKey> shares)
 {
@@ -689,6 +691,7 @@ std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublic
     check.m_data = std::move(data);
     return check;
 }
+#endif // BUILD_BITCOIN_INTERNAL
 
 size_t CBLSRevealedShares::Points() const { return m_data->points.size(); }
 
