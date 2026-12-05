@@ -298,7 +298,7 @@ class PQCLTest(PQCLTestFramework):
             best = node.getbestchainlock()
             assert_equal(best["blockhash"], locked)
             assert_equal(best["signature"], ZERO_SIG)
-            assert_equal(best["scheme"], self.options.scheme)
+            assert_equal(best["proof_scheme"], self.options.scheme)
             cert = node.pqcl("getcert")
             assert_equal(best["proof_hash"], cert["hash"])
             assert node.verifychainlock(locked, best["proof"])

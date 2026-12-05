@@ -745,7 +745,7 @@ class PQCLNetworkTest(PQCLTestFramework):
         self.wait_for_chainlocked_block_all_nodes(locked)
         best = node0.getbestchainlock()
         assert_equal(best["signature"], ZERO_SIG)
-        assert_equal(best["scheme"], self.options.scheme)
+        assert_equal(best["proof_scheme"], self.options.scheme)
         assert resumed != locked
 
         self.log.info("Before the freeze the operator key replaces a masternode's key, the key itself does not")

@@ -186,7 +186,7 @@ class PQCLSchemesTest(PQCLTestFramework):
         attested = self.mine_until_attested()
         self.wait_for_chainlocked_block_all_nodes(attested)
         best = node0.getbestchainlock()
-        assert_equal((best["signature"], best["scheme"]), (ZERO_SIG, "mldsa65"))
+        assert_equal((best["signature"], best["proof_scheme"]), (ZERO_SIG, "mldsa65"))
 
         self.log.info("The set of schemes is fixed for a chain that has keys: an XMSS key is registered under the larger set")
         # Two nodes are the network from here on, and both are started with both schemes

@@ -1004,10 +1004,10 @@ namespace pqattest {
 std::vector<RPCResult> ChainLockProofHelp()
 {
     return {
-        {RPCResult::Type::STR, "scheme", /*optional=*/true,
+        {RPCResult::Type::STR, "proof_scheme", /*optional=*/true,
          "Only when the ChainLock is a certificate of masternode attestations: its signature scheme. \"signature\" is "
          "then all zero"},
-        {RPCResult::Type::NUM, "schemeId", /*optional=*/true, "Scheme byte of the certificate"},
+        {RPCResult::Type::NUM, "proof_scheme_id", /*optional=*/true, "Scheme byte of the certificate"},
         {RPCResult::Type::STR_HEX, "proof_hash", /*optional=*/true, "Hash of the certificate"},
         {RPCResult::Type::STR_HEX, "proof", /*optional=*/true,
          "The serialized certificate; verifychainlock and submitchainlock accept it or its hash in place of a "
@@ -1020,8 +1020,8 @@ void AddChainLockProofFields(const NodeContext& node, const chainlock::ChainLock
     if (lock.getSig().IsValid() || !node.pqcl_manager) return;
     const auto cert{node.pqcl_manager->GetCertificateForBlock(lock.getHeight(), lock.getBlockHash())};
     if (!cert) return;
-    result.pushKV("scheme", SchemeString(cert->scheme));
-    result.pushKV("schemeId", cert->scheme);
+    result.pushKV("proof_scheme", SchemeString(cert->scheme));
+    result.pushKV("proof_scheme_id", cert->scheme);
     result.pushKV("proof_hash", cert->GetHash().ToString());
     result.pushKV("proof", EncodeHex(*cert));
 }

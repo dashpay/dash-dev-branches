@@ -64,7 +64,7 @@ class PQCLSporksTest(PQCLTestFramework):
         self.wait_for_chainlocked_block_all_nodes(block_hash)
         for node in self.nodes:
             best = node.getbestchainlock()
-            assert_equal((best["blockhash"], best["signature"], best["scheme"]), (block_hash, ZERO_SIG, self.options.scheme))
+            assert_equal((best["blockhash"], best["signature"], best["proof_scheme"]), (block_hash, ZERO_SIG, self.options.scheme))
 
     def run_test(self):
         node0 = self.nodes[0]
