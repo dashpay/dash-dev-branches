@@ -147,6 +147,8 @@ class PQMasternodesTest(DashTestFramework):
         self.log.info("The superblock pays the post-quantum address")
         superblock = self.mine_to_before_superblock()
         assert_equal([p["script"] for p in node.getblocktemplate()["superblock"]], [payee_script.hex()])
+        assert_equal([p["payee"] for p in node.getblocktemplate()["superblock"]], [payee])
+        assert payee.startswith("dsrt1z"), payee
         self.mine()
         assert_equal(node.getblockcount(), superblock)
         coinbase = node.getblock(node.getbestblockhash(), 2)["tx"][0]

@@ -4,15 +4,17 @@
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """Compute the fixed test vectors of the post-quantum outputs DIP.
 
-This follows the text of the DIP and shares no code with Dash Core. The unit
-test dip_test_vectors in src/test/pq_script_tests.cpp checks Dash Core against
-the values this prints, so a difference between the text and the code shows.
+This follows the text of the DIP, and of BIP 350 for the addresses, which are
+the Bech32m form that replaces the DIP's Base58 one. It shares no code with
+Dash Core. The unit test dip_test_vectors in src/test/pq_script_tests.cpp
+checks Dash Core against the values this prints, so a difference between the
+text and the code shows.
 """
 
 import hashlib
 import struct
 
-B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 
 def sha256(data):
@@ -36,14 +38,19 @@ def ser_bytes(data):
     return compact_size(len(data)) + data
 
 
-def base58check(payload):
-    data = payload + sha256(sha256(payload))[:4]
-    n = int.from_bytes(data, "big")
-    out = ""
-    while n:
-        n, r = divmod(n, 58)
-        out = B58[r] + out
-    return "1" * (len(data) - len(data.lstrip(b"\x00"))) + out
+def bech32m(hrp, values):
+    """BIP 350: the human-readable part, the separator, the 5-bit values and their checksum."""
+    def polymod(vals):
+        chk = 1
+        for v in vals:
+            top = chk >> 25
+            chk = (chk & 0x1ffffff) << 5 ^ v
+            for i, g in enumerate((0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3)):
+                chk ^= g if (top >> i) & 1 else 0
+        return chk
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    check = polymod(expanded + values + [0] * 6) ^ 0x2bc830a3
+    return hrp + "1" + "".join(BECH32[v] for v in values + [(check >> 5 * (5 - i)) & 31 for i in range(6)])
 
 
 LEAF_VERSION = 0xd0
@@ -70,7 +77,10 @@ def output_script(root):
 
 
 def address(root, mainnet):
-    return base58check((bytes([208, 102]) if mainnet else bytes([181, 91])) + root)
+    """Version 2, then the root in groups of five bits, the last one padded with zeros."""
+    bits = "".join(f"{byte:08b}" for byte in root)
+    bits += "0" * (-len(bits) % 5)
+    return bech32m("ds" if mainnet else "tds", [2] + [int(bits[i:i + 5], 2) for i in range(0, len(bits), 5)])
 
 
 def ser_output(amount, script):
