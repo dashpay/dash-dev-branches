@@ -478,7 +478,12 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         }
 
         const auto& txid = it->GetTx().GetHash();
-        if (auto* isman{m_chainstate.m_isman}; isman == nullptr || !isman->IsInstantSendEnabled() || isman->IsLocked(txid)) {
+        auto* isman{m_chainstate.m_isman};
+        const bool locked{isman != nullptr && isman->IsInstantSendEnabled() && isman->IsLocked(txid)};
+        if (!locked && m_mempool != nullptr && m_mempool->GetWithheldReason(it->GetTx())) {
+            return false;
+        }
+        if (isman == nullptr || !isman->IsInstantSendEnabled() || locked) {
             continue;
         }
 

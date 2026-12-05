@@ -128,6 +128,7 @@ BASE_SCRIPTS = [
     'feature_llmq_connections.py', # NOTE: needs dash_hash to pass
     'feature_llmq_is_cl_conflicts.py', # NOTE: needs dash_hash to pass
     'feature_llmq_is_retired_quorum.py', # NOTE: needs dash_hash to pass
+    'feature_llmq_chainlocks_withheld.py', # NOTE: needs dash_hash to pass
     'feature_dip4_coinbasemerkleroots.py', # NOTE: needs dash_hash to pass
     'feature_mnehf.py', # NOTE: needs dash_hash to pass
     'feature_evo_shares_activation.py', # NOTE: needs dash_hash to pass

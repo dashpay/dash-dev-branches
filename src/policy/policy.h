@@ -13,6 +13,7 @@
 #include <script/solver.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 class CCoinsViewCache;
@@ -123,7 +124,13 @@ static constexpr decltype(CTransaction::nVersion) TX_MAX_STANDARD_VERSION{3};
 * Check for standard transaction types
 * @return True if all outputs (scriptPubKeys) use only standard transaction forms
 */
-bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason, bool permit_p2pk = DEFAULT_PERMIT_P2PK);
+bool IsStandardTx(const CTransaction& tx, const std::optional<unsigned>& max_datacarrier_bytes, bool permit_bare_multisig, const CFeeRate& dust_relay_fee, std::string& reason);
+/**
+ * Why a node that accepts this transaction into its mempool neither relays nor mines it, nor votes to InstantSend-lock
+ * it from the mempool: it creates an output that publishes a public key, "p2pk" or "bare-multisig", and the matching
+ * permit is off. std::nullopt otherwise.
+ */
+std::optional<std::string> GetWithheldReason(const CTransaction& tx, bool permit_bare_multisig, bool permit_p2pk);
 /**
  * Check for standard transaction types
  * @param[in] mapInputs    Map of previous transactions that have outputs we're spending

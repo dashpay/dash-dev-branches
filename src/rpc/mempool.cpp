@@ -215,6 +215,14 @@ static RPCHelpMan testmempoolaccept()
                     continue;
                 }
                 const auto& tx_result = it->second;
+                if (const auto withheld{mempool.GetWithheldReason(*tx)}) {
+                    // This node would take it from a peer but sendrawtransaction refuses it (see BroadcastTransaction)
+                    result_inner.pushKV("allowed", false);
+                    result_inner.pushKV("reject-reason", *withheld);
+                    exit_early = true;
+                    rpc_result.push_back(result_inner);
+                    continue;
+                }
                 // Package testmempoolaccept doesn't allow transactions to already be in the mempool.
                 CHECK_NONFATAL(tx_result.m_result_type != MempoolAcceptResult::ResultType::MEMPOOL_ENTRY);
                 if (tx_result.m_result_type == MempoolAcceptResult::ResultType::VALID) {

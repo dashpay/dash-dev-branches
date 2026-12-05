@@ -535,6 +535,9 @@ public:
     void removeProTxConflicts(const CTransaction& tx, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, const CBlockIndex* pindex_prev) EXCLUSIVE_LOCKS_REQUIRED(cs);
     void removeExpiredAssetUnlock(int nBlockHeight) EXCLUSIVE_LOCKS_REQUIRED(cs);
+    /** Why this node accepts tx but withholds it from relay, its block templates and InstantSend signing from the
+     *  mempool (see the policy function of the same name), or std::nullopt */
+    std::optional<std::string> GetWithheldReason(const CTransaction& tx) const;
     /** Remove the MNHF signals for which invalid() returns true, with their descendants */
     void removeInvalidMNHFSignals(const std::function<bool(const CTransaction&)>& invalid) EXCLUSIVE_LOCKS_REQUIRED(cs);
     /** If entry changes or revokes the operator key a masternode has at the chain tip, return that

@@ -862,9 +862,9 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
                              "is of this size or less (default: %u)",
                              MAX_OP_RETURN_RELAY),
                    ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);
-    argsman.AddArg("-permitbaremultisig", strprintf("Relay transactions creating non-P2SH multisig outputs (default: %u)", DEFAULT_PERMIT_BAREMULTISIG), ArgsManager::ALLOW_ANY,
+    argsman.AddArg("-permitbaremultisig", strprintf("Relay, mine and InstantSend-sign transactions creating non-P2SH multisig outputs; without it they are accepted but not relayed, put in block templates or locked from the mempool (default: %u)", DEFAULT_PERMIT_BAREMULTISIG), ArgsManager::ALLOW_ANY,
                    OptionsCategory::NODE_RELAY);
-    argsman.AddArg("-permitp2pk", strprintf("Relay transactions creating pay-to-public-key outputs (default: %u)", DEFAULT_PERMIT_P2PK), ArgsManager::ALLOW_ANY,
+    argsman.AddArg("-permitp2pk", strprintf("Relay, mine and InstantSend-sign transactions creating pay-to-public-key outputs; without it they are accepted but not relayed, put in block templates or locked from the mempool (default: %u)", DEFAULT_PERMIT_P2PK), ArgsManager::ALLOW_ANY,
                    OptionsCategory::NODE_RELAY);
     argsman.AddArg("-minrelaytxfee=<amt>", strprintf("Fees (in %s/kB) smaller than this are considered zero fee for relaying, mining and transaction creation (default: %s)",
         CURRENCY_UNIT, FormatMoney(DEFAULT_MIN_RELAY_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::NODE_RELAY);

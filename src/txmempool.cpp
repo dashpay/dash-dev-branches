@@ -1410,6 +1410,12 @@ void CTxMemPool::removeExpiredAssetUnlock(int nBlockHeight)
     }
 }
 
+std::optional<std::string> CTxMemPool::GetWithheldReason(const CTransaction& tx) const
+{
+    if (!m_require_standard) return std::nullopt;
+    return ::GetWithheldReason(tx, m_permit_bare_multisig, m_permit_p2pk);
+}
+
 void CTxMemPool::removeInvalidMNHFSignals(const std::function<bool(const CTransaction&)>& invalid)
 {
     AssertLockHeld(cs);

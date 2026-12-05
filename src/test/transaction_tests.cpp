@@ -588,11 +588,16 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     CheckIsNotStandard(t, "bare-multisig");
     g_bare_multi = DEFAULT_PERMIT_BAREMULTISIG;
 
-    // Check P2PK outputs (standard only with permit_p2pk)
+    // P2PK and bare multisig outputs are standard but withheld unless permitted
     t.vout[0].scriptPubKey = GetScriptForRawPubKey(key.GetPubKey());
-    CheckIsNotStandard(t, "p2pk");
-    std::string reason;
-    BOOST_CHECK(IsStandardTx(CTransaction{t}, MAX_OP_RETURN_RELAY, g_bare_multi, g_dust, reason, /*permit_p2pk=*/true));
+    CheckIsStandard(t);
+    BOOST_CHECK_EQUAL(GetWithheldReason(CTransaction{t}, /*permit_bare_multisig=*/false, /*permit_p2pk=*/false).value_or(""), "p2pk");
+    BOOST_CHECK(!GetWithheldReason(CTransaction{t}, /*permit_bare_multisig=*/false, /*permit_p2pk=*/true));
+    t.vout[0].scriptPubKey = GetScriptForMultisig(1, {key.GetPubKey()});
+    BOOST_CHECK_EQUAL(GetWithheldReason(CTransaction{t}, /*permit_bare_multisig=*/false, /*permit_p2pk=*/false).value_or(""), "bare-multisig");
+    BOOST_CHECK(!GetWithheldReason(CTransaction{t}, /*permit_bare_multisig=*/true, /*permit_p2pk=*/false));
+    t.vout[0].scriptPubKey = GetScriptForDestination(PKHash(key.GetPubKey()));
+    BOOST_CHECK(!GetWithheldReason(CTransaction{t}, /*permit_bare_multisig=*/false, /*permit_p2pk=*/false));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
