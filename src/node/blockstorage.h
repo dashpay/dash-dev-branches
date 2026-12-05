@@ -225,10 +225,10 @@ private:
     /** Dirty block file entries. */
     std::set<int> m_dirty_fileinfo;
 
-    /** The witness files, as m_blockfile_info has the block files. Guarded by cs_LastBlockFile. */
-    std::vector<CBlockFileInfo> m_witfile_info;
-    int m_last_witfile = 0;
-    std::set<int> m_dirty_witfile_info;
+    /** The witness files, as m_blockfile_info has the block files. */
+    std::vector<CBlockFileInfo> m_witfile_info GUARDED_BY(cs_LastBlockFile);
+    int m_last_witfile GUARDED_BY(cs_LastBlockFile) = 0;
+    std::set<int> m_dirty_witfile_info GUARDED_BY(cs_LastBlockFile);
 
     /**
      * Where the witness files have the witnesses of a block, by block hash, while the block
@@ -383,18 +383,26 @@ public:
     void ScanWitnessFiles() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     void ReindexFinished() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     /**
-     * Delete the witness files that hold nothing of a block at or above the height, and note
-     * in the index of the blocks they held that their witnesses are gone. Returns the number
-     * of files deleted.
+     * Name the witness files that hold nothing of a block at or above the height, and note in
+     * the index of the blocks they held that their witnesses are gone. The files are deleted
+     * when that index is on disk (UnlinkPrunedWitnessFiles).
      */
-    int PruneWitnessFiles(int below_height) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    /** The number of blocks at the tip whose witnesses are kept; 0 keeps all. */
-    [[nodiscard]] int GetWitnessPruneDepth() const { return m_opts.witness_prune_depth; }
+    std::set<int> FindWitnessFilesToPrune(int below_height) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Delete witness files that FindWitnessFilesToPrune() named, once the block index is written. */
+    void UnlinkPrunedWitnessFiles(const std::set<int>& files) const;
     /**
-     * Whether witnesses that were stored have ever been dropped, or the data of a block given
-     * up for lack of them. Kept in the block tree database.
+     * The number of blocks at the tip whose witnesses are kept; 0 keeps all. A node that
+     * prunes blocks keeps witnesses as deep as it keeps blocks at least, unless told otherwise.
+     */
+    [[nodiscard]] int GetWitnessPruneDepth() const;
+    /**
+     * Whether this node has ever been without a witness of a block it had: it dropped witness
+     * files, or built its index from files that lack some. Kept in the block tree database.
+     * Such a node is not one that keeps all witnesses (NODE_WITNESS).
      */
     bool m_have_pruned_witnesses = false;
+    /** Whether the data of a block was ever given up to have it fetched again. Kept in the block tree database. */
+    bool m_have_forgotten_block_data = false;
     void NoteWitnessesDropped() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     /**
      * Have a block fetched again: what is stored of it is not enough to connect it. The block
@@ -402,7 +410,7 @@ public:
      */
     void ForgetBlockData(CBlockIndex& index) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     /** Whether a block that was received may be without its data: block files were pruned, or a block was given up. */
-    [[nodiscard]] bool MayLackReceivedBlockData() const { return m_have_pruned || m_have_pruned_witnesses; }
+    [[nodiscard]] bool MayLackReceivedBlockData() const { return m_have_pruned || m_have_forgotten_block_data; }
 
     bool UndoReadFromDisk(CBlockUndo& blockundo, const CBlockIndex& index) const;
 

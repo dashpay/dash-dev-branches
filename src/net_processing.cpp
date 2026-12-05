@@ -2221,6 +2221,11 @@ std::optional<std::string> PeerManagerImpl::FetchBlock(NodeId peer_id, const CBl
     // Construct message to request the block
     const uint256& hash{block_index.GetBlockHash()};
     std::vector<CInv> invs{CInv(MSG_BLOCK, hash)};
+    const bool needs_witnesses{IsTxWitnessKnown() && GetPQRetirementState(block_index.pprev, m_chainman).pq_active};
+    if (needs_witnesses && !m_connman.ForNode(peer_id, [](CNode* node) { return GetFetchFlags(*node) != 0; })) {
+        RemoveBlockRequest(hash, peer_id);
+        return "Peer does not send witnesses";
+    }
 
     // Send block request message to the peer
     bool success = m_connman.ForNode(peer_id, [this, &invs](CNode* node) {
@@ -3386,6 +3391,10 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
             for (const CBlockIndex *pindex : vToFetch | std::views::reverse) {
                 if (nodestate->vBlocksInFlight.size() >= MAX_BLOCKS_IN_TRANSIT_PER_PEER) {
                     // Can't download any more from this peer
+                    break;
+                }
+                if (GetFetchFlags(pfrom) == 0 && IsTxWitnessKnown() && GetPQRetirementState(pindex->pprev, m_chainman).pq_active) {
+                    // The block has to come with its witnesses, which this peer does not send
                     break;
                 }
                 vGetData.emplace_back(MSG_BLOCK | GetFetchFlags(pfrom), pindex->GetBlockHash());
@@ -5558,7 +5567,10 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         // checks and can be performed unconditionally.
         if (IsBlockMutated(/*block=*/*pblock)) {
             LogPrint(BCLog::NET, "Received mutated block from peer=%d\n", pfrom.GetId());
-            Misbehaving(*peer, 100, "mutated block");
+            // A peer that does not speak of witnesses sends a block without them and has done
+            // nothing wrong. The block is not taken from it.
+            const bool only_stripped{GetFetchFlags(pfrom) == 0 && !IsBlockMutatedBesidesWitnesses(*pblock)};
+            if (!only_stripped) Misbehaving(*peer, 100, "mutated block");
             WITH_LOCK(cs_main, RemoveBlockRequest(pblock->GetHash(), pfrom.GetId()));
             return;
         }

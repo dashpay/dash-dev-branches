@@ -25,12 +25,12 @@ from decimal import Decimal
 
 from test_framework.asset_locks import AssetLocksMixin
 from test_framework.key import ECKey
-from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, msg_tx, tx_from_hex
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, hash256, msg_tx, tx_from_hex
 from test_framework.p2p import P2PInterface
 from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
 from test_framework.script_util import key_to_p2pkh_script
 from test_framework.test_framework import DashTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_raises_rpc_error, p2p_port
 from test_framework.wallet_util import generate_keypair
 
 WINDOW = 10
@@ -49,9 +49,47 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             f"-pqretirementgrace={GRACE}",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
         ])
+        # Whoever listens to the first node's notifications is told of locked transactions
+        self.zmq_address = f"tcp://127.0.0.1:{p2p_port(self.num_nodes + 8)}"
+        self.extra_args[0] += [f"-zmqpub{topic}={self.zmq_address}" for topic in ("rawtxlock", "rawtxlocksig")]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
+
+    def zmq_listener(self):
+        """A socket that is sent the first node's notifications of locked transactions, where both sides can do that."""
+        try:
+            import zmq
+        except ImportError:
+            return None
+        if not self.is_zmq_compiled():
+            return None
+        socket = zmq.Context().socket(zmq.SUB)
+        socket.set(zmq.RCVTIMEO, 60000)
+        socket.connect(self.zmq_address)
+        for topic in (b"rawtxlock", b"rawtxlocksig"):
+            socket.setsockopt(zmq.SUBSCRIBE, topic)
+        # (a subscription takes a moment to reach the publisher)
+        time.sleep(1)
+        return socket
+
+    def told_without_witnesses(self, listener, node, txid):
+        """What a listener is sent of a locked payment with a witness is the transaction as every
+        parser reads it, with the id it has; the lock follows it where the topic has one."""
+        if listener is None:
+            self.log.info("  (no ZMQ here: what a listener is sent was not looked at)")
+            return
+        whole = tx_from_hex(node.gettransaction(txid)["hex"])
+        assert whole.has_witness()
+        base = whole.serialize_without_witness()
+        seen = {}
+        while len(seen) < 2:
+            topic, body, _ = listener.recv_multipart()
+            if hash256(body[:len(base)])[::-1].hex() == txid:
+                seen[topic] = body
+        assert_equal(seen[b"rawtxlock"], base)
+        assert_equal(seen[b"rawtxlocksig"][:len(base)], base)
+        assert_equal(seen[b"rawtxlocksig"][len(base):].hex(), node.getislocks([txid])[0]["hex"])
 
     def mine_empty(self, count=1):
         """Blocks of a miner that takes nothing from the mempool."""
@@ -164,8 +202,10 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         had = receiver.getbalances()["mine"]["trusted"]
         early = self.pay([legacy_coins.pop()], receiver_address, 1)
         mixed_pq_coin = pq_coins.pop()
+        listener = self.zmq_listener()
         mixed = self.pay([legacy_coins.pop(), mixed_pq_coin], receiver_address, 4)
         self.wait_for_instantlock(early, mixed)
+        self.told_without_witnesses(listener, node, mixed)
         # One that spends from such a payment, and a post-quantum coin of its own
         grandchild_pq_coin = pq_coins.pop()
         early_child = self.pay([self.change_of(node, early, receiver_address), grandchild_pq_coin], receiver_address, 3)

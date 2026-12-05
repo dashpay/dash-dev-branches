@@ -3689,6 +3689,7 @@ bool Chainstate::FlushStateToDisk(
     LOCK(cs_main);
     assert(this->CanFlushToDisk());
     std::set<int> setFilesToPrune;
+    std::set<int> witness_files_to_prune;
     bool full_flush_completed = false;
 
     const size_t coins_count = CoinsTip().GetCacheSize();
@@ -3746,8 +3747,14 @@ bool Chainstate::FlushStateToDisk(
             for (const Chainstate* chainstate : m_chainman.GetAll()) {
                 lowest_tip = std::min(lowest_tip, chainstate->m_chain.Height());
             }
-            if (lowest_tip > depth && m_blockman.PruneWitnessFiles(lowest_tip - depth + 1) > 0) {
-                LogPrint(BCLog::PRUNE, "Dropped the witnesses of blocks below height %d\n", lowest_tip - depth + 1);
+            if (lowest_tip > depth) {
+                witness_files_to_prune = m_blockman.FindWitnessFilesToPrune(lowest_tip - depth + 1);
+            }
+            if (!witness_files_to_prune.empty()) {
+                // As for block files: what is on disk of blocks is flushed, then the index is
+                // written, then the files go
+                fFlushForPrune = true;
+                LogPrint(BCLog::PRUNE, "Dropping the witnesses of blocks below height %d\n", lowest_tip - depth + 1);
             }
         }
         const auto nNow{SteadyClock::now()};
@@ -3801,6 +3808,7 @@ bool Chainstate::FlushStateToDisk(
                 LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCHMARK);
 
                 m_blockman.UnlinkPrunedFiles(setFilesToPrune);
+                m_blockman.UnlinkPrunedWitnessFiles(witness_files_to_prune);
             }
             m_last_write = nNow;
         }
@@ -5311,7 +5319,7 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
     return true;
 }
 
-bool IsBlockMutated(const CBlock& block)
+static bool IsBlockMutated(const CBlock& block, bool check_witnesses)
 {
     BlockValidationState state;
     if (!CheckMerkleRoot(block, state)) {
@@ -5338,12 +5346,22 @@ bool IsBlockMutated(const CBlock& block)
     // came without them, or with others, is not what the header is of. This needs no context:
     // no input of a transaction in a block has the scriptSig that says "witness" for any
     // other reason, because that scriptSig fails when it is executed.
-    if (IsTxWitnessKnown() && !HasAllWitnesses(block)) {
+    if (check_witnesses && IsTxWitnessKnown() && !HasAllWitnesses(block)) {
         LogPrint(BCLog::VALIDATION, "Block mutated: witnesses missing or not the block's\n");
         return true;
     }
 
     return false;
+}
+
+bool IsBlockMutated(const CBlock& block)
+{
+    return IsBlockMutated(block, /*check_witnesses=*/true);
+}
+
+bool IsBlockMutatedBesidesWitnesses(const CBlock& block)
+{
+    return IsBlockMutated(block, /*check_witnesses=*/false);
 }
 
 /** Context-dependent validity checks.
@@ -5997,6 +6015,12 @@ VerifyDBResult CVerifyDB::VerifyDB(
         if (!chainstate.m_blockman.ReadBlockFromDisk(block, *pindex)) {
             LogError("Verification error: ReadBlockFromDisk failed at %d, hash=%s\n", pindex->nHeight, pindex->GetBlockHash().ToString());
             return VerifyDBResult::CORRUPTED_BLOCK_DB;
+        }
+        if (nCheckLevel >= 4 && IsTxWitnessKnown() && !HasAllWitnesses(block)) {
+            // The scripts of this block cannot be run again: only go back as far as there are witnesses
+            LogPrintf("VerifyDB(): block verification stopping at height %d (the witnesses of the block were dropped).\n", pindex->nHeight);
+            skipped_no_block_data = true;
+            break;
         }
         // check level 1: verify block validity
         if (nCheckLevel >= 1 && !CheckBlock(block, state, consensus_params)) {

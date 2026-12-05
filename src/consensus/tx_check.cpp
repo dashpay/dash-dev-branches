@@ -73,6 +73,16 @@ bool CheckTransaction(const CTransaction& tx, TxValidationState& state)
         for (const auto& txin : tx.vin)
             if (txin.prevout.IsNull())
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-prevout-null");
+        if (IsTxWitnessKnown()) {
+            // No witness is a witness left out, so a commitment to a witness without items
+            // can never be met. Such an input spends nothing under any rule (its scriptSig
+            // fails when it is executed); said here, a block with one is invalid, and not a
+            // block whose witnesses never arrive.
+            static const CScript EMPTY_WITNESS_COMMITMENT{WitnessCommitmentScript(CScriptWitness{})};
+            for (const auto& txin : tx.vin)
+                if (txin.scriptSig == EMPTY_WITNESS_COMMITMENT)
+                    return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-witness-commitment-empty");
+        }
     }
 
     return true;

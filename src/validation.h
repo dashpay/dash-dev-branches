@@ -418,8 +418,12 @@ private:
 bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true, bool fCheckMerkleRoot = true, const uint256* known_hash = nullptr);
 
 /** Check if a block has been mutated (with respect to its merkle root and,
- *  for defence-in-depth, CVE-2012-2459 / 64-byte-transaction malleation). */
+ *  for defence-in-depth, CVE-2012-2459 / 64-byte-transaction malleation), or lacks a witness
+ *  that an input of it commits to. */
 bool IsBlockMutated(const CBlock& block);
+/** The same without the look at witnesses: whether a block that IsBlockMutated() turns away
+ *  is the block as a peer that does not send witnesses has it. */
+bool IsBlockMutatedBesidesWitnesses(const CBlock& block);
 
 /** Check a block is completely valid from start to finish (only works on top of our current best block) */
 bool TestBlockValidity(BlockValidationState& state,

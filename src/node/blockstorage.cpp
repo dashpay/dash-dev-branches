@@ -844,9 +844,8 @@ bool BlockManager::WriteBlockIndexDB()
     if (m_have_compressed_records && !m_block_tree_db->WriteFlag("compressedrecords", true)) {
         return false;
     }
-    if (!m_dirty_witfile_info.empty()) {
+    if (LOCK(cs_LastBlockFile); !m_dirty_witfile_info.empty()) {
         // Before the index entries that point into the files
-        LOCK(cs_LastBlockFile);
         std::vector<std::pair<int, const CBlockFileInfo*>> witness_files;
         witness_files.reserve(m_dirty_witfile_info.size());
         for (const int file : m_dirty_witfile_info) {
@@ -924,6 +923,7 @@ bool BlockManager::LoadBlockIndexDB()
         }
     }
     m_block_tree_db->ReadFlag("prunedwitnessfiles", m_have_pruned_witnesses);
+    m_block_tree_db->ReadFlag("forgotblockdata", m_have_forgotten_block_data);
 
     // Check whether we have ever pruned block & undo files
     m_block_tree_db->ReadFlag("prunedblockfiles", m_have_pruned);
@@ -1595,7 +1595,11 @@ bool BlockManager::SaveBlockWitnesses(const CBlock& block, CBlockIndex& index, b
     AssertLockHeld(::cs_main);
     if (from_files) {
         const auto found{m_reindex_witness_pos.find(index.GetBlockHash())};
-        if (found == m_reindex_witness_pos.end()) return true;
+        if (found == m_reindex_witness_pos.end()) {
+            // The node does not have every witness any more, whatever its options say now
+            if (std::any_of(block.vtx.begin(), block.vtx.end(), [](const CTransactionRef& tx) { return CommitsToWitness(*tx); })) NoteWitnessesDropped();
+            return true;
+        }
         index.nWitnessFile = found->second.nFile;
         index.nWitnessPos = found->second.nPos;
         index.nStatus |= BLOCK_HAVE_WITNESS;
@@ -1711,11 +1715,19 @@ void BlockManager::ScanWitnessFiles()
     m_reindex_witness_pos.clear();
     m_witfile_info.clear();
     m_last_witfile = 0;
-    for (int file = 0; true; ++file) {
-        if (!fs::exists(WitnessFileSeq().FileName(FlatFilePos(file, 0)))) break;
+    // The files with the lowest numbers are the ones that pruning deletes
+    int last_file{-1};
+    for (const auto& entry : fs::directory_iterator(m_opts.blocks_dir)) {
+        const std::string name{fs::PathToString(entry.path().filename())};
+        if (name.size() != 12 || name.compare(0, 3, "wit") != 0 || name.compare(8, 4, ".dat") != 0) continue;
+        if (!std::all_of(name.begin() + 3, name.begin() + 8, [](char c) { return IsDigit(c); })) continue;
+        last_file = std::max(last_file, LocaleIndependentAtoi<int>(name.substr(3, 5)));
+    }
+    m_witfile_info.resize(last_file + 1);
+    for (int file = 0; file <= last_file; ++file) {
+        if (!fs::exists(WitnessFileSeq().FileName(FlatFilePos(file, 0)))) continue;
         AutoFile filein{OpenWitnessFile(FlatFilePos(file, 0), true)};
-        if (filein.IsNull()) break;
-        m_witfile_info.resize(file + 1);
+        if (filein.IsNull()) continue;
         CBlockFileInfo& info{m_witfile_info[file]};
         const int64_t file_size{static_cast<int64_t>(fs::file_size(WitnessFileSeq().FileName(FlatFilePos(file, 0))))};
         int64_t offset{0};
@@ -1750,7 +1762,7 @@ void BlockManager::ReindexFinished()
     m_reindex_witness_pos.clear();
 }
 
-int BlockManager::PruneWitnessFiles(int below_height)
+std::set<int> BlockManager::FindWitnessFilesToPrune(int below_height)
 {
     AssertLockHeld(::cs_main);
     LOCK(cs_LastBlockFile);
@@ -1761,7 +1773,7 @@ int BlockManager::PruneWitnessFiles(int below_height)
         if (static_cast<int>(info.nHeightLast) >= below_height) continue;
         files.insert(file);
     }
-    if (files.empty()) return 0;
+    if (files.empty()) return files;
 
     for (auto& [_, index] : m_block_index) {
         if ((index.nStatus & BLOCK_HAVE_WITNESS) && files.count(index.nWitnessFile)) {
@@ -1776,18 +1788,24 @@ int BlockManager::PruneWitnessFiles(int below_height)
         m_dirty_witfile_info.insert(file);
     }
     NoteWitnessesDropped();
-    // The index is written before the files go, as for block files
-    if (!WriteBlockIndexDB()) {
-        m_opts.notifications.fatalError("Failed to write to block index database");
-        return 0;
-    }
+    return files;
+}
+
+void BlockManager::UnlinkPrunedWitnessFiles(const std::set<int>& files) const
+{
     std::error_code ec;
     for (const int file : files) {
         if (fs::remove(WitnessFileSeq().FileName(FlatFilePos(file, 0)), ec)) {
             LogPrint(BCLog::BLOCKSTORAGE, "Prune: %s deleted wit%05u.dat\n", __func__, file);
         }
     }
-    return files.size();
+}
+
+int BlockManager::GetWitnessPruneDepth() const
+{
+    if (m_opts.witness_prune_depth > 0) return m_opts.witness_prune_depth;
+    // The witnesses of a block that was pruned are of no use to anyone
+    return IsPruneMode() ? GetParams().MinBlocksToKeep() : 0;
 }
 
 void BlockManager::NoteWitnessesDropped()
@@ -1801,7 +1819,16 @@ void BlockManager::ForgetBlockData(CBlockIndex& index)
 {
     AssertLockHeld(::cs_main);
     // From here on the index has a block that was received and has no data, as after pruning
-    NoteWitnessesDropped();
+    if (!m_have_forgotten_block_data) {
+        m_block_tree_db->WriteFlag("forgotblockdata", true);
+        m_have_forgotten_block_data = true;
+    }
+    // (as where a block file is pruned)
+    auto range{m_blocks_unlinked.equal_range(index.pprev)};
+    while (range.first != range.second) {
+        auto it{range.first++};
+        if (it->second == &index) m_blocks_unlinked.erase(it);
+    }
     index.nStatus &= ~(BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO | BLOCK_HAVE_WITNESS);
     index.nFile = 0;
     index.nDataPos = 0;

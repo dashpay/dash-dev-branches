@@ -717,14 +717,20 @@ class CTransaction:
 
     # Calculate the transaction weight using witness and non-witness
     # serialization size (does NOT use sigops).
-    def get_weight(self):
+    def get_weight_units(self):
+        """The weight of the transaction as a block counts it: three times its size without witnesses, plus its size."""
         with_witness_size = len(self.serialize_with_witness())
         without_witness_size = len(self.serialize_without_witness())
         return (WITNESS_SCALE_FACTOR - 1) * without_witness_size + with_witness_size
 
-    # Calculate the virtual transaction size (does NOT use sigops).
+    # The virtual size of the transaction (does NOT use sigops): a quarter of its weight units,
+    # which is its size if it has no witness.
     def get_vsize(self):
-        return (self.get_weight() + WITNESS_SCALE_FACTOR - 1) // WITNESS_SCALE_FACTOR
+        return (self.get_weight_units() + WITNESS_SCALE_FACTOR - 1) // WITNESS_SCALE_FACTOR
+
+    # it's just a helper that return vsize to reduce conflicts during backporting
+    def get_weight(self):
+        return self.get_vsize()
 
     def __repr__(self):
         return "CTransaction(nVersion=%i vin=%s vout=%s nLockTime=%i)" \

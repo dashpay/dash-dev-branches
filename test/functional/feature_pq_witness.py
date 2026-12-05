@@ -19,6 +19,7 @@ the witnesses that node 2 no longer has.
 from decimal import Decimal
 import http.client
 import os
+import re
 import time
 import urllib.parse
 
@@ -184,6 +185,17 @@ class PQWitnessTest(BitcoinTestFramework):
         # The same transaction without the witness is a transaction as it ever was
         assert_equal(node.testmempoolaccept([legacy.serialize().hex()])[0]["allowed"], True)
         assert_equal(early.rehash(), legacy.rehash())
+        # A block with the witness is not the block: it is turned away and not held against the
+        # block, which is taken when it comes as it is
+        made = from_hex(CBlock(), self.generateblock(node, node.getnewaddress(), [legacy.serialize().hex()], False, sync_fun=self.no_op)["hex"])
+        made.rehash()
+        with_witness = from_hex(CBlock(), made.serialize().hex())
+        with_witness.vtx[1].vin[0].scriptWitness.stack = [b"\x01"]
+        assert_equal(node.submitblock(with_witness.serialize().hex()), "bad-witness-premature")
+        assert_equal([tip["status"] for tip in node.getchaintips() if tip["hash"] == made.hash], ["headers-only"])
+        assert_equal(node.submitblock(made.serialize().hex()), None)
+        assert_equal(node.getbestblockhash(), made.hash)
+        self.sync_all(self.net())
 
         blocks = 0
         while not node.getpqinfo()["active"]:
@@ -214,7 +226,7 @@ class PQWitnessTest(BitcoinTestFramework):
             # The id is the hash of the transaction without the witness
             assert_equal(decoded["txid"], hash256(tx.serialize_without_witness())[::-1].hex())
             assert_equal(decoded["size"], len(tx.serialize()))
-            assert_equal(decoded["weight"], tx.get_weight())
+            assert_equal(decoded["weight"], tx.get_weight_units())
             assert_equal(decoded["vsize"], tx.get_vsize())
             assert_greater_than(decoded["size"], decoded["vsize"])
             accept = node.testmempoolaccept([tx_hex])[0]
@@ -339,8 +351,8 @@ class PQWitnessTest(BitcoinTestFramework):
         item = 8000
         txs = [self.drop_spend(coins[i:i + 4], item, 1) for i in range(0, 40, 4)]
         per_tx = len(txs[0].serialize()) - len(txs[0].serialize_without_witness())
-        assert_greater_than(400000, txs[0].get_weight())
-        assert_greater_than(txs[0].get_weight(), 380000)
+        assert_greater_than(400000, txs[0].get_weight_units())
+        assert_greater_than(txs[0].get_weight_units(), 380000)
 
         # One input over the size a witness may have
         too_big = self.drop_spend(coins[40:41], item + 400, 1)
@@ -348,7 +360,7 @@ class PQWitnessTest(BitcoinTestFramework):
         assert_equal(node.testmempoolaccept([too_big.serialize().hex()])[0]["reject-reason"], "mandatory-script-verify-flag-failed (Witness size limit exceeded)")
         # One transaction over the weight a transaction may have
         too_heavy = self.drop_spend(coins[40:45], item, 1)
-        assert_greater_than(too_heavy.get_weight(), 400000)
+        assert_greater_than(too_heavy.get_weight_units(), 400000)
         assert_equal(node.testmempoolaccept([too_heavy.serialize().hex()])[0]["reject-reason"], "bad-txns-overweight")
         assert_raises_rpc_error(-25, "bad-txns-overweight", self.generateblock, node, node.getnewaddress(), [too_heavy.serialize().hex()])
 
@@ -395,7 +407,7 @@ class PQWitnessTest(BitcoinTestFramework):
         for t, tx in zip(template["transactions"], in_template):
             # "data" has the witnesses, "hash" is the txid
             assert_equal(t["hash"], tx.rehash())
-            assert_equal(t["weight"], tx.get_weight())
+            assert_equal(t["weight"], tx.get_weight_units())
         template_witness = sum(len(tx.serialize()) - len(tx.serialize_without_witness()) for tx in in_template)
         assert_greater_than(MAX_BLOCK_WITNESS_SIZE + 1, template_witness)
         assert_greater_than(template_witness, MAX_BLOCK_WITNESS_SIZE - per_tx)
@@ -427,7 +439,7 @@ class PQWitnessTest(BitcoinTestFramework):
         verbose = keeper.getrawtransaction(whole.hash, True)
         assert_equal((verbose["hex"], verbose["txid"]), (base, whole.hash))
         assert_equal([bytes.fromhex(item) for item in verbose["vin"][0]["txinwitness"]], whole.vin[0].scriptWitness.stack)
-        assert_equal((verbose["size"], verbose["vsize"], verbose["weight"]), (len(whole.serialize()), whole.get_vsize(), whole.get_weight()))
+        assert_equal((verbose["size"], verbose["vsize"], verbose["weight"]), (len(whole.serialize()), whole.get_vsize(), whole.get_weight_units()))
         in_block = next(tx for tx in keeper.getblock(block_hash, 2)["tx"] if tx["txid"] == whole.hash)
         assert_equal(in_block["hex"], base)
         assert_equal([bytes.fromhex(item) for item in in_block["vin"][0]["txinwitness"]], whole.vin[0].scriptWitness.stack)
@@ -552,7 +564,19 @@ class PQWitnessTest(BitcoinTestFramework):
     def an_index_built_again(self):
         node, keeper, pruner, late = self.nodes
         self.log.info("A node that dropped witnesses builds its index again: what it lacks it fetches")
+        # One more spend with a witness, so that the node has a witness file that it keeps
+        # behind the ones it deleted
+        recent = self.drop_spend(self.drop_coins(1, 1), 100, 1)
+        node.sendrawtransaction(recent.serialize().hex())
+        self.mine()
         tip = node.getbestblockhash()
+        blocks_dir = os.path.join(pruner.datadir_path, self.chain, "blocks")
+        kept = sorted(f for f in os.listdir(blocks_dir) if f.startswith("wit"))
+        assert "wit00000.dat" not in kept and len(kept) > 0
+        heights = range(self.active_height, node.getblockcount() + 1)
+        without = [h for h in heights if not pruner.getblock(node.getblockhash(h), 1)["witnesses"]]
+        assert_greater_than(len(without), 0)
+        log_before = os.path.getsize(pruner.debug_log_path)
         # A block that needs its scripts run and has lost its witnesses is not an invalid block
         with pruner.assert_debug_log(["bad-witness-missing"], timeout=240):
             self.restart_node(2, extra_args=self.extra_args[2] + ["-reindex"])
@@ -560,6 +584,14 @@ class PQWitnessTest(BitcoinTestFramework):
             self.connect_nodes(2, 0)
             self.wait_until(lambda: pruner.getbestblockhash() == tip, timeout=240)
         assert_equal([t["status"] for t in pruner.getchaintips()], ["active"])
+        # It found the records of the files it still had, and fetched again the blocks whose
+        # witnesses it had dropped and no others
+        with open(pruner.debug_log_path, encoding="utf8") as log:
+            log.seek(log_before)
+            since = log.read()
+        scanned = re.search(r"ScanWitnessFiles: (\d+) witness records in (\d+) files", since)
+        assert_greater_than(int(scanned.group(1)), 0)
+        assert_equal(since.count("failed, bad-witness-missing"), len(without))
         # A node that kept everything builds its index again from its own files alone
         self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
         self.wait_until(lambda: keeper.getbestblockhash() == tip, timeout=240)
@@ -570,6 +602,14 @@ class PQWitnessTest(BitcoinTestFramework):
         self.connect_nodes(3, 1)
         self.mine()
         self.sync_blocks(self.nodes)
+
+        self.log.info("A node says how deep it keeps witnesses; one that prunes blocks keeps them as deep as blocks")
+        assert_equal([(n.getblockchaininfo()["keepwitnesses"], n.getblockchaininfo()["allwitnesses"]) for n in self.nodes],
+                     [(0, True), (0, True), (KEEP, False), (0, True)])
+        self.restart_node(3, extra_args=[a for a in PQ_ARGS if not a.startswith("-txindex")] + ["-prune=1"])
+        info = late.getblockchaininfo()
+        assert_equal((info["pruned"], info["keepwitnesses"]), (True, MIN_BLOCKS_TO_KEEP))
+        assert "WITNESS" not in late.getnetworkinfo()["localservicesnames"]
 
 
 if __name__ == '__main__':

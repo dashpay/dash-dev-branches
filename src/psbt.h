@@ -360,12 +360,22 @@ struct PSBTInput
                 }
                 case PSBT_IN_SCRIPTWITNESS:
                 {
-                    if (!key_lookup.emplace(key).second) {
-                        throw std::ios_base::failure("Duplicate Key, input final scriptWitness already provided");
-                    } else if (key.size() != 1) {
-                        throw std::ios_base::failure("Final scriptWitness key is more than one byte type");
+                    // The final witness of an input, where there are witnesses and the key
+                    // is the type alone. Anything else is what it always was: a field this
+                    // software does not know, kept as it is.
+                    if (IsTxWitnessKnown() && key.size() == 1) {
+                        if (!key_lookup.emplace(key).second) {
+                            throw std::ios_base::failure("Duplicate Key, input final scriptWitness already provided");
+                        }
+                        UnserializeFromVector(s, final_script_witness.stack);
+                        break;
                     }
-                    UnserializeFromVector(s, final_script_witness.stack);
+                    if (unknown.count(key) > 0) {
+                        throw std::ios_base::failure("Duplicate Key, key for unknown value already provided");
+                    }
+                    std::vector<unsigned char> val_bytes;
+                    s >> val_bytes;
+                    unknown.emplace(std::move(key), std::move(val_bytes));
                     break;
                 }
                 case PSBT_IN_RIPEMD160:

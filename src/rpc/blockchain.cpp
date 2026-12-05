@@ -1566,6 +1566,8 @@ RPCHelpMan getblockchaininfo()
                 {RPCResult::Type::STR_HEX, "chainwork", "total amount of work in active chain, in hexadecimal"},
                 {RPCResult::Type::NUM, "size_on_disk", "the estimated size of the block and undo files on disk"},
                 {RPCResult::Type::BOOL, "pruned", "if the blocks are subject to pruning"},
+                {RPCResult::Type::NUM, "keepwitnesses", /*optional=*/true, "the number of blocks at the tip whose witnesses are kept, 0 for all (only on a chain that has witnesses)"},
+                {RPCResult::Type::BOOL, "allwitnesses", /*optional=*/true, "whether this node has never dropped a witness of a block it has (only on a chain that has witnesses)"},
                 {RPCResult::Type::NUM, "pruneheight", /*optional=*/true, "height of the last block pruned, plus one (only present if pruning is enabled)"},
                 {RPCResult::Type::BOOL, "automatic_pruning", /*optional=*/true, "whether automatic pruning is enabled (only present if pruning is enabled)"},
                 {RPCResult::Type::NUM, "prune_target_size", /*optional=*/true, "the target size used by pruning (only present if automatic pruning is enabled)"},
@@ -1618,6 +1620,10 @@ RPCHelpMan getblockchaininfo()
     obj.pushKV("chainwork", tip.nChainWork.GetHex());
     obj.pushKV("size_on_disk", chainman.m_blockman.CalculateCurrentUsage());
     obj.pushKV("pruned", chainman.m_blockman.IsPruneMode());
+    if (IsTxWitnessKnown()) {
+        obj.pushKV("keepwitnesses", chainman.m_blockman.GetWitnessPruneDepth());
+        obj.pushKV("allwitnesses", chainman.m_blockman.GetWitnessPruneDepth() == 0 && !chainman.m_blockman.m_have_pruned_witnesses);
+    }
     if (chainman.m_blockman.IsPruneMode()) {
         bool has_tip_data = tip.nStatus & BLOCK_HAVE_DATA;
         obj.pushKV("pruneheight", has_tip_data ? chainman.m_blockman.GetFirstStoredBlock(tip)->nHeight : tip.nHeight + 1);

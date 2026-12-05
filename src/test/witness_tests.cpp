@@ -451,6 +451,28 @@ BOOST_AUTO_TEST_CASE(what_the_inputs_say_about_the_witnesses)
     BOOST_CHECK(!CommitsToWitness(CTransaction{coinbase}));
     coinbase.vin[0].scriptWitness.stack = {valtype{1}};
     BOOST_CHECK(GetWitnessForm(CTransaction{coinbase}) == WitnessForm::MALFORMED);
+
+    // A commitment to a witness without items can never be met. It is not a transaction whose
+    // witness is missing but an invalid one, on a chain that has witnesses; a coinbase may
+    // have those bytes, and a chain without witnesses says what it always said of them.
+    CMutableTransaction never{whole};
+    never.vin[1].scriptWitness.SetNull();
+    never.vin[1].scriptSig = WitnessCommitmentScript(CScriptWitness{});
+    TxValidationState state;
+    BOOST_CHECK(!CheckTransaction(CTransaction{never}, state));
+    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-witness-commitment-empty");
+    CScriptWitness one_empty_item;
+    one_empty_item.stack = {valtype{}};
+    never.vin[1].scriptSig = WitnessCommitmentScript(one_empty_item);
+    TxValidationState other_state;
+    BOOST_CHECK(CheckTransaction(CTransaction{never}, other_state));
+    coinbase.vin[0].scriptWitness.SetNull();
+    coinbase.vin[0].scriptSig = WitnessCommitmentScript(CScriptWitness{});
+    BOOST_CHECK(CheckTransaction(CTransaction{coinbase}, other_state));
+    never.vin[1].scriptSig = WitnessCommitmentScript(CScriptWitness{});
+    SetTxWitnessKnown(false);
+    BOOST_CHECK(CheckTransaction(CTransaction{never}, other_state));
+    SetTxWitnessKnown(true);
 }
 
 BOOST_AUTO_TEST_CASE(weight_and_the_cost_of_a_block)
@@ -593,6 +615,21 @@ BOOST_AUTO_TEST_CASE(a_psbt_carries_the_final_witness)
     bad << PSBT_SEPARATOR;
     PartiallySignedTransaction refused;
     BOOST_CHECK_THROW(bad >> refused, std::ios_base::failure);
+
+    // On a chain without witnesses the field is one that this software does not know, as it
+    // was: it is kept as it came, and written back
+    DataStream stored;
+    stored << psbt;
+    const std::vector<std::byte> bytes{stored.begin(), stored.end()};
+    SetTxWitnessKnown(false);
+    PartiallySignedTransaction unaware;
+    stored >> unaware;
+    BOOST_CHECK(unaware.inputs[1].final_script_witness.IsNull());
+    BOOST_CHECK_EQUAL(unaware.inputs[1].unknown.size(), 1U);
+    DataStream again;
+    again << unaware;
+    BOOST_CHECK(std::vector<std::byte>(again.begin(), again.end()) == bytes);
+    SetTxWitnessKnown(true);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

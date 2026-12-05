@@ -665,7 +665,7 @@ class PQRetiredLocksTest(DashTestFramework):
         # The same with a member the mempool does not have yet, which pays too little alone:
         # it would be added, and removed again when the locked payment is, and the locked
         # payment would be in the mempool for a fee that a member which is then refused paid
-        other_child_hex, other_child = signed([child["txid"]], Decimal("0.0001"), [child])
+        other_child_hex, other_child = signed([child["txid"]], Decimal("0.000025"), [child])
         assert_equal(target.testmempoolaccept([other_child_hex])[0]["reject-reason"], "mempool min fee not met")
         # (the first member that failed is named, with why it did: nothing was looked at as a package)
         refused_whole([other_child_hex, locked_hex, spending_both(other_child, locked, Decimal("0.2"))], other_child["txid"], "mempool min fee not met")
