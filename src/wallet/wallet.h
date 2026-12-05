@@ -686,10 +686,10 @@ public:
     {
         // Should not have slots connected at this point.
         assert(NotifyUnload.empty());
+        // (nothing here takes cs_wallet: the last reference to a wallet may go where the node's
+        // signals erase a listener, under their own lock, which a wallet that registers takes
+        // while it holds cs_wallet)
         StopPQStatefulScan();
-        // (also a wallet whose load was refused: it named its keys while it was read)
-        LOCK(cs_wallet);
-        if (m_pq_spk_man) m_pq_spk_man->UnnameKeys();
     }
 
     /** Interface to assert chain access */
