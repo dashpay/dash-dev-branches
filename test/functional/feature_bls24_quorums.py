@@ -268,7 +268,27 @@ class Bls24QuorumsTest(DashTestFramework):
         self.test_signers_offline()
         self.test_restart_and_fresh_sync()
         self.test_dkg_penalty()
+        self.test_conflicting_spend_after_the_window()
         self.test_reorg_across_activation()
+
+    def test_conflicting_spend_after_the_window(self):
+        """A node notes of its transaction that another signed spend was offered while waiting transactions are
+        locked again or will be (p2p_conflicting_spend.py). One window after the switch that is over."""
+        node = self.nodes[0]
+        assert_greater_than(node.getblockcount(), self.switch_height + 24)
+        # No lock comes between the two spends
+        node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 4070908800)
+        self.wait_for_sporks_same()
+        utxo = next(u for u in node.listunspent() if u["amount"] > 1 and u["spendable"])
+        spends = [node.signrawtransactionwithwallet(node.createrawtransaction(
+            [{"txid": utxo["txid"], "vout": utxo["vout"]}], {node.getnewaddress(): utxo["amount"] - Decimal(fee)}))["hex"]
+            for fee in ("0.001", "0.002")]
+        txid = node.sendrawtransaction(spends[0])
+        assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, spends[1])
+        assert "contested" not in node.getmempoolentry(txid)
+        node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
+        self.wait_for_sporks_same()
+        self.mine_mempool()
 
     def commitment_of_a_peer(self, quorum_hash, llmq_type, quorum_secret, signing_secret):
         """A commitment that names every member as a signer, with a quorum key of the sender's own"""

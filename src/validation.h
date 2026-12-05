@@ -1377,6 +1377,13 @@ public:
     //! The same as InstantSend sees it: 0 too on a network where InstantSend has no quorums on
     //! BLS24-509. The locks of BLS12-381 bind the blocks below it (instantsend::InstantSendLock::Binds).
     int InstantSendSwitchHeight(const CBlockIndex* known) const;
+    //! Whether a node at this tip notes of a transaction in its mempool that another signed spend of one of
+    //! its inputs was offered (CTxMemPool::MarkContested), and tells its peers of that spend: where InstantSend
+    //! passes to a quorum on BLS24-509, from the activation of the deployment until one window after the
+    //! switch. That is while the quorum members lock waiting transactions again, or will
+    //! (instantsend::RelockWalk). Before and after it a node does with a conflicting spend what a node
+    //! without the curve does.
+    [[nodiscard]] bool ContestedSpendsNoted(const CBlockIndex* tip) const;
     //! Remembers that the coinbase of a block names a switch height, if the block is the one
     //! that decided it: every block built on it has that switch height.
     //! Both are false only if the record could not be written, which is a fault of this node

@@ -962,24 +962,36 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         m_pool.removeAssetUnlockConflicts(tx);
     } else {
         // Check for conflicts with in-memory transactions
-        bool conflicts{false};
+        const bool notes_contested{!args.m_test_accept &&
+                                   m_active_chainstate.m_chainman.ContestedSpendsNoted(m_active_chainstate.m_chain.Tip())};
         for (unsigned int i{0}; i < tx.vin.size(); i++) {
             const CTransaction* ptxConflicting = m_pool.GetConflictTx(tx.vin[i].prevout);
             if (ptxConflicting == nullptr) continue;
-            // Transaction conflicts with mempool and RBF doesn't exist in Dash. The pool remembers of its own
-            // transaction that another spend was offered (CTxMemPool::MarkContested), if this one is signed for
-            // the input they share: then whoever can spend that input has made both, and nobody else can say so
-            // of a transaction that is not theirs.
-            conflicts = true;
-            if (args.m_test_accept || m_pool.IsContested(ptxConflicting->GetHash())) continue;
+            // Transaction conflicts with mempool and RBF doesn't exist in Dash.
+            if (!notes_contested || m_pool.IsContested(ptxConflicting->GetHash())) {
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
+            }
+            // While members lock waiting transactions again, or will (ChainstateManager::ContestedSpendsNoted), the pool
+            // notes of its own transaction that another spend was offered (CTxMemPool::MarkContested), if this
+            // one is signed for the input they share. One input of a transaction is looked at, the first that
+            // conflicts, so a refused transaction costs one script check at most, and a signature that is no
+            // signature costs its sender what it costs in any transaction. Whoever can spend the input alone
+            // has then made both transactions; where the first one's signature does not commit to all of its
+            // transaction (other SIGHASH types), or the script asks for no signature, somebody else can have.
             Coin coin;
-            if (!m_viewmempool.GetCoin(tx.vin[i].prevout, coin)) continue;
-            if (!CScriptCheck(coin.out, tx, i, STANDARD_SCRIPT_VERIFY_FLAGS, /*cacheIn=*/false, /*txdataIn=*/nullptr)()) continue;
-            LogPrint(BCLog::MEMPOOL, "%s spends an input of %s, which is in the mempool and is contested from now\n",
-                     hash.ToString(), ptxConflicting->GetHash().ToString());
-            m_pool.MarkContested(ptxConflicting->GetHash());
+            if (!m_viewmempool.GetCoin(tx.vin[i].prevout, coin)) {
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
+            }
+            if (CScriptCheck(coin.out, tx, i, STANDARD_SCRIPT_VERIFY_FLAGS, /*cacheIn=*/false, /*txdataIn=*/nullptr)()) {
+                LogPrint(BCLog::MEMPOOL, "%s spends an input of %s, which is in the mempool and is contested from now\n",
+                         hash.ToString(), ptxConflicting->GetHash().ToString());
+                m_pool.MarkContested(ptxConflicting->GetHash());
+            } else if (CScriptCheck check{coin.out, tx, i, MANDATORY_SCRIPT_VERIFY_FLAGS, /*cacheIn=*/false, /*txdataIn=*/nullptr}; !check()) {
+                return state.Invalid(TxValidationResult::TX_CONSENSUS,
+                                     strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
+            }
+            return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
         }
-        if (conflicts) return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
     m_view.SetBackend(m_viewmempool);
 
@@ -7112,6 +7124,18 @@ int ChainstateManager::InstantSendSwitchHeight(const CBlockIndex* known) const
 {
     if (GetConsensus().llmqTypeDIP0024InstantSendBls24 == Consensus::LLMQType::LLMQ_NONE) return 0;
     return Bls24SwitchHeight(known);
+}
+
+bool ChainstateManager::ContestedSpendsNoted(const CBlockIndex* tip) const
+{
+    const Consensus::Params& consensus{GetConsensus()};
+    if (tip == nullptr || !Consensus::IsBls24LLMQ(consensus.InstantSendType(/*bls24_signing=*/true)) ||
+        !DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) ||
+        !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_BLS24)) {
+        return false;
+    }
+    const int switch_height{InstantSendSwitchHeight(tip)};
+    return switch_height == 0 || tip->nHeight + 1 < switch_height + consensus.nBls24SwitchWindow;
 }
 
 static const std::string DB_BLS24_DECISION{"bls24_decision"};

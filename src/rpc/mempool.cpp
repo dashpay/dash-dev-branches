@@ -280,7 +280,7 @@ static std::vector<RPCResult> MempoolEntryDescription()
             {RPCResult{RPCResult::Type::STR_HEX, "transactionid", "child transaction id"}}},
         RPCResult{RPCResult::Type::STR, "instantlock", "\"true\" if this transaction was locked via InstantSend, \"unknown\" if InstantSend is unavailable"},
         RPCResult{RPCResult::Type::BOOL, "unbroadcast", "Whether this transaction is currently unbroadcast (initial broadcast not yet acknowledged by any peers)"},
-        RPCResult{RPCResult::Type::BOOL, "contested", "Whether another transaction that spends one of this transaction's inputs, and is signed for it, was offered to this node"}
+        RPCResult{RPCResult::Type::BOOL, "contested", /*optional=*/true, "true if another transaction that spends one of this transaction's inputs, and is signed for it, was offered to this node while the quorums on BLS24-509 lock waiting transactions again or will; absent otherwise"}
     };
 }
 
@@ -327,7 +327,7 @@ static void entryToJSON(const CTxMemPool& pool, UniValue& info, const CTxMemPool
     info.pushKV("spentby", spent);
     info.pushKV("instantlock", isman ? util::to_string(isman->IsLocked(tx.GetHash())) : "unknown");
     info.pushKV("unbroadcast", pool.IsUnbroadcastTx(tx.GetHash()));
-    info.pushKV("contested", pool.IsContested(tx.GetHash()));
+    if (pool.IsContested(tx.GetHash())) info.pushKV("contested", true);
 }
 
 UniValue MempoolToJSON(const CTxMemPool& pool, const llmq::CInstantSendManager* isman, bool verbose, bool include_mempool_sequence)

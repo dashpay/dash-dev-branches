@@ -1163,10 +1163,13 @@ private:
 
 
     //! The transactions that ProcessPeerTransaction told the peers of, with the time: CONFLICTING_SPENDS_MAX_BYTES
-    //! at most, the oldest go first
+    //! at most and for CONFLICTING_SPEND_LIFE, the oldest go first
     Mutex m_conflicting_spends_mutex;
     std::deque<std::pair<std::chrono::seconds, CTransactionRef>> m_conflicting_spends GUARDED_BY(m_conflicting_spends_mutex);
+    Uint256HashMap<CTransactionRef> m_conflicting_spends_by_txid GUARDED_BY(m_conflicting_spends_mutex);
     size_t m_conflicting_spends_bytes GUARDED_BY(m_conflicting_spends_mutex){0};
+    //! Drops what is too old, and the oldest while there is more than `max_bytes`
+    void TrimConflictingSpends(std::chrono::seconds now, size_t max_bytes) EXCLUSIVE_LOCKS_REQUIRED(m_conflicting_spends_mutex);
 
     // All of the following cache a recent block, and are protected by m_most_recent_block_mutex
     Mutex m_most_recent_block_mutex;
@@ -2854,6 +2857,17 @@ void PeerManagerImpl::_RelayTransaction(const uint256& txid)
     };
 }
 
+void PeerManagerImpl::TrimConflictingSpends(std::chrono::seconds now, size_t max_bytes)
+{
+    AssertLockHeld(m_conflicting_spends_mutex);
+    while (!m_conflicting_spends.empty() && (m_conflicting_spends_bytes > max_bytes ||
+                                             now - m_conflicting_spends.front().first >= CONFLICTING_SPEND_LIFE)) {
+        m_conflicting_spends_bytes -= m_conflicting_spends.front().second->GetTotalSize();
+        m_conflicting_spends_by_txid.erase(m_conflicting_spends.front().second->GetHash());
+        m_conflicting_spends.pop_front();
+    }
+}
+
 MempoolAcceptResult PeerManagerImpl::ProcessPeerTransaction(const CTransactionRef& tx)
 {
     const uint64_t marks{m_mempool.ContestedMarks()};
@@ -2863,13 +2877,11 @@ MempoolAcceptResult PeerManagerImpl::ProcessPeerTransaction(const CTransactionRe
     const auto now{GetTime<std::chrono::seconds>()};
     {
         LOCK(m_conflicting_spends_mutex);
-        m_conflicting_spends.emplace_back(now, tx);
-        m_conflicting_spends_bytes += tx->GetTotalSize();
-        while (m_conflicting_spends.size() > 1 && (m_conflicting_spends_bytes > CONFLICTING_SPENDS_MAX_BYTES ||
-                                                   now - m_conflicting_spends.front().first >= CONFLICTING_SPEND_LIFE)) {
-            m_conflicting_spends_bytes -= m_conflicting_spends.front().second->GetTotalSize();
-            m_conflicting_spends.pop_front();
+        if (m_conflicting_spends_by_txid.try_emplace(tx->GetHash(), tx).second) {
+            m_conflicting_spends.emplace_back(now, tx);
+            m_conflicting_spends_bytes += tx->GetTotalSize();
         }
+        TrimConflictingSpends(now, CONFLICTING_SPENDS_MAX_BYTES);
     }
     // Not with the transactions of the mempool, which are announced only while they are in it
     const CInv inv{MSG_TX, tx->GetHash()};
@@ -3145,9 +3157,8 @@ CTransactionRef PeerManagerImpl::FindTxForGetData(const Peer::TxRelay& tx_relay,
     // Or one that this node told its peers of for the transaction of the mempool that it was refused for
     {
         LOCK(m_conflicting_spends_mutex);
-        for (const auto& [_, tx] : m_conflicting_spends) {
-            if (tx->GetHash() == txid) return tx;
-        }
+        TrimConflictingSpends(GetTime<std::chrono::seconds>(), CONFLICTING_SPENDS_MAX_BYTES);
+        if (const auto it{m_conflicting_spends_by_txid.find(txid)}; it != m_conflicting_spends_by_txid.end()) return it->second;
     }
 
     return {};

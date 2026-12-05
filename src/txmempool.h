@@ -591,9 +591,10 @@ public:
     const CTransaction* GetConflictTx(const COutPoint& prevout) const EXCLUSIVE_LOCKS_REQUIRED(cs);
 
     /** A transaction of the pool of which another spend of one of its inputs, signed for that input, was offered
-     *  to this node and refused for it. The pool keeps that for as long as it keeps the transaction, and decides
-     *  nothing by it: the quorum members that lock waiting transactions again on BLS24-509 sign for these after
-     *  the others (instantsend::RelockWalk). Returns whether that is new of the transaction. */
+     *  to this node and refused for it, while such spends are noted (ChainstateManager::ContestedSpendsNoted).
+     *  The pool keeps that for as long as it keeps the transaction, and decides nothing by it: the quorum
+     *  members that lock waiting transactions again on BLS24-509 sign for these after the others
+     *  (instantsend::RelockWalk). Returns whether that is new of the transaction. */
     bool MarkContested(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(cs)
     {
         const bool is_new{m_contested.insert(txid).second};
