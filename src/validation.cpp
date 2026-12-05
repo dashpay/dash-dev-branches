@@ -988,14 +988,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         m_pool.removeAssetUnlockConflicts(tx);
     } else {
         // Check for conflicts with in-memory transactions
-        const bool notes_contested{ws.m_may_contest && !args.m_test_accept &&
-                                   m_active_chainstate.m_chainman.ContestedSpendsNoted(m_active_chainstate.m_chain.Tip())};
+        std::optional<bool> notes_contested;
         bool conflicts{false};
         for (const CTxIn& txin : tx.vin) {
             const CTransaction* ptxConflicting = m_pool.GetConflictTx(txin.prevout);
             if (ptxConflicting == nullptr) continue;
+            if (!notes_contested) {
+                notes_contested = ws.m_may_contest && !args.m_test_accept &&
+                                  m_active_chainstate.m_chainman.ContestedSpendsNoted(m_active_chainstate.m_chain.Tip());
+            }
             // Transaction conflicts with mempool and RBF doesn't exist in Dash.
-            if (!notes_contested || DiffersOnlyInScriptSigs(tx, *ptxConflicting)) {
+            if (!*notes_contested || DiffersOnlyInScriptSigs(tx, *ptxConflicting)) {
                 return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
             }
             conflicts = true;
