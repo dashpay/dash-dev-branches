@@ -1523,6 +1523,103 @@ BOOST_AUTO_TEST_CASE(members_that_lock_again_come_together)
         }
     }
 
+    // A member under whose basis nothing that it signed for was locked: what has had a place for STALE_SECONDS
+    // when the basis changes stands behind under the bases that follow. A member is at the same transactions
+    // for one basis at most, also where nothing was ever locked behind them. What it signed for more lately
+    // than that is not touched, and nothing is where one lock came: the others may be on their way.
+    {
+        const std::vector<uint256> listed{all.begin(), all.begin() + 40};
+        const auto ordered_by = [&](const uint256& order, std::vector<uint256> txids) {
+            std::sort(txids.begin(), txids.end(), [&](const uint256& a, const uint256& b) {
+                return RelockWalk::Place(order, a) < RelockWalk::Place(order, b);
+            });
+            return txids;
+        };
+        const std::vector<uint256> ordered{ordered_by(basis, listed)};
+        RelockWalk held;
+        const auto step = [&](int64_t now) {
+            held.Step(
+                now, [](const uint256&) { return true; }, [](const uint256&, uint256&) { return size_t{2}; });
+        };
+        held.SetList(basis, listed, {}, {});
+        // Twelve at once, twelve more each time the sessions of the last have run out, and there the member stops
+        step(0);
+        step(RelockWalk::RETRY_SECONDS);
+        step(2 * RelockWalk::RETRY_SECONDS);
+        step(4 * RelockWalk::RETRY_SECONDS);
+        for (size_t i{0}; i < 40; i++)
+            BOOST_CHECK_EQUAL(held.HasPlace(ordered[i]), i < 36);
+        BOOST_CHECK_EQUAL(held.OpenSessions(), RelockWalk::MAX_OPEN);
+        // The next basis, 260 seconds after the first twelve were signed for, 195 after the second and 130 after
+        // the third: the first 24 stand behind the other sixteen, which are in the order of the new basis. The
+        // member signs for those when the sessions of the basis before have run out.
+        const uint256 next{InsecureRand256()};
+        held.SetList(next, listed, {}, {});
+        step(4 * RelockWalk::RETRY_SECONDS);
+        BOOST_CHECK_EQUAL(held.PlacedSessions(), 0U);
+        BOOST_CHECK_EQUAL(held.OpenSessions(), RelockWalk::MAX_OPEN);
+        step(5 * RelockWalk::RETRY_SECONDS);
+        const std::vector<uint256> fresh{ordered_by(next, {ordered.begin() + 24, ordered.end()})};
+        for (size_t i{0}; i < 24; i++)
+            BOOST_CHECK(!held.HasPlace(ordered[i]) && !held.PassedOver(ordered[i]));
+        for (size_t i{0}; i < fresh.size(); i++)
+            BOOST_CHECK_EQUAL(held.HasPlace(fresh[i]), i < 12);
+        BOOST_CHECK(held.OpenSessions() <= RelockWalk::MAX_OPEN);
+        // A second less, and nothing stands behind: the first of the next order are signed for, whichever they
+        // were before
+        RelockWalk quick;
+        const auto quick_step = [&](int64_t now) {
+            quick.Step(
+                now, [](const uint256&) { return true; }, [](const uint256&, uint256&) { return size_t{2}; });
+        };
+        quick.SetList(basis, listed, {}, {});
+        quick_step(0);
+        quick_step(RelockWalk::STALE_SECONDS - 1);
+        quick.SetList(next, listed, {}, {});
+        quick_step(RelockWalk::STALE_SECONDS - 1 + RelockWalk::RETRY_SECONDS);
+        const std::vector<uint256> reordered{ordered_by(next, listed)};
+        for (size_t i{0}; i < reordered.size(); i++)
+            BOOST_CHECK_EQUAL(quick.HasPlace(reordered[i]), i < 12);
+        // And the member of the first run with one lock under its basis: the others are there, and slow. Nothing
+        // stands behind, however long it has had its places
+        RelockWalk slow;
+        Uint256HashSet locked;
+        const auto slow_step = [&](int64_t now) {
+            slow.Step(
+                now, [&](const uint256& txid) { return locked.count(txid) == 0; },
+                [](const uint256&, uint256&) { return size_t{2}; });
+        };
+        slow.SetList(basis, listed, {}, {});
+        slow_step(0);
+        locked.insert(ordered[11]);
+        slow.Locked(ordered[11]);
+        slow_step(RelockWalk::RETRY_SECONDS);
+        slow_step(2 * RelockWalk::RETRY_SECONDS);
+        slow_step(4 * RelockWalk::RETRY_SECONDS);
+        slow.SetList(next, listed, {}, {});
+        slow_step(5 * RelockWalk::RETRY_SECONDS);
+        std::vector<uint256> waiting{listed};
+        std::erase(waiting, ordered[11]);
+        const std::vector<uint256> in_next_order{ordered_by(next, waiting)};
+        for (size_t i{0}; i < in_next_order.size(); i++)
+            BOOST_CHECK_EQUAL(slow.HasPlace(in_next_order[i]), i < 12);
+    }
+
+    // The sessions that are open: a member begins no transaction while MAX_OPEN are, so with transactions of four
+    // inputs, five sessions each, one fewer and those of one transaction can be
+    {
+        RelockWalk wide;
+        wide.SetList(basis, all, {}, {});
+        size_t most{0};
+        for (int64_t now{0}; now < 10 * RelockWalk::RETRY_SECONDS; now += 13) {
+            wide.Step(
+                now, [](const uint256&) { return true; }, [](const uint256&, uint256&) { return size_t{5}; });
+            most = std::max(most, wide.OpenSessions());
+        }
+        BOOST_CHECK(most > RelockWalk::MAX_OPEN && most <= RelockWalk::MAX_OPEN - 1 + 5);
+        BOOST_CHECK(wide.PlacedSessions() <= RelockWalk::MAX_OPEN - 1 + 5);
+    }
+
     // The basis: a block that is BASIS_BLOCKS or more below the tip, and the same one for BASIS_BLOCKS blocks. A
     // transaction was there before a basis if it came BASIS_BLOCKS or more before that block did.
     const int span{RelockWalk::BASIS_BLOCKS};

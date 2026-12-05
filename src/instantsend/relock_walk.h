@@ -62,6 +62,12 @@ namespace instantsend {
  *    STALE_SECONDS, its sessions have run out and another waits for a place. Without that, a member whose first
  *    places are all taken by what nobody else signs for sees no lock and stands still until the next basis, and
  *    the few transactions in its list that the others do sign for wait behind them.
+ *  - A member under whose basis no transaction that it signed for was locked at all has been at transactions
+ *    that the others did not sign for: when the basis changes, what has had a place for STALE_SECONDS stands
+ *    behind from then on as well. So a member is at the same transactions for one basis at most, whatever its
+ *    list is made of: with every basis it either has a lock or leaves behind what it held. One lock is enough
+ *    to leave everything where it is, since the others may only be slow, and a member that gave up what slower
+ *    members are on their way to would be past them when they come.
  *  - The transactions with a lock of BLS12-381, which were shown as final, come before those with no lock. Of
  *    those with no lock, the ones that were in the member's mempool before anyone could know the basis come
  *    before the others (BeforeBasis): a transaction that was made to stand first under a basis was made after it.
@@ -74,7 +80,9 @@ public:
     //! llmq/signing_shares.cpp)
     static constexpr size_t SESSION_BUDGET{24};
     //! With those of the transactions that it keeps open for longer, and of those that it has passed over and
-    //! whose sessions have not run out
+    //! whose sessions have not run out. A member begins no transaction while this many sessions are open or
+    //! SESSION_BUDGET are recent, so what is open at most is one session fewer and those of one transaction
+    //! more: a transaction of many inputs has its turn like any other.
     static constexpr size_t MAX_OPEN{3 * SESSION_BUDGET};
     //! A session that has not given a signature after this long has run out
     //! (CSigSharesManager::SESSION_NEW_SHARES_TIMEOUT)
@@ -113,6 +121,14 @@ public:
                  const std::vector<uint256>& unlocked_since)
     {
         if (basis != m_basis) {
+            // Nothing that the member signed for under the basis that ends was locked: what it has had a place
+            // for since STALE_SECONDS before its last step, the others did not sign for
+            if (!m_lock_of_this_basis) {
+                for (const auto& [txid, entry] : m_placed) {
+                    if (m_stepped_at - entry.first_signed_at >= STALE_SECONDS) m_left_behind.insert(txid);
+                }
+            }
+            m_lock_of_this_basis = false;
             // Another order: nothing of it is passed over yet, and what has a place in it is found anew
             m_basis = basis;
             m_passed.clear();
@@ -177,6 +193,7 @@ public:
         m_passed.erase(txid);
         m_left_behind.erase(txid);
         Wake(txid);
+        m_lock_of_this_basis |= of_this_order;
         const auto rank{Rank(txid)};
         if (!of_this_order || !rank || !m_counted.insert(txid).second) return;
         // The members have locked one that stands behind these
@@ -202,6 +219,7 @@ public:
     template <typename Waits, typename Start>
     void Step(int64_t now, Waits&& waits, Start&& start)
     {
+        m_stepped_at = now;
         for (auto it = m_open.begin(); it != m_open.end();) {
             const bool locked{!waits(it->first)};
             if (locked) Wake(it->first);
@@ -376,6 +394,10 @@ private:
     size_t m_next{0};
     //! A list was made since the last step
     bool m_listed{false};
+    //! The time of the last step
+    int64_t m_stepped_at{0};
+    //! A transaction that the member signed for under the basis it has now was locked
+    bool m_lock_of_this_basis{false};
     //! The transactions that the member signs for
     std::map<uint256, Entry> m_placed;
     //! Signed for, then passed over or of another basis, and neither locked nor run out since
