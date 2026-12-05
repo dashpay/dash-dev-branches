@@ -129,7 +129,9 @@ private:
     //! from the tip's coinbase ChainLock, so it exists from start-up on.
     mutable Mutex m_cl_floor_mutex;
     mutable const CBlockIndex* m_cl_floor GUARDED_BY(m_cl_floor_mutex){nullptr};
-    mutable bool m_cl_floor_seeded GUARDED_BY(m_cl_floor_mutex){false};
+    //! The tip whose coinbase ChainLock was last tried as the floor's seed: a seed is tried once per tip while there
+    //! is no floor (before v20, or at a snapshot base whose block is not on disk, there is none to read)
+    mutable const CBlockIndex* m_cl_seed_tried GUARDED_BY(m_cl_floor_mutex){nullptr};
 
     std::thread workThread;
     CThreadInterrupt workInterrupt;

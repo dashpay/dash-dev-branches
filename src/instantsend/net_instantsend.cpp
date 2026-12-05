@@ -113,12 +113,9 @@ bool NetInstantSend::ValidateDeterministicCycleHeight(
 const CBlockIndex* NetInstantSend::ChainLockedFloor() const
 {
     // At start-up the best ChainLock is not known yet, but the tip's coinbase certifies one.
-    const CBlockIndex* seed_tip{nullptr};
-    std::optional<std::pair<CBLSSignature, uint32_t>> seed_cl;
-    if (WITH_LOCK(m_cl_floor_mutex, return !m_cl_floor_seeded)) {
-        seed_tip = WITH_LOCK(::cs_main, return m_chainman.ActiveTip());
-        if (seed_tip != nullptr) seed_cl = GetNonNullCoinbaseChainlock(m_chainman.m_blockman, seed_tip);
-    }
+    const CBlockIndex* seed_tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+    if (WITH_LOCK(m_cl_floor_mutex, return m_cl_floor != nullptr || m_cl_seed_tried == seed_tip)) seed_tip = nullptr;
+    const auto seed_cl{seed_tip != nullptr ? GetNonNullCoinbaseChainlock(m_chainman.m_blockman, seed_tip) : std::nullopt};
     const auto clsig = m_chainlocks.GetBestChainLock();
 
     LOCK2(::cs_main, m_cl_floor_mutex);
@@ -132,8 +129,8 @@ const CBlockIndex* NetInstantSend::ChainLockedFloor() const
             m_cl_floor = candidate;
         }
     };
-    if (!m_cl_floor_seeded && seed_tip != nullptr) {
-        m_cl_floor_seeded = true;
+    if (seed_tip != nullptr) {
+        m_cl_seed_tried = seed_tip;
         if (seed_cl) raise(seed_tip->GetAncestor(seed_tip->nHeight - static_cast<int>(seed_cl->second) - 1));
     }
     if (!clsig.IsNull()) raise(m_chainman.m_blockman.LookupBlockIndex(clsig.getBlockHash()));
