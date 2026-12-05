@@ -353,7 +353,7 @@ bool CZMQPublishRawChainLockNotifier::NotifyChainLock(const CBlockIndex *pindex,
             return false;
         }
 
-        ss << block;
+        ss << TX_NO_WITNESS(block);
     }
 
     return SendZmqMessage(MSG_RAWCHAINLOCK, &(*ss.begin()), ss.size());
@@ -373,7 +373,7 @@ bool CZMQPublishRawChainLockSigNotifier::NotifyChainLock(const CBlockIndex *pind
             return false;
         }
 
-        ss << block;
+        ss << TX_NO_WITNESS(block);
         ss << *clsig;
     }
 
@@ -435,7 +435,7 @@ bool CZMQPublishRawTransactionLockNotifier::NotifyTransactionLock(const CTransac
     uint256 hash = transaction->GetHash();
     LogPrint(BCLog::ZMQ, "Publish rawtxlock %s to %s\n", hash.GetHex(), this->address);
     DataStream ss{};
-    ss << *transaction;
+    ss << TX_NO_WITNESS(*transaction);
     return SendZmqMessage(MSG_RAWTXLOCK, &(*ss.begin()), ss.size());
 }
 
@@ -444,7 +444,7 @@ bool CZMQPublishRawTransactionLockSigNotifier::NotifyTransactionLock(const CTran
     uint256 hash = transaction->GetHash();
     LogPrint(BCLog::ZMQ, "Publish rawtxlocksig %s to %s\n", hash.GetHex(), this->address);
     DataStream ss{};
-    ss << *transaction;
+    ss << TX_NO_WITNESS(*transaction);
     ss << *islock;
     return SendZmqMessage(MSG_RAWTXLOCKSIG, &(*ss.begin()), ss.size());
 }
@@ -471,8 +471,8 @@ bool CZMQPublishRawInstantSendDoubleSpendNotifier::NotifyInstantSendDoubleSpendA
 {
     LogPrint(BCLog::ZMQ, "Publish rawinstantsenddoublespend %s conflicts with %s to %s\n", currentTx->GetHash().ToString(), previousTx->GetHash().ToString(), this->address);
     DataStream ssCurrent{}, ssPrevious{};
-    ssCurrent << *currentTx;
-    ssPrevious << *previousTx;
+    ssCurrent << TX_NO_WITNESS(*currentTx);
+    ssPrevious << TX_NO_WITNESS(*previousTx);
     return SendZmqMessage(MSG_RAWISCON, &(*ssCurrent.begin()), ssCurrent.size())
         && SendZmqMessage(MSG_RAWISCON, &(*ssPrevious.begin()), ssPrevious.size());
 }

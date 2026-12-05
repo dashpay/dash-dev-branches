@@ -89,7 +89,11 @@ bool FlatSigningProvider::SignPQ(Span<const unsigned char> typed_pubkey, const u
 size_t FlatSigningProvider::GetPQSignatureSize(Span<const unsigned char> typed_pubkey) const
 {
     if (!pq_keys.count(pqsig::TypedPubKey{typed_pubkey.begin(), typed_pubkey.end()})) return 0;
-    return typed_pubkey[0] == pqsig::KEY_TYPE_SHRINCS ? shrincs::STATELESS_SIG_SIZE : pqsig::SLHDSA_SIG_SIZE;
+    switch (typed_pubkey[0]) {
+    case pqsig::KEY_TYPE_SHRINCS: return shrincs::STATELESS_SIG_SIZE;
+    case pqsig::KEY_TYPE_MLDSA44: return pqsig::MLDSA44_SIG_SIZE;
+    default: return pqsig::SLHDSA_SIG_SIZE;
+    }
 }
 
 FlatSigningProvider& FlatSigningProvider::Merge(FlatSigningProvider&& b)

@@ -39,7 +39,13 @@ GRACE = 12
 # A post-quantum output whose tree is one leaf, the script OP_TRUE, and the script that spends it:
 # the leaf script and the control block of a tree with nothing else in it
 ANYONE_SCRIPT = bytes([0x52, 0x20]) + TaggedHash("DashPQ/leaf", bytes([0xd0, 1, 0x51]))
-ANYONE_SPEND = bytes(CScript([bytes([0x51]), bytes([0xd1])]))
+ANYONE_SPEND = [bytes([0x51]), bytes([0xd1])]
+
+
+def anyone_spend(outpoint):
+    txin = CTxIn(outpoint)
+    txin.set_witness(ANYONE_SPEND)
+    return txin
 REBUILT = 1
 MSG_ISDLOCK = 31
 # How many blocks a lock waits for its transaction once ECDSA is retired
@@ -47,7 +53,9 @@ LOCK_WAITS = 24
 # The most transactions a mempool holds on top of each other, and inputs for each of them so that
 # together they are more than 2000
 PACKAGE = 25
-INPUTS_EACH = 81
+# An input that anyone can spend is 76 virtual bytes with the commitment to its witness, and 25
+# transactions on top of each other may have 101,000 between them
+INPUTS_EACH = 50
 SMALL_VALUE = 20000
 REFUSED_FOR_A_LOCK = "conflict-tx-lock"
 RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone after ECDSA was retired)"
@@ -76,6 +84,8 @@ class PQRetiredLocksTest(DashTestFramework):
             f"-pqretirementgrace={GRACE}",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
             "-whitelist=127.0.0.1",
+            # The test hands transactions and blocks from one node to another as hex
+            "-rpcserialversion=1",
         ]
         # The second node gets no transaction it was not there for: it does not ask for the mempools of the others.
         # One part of the test has a third node that is no masternode.
@@ -349,14 +359,14 @@ class PQRetiredLocksTest(DashTestFramework):
         for _ in range(20):
             link = CTransaction()
             link.nVersion = 2
-            link.vin = [CTxIn(COutPoint(int(previous, 16), n), ANYONE_SPEND) for n in outputs]
+            link.vin = [anyone_spend(COutPoint(int(previous, 16), n)) for n in outputs]
             link.vout = [CTxOut((value - 20000) // 3, ANYONE_SCRIPT)] * 3
             previous, outputs, value = node.sendrawtransaction(link.serialize().hex()), [0, 1, 2], (value - 20000) // 3 * 3
             self.wait_for_instantlock(previous, timeout=60)
             chain.append(previous)
         conflicting = CTransaction()
         conflicting.nVersion = 2
-        conflicting.vin = [CTxIn(COutPoint(int(chain[-2], 16), 0), ANYONE_SPEND)]
+        conflicting.vin = [anyone_spend(COutPoint(int(chain[-2], 16), 0))]
         conflicting.vout = [CTxOut(100000, ANYONE_SCRIPT)]
         # Whether the lock of the last link binds is asked of every lock down the chain. Asked
         # once for each of them, that is twenty questions; asked once for each way down, three
@@ -365,14 +375,14 @@ class PQRetiredLocksTest(DashTestFramework):
             with n.assert_debug_log([], unexpected_msgs=[NOT_JUDGED_IN_FULL]):
                 assert_equal(n.testmempoolaccept([conflicting.serialize().hex()])[0]["reject-reason"], "tx-txlock-conflict")
 
-        self.log.info("As many locked payments on top of each other as a mempool holds, with 2025 inputs between them: the lock of the last binds, in the mempool and in a block")
+        self.log.info("As many locked payments on top of each other as a mempool holds, with 1250 inputs between them: the lock of the last binds, in the mempool and in a block")
         small = [COutPoint(int(self.small_root, 16), n) for n in self.small_vouts]
         previous, value = None, 0
         for _ in range(PACKAGE):
             own = [small.pop() for _ in range(INPUTS_EACH - (1 if previous else 0))]
             link = CTransaction()
             link.nVersion = 2
-            link.vin = [CTxIn(outpoint, ANYONE_SPEND) for outpoint in ([COutPoint(int(previous, 16), 0)] if previous else []) + own]
+            link.vin = [anyone_spend(outpoint) for outpoint in ([COutPoint(int(previous, 16), 0)] if previous else []) + own]
             value += SMALL_VALUE * (len(own) - 1)
             link.vout = [CTxOut(value, ANYONE_SCRIPT)]
             previous = node.sendrawtransaction(link.serialize().hex())
@@ -385,16 +395,16 @@ class PQRetiredLocksTest(DashTestFramework):
         assert_equal(node.getmempoolentry(previous)["ancestorcount"], PACKAGE)
         one_more = CTransaction()
         one_more.nVersion = 2
-        one_more.vin = [CTxIn(COutPoint(int(previous, 16), 0), ANYONE_SPEND)]
+        one_more.vin = [anyone_spend(COutPoint(int(previous, 16), 0))]
         one_more.vout = [CTxOut(value - SMALL_VALUE, ANYONE_SCRIPT)]
         assert_equal(node.testmempoolaccept([one_more.serialize().hex()])[0]["reject-reason"], "too-long-mempool-chain")
         conflicting = CTransaction()
         conflicting.nVersion = 2
-        conflicting.vin = [CTxIn(own[0], ANYONE_SPEND)]
+        conflicting.vin = [anyone_spend(own[0])]
         conflicting.vout = [CTxOut(SMALL_VALUE // 2, ANYONE_SCRIPT)]
         conflicting.rehash()
         # A peer can send such a transaction as often as it likes, so for its mempool a node does
-        # not go through 25 locks and 2025 outputs each time. Where it has the payments it asks
+        # not go through 25 locks and 1250 outputs each time. Where it has the payments it asks
         # nothing: what is in the mempool can be in a block.
         for n in self.nodes:
             with n.assert_debug_log([], unexpected_msgs=[NOT_JUDGED_IN_FULL]):
@@ -460,7 +470,7 @@ class PQRetiredLocksTest(DashTestFramework):
             mixed = self.pay_mixed(legacy_coin, pq_coin, merchant)
             by_ecdsa_leaf = self.spend_again(two_leaf_coin)
             # While no retirement is in sight the wallet spends that address through its ECDSA leaf
-            assert len(node.decoderawtransaction(by_ecdsa_leaf)["vin"][0]["scriptSig"]["hex"]) < 1000
+            assert sum(len(item) for item in node.decoderawtransaction(by_ecdsa_leaf)["vin"][0]["txinwitness"]) < 1000
             rounds.append({"payments": [mixed, node.sendrawtransaction(by_ecdsa_leaf)], "coins": [pq_coin, two_leaf_coin]})
         doomed = [txid for r in rounds for txid in r["payments"]]
         self.wait_for_instantlock(*doomed, timeout=60)
@@ -592,7 +602,7 @@ class PQRetiredLocksTest(DashTestFramework):
         while target.getmempoolinfo()["mempoolminfee"] <= relay_fee * 3:
             filler = CTransaction()
             filler.nVersion = 2
-            filler.vin = [CTxIn(COutPoint(int(self.small_root, 16), next(small)), ANYONE_SPEND) for _ in range(14)]
+            filler.vin = [anyone_spend(COutPoint(int(self.small_root, 16), next(small))) for _ in range(14)]
             filler.vout = [CTxOut(0, CScript([OP_RETURN, bytes(67000)]))]
             try:
                 target.sendrawtransaction(filler.serialize().hex(), 0)
@@ -614,7 +624,7 @@ class PQRetiredLocksTest(DashTestFramework):
         for tx_hex in (conflict_hex, child_hex):
             target.sendrawtransaction(tx_hex)
         # Another spend of that output, which pays what the others ask and less than this node does
-        locked_hex, locked = signed([pq_coin], Decimal("0.0001"))
+        locked_hex, locked = signed([pq_coin], Decimal("0.000025"))
         node.sendrawtransaction(locked_hex)
         self.wait_for_lock_on(others, locked["txid"])
         peer = target.add_p2p_connection(P2PInterface())
@@ -655,7 +665,7 @@ class PQRetiredLocksTest(DashTestFramework):
         # The same with a member the mempool does not have yet, which pays too little alone:
         # it would be added, and removed again when the locked payment is, and the locked
         # payment would be in the mempool for a fee that a member which is then refused paid
-        other_child_hex, other_child = signed([child["txid"]], Decimal("0.0001"), [child])
+        other_child_hex, other_child = signed([child["txid"]], Decimal("0.000025"), [child])
         assert_equal(target.testmempoolaccept([other_child_hex])[0]["reject-reason"], "mempool min fee not met")
         # (the first member that failed is named, with why it did: nothing was looked at as a package)
         refused_whole([other_child_hex, locked_hex, spending_both(other_child, locked, Decimal("0.2"))], other_child["txid"], "mempool min fee not met")

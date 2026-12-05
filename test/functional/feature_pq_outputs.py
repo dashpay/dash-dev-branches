@@ -15,8 +15,8 @@ wallet_pq_stateful.py covers the stateful path.
 from decimal import Decimal
 
 from test_framework.address import byte_to_base58
-from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, tx_from_hex
-from test_framework.script import CScript, OP_TRUE
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, tx_from_hex, witness_commitment_script
+from test_framework.script import OP_TRUE
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
@@ -28,11 +28,13 @@ PQ_ARGS = [
 
 SHRINCS_STATELESS_SIG = 5777
 SLHDSA_SIG = 7856
+MLDSA44_SIG = 2420
+MLDSA44_PUBKEY = 1312
 
 
-def pushed_elements(script_sig_hex):
-    """The elements a push-only scriptSig pushes."""
-    return [op for op in CScript(bytes.fromhex(script_sig_hex)) if isinstance(op, bytes)]
+def witness_items(vin):
+    """The items of the witness of a decoded input."""
+    return [bytes.fromhex(item) for item in vin["txinwitness"]]
 
 
 class PQOutputsTest(BitcoinTestFramework):
@@ -116,8 +118,12 @@ class PQOutputsTest(BitcoinTestFramework):
         anyone.vin = [CTxIn(COutPoint(int(early_txid, 16), early_vout))]
         anyone.vout = [CTxOut(COIN - 10000, bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"]))]
         big_push = CTransaction(anyone)
-        big_push.vin[0].scriptSig = CScript([b"\x01" * 600, bytes([OP_TRUE]), b"\xd1"])
-        assert_equal(loose.testmempoolaccept([big_push.serialize().hex()])[0]["reject-reason"], "mandatory-script-verify-flag-failed (Push value size limit exceeded)")
+        big_push.vin[0].set_witness([b"\x01" * 600, bytes([OP_TRUE]), b"\xd1"])
+        assert_equal(loose.testmempoolaccept([big_push.serialize().hex()])[0]["reject-reason"], "bad-witness-premature")
+        assert_raises_rpc_error(-25, "bad-witness-premature", self.generateblock, loose, node.getnewaddress(), [big_push.serialize().hex()])
+        # nor is the scriptSig of such a spend without its witness, which fails as any OP_RETURN does
+        big_push.vin[0].scriptWitness.stack = []
+        assert_equal(loose.testmempoolaccept([big_push.serialize().hex()])[0]["reject-reason"], "mandatory-script-verify-flag-failed (OP_RETURN was encountered)")
         self.assert_block_rejected(loose, big_push.serialize().hex())
         # No mempool takes such a spend, so none can be waiting in one when the rules change
         assert_equal(loose.testmempoolaccept([anyone.serialize().hex()])[0]["reject-reason"],
@@ -151,11 +157,11 @@ class PQOutputsTest(BitcoinTestFramework):
         late_tx = tx_from_hex(signed)
         anyone.vin = [CTxIn(COutPoint(int(late_txid, 16), next(i for i, o in enumerate(late_tx.vout) if o.scriptPubKey.hex() == "5220" + root.hex())))]
         anyone.rehash()
-        assert_equal(loose.testmempoolaccept([anyone.serialize().hex()])[0]["reject-reason"], "mandatory-script-verify-flag-failed (Post-quantum spend needs a leaf script and a control block)")
+        assert_equal(loose.testmempoolaccept([anyone.serialize().hex()])[0]["reject-reason"], "mandatory-script-verify-flag-failed (The scriptSig of a witness program spend is not a commitment to its witness)")
         self.assert_block_rejected(loose, anyone.serialize().hex())
 
         self.log.info("Fund and spend an output of each address type")
-        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback")}
+        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "mldsa")}
         for address in addresses.values():
             assert address.startswith("Tq")
             assert_equal(len(address), 52)
@@ -184,25 +190,32 @@ class PQOutputsTest(BitcoinTestFramework):
             "slhdsa": (1, SLHDSA_SIG + 1),
             "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
             "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
+            "mldsa": (1, MLDSA44_SIG + 1),  # the ML-DSA-44 leaf, unless the owner says otherwise
         }
         spends = {}
         for t, (txid, vout) in utxos.items():
             tx_hex = self.spend_pq_utxo(node, txid, vout, Decimal(10), dest)
             decoded = node.decoderawtransaction(tx_hex)
-            elements = pushed_elements(decoded["vin"][0]["scriptSig"]["hex"])
+            elements = witness_items(decoded["vin"][0])
+            # What the txid covers of them is their hash
+            assert_equal(decoded["vin"][0]["scriptSig"]["hex"], witness_commitment_script(elements).hex())
             count, largest = expected_sigs[t]
             assert_equal(len(elements), count + 2)
             if t == "fallback":
                 assert max(len(e) for e in elements[:count]) <= largest
-                assert_equal(len(elements[-1]), 33)  # control block with one sibling
             else:
                 assert_equal(max(len(e) for e in elements[:count]), largest)
-                assert_equal(len(elements[-1]), 1)
+            # The control block of an address with two leaves has one sibling
+            assert_equal(len(elements[-1]), 33 if t in ("fallback", "mldsa") else 1)
+            if t == "mldsa":
+                # The leaf holds the key, which is larger than any element of a script was
+                assert_equal(len(elements[-2]), 3 + 1 + MLDSA44_PUBKEY + 1)
+                assert_equal(elements[-2][3], 0x20)
             assert_equal(elements[-1][0], 0xd1)
             accept = node.testmempoolaccept([tx_hex])[0]
             assert_equal(accept["allowed"], True)
             spends[t] = (tx_hex, node.sendrawtransaction(tx_hex), decoded["size"])
-            self.log.info(f"  {t}: transaction of {decoded['size']} bytes")
+            self.log.info(f"  {t}: transaction of {decoded['size']} bytes, {decoded['vsize']} virtual bytes")
         self.sync_mempools()
         self.generate(node, 1)
         for t, (_, txid, _) in spends.items():
@@ -213,9 +226,9 @@ class PQOutputsTest(BitcoinTestFramework):
         self.generate(node, 1)
         good = self.spend_pq_utxo(node, txid, vout, Decimal(5), dest)
         bad = tx_from_hex(good)
-        script_sig = bytearray(bad.vin[0].scriptSig)
-        script_sig[100] ^= 1
-        bad.vin[0].scriptSig = CScript(bytes(script_sig))
+        signature = bytearray(bad.vin[0].scriptWitness.stack[0])
+        signature[100] ^= 1
+        bad.vin[0].set_witness([bytes(signature)] + bad.vin[0].scriptWitness.stack[1:])
         assert_raises_rpc_error(-26, "Invalid signature in a post-quantum leaf script", node.sendrawtransaction, bad.serialize().hex())
         self.assert_block_rejected(node, bad.serialize().hex())
         # Signing again leaves a complete transaction alone
@@ -228,11 +241,22 @@ class PQOutputsTest(BitcoinTestFramework):
         for t in ("shrincs", "hybrid", "fallback"):
             assert_equal(state[addresses[t]]["shrincs_stateful_left"], 0)
         assert "shrincs_stateful_left" not in state[addresses["slhdsa"]]
-        self.restart_node(0, self.extra_args[0])
+        assert "shrincs_stateful_left" not in state[addresses["mldsa"]]
+        txid, vout = self.fund(node, addresses["mldsa"], 5)
+        self.sync_mempools()
+        self.generate(node, 1)
+        # An owner who no longer trusts ML-DSA spends the same coins through the SLH-DSA leaf
+        self.restart_node(0, self.extra_args[0] + ["-pqavoidmldsa=1"])
         self.connect_nodes(0, 1)
         self.connect_nodes(0, 2)
         assert_equal(node.pqgetwalletinfo()["stateful_allowed"], False)
         assert_equal(node.getaddressinfo(addresses["shrincs"])["ismine"], True)
+        through_slhdsa = self.spend_pq_utxo(node, txid, vout, Decimal(5), dest)
+        elements = witness_items(node.decoderawtransaction(through_slhdsa)["vin"][0])
+        assert_equal([len(e) for e in elements], [SLHDSA_SIG + 1, 1 + 1 + 32 + 1, 33])
+        node.sendrawtransaction(through_slhdsa)
+        self.sync_mempools()
+        self.generate(node, 1)
 
         self.log.info("A wallet with only post-quantum coins pays through the usual RPCs")
         node1.createwallet("pqonly")
@@ -249,14 +273,16 @@ class PQOutputsTest(BitcoinTestFramework):
         tx = pq_wallet.gettransaction(txid, True, True)
         assert_equal(len(tx["decoded"]["vin"]), 4)
         size = tx["decoded"]["size"]
+        vsize = tx["decoded"]["vsize"]
         fee = -tx["fee"]
-        self.log.info(f"  4 inputs, {size} bytes, fee {fee}")
-        # The fee was estimated from the sizes of the real signatures
+        self.log.info(f"  4 inputs, {size} bytes, {vsize} virtual bytes, fee {fee}")
+        # The fee was estimated from the sizes of the real signatures, which count a quarter
         entry = node1.getmempoolentry(txid)
-        assert_equal(entry["vsize"], size)
+        assert_equal(entry["vsize"], vsize)
         assert_greater_than(size, 3 * (SHRINCS_STATELESS_SIG + 40) + SLHDSA_SIG)
-        assert fee * COIN >= size, "at least the minimum relay fee rate"
-        assert fee * COIN <= size * 3, "and no gross overpayment"
+        assert_greater_than(size, 3 * vsize)
+        assert fee * COIN >= vsize, "at least the minimum relay fee rate"
+        assert fee * COIN <= vsize * 3, "and no gross overpayment"
         # Change went to an ECDSA address: ECDSA is not being retired and -pqchange is not set
         change = next(o for o in tx["decoded"]["vout"] if o["scriptPubKey"]["address"] != pay_to)
         assert_equal(change["scriptPubKey"]["type"], "pubkeyhash")
@@ -289,7 +315,7 @@ class PQOutputsTest(BitcoinTestFramework):
         raw = restored.createrawtransaction([{"txid": txid, "vout": vout}], {dest: Decimal("4.99")})
         stateless = restored.signrawtransactionwithwallet(raw)
         assert_equal(stateless["complete"], True)
-        assert_equal(max(len(e) for e in pushed_elements(node.decoderawtransaction(stateless["hex"])["vin"][0]["scriptSig"]["hex"])), SHRINCS_STATELESS_SIG + 1)
+        assert_equal(max(len(e) for e in witness_items(node.decoderawtransaction(stateless["hex"])["vin"][0])), SHRINCS_STATELESS_SIG + 1)
         node.sendrawtransaction(stateless["hex"])
         # A wallet that was loaded from a file cannot be told to sign statefully
         assert_raises_rpc_error(-4, "only be turned on for a wallet in the session that created it", restored.pqsetstateful, True,
@@ -340,7 +366,7 @@ class PQOutputsTest(BitcoinTestFramework):
             # Nor one that creates an output anyone could spend there
             assert pq_paying not in mempool
             assert_equal([txid for txid in mempool if any(
-                vin["scriptSig"]["hex"].endswith("01d1") for vin in n.getrawtransaction(txid, True)["vin"])], [])
+                "txinwitness" in vin for vin in n.getrawtransaction(txid, True)["vin"])], [])
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.pqgetnewaddress)
         for n in self.nodes:
             n.reconsiderblock(signalled)

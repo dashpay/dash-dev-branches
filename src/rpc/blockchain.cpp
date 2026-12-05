@@ -168,7 +168,15 @@ UniValue blockToJSON(BlockManager& blockman, const CBlock& block, const CBlockIn
 {
     UniValue result = blockheaderToJSON(tip, blockindex, chainlocks);
 
-    result.pushKV("size", (int)::GetSerializeSize(TX_NO_WITNESS(block)));
+    if (IsTxWitnessKnown()) {
+        // The block as it was read: a node that has dropped its witnesses reports it without them
+        result.pushKV("strippedsize", (int)::GetSerializeSize(TX_NO_WITNESS(block)));
+        result.pushKV("size", (int)::GetSerializeSize(TX_WITH_WITNESS(block)));
+        result.pushKV("weight", (int)::GetBlockWeight(block));
+        result.pushKV("witnesses", HasAllWitnesses(block));
+    } else {
+        result.pushKV("size", (int)::GetSerializeSize(TX_NO_WITNESS(block)));
+    }
     UniValue txs(UniValue::VARR);
     switch (verbosity) {
         case TxVerbosity::SHOW_TXID:
@@ -187,7 +195,7 @@ UniValue blockToJSON(BlockManager& blockman, const CBlock& block, const CBlockIn
                 // coinbase transaction (i.e. i == 0) doesn't have undo data
                 const CTxUndo* txundo = (have_undo && i > 0) ? &blockUndo.vtxundo.at(i - 1) : nullptr;
                 UniValue objTx(UniValue::VOBJ);
-                TxToUniv(*tx, /*block_hash=*/uint256(), /*entry=*/objTx, /*include_hex=*/true, /*serialize_flags=*/0, txundo, verbosity);
+                TxToUniv(*tx, /*block_hash=*/uint256(), /*entry=*/objTx, /*include_hex=*/true, /*hex_without_witness=*/RPCSerializationWithoutWitness(), txundo, verbosity);
                 bool fLocked = isman.IsLocked(tx->GetHash());
                 objTx.pushKV("instantlock", fLocked || result["chainlock"].get_bool());
                 objTx.pushKV("instantlock_internal", fLocked);
@@ -977,7 +985,10 @@ static RPCHelpMan getblock()
                     {RPCResult::Type::STR_HEX, "previousblockhash", /*optional=*/true, "The hash of the previous block (if available)"},
                     {RPCResult::Type::STR_HEX, "nextblockhash", /*optional=*/true, "The hash of the next block (if available)"},
                     {RPCResult::Type::BOOL, "chainlock", "The state of the block ChainLock"},
+                    {RPCResult::Type::NUM, "strippedsize", /*optional=*/true, "The block size excluding witness data (only on a chain that has witnesses)"},
                     {RPCResult::Type::NUM, "size", "The block size"},
+                    {RPCResult::Type::NUM, "weight", /*optional=*/true, "The block weight (only on a chain that has witnesses)"},
+                    {RPCResult::Type::BOOL, "witnesses", /*optional=*/true, "Whether the block is shown with every witness its transactions commit to; false if this node has dropped them (only on a chain that has witnesses)"},
                     {RPCResult::Type::ARR, "tx", "The transaction ids",
                         {{RPCResult::Type::STR_HEX, "", "The transaction id"}}},
                     CCbTx::GetJsonHelp(/*key=*/"cbTx", /*optional=*/true),
@@ -1045,7 +1056,7 @@ static RPCHelpMan getblock()
     if (verbosity <= 0)
     {
         DataStream ssBlock;
-        ssBlock << TX_NO_WITNESS(block);
+        ssBlock << (RPCSerializationWithoutWitness() ? TX_NO_WITNESS : TX_WITH_WITNESS)(block);
         std::string strHex = HexStr(ssBlock);
         return strHex;
     }
@@ -1555,6 +1566,8 @@ RPCHelpMan getblockchaininfo()
                 {RPCResult::Type::STR_HEX, "chainwork", "total amount of work in active chain, in hexadecimal"},
                 {RPCResult::Type::NUM, "size_on_disk", "the estimated size of the block and undo files on disk"},
                 {RPCResult::Type::BOOL, "pruned", "if the blocks are subject to pruning"},
+                {RPCResult::Type::NUM, "keepwitnesses", /*optional=*/true, "the number of blocks at the tip whose witnesses are kept, 0 for all (only on a chain that has witnesses)"},
+                {RPCResult::Type::BOOL, "allwitnesses", /*optional=*/true, "whether this node has never dropped a witness of a block it has (only on a chain that has witnesses)"},
                 {RPCResult::Type::NUM, "pruneheight", /*optional=*/true, "height of the last block pruned, plus one (only present if pruning is enabled)"},
                 {RPCResult::Type::BOOL, "automatic_pruning", /*optional=*/true, "whether automatic pruning is enabled (only present if pruning is enabled)"},
                 {RPCResult::Type::NUM, "prune_target_size", /*optional=*/true, "the target size used by pruning (only present if automatic pruning is enabled)"},
@@ -1607,6 +1620,11 @@ RPCHelpMan getblockchaininfo()
     obj.pushKV("chainwork", tip.nChainWork.GetHex());
     obj.pushKV("size_on_disk", chainman.m_blockman.CalculateCurrentUsage());
     obj.pushKV("pruned", chainman.m_blockman.IsPruneMode());
+    if (IsTxWitnessKnown()) {
+        const int keep_witnesses{chainman.m_blockman.GetWitnessPruneDepth()};
+        obj.pushKV("keepwitnesses", keep_witnesses);
+        obj.pushKV("allwitnesses", keep_witnesses == 0 && !chainman.m_blockman.m_have_pruned_witnesses);
+    }
     if (chainman.m_blockman.IsPruneMode()) {
         bool has_tip_data = tip.nStatus & BLOCK_HAVE_DATA;
         obj.pushKV("pruneheight", has_tip_data ? chainman.m_blockman.GetFirstStoredBlock(tip)->nHeight : tip.nHeight + 1);
@@ -2563,7 +2581,7 @@ static RPCHelpMan getspecialtxes()
         switch (nVerbosity)
         {
             case 0 : result.push_back(tx->GetHash().GetHex()); break;
-            case 1 : result.push_back(EncodeHexTx(*tx)); break;
+            case 1 : result.push_back(EncodeHexTx(*tx, /*without_witness=*/RPCSerializationWithoutWitness())); break;
             case 2 :
                 {
                     UniValue objTx(UniValue::VOBJ);

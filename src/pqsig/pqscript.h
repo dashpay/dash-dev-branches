@@ -24,6 +24,7 @@ using TypedPubKey = std::vector<unsigned char>;
 
 TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey);
 TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey);
+TypedPubKey TypedMlDsa44PubKey(const MlDsa44PubKey& pubkey);
 /** A compressed secp256k1 key is already typed by its parity byte. */
 TypedPubKey TypedEcdsaPubKey(const CPubKey& pubkey);
 
@@ -36,7 +37,7 @@ CScript AllOfLeafScript(const std::vector<TypedPubKey>& keys);
 /** The keys of a script AllOfLeafScript() can produce, in script order. */
 std::optional<std::vector<TypedPubKey>> ParseAllOfLeafScript(const CScript& script);
 
-/** What a scriptSig needs, after the signatures, to spend a post-quantum output through one leaf. */
+/** What a witness needs, after the signatures, to spend a post-quantum output through one leaf. */
 struct LeafSpend {
     CScript script;
     //! Control block: the leaf version byte and the Merkle path to the root.
@@ -60,17 +61,21 @@ std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scrip
 CScript ScriptForMerkleRoot(const uint256& root);
 
 /**
- * Whether the scriptSig of an input ends the way a spend of a post-quantum output does: its
- * last element has the size and version of a control block. Says nothing about what the input
- * spends; a cheap test for what is worth a closer look.
+ * Whether an input commits to a witness that ends the way a spend of a post-quantum output
+ * does: its last item has the size and version of a control block. Says nothing about what
+ * the input spends, and is false for an input whose witness was left out; a cheap test for
+ * what is worth a closer look.
  */
 bool HasPQSpendShape(const CTxIn& txin);
 
 /**
- * Whether a scriptSig pushes an element of the size of a SHRINCS signature made with a state,
- * with its hash type. Says nothing about what the element is.
+ * Whether a witness has an item of the size of a SHRINCS signature made with a state, with
+ * its hash type, under the leaf and the control block that end a spend, and the leaf does not
+ * say that it cannot be one: a leaf that is keys alone, none of them a SHRINCS key, has no such
+ * signature under it (a signature of another scheme can have that size). Says nothing else
+ * about what the item is.
  */
-bool MayCarryStatefulSignature(const CScript& script_sig);
+bool MayCarryStatefulSignature(const CScriptWitness& witness);
 
 } // namespace pqsig
 

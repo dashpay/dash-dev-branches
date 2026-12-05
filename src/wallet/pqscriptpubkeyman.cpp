@@ -35,28 +35,16 @@ namespace {
 constexpr uint8_t ROLE_SHRINCS{1};
 constexpr uint8_t ROLE_SLHDSA{2};
 constexpr uint8_t ROLE_ECDSA{3};
+constexpr uint8_t ROLE_MLDSA{4};
 
 const std::string KEY_DERIVATION_TAG{"DashPQ/key"};
 const std::string ROOT_DERIVATION_TAG{"DashPQ/root"};
 const std::string SEED_ID_TAG{"DashPQ/seedid"};
 
-bool HasShrincs(PQAddressType type) { return type != PQAddressType::SLHDSA; }
-bool HasSlhDsa(PQAddressType type) { return type == PQAddressType::SLHDSA; }
+bool HasShrincs(PQAddressType type) { return type != PQAddressType::SLHDSA && type != PQAddressType::MLDSA; }
+bool HasSlhDsa(PQAddressType type) { return type == PQAddressType::SLHDSA || type == PQAddressType::MLDSA; }
+bool HasMlDsa(PQAddressType type) { return type == PQAddressType::MLDSA; }
 bool HasEcdsa(PQAddressType type) { return type == PQAddressType::HYBRID || type == PQAddressType::FALLBACK; }
-
-/** The stack elements of a scriptSig that is nothing but pushes. Empty if it is anything else. */
-std::vector<std::vector<unsigned char>> PushedElements(const CScript& script)
-{
-    std::vector<std::vector<unsigned char>> out;
-    CScript::const_iterator pc{script.begin()};
-    while (pc < script.end()) {
-        opcodetype opcode;
-        std::vector<unsigned char> data;
-        if (!script.GetOp(pc, opcode, data) || opcode > OP_16) return {};
-        out.push_back(std::move(data));
-    }
-    return out;
-}
 
 constexpr uint64_t SHRINCS_CAPACITY{uint64_t{PQ_WALLET_SHRINCS_DEPTH} + 1};
 
@@ -133,6 +121,7 @@ std::string FormatPQAddressType(PQAddressType type)
     case PQAddressType::SLHDSA: return "slhdsa";
     case PQAddressType::HYBRID: return "hybrid";
     case PQAddressType::FALLBACK: return "fallback";
+    case PQAddressType::MLDSA: return "mldsa";
     }
     return "unknown";
 }
@@ -514,9 +503,18 @@ bool PQScriptPubKeyMan::BuildEntry(Entry& entry, PQAddressType type) const
     case PQAddressType::FALLBACK:
         leaf_scripts = {pqsig::AllOfLeafScript({r.ecdsa}), pqsig::AllOfLeafScript({r.shrincs})};
         break;
+    case PQAddressType::MLDSA:
+        leaf_scripts = {pqsig::AllOfLeafScript({r.mldsa}), pqsig::AllOfLeafScript({r.slhdsa})};
+        break;
     }
-    if ((HasShrincs(type) && !pqsig::IsValidTypedPubKey(r.shrincs)) || (HasSlhDsa(type) && !pqsig::IsValidTypedPubKey(r.slhdsa)) ||
-        (HasEcdsa(type) && !pqsig::IsValidTypedPubKey(r.ecdsa))) {
+    // Each key the address type has is a key of its scheme, and a record has an ML-DSA key
+    // only if its address type has one
+    const auto is_key{[](const pqsig::TypedPubKey& key, std::initializer_list<uint8_t> schemes) {
+        return pqsig::IsValidTypedPubKey(key) && std::find(schemes.begin(), schemes.end(), key[0]) != schemes.end();
+    }};
+    if ((HasShrincs(type) && !is_key(r.shrincs, {pqsig::KEY_TYPE_SHRINCS})) || (HasSlhDsa(type) && !is_key(r.slhdsa, {pqsig::KEY_TYPE_SLHDSA_SHA2_128S})) ||
+        (HasEcdsa(type) && !is_key(r.ecdsa, {pqsig::KEY_TYPE_ECDSA_EVEN, pqsig::KEY_TYPE_ECDSA_ODD})) ||
+        (HasMlDsa(type) ? !is_key(r.mldsa, {pqsig::KEY_TYPE_MLDSA44}) : !r.mldsa.empty())) {
         return false;
     }
     const auto tree = pqsig::BuildScriptTree(leaf_scripts);
@@ -531,6 +529,7 @@ void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
     m_scripts.insert_or_assign(entry.script, id);
     if (!entry.record.shrincs.empty()) m_typed_keys[entry.record.shrincs] = id;
     if (!entry.record.slhdsa.empty()) m_typed_keys[entry.record.slhdsa] = id;
+    if (!entry.record.mldsa.empty()) m_typed_keys[entry.record.mldsa] = id;
     if (!entry.record.shrincs.empty() && m_key_watcher) m_key_watcher({entry.record.shrincs});
     if (!entry.record.ecdsa.empty()) m_ecdsa_keys[CPubKey{entry.record.ecdsa}.GetID()] = id;
 }
@@ -754,6 +753,17 @@ bool PQScriptPubKeyMan::GenerateKey(WalletBatch& batch, PQAddressType type, uint
         if (!ok) return false;
         entry.record.slhdsa = pqsig::TypedSlhDsaPubKey(pk);
     }
+    if (HasMlDsa(type)) {
+        auto secret = DeriveSecret(type, index, ROLE_MLDSA);
+        if (!secret) return false;
+        pqsig::MlDsa44SecKey sk;
+        pqsig::MlDsa44PubKey pk;
+        const bool ok{pqsig::MlDsa44KeyGen(Span{*secret}.first(pqsig::MLDSA44_SEED_SIZE), sk, pk)};
+        memory_cleanse(secret->data(), secret->size());
+        memory_cleanse(sk.data(), sk.size());
+        if (!ok) return false;
+        entry.record.mldsa = pqsig::TypedMlDsa44PubKey(pk);
+    }
     if (HasEcdsa(type)) {
         auto secret = DeriveSecret(type, index, ROLE_ECDSA);
         if (!secret) return false;
@@ -973,6 +983,10 @@ std::vector<pqsig::LeafSpend> PQScriptPubKeyMan::SpendableLeaves(const KeyId& id
         // through it now may not confirm before then.
         return {it->second.leaves[1]};
     }
+    if (id.first == PQAddressType::MLDSA && m_avoid_mldsa) {
+        // The hash-based leaf is why the address has two
+        return {it->second.leaves[1]};
+    }
     return it->second.leaves;
 }
 
@@ -997,6 +1011,7 @@ size_t PQScriptPubKeyMan::SignatureSize(Span<const unsigned char> typed_pubkey) 
     const auto it = m_typed_keys.find(pqsig::TypedPubKey{typed_pubkey.begin(), typed_pubkey.end()});
     if (it == m_typed_keys.end()) return 0;
     if (typed_pubkey[0] == pqsig::KEY_TYPE_SLHDSA_SHA2_128S) return pqsig::SLHDSA_SIG_SIZE;
+    if (typed_pubkey[0] == pqsig::KEY_TYPE_MLDSA44) return pqsig::MLDSA44_SIG_SIZE;
     // A stateful signature grows with the state it uses. Each input of a transaction that
     // spends from this key signs with the next state, and a signature made past the last
     // state is stateless. Fees are worked out from this size, so it must not be too small.
@@ -1123,7 +1138,8 @@ bool PQScriptPubKeyMan::SignPQ(Span<const unsigned char> typed_pubkey, const uin
     const uint8_t key_type{typed[0]};
 
     // The secret first: a locked wallet must fail here, before any state is used up.
-    auto secret = DeriveSecret(id.first, id.second, key_type == pqsig::KEY_TYPE_SHRINCS ? ROLE_SHRINCS : ROLE_SLHDSA);
+    const uint8_t role{key_type == pqsig::KEY_TYPE_SHRINCS ? ROLE_SHRINCS : key_type == pqsig::KEY_TYPE_MLDSA44 ? ROLE_MLDSA : ROLE_SLHDSA};
+    auto secret = DeriveSecret(id.first, id.second, role);
     if (!secret) return false;
     std::vector<unsigned char, secure_allocator<unsigned char>> seckey;
     bool matches{false};
@@ -1132,6 +1148,12 @@ bool PQScriptPubKeyMan::SignPQ(Span<const unsigned char> typed_pubkey, const uin
         shrincs::PubKey pk;
         matches = shrincs::KeyGen(Span{*secret}.first(shrincs::SEED_SIZE), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, sk, pk) &&
                   pqsig::TypedShrincsPubKey(pk) == typed;
+        seckey.assign(sk.begin(), sk.end());
+        memory_cleanse(sk.data(), sk.size());
+    } else if (key_type == pqsig::KEY_TYPE_MLDSA44) {
+        pqsig::MlDsa44SecKey sk;
+        pqsig::MlDsa44PubKey pk;
+        matches = pqsig::MlDsa44KeyGen(Span{*secret}.first(pqsig::MLDSA44_SEED_SIZE), sk, pk) && pqsig::TypedMlDsa44PubKey(pk) == typed;
         seckey.assign(sk.begin(), sk.end());
         memory_cleanse(sk.data(), sk.size());
     } else {
@@ -1221,7 +1243,7 @@ TransactionError PQScriptPubKeyMan::FillPSBT(PartiallySignedTransaction& psbtx, 
     return TransactionError::OK;
 }
 
-void PQScriptPubKeyMan::ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CScript& script_sig)
+void PQScriptPubKeyMan::ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CTxIn& txin)
 {
     LOCK(m_wallet_mutex);
     const auto it = m_scripts.find(spent_script);
@@ -1230,10 +1252,17 @@ void PQScriptPubKeyMan::ObserveSpend(WalletBatch& batch, const CScript& spent_sc
     const pqsig::TypedPubKey& pubkey{m_entries.at(id).record.shrincs};
     if (pubkey.empty()) return;
 
-    // The spend is valid, so a script element of the size of a stateful SHRINCS signature is
+    if (txin.scriptWitness.IsNull()) {
+        // The spend is of a block whose witnesses the node no longer has. Its signature may
+        // have used any state of the key.
+        NoteUnseenSignature(batch, id);
+        return;
+    }
+
+    // The spend is valid, so a witness item of the size of a stateful SHRINCS signature is
     // one, made with this address's key: the leaf scripts of our addresses check nothing else
     // of that size.
-    for (const auto& element : PushedElements(script_sig)) {
+    for (const auto& element : txin.scriptWitness.stack) {
         if (element.size() < shrincs::STATEFUL_SIG_SIZE_MIN + 1 || element.size() > shrincs::STATEFUL_SIG_SIZE_MAX + 1) continue;
         const Span<const unsigned char> signature{Span{element}.first(element.size() - 1)};
         const auto state = shrincs::StateCounterFromSignature(signature, shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
@@ -1308,6 +1337,29 @@ void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint6
     }
     if (!same) {
         MarkReused(batch, id, state);
+        MarkSignedKeysReused(batch);
+    }
+}
+
+void PQScriptPubKeyMan::NoteUnseenSignature(WalletBatch& batch, const KeyId& id)
+{
+    PQKeyState& key_state{m_states[id]};
+    if (key_state.next < SHRINCS_CAPACITY) {
+        key_state.next = SHRINCS_CAPACITY;
+        batch.WritePQState(static_cast<uint8_t>(id.first), id.second, key_state);
+    }
+    if (!std::exchange(m_unseen_signature_logged[id], true)) {
+        LogPrintf("PQScriptPubKeyMan: a spend of %s address %u is in a block whose witnesses are not stored: its signature cannot be read, and the key signs without a state from now on\n",
+                  FormatPQAddressType(id.first), id.second);
+    }
+    // As for a state that this wallet did not use (NoteSignature): a file that holds the
+    // permission has a record of every spend it signed, with its witness, and is not shown
+    // this one in place of it.
+    if (HeldPermission()) {
+        if (m_permit || !m_ended->another_signer) {
+            EndStateful(strprintf("a spend of %s address %u is in a block whose witnesses are not stored, and this wallet has no record of it: another wallet may sign with this seed",
+                                  FormatPQAddressType(id.first), id.second), /*another_signer=*/true);
+        }
         MarkSignedKeysReused(batch);
     }
 }
@@ -1541,6 +1593,12 @@ PQChainState PQScriptPubKeyMan::GetChainState() const
 {
     LOCK(m_wallet_mutex);
     return m_chain_state;
+}
+
+void PQScriptPubKeyMan::SetAvoidMlDsa(bool avoid)
+{
+    LOCK(m_wallet_mutex);
+    m_avoid_mldsa = avoid;
 }
 
 bool PQScriptPubKeyMan::IsInUse() const

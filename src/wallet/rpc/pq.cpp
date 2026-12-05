@@ -40,7 +40,8 @@ PQAddressType ParseTypeParam(const UniValue& value)
 const std::string TYPE_HELP{
     "\"shrincs\": a SHRINCS key. \"slhdsa\": an SLH-DSA-SHA2-128s key. \"hybrid\": a secp256k1 key and a SHRINCS key, "
     "which both sign every spend. \"fallback\": a secp256k1 key that signs alone until the retirement of ECDSA is "
-    "scheduled, and a SHRINCS key that signs alone from then on"};
+    "scheduled, and a SHRINCS key that signs alone from then on. \"mldsa\": an ML-DSA-44 key that signs alone, "
+    "and an SLH-DSA-SHA2-128s key that signs alone if the wallet is told to avoid the first (-pqavoidmldsa)"};
 } // namespace
 
 RPCHelpMan pqgetnewaddress()

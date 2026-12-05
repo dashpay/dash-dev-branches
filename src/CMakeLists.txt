@@ -113,6 +113,7 @@ target_link_libraries(bitcoin_consensus
     blst
     secp256k1
     slhdsa_c
+    dash_mldsa44
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
 )
 
@@ -141,6 +142,7 @@ if(BUILD_CONSENSUS_LIB)
       blst
       secp256k1
       slhdsa_c
+      dash_mldsa44
   )
   # Releases built with Autotools installed libdashconsensus.so.0.0.0 with an
   # .so.0 soname (libtool's 0:0:0). Keep that, otherwise consumers linked

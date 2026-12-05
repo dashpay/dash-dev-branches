@@ -1176,6 +1176,12 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
     CWalletTx& wtx = (*ret.first).second;
     bool fInsertedNew = ret.second;
     bool fUpdated = update_wtx && update_wtx(wtx, fInsertedNew);
+    if (!fInsertedNew && tx->HasWitness() && !wtx.tx->HasWitness()) {
+        // The wallet had the transaction from a block whose witnesses the node had dropped.
+        // The one with them is the one that can be sent again.
+        wtx.SetTx(tx);
+        fUpdated = true;
+    }
     std::set<COutPoint> candidates;
     if (fInsertedNew) {
         wtx.nTimeReceived = GetTime();
@@ -1438,7 +1444,17 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                 for (const CTxIn& txin : tx.vin) {
                     const auto prev_it = mapWallet.find(txin.prevout.hash);
                     if (prev_it == mapWallet.end() || txin.prevout.n >= prev_it->second.tx->vout.size()) continue;
-                    m_pq_spk_man->ObserveSpend(batch, prev_it->second.tx->vout[txin.prevout.n].scriptPubKey, txin.scriptSig);
+                    // A block whose witnesses the node has dropped brings the spend without its
+                    // signature. If this wallet has the transaction with it, that is the one to read.
+                    const CTxIn* seen{&txin};
+                    if (txin.scriptWitness.IsNull()) {
+                        if (const auto own_it = mapWallet.find(tx.GetHash()); own_it != mapWallet.end()) {
+                            const auto& own_vin{own_it->second.tx->vin};
+                            const auto own_in = std::find_if(own_vin.begin(), own_vin.end(), [&](const CTxIn& in) { return in.prevout == txin.prevout; });
+                            if (own_in != own_vin.end() && !own_in->scriptWitness.IsNull()) seen = &*own_in;
+                        }
+                    }
+                    m_pq_spk_man->ObserveSpend(batch, prev_it->second.tx->vout[txin.prevout.n].scriptPubKey, *seen);
                 }
             }
 
@@ -5409,6 +5425,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
     };
     m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, legacy_branch, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
+    m_pq_spk_man->SetAvoidMlDsa(gArgs.GetBoolArg("-pqavoidmldsa", false));
     // The keys a wallet has are of the seed its records name, which need not be the active one
     // any more: importdescriptors can make the descriptors of another seed the active ones, and
     // leaves the ones the wallet was made with, and their words, where they are. Every root key

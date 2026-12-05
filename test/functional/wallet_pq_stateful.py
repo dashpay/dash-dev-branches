@@ -53,8 +53,7 @@ SHRINCS_STATELESS_SIG = 5777
 
 def shrincs_signature(node, tx_hex, vin=0):
     """The SHRINCS signature of one input, without its hash type byte."""
-    script_sig = node.decoderawtransaction(tx_hex)["vin"][vin]["scriptSig"]["hex"]
-    elements = [op for op in CScript(bytes.fromhex(script_sig)) if isinstance(op, bytes)]
+    elements = [bytes.fromhex(item) for item in node.decoderawtransaction(tx_hex)["vin"][vin]["txinwitness"]]
     return max(elements[:-2], key=len)[:-1]
 
 
@@ -155,7 +154,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
 
     def pq_inputs(self, node, tx_hex):
         """How many inputs of the transaction carry a post-quantum signature."""
-        return sum(1 for vin in node.decoderawtransaction(tx_hex)["vin"] if len(vin["scriptSig"]["hex"]) > 1000)
+        return sum(1 for vin in node.decoderawtransaction(tx_hex)["vin"] if sum(len(item) for item in vin.get("txinwitness", [])) > 1000)
 
     def copy_to_other_datadir(self, name):
         """What a copy of the whole data directory does: the wallet file and the permit outside it."""
@@ -242,7 +241,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         # It pays for the size it signs with
         sized = late.send(outputs={self.dest: 1}, options={"inputs": [coins[0]], "add_inputs": False, "fee_rate": 1, "add_to_wallet": False})
         assert_equal(state_of(shrincs_signature(node, sized["hex"])), None)
-        assert_greater_than(self.fee_of(node, sized["hex"], 2) + 1, node.decoderawtransaction(sized["hex"])["size"])
+        assert_greater_than(self.fee_of(node, sized["hex"], 2) + 1, node.decoderawtransaction(sized["hex"])["vsize"])
         assert_equal(self.states_taken(late), before)
         self.connect_nodes(0, 1)
         self.sync_blocks()
@@ -294,7 +293,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
                 node.sendrawtransaction(here)
                 unsigned = node.createrawtransaction([coin], {self.dest: Decimal("1.9")})
                 replayed = tx_from_hex(unsigned)
-                replayed.vin[0].scriptSig = bytes.fromhex(node.decoderawtransaction(here)["vin"][0]["scriptSig"]["hex"])
+                replayed.vin[0].set_witness(tx_from_hex(here).vin[0].scriptWitness.stack)
                 assert_raises_rpc_error(-26, "txn-mempool-conflict", node.sendrawtransaction, unsigned)
                 assert_raises_rpc_error(-26, "mandatory-script-verify-flag-failed (Invalid signature in a post-quantum leaf script)", node.sendrawtransaction, replayed.serialize().hex())
                 pair.syncwithvalidationinterfacequeue()
@@ -420,7 +419,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         def shaped(prevout):
             """What is shaped like the spend of a post-quantum output, with a signature of zeroes."""
             tx = tx_from_hex(node.createrawtransaction([prevout], {self.dest: Decimal("1")}))
-            tx.vin[0].scriptSig = CScript([bytes(64), bytes([0x51]), bytes([0xd1])])
+            tx.vin[0].set_witness([bytes(64), bytes([0x51]), bytes([0xd1])])
             tx.rehash()
             return tx
 
@@ -546,14 +545,14 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         self.log.info("A forged spend behind it is a script that fails: the node holds it against the peer, and no wallet hears of it")
         # What anyone has once the address has spent: its leaf and control block, and a
         # signature of its key for another message
-        signature, leaf, control = [e for e in CScript(tx_from_hex(signed["hex"]).vin[1].scriptSig) if isinstance(e, bytes)][-3:]
+        signature, leaf, control = tx_from_hex(signed["hex"]).vin[1].scriptWitness.stack[-3:]
         forged = []
         for number in range(3):
             tx = tx_from_hex(node.createrawtransaction([legacy_coin] + pq_coins, {self.dest: Decimal("1") + Decimal(number) / COIN}))
             tx.vin[0].scriptSig = tx_from_hex(signed["hex"]).vin[0].scriptSig
-            tx.vin[1].scriptSig = tx_from_hex(signed["hex"]).vin[1].scriptSig
+            tx.vin[1].set_witness(tx_from_hex(signed["hex"]).vin[1].scriptWitness.stack)
             for vin in tx.vin[2:]:
-                vin.scriptSig = CScript([signature, leaf, control])
+                vin.set_witness([signature, leaf, control])
             forged.append(tx)
         for tx in forged:
             before = self.refused_checked(node)
@@ -602,25 +601,25 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         pending = self.spend(wallet, in_mempool)
         node.sendrawtransaction(pending)
         self.sync_mempools()
-        signature, leaf, control = [e for e in CScript(tx_from_hex(mined).vin[0].scriptSig) if isinstance(e, bytes)][-3:]
+        signature, leaf, control = tx_from_hex(mined).vin[0].scriptWitness.stack[-3:]
         # Shaped like a spend of a post-quantum output, with a signature of zeroes; and what
         # anyone has once the address has spent: its leaf, its control block and a signature
         # of its key for another message
-        zeroes = CScript([bytes(64), bytes([0x51]), bytes([0xd1])])
-        copied = CScript([signature, leaf, control])
+        zeroes = [bytes(64), bytes([0x51]), bytes([0xd1])]
+        copied = [signature, leaf, control]
 
-        def naming(coin, script_sig, amount):
+        def naming(coin, witness, amount):
             tx = tx_from_hex(node.createrawtransaction([coin], {self.dest: Decimal(amount)}))
-            tx.vin[0].scriptSig = script_sig
+            tx.vin[0].set_witness(witness)
             tx.rehash()
             return tx
 
         def respelled(tx_hex):
-            """The same signature for the same message, in a script with something put in front
+            """The same signature for the same message, in a witness with something put in front
             of it: another transaction, whose signature verifies and whose script then fails
             for what is left over."""
             tx = tx_from_hex(tx_hex)
-            tx.vin[0].scriptSig = bytes(CScript([b"\x05\x06"])) + tx.vin[0].scriptSig
+            tx.vin[0].set_witness([b"\x05\x06"] + tx.vin[0].scriptWitness.stack)
             tx.rehash()
             return tx
 
@@ -688,7 +687,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         def crowded(inputs):
             nobodys = [{"txid": "%064x" % (0xfeed0000 + k), "vout": 0} for k in range(inputs - 1)]
             tx = tx_from_hex(node.createrawtransaction([in_block] + nobodys, {self.dest: Decimal("1.5")}))
-            tx.vin[0].scriptSig = copied
+            tx.vin[0].set_witness(copied)
             tx.rehash()
             return tx
         peer = node.add_p2p_connection(P2PInterface())
@@ -1486,9 +1485,9 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             # signatures it gets: the last states cost what they cost, and what goes past the
             # last state costs a stateless signature
             sent = fees.send(outputs={self.dest: Decimal(inputs) / 2}, options={"inputs": fee_coins[1:], "add_inputs": False, "fee_rate": 1, "add_to_wallet": False})
-            size = node.decoderawtransaction(sent["hex"])["size"]
+            size = node.decoderawtransaction(sent["hex"])["vsize"]
             fee = self.fee_of(node, sent["hex"], inputs)
-            self.log.info(f"  state {burn}, {inputs} inputs: {size} bytes, fee {fee} duffs")
+            self.log.info(f"  state {burn}, {inputs} inputs: {size} virtual bytes, fee {fee} duffs")
             assert_equal(node.testmempoolaccept([sent["hex"]])[0]["allowed"], True)
             assert_equal(fee, size)
             states = [state_of(shrincs_signature(node, sent["hex"], i)) for i in range(inputs)]
@@ -1504,7 +1503,7 @@ class PQStatefulWalletTest(BitcoinTestFramework):
             node.sendrawtransaction(self.spend(fees, coin, 1))
         signed = fees.signrawtransactionwithwallet(funded["hex"])
         assert signed["complete"]
-        size = node.decoderawtransaction(signed["hex"])["size"]
+        size = node.decoderawtransaction(signed["hex"])["vsize"]
         fee = self.fee_of(node, signed["hex"], 3)
         assert_equal(sorted(state_of(shrincs_signature(node, signed["hex"], i)) for i in range(3)), [2, 3, 4])
         assert_greater_than(fee + 1, size)
@@ -1597,7 +1596,8 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         # A coin too small to pay for its own move stays, and does not keep the wallet from
         # moving what arrives at another reused address afterwards
         self.generate(node, 1, sync_fun=self.sync_blocks)
-        dust = self.fund(twin_address, 1, Decimal("0.00003"))[0]
+        # (a stateless spend of it is 1,579 virtual bytes)
+        dust = self.fund(twin_address, 1, Decimal("0.00001"))[0]
         self.sync_blocks()
         for wallet in (twin, other_twin):
             self.wait_until(lambda: wallet.gettransaction(dust["txid"])["confirmations"] > 0)

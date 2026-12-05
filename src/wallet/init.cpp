@@ -71,6 +71,7 @@ void WalletInit::AddWalletOptions(ArgsManager& argsman) const
 #endif
     argsman.AddArg("-pqkeypool=<n>", strprintf("Unused post-quantum addresses kept ready per address type in use (default: %u). They are derived one by one from the wallet seed, so a locked wallet cannot make more.", DEFAULT_PQ_KEYPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-pqsweepreused", "Move the coins of an address at once, to a new address of this wallet, when its SHRINCS key is found to have signed two different messages with one state, which lets an observer forge its signature (default: 1). A locked wallet cannot do this: see pqsweepreused", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
+    argsman.AddArg("-pqavoidmldsa", "Spend the coins of \"mldsa\" addresses through their SLH-DSA key, not through their ML-DSA-44 key (default: 0)", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-pqchange", "Send change to a post-quantum (SHRINCS) address once post-quantum outputs are active (default: 0). Change always goes there once the retirement of ECDSA is scheduled.", ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
     argsman.AddArg("-keypool=<n>", strprintf("Set key pool size to <n> (default: %u). Warning: Smaller sizes may increase the risk of losing funds when restoring from an old backup, if none of the addresses in the original keypool have been used.", DEFAULT_KEYPOOL_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::WALLET);
 #ifdef ENABLE_EXTERNAL_SIGNER

@@ -110,6 +110,7 @@ BASE_SCRIPTS = [
     'p2p_instantsend.py',
     'feature_protx_version.py',
     'feature_pq_outputs.py --descriptors',
+    'feature_pq_witness.py --descriptors',
     'feature_pq_retirement.py --descriptors',
     'feature_pq_lockdown.py --descriptors',
     'feature_pq_masternodes.py --descriptors',

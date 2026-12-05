@@ -37,16 +37,21 @@ static const int MAX_SCRIPT_SIZE = 10000;
 // Maximum number of values on script interpreter stack
 static const int MAX_STACK_SIZE = 1000;
 
-// Maximum size of a stack element supplied by the scriptSig of a post-quantum
+// Maximum size of an item of the witness of a post-quantum
 // (pay-to-Merkle-root) spend. An SLH-DSA-SHA2-128s signature with its hash
 // type byte is 7857 bytes.
 static const unsigned int MAX_PQ_SCRIPT_ELEMENT_SIZE = 8000;
 
-// Maximum size of the scriptSig of a post-quantum spend
-static const unsigned int MAX_PQ_SCRIPTSIG_SIZE = 100000;
-
 // Size of the Merkle root a post-quantum output commits to
 static const size_t PQ_MERKLE_ROOT_SIZE = 32;
+
+// Size of the scriptSig of an input that has a witness: OP_RETURN, a push opcode and the hash of the witness
+static const size_t WITNESS_COMMITMENT_SIZE = 34;
+static const size_t WITNESS_HASH_SIZE = 32;
+
+// Maximum serialized size of the witness of a post-quantum spend, whose items are the
+// stack of the leaf script, the leaf script and the control block
+static const unsigned int MAX_PQ_WITNESS_SIZE = 100000;
 
 // The leaf version whose scripts are Dash scripts with typed signature checks
 static const uint8_t PQ_LEAF_VERSION = 0xd0;
@@ -58,11 +63,12 @@ static const size_t PQ_CONTROL_NODE_SIZE = 32;
 static const size_t PQ_CONTROL_MAX_NODE_COUNT = 128;
 
 // Signature checks in a post-quantum leaf draw on a budget of this many units
-// plus one unit per scriptSig byte
+// plus one unit per byte of the serialized witness
 static const int64_t PQ_VALIDATION_BUDGET_OFFSET = 50;
 static const int64_t PQ_VALIDATION_COST_ECDSA = 50;
 static const int64_t PQ_VALIDATION_COST_SHRINCS = 500;
 static const int64_t PQ_VALIDATION_COST_SLHDSA = 1000;
+static const int64_t PQ_VALIDATION_COST_MLDSA44 = 250;
 // A check against a key type that is not defined yet. Types defined later cost at least this.
 static const int64_t PQ_VALIDATION_COST_UNKNOWN = 50;
 
@@ -553,6 +559,13 @@ public:
     /** OP_2 followed by a 32-byte push: a post-quantum output committing to a Merkle root of scripts. */
     bool IsPayToMerkleRoot() const;
 
+    /**
+     * OP_RETURN followed by a 32-byte push and nothing else: the scriptSig of an input whose
+     * spending data is in its witness. The 32 bytes are the hash of that witness. No input
+     * spends anything through such a scriptSig when it is executed.
+     */
+    bool IsWitnessCommitment() const;
+
     /** Used for obsolete pay-to-pubkey addresses indexing. */
     bool IsPayToPublicKey() const;
 
@@ -579,6 +592,22 @@ public:
         CScriptBase::clear();
         shrink_to_fit();
     }
+};
+
+struct CScriptWitness
+{
+    // Note that this encodes the data elements being pushed, rather than
+    // encoding them as a CScript that pushes them.
+    std::vector<std::vector<unsigned char> > stack;
+
+    // Some compilers complain without a default constructor
+    CScriptWitness() { }
+
+    bool IsNull() const { return stack.empty(); }
+
+    void SetNull() { stack.clear(); stack.shrink_to_fit(); }
+
+    std::string ToString() const;
 };
 
 /** A reference to a CScript: the Hash160 of its serialization */

@@ -4,25 +4,26 @@
 
 #include <pqsig/pqscript.h>
 
+#include <algorithm>
+
 #include <primitives/transaction.h>
 
 #include <script/interpreter.h>
 
 namespace pqsig {
 
-TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey)
+namespace {
+TypedPubKey PrefixKeyType(uint8_t key_type, Span<const uint8_t> pubkey)
 {
-    TypedPubKey out{KEY_TYPE_SHRINCS};
+    TypedPubKey out{key_type};
     out.insert(out.end(), pubkey.begin(), pubkey.end());
     return out;
 }
+} // namespace
 
-TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey)
-{
-    TypedPubKey out{KEY_TYPE_SLHDSA_SHA2_128S};
-    out.insert(out.end(), pubkey.begin(), pubkey.end());
-    return out;
-}
+TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_SHRINCS, pubkey); }
+TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey) { return PrefixKeyType(KEY_TYPE_SLHDSA_SHA2_128S, pubkey); }
+TypedPubKey TypedMlDsa44PubKey(const MlDsa44PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_MLDSA44, pubkey); }
 
 TypedPubKey TypedEcdsaPubKey(const CPubKey& pubkey)
 {
@@ -45,6 +46,8 @@ bool IsValidTypedPubKey(Span<const unsigned char> typed_pubkey)
         return typed_pubkey.size() == CPubKey::COMPRESSED_SIZE;
     case KEY_TYPE_SLHDSA_SHA2_128S:
         return typed_pubkey.size() == 1 + SLHDSA_PUBKEY_SIZE;
+    case KEY_TYPE_MLDSA44:
+        return typed_pubkey.size() == 1 + MLDSA44_PUBKEY_SIZE;
     }
     return false;
 }
@@ -65,7 +68,7 @@ std::optional<std::vector<TypedPubKey>> ParseAllOfLeafScript(const CScript& scri
     while (pc < script.end()) {
         opcodetype opcode;
         std::vector<unsigned char> key;
-        if (!script.GetOp(pc, opcode, key) || opcode > OP_PUSHDATA1 || !IsValidTypedPubKey(key)) return std::nullopt;
+        if (!script.GetOp(pc, opcode, key) || opcode > OP_PUSHDATA2 || !IsValidTypedPubKey(key)) return std::nullopt;
         if (!script.GetOp(pc, opcode)) return std::nullopt;
         const bool last{pc == script.end()};
         if (opcode != (last ? OP_CHECKSIG : OP_CHECKSIGVERIFY)) return std::nullopt;
@@ -112,29 +115,29 @@ std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scrip
 
 bool HasPQSpendShape(const CTxIn& txin)
 {
-    CScript::const_iterator pc{txin.scriptSig.begin()};
-    opcodetype opcode;
-    std::vector<unsigned char> element, last;
-    while (pc < txin.scriptSig.end()) {
-        if (!txin.scriptSig.GetOp(pc, opcode, element) || opcode > OP_PUSHDATA4) return false;
-        last.swap(element);
-    }
+    if (!txin.scriptSig.IsWitnessCommitment() || txin.scriptWitness.stack.size() < 2) return false;
+    const std::vector<unsigned char>& last{txin.scriptWitness.stack.back()};
     if (last.size() < PQ_CONTROL_BASE_SIZE) return false;
     if ((last.size() - PQ_CONTROL_BASE_SIZE) % PQ_CONTROL_NODE_SIZE != 0) return false;
     if ((last.size() - PQ_CONTROL_BASE_SIZE) / PQ_CONTROL_NODE_SIZE > PQ_CONTROL_MAX_NODE_COUNT) return false;
     return (last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1;
 }
 
-bool MayCarryStatefulSignature(const CScript& script_sig)
+bool MayCarryStatefulSignature(const CScriptWitness& witness)
 {
-    CScript::const_iterator pc{script_sig.begin()};
-    opcodetype opcode;
-    std::vector<unsigned char> element;
-    while (pc < script_sig.end()) {
-        if (!script_sig.GetOp(pc, opcode, element)) return false;
-        if (element.size() > shrincs::STATEFUL_SIG_SIZE_MIN && element.size() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1) return true;
+    const std::vector<std::vector<unsigned char>>& stack{witness.stack};
+    size_t signatures{stack.size()};
+    if (stack.size() >= 2) {
+        // The last two items of a spend are its leaf and its control block. A leaf that is keys
+        // alone names the scheme of every signature under it.
+        signatures -= 2;
+        const std::vector<unsigned char>& leaf{stack[stack.size() - 2]};
+        const auto keys{ParseAllOfLeafScript(CScript{leaf.begin(), leaf.end()})};
+        if (keys && std::none_of(keys->begin(), keys->end(), [](const TypedPubKey& key) { return key[0] == KEY_TYPE_SHRINCS; })) return false;
     }
-    return false;
+    return std::any_of(stack.begin(), stack.begin() + signatures, [](const std::vector<unsigned char>& item) {
+        return item.size() > shrincs::STATEFUL_SIG_SIZE_MIN && item.size() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1;
+    });
 }
 
 CScript ScriptForMerkleRoot(const uint256& root)

@@ -103,9 +103,9 @@ std::vector<pqsig::VerifiedStatefulSignature> VerifiedByNode(const CMutableTrans
     std::vector<pqsig::VerifiedStatefulSignature> verified;
     for (unsigned int i = 0; i < tx.vin.size(); ++i) {
         const CTxOut& output{txdata.m_spent_outputs.at(i)};
-        if (!output.scriptPubKey.IsPayToMerkleRoot() || !pqsig::HasPQSpendShape(tx.vin[i]) || !pqsig::MayCarryStatefulSignature(tx.vin[i].scriptSig)) continue;
+        if (!output.scriptPubKey.IsPayToMerkleRoot() || !pqsig::HasPQSpendShape(tx.vin[i]) || !pqsig::MayCarryStatefulSignature(tx.vin[i].scriptWitness)) continue;
         const RefusedSpendChecker checker{&tx, i, output.nValue, txdata, verified};
-        if (!VerifyScript(tx.vin[i].scriptSig, output.scriptPubKey, STANDARD_PQ_SCRIPT_VERIFY_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ, checker)) break;
+        if (!VerifyScript(tx.vin[i].scriptSig, output.scriptPubKey, &tx.vin[i].scriptWitness, STANDARD_PQ_SCRIPT_VERIFY_FLAGS & ~SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ, checker)) break;
     }
     return verified;
 }
@@ -303,7 +303,7 @@ struct TestWallet {
     void Observe(const CTxDestination& dest, const CMutableTransaction& tx)
     {
         WalletBatch batch{wallet.GetDatabase()};
-        man.ObserveSpend(batch, GetScriptForDestination(dest), tx.vin[0].scriptSig);
+        man.ObserveSpend(batch, GetScriptForDestination(dest), tx.vin[0]);
     }
 
     /** A transaction that spends one output of the address and that the node refused: what the node tells of it. */
@@ -355,7 +355,7 @@ struct Spend {
         PrecomputedTransactionData txdata;
         txdata.Init(tx, {coins.begin()->second.out}, /*force=*/true);
         const MutableTransactionSignatureChecker checker{&tx, 0, COIN, txdata, MissingDataBehavior::FAIL};
-        return VerifyScript(tx.vin[0].scriptSig, coins.begin()->second.out.scriptPubKey, STANDARD_PQ_SCRIPT_VERIFY_FLAGS, checker);
+        return VerifyScript(tx.vin[0].scriptSig, coins.begin()->second.out.scriptPubKey, &tx.vin[0].scriptWitness, STANDARD_PQ_SCRIPT_VERIFY_FLAGS, checker);
     }
 
     size_t LargestSignature() const
@@ -364,28 +364,26 @@ struct Spend {
         return *std::max_element(sizes.begin(), sizes.end());
     }
 
-    /** Sizes of what the scriptSig pushes before the leaf script and the control block. */
+    /** Sizes of the items of the witness before the leaf script and the control block. */
     std::vector<size_t> SignatureSizes() const
     {
         std::vector<size_t> sizes;
-        CScript::const_iterator pc{tx.vin[0].scriptSig.begin()};
-        opcodetype opcode;
-        std::vector<unsigned char> data;
-        while (tx.vin[0].scriptSig.GetOp(pc, opcode, data)) sizes.push_back(data.size());
+        for (const auto& item : tx.vin[0].scriptWitness.stack) sizes.push_back(item.size());
         BOOST_REQUIRE_GE(sizes.size(), 3U);
         sizes.resize(sizes.size() - 2);
         return sizes;
     }
+
+    /** The serialized size of the witness. */
+    size_t WitnessSize() const { return ::GetSerializeSize(tx.vin[0].scriptWitness.stack); }
 
     bool IsStateful() const { return complete && LargestSignature() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1; }
 
     /** The state a stateful signature was made with. */
     uint64_t State() const
     {
-        CScript::const_iterator pc{tx.vin[0].scriptSig.begin()};
-        opcodetype opcode;
-        std::vector<unsigned char> sig;
-        BOOST_REQUIRE(tx.vin[0].scriptSig.GetOp(pc, opcode, sig));
+        BOOST_REQUIRE(!tx.vin[0].scriptWitness.IsNull());
+        const std::vector<unsigned char>& sig{tx.vin[0].scriptWitness.stack.front()};
         const auto state{shrincs::StateCounterFromSignature(Span{sig}.first(sig.size() - 1), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH)};
         BOOST_REQUIRE(state);
         return *state;
@@ -588,11 +586,15 @@ BOOST_AUTO_TEST_CASE(state_and_message_are_recorded_before_each_signature)
     BOOST_CHECK_EQUAL(*w.Info(dest).stateful_left, CAPACITY);
 
     CScript first_script_sig;
+    size_t first_witness_size{0};
     for (uint64_t n = 0; n < 3; ++n) {
         const uint256 token_before{w.StoredPermit()->token};
         Spend spend{w.man, dest, static_cast<uint8_t>(n + 1)};
         BOOST_REQUIRE(spend.complete);
         if (n == 0) first_script_sig = spend.tx.vin[0].scriptSig;
+        if (n == 0) first_witness_size = spend.WitnessSize();
+        // The scriptSig is the hash of the witness, which has the signature
+        BOOST_CHECK(spend.tx.vin[0].scriptSig == WitnessCommitmentScript(spend.tx.vin[0].scriptWitness));
         BOOST_CHECK(spend.Verifies());
         BOOST_CHECK_EQUAL(spend.SignatureSizes().at(0), FIRST_STATEFUL_SIG + 16 * n + 1);
         BOOST_CHECK_EQUAL(spend.State(), n);
@@ -625,7 +627,7 @@ BOOST_AUTO_TEST_CASE(state_and_message_are_recorded_before_each_signature)
     BOOST_CHECK(first_again.tx.vin[0].scriptSig == first_script_sig);
     BOOST_CHECK_EQUAL(first_again.State(), 0U);
     w.Database().m_pass = false;
-    BOOST_CHECK(Spend(w.man, dest, 2).tx.vin[0].scriptSig.size() == first_script_sig.size() + 16);
+    BOOST_CHECK(Spend(w.man, dest, 2).WitnessSize() == first_witness_size + 16);
     w.Database().m_pass = true;
     BOOST_CHECK_EQUAL(w.StoredState(PQAddressType::SHRINCS, 0)->next, 4U);
     BOOST_CHECK(w.StoredPermit()->token == token);
@@ -1389,30 +1391,23 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
     BOOST_CHECK(pqsig::HasPQSpendShape(Spend{a.man, hybrid, 7}.tx.vin[0]));
     {
         CMutableTransaction legacy{from_b.tx};
+        legacy.vin[0].scriptWitness.SetNull();
+        // The same transaction without its witness: nothing to look at
+        BOOST_CHECK(!pqsig::HasPQSpendShape(legacy.vin[0]));
         legacy.vin[0].scriptSig = CScript{} << std::vector<unsigned char>(72, 0x30) << std::vector<unsigned char>(33, 0x02);
         BOOST_CHECK(!pqsig::HasPQSpendShape(legacy.vin[0]));
         legacy.vin[0].scriptSig.clear();
         BOOST_CHECK(!pqsig::HasPQSpendShape(legacy.vin[0]));
     }
 
-    const auto with_script_sig{[](const CMutableTransaction& tx, const CScript& script_sig) {
+    // A transaction with another witness, and the scriptSig that commits to that one
+    const auto with_witness{[](const CMutableTransaction& tx, const std::vector<std::vector<unsigned char>>& stack) {
         CMutableTransaction changed{tx};
-        changed.vin[0].scriptSig = script_sig;
+        changed.vin[0].scriptWitness.stack = stack;
+        changed.vin[0].scriptSig = stack.empty() ? CScript{} : WitnessCommitmentScript(changed.vin[0].scriptWitness);
         return changed;
     }};
-    const auto elements{[](const CScript& script_sig) {
-        std::vector<std::vector<unsigned char>> result;
-        CScript::const_iterator pc{script_sig.begin()};
-        opcodetype opcode;
-        std::vector<unsigned char> data;
-        while (script_sig.GetOp(pc, opcode, data)) result.push_back(data);
-        return result;
-    }};
-    const auto script_of{[](const std::vector<std::vector<unsigned char>>& pushes) {
-        CScript script;
-        for (const auto& push : pushes) script << push;
-        return script;
-    }};
+    const auto elements{[](const CTxIn& txin) { return txin.scriptWitness.stack; }};
 
     // Anyone can have a transaction refused. None of these is a second signature, and all but
     // the first is nothing the node tells a wallet of: no signature in it verifies.
@@ -1442,19 +1437,25 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
     moved.vout[0].nValue -= 1;
     BOOST_CHECK(not_a_second_signature(dest, moved));
     // a signature with one bit changed
-    auto damaged{elements(from_b.tx.vin[0].scriptSig)};
+    auto damaged{elements(from_b.tx.vin[0])};
     damaged.at(0).at(40) ^= 1;
-    BOOST_CHECK(not_a_second_signature(dest, with_script_sig(from_b.tx, script_of(damaged))));
+    BOOST_CHECK(not_a_second_signature(dest, with_witness(from_b.tx, damaged)));
     // bytes of the right size
-    auto made_up{elements(from_b.tx.vin[0].scriptSig)};
+    auto made_up{elements(from_b.tx.vin[0])};
     std::fill(made_up.at(0).begin() + 1, made_up.at(0).end() - 1, 0x5a);
-    BOOST_CHECK(not_a_second_signature(dest, with_script_sig(from_b.tx, script_of(made_up))));
+    BOOST_CHECK(not_a_second_signature(dest, with_witness(from_b.tx, made_up)));
     // a leaf that is not this address's
-    auto other_leaf{elements(from_b.tx.vin[0].scriptSig)};
+    auto other_leaf{elements(from_b.tx.vin[0])};
     other_leaf.at(other_leaf.size() - 2).push_back(OP_NOP);
-    BOOST_CHECK(not_a_second_signature(dest, with_script_sig(from_b.tx, script_of(other_leaf))));
+    BOOST_CHECK(not_a_second_signature(dest, with_witness(from_b.tx, other_leaf)));
     // nothing at all
-    BOOST_CHECK(not_a_second_signature(dest, with_script_sig(from_b.tx, CScript{})));
+    BOOST_CHECK(not_a_second_signature(dest, with_witness(from_b.tx, {})));
+    // the other copy's transaction without its witness, as a node that dropped it has it
+    {
+        CMutableTransaction stripped{from_b.tx};
+        stripped.vin[0].scriptWitness.SetNull();
+        BOOST_CHECK(not_a_second_signature(dest, stripped));
+    }
     // the other copy's signature for another address of the wallet
     BOOST_CHECK(not_a_second_signature(hybrid, from_b.tx));
     BOOST_CHECK(!a.Info(dest).reused);
@@ -1522,7 +1523,7 @@ BOOST_AUTO_TEST_CASE(a_second_signer_that_spends_what_the_wallet_does_not_have)
     payment.vout.emplace_back(6 * COIN - 3000, CScript{} << OP_TRUE);
     std::map<int, bilingual_str> errors;
     b.man.SignTransaction(payment, {{shared, Coin{shared_output, 1, false}}, {far, Coin{far_output, 1, false}}}, SIGHASH_ALL, errors);
-    BOOST_REQUIRE(!payment.vin[1].scriptSig.empty());
+    BOOST_REQUIRE(!payment.vin[1].scriptWitness.IsNull());
 
     const auto observe{[&](const CMutableTransaction& tx, const CTxOut& far_as_known) {
         const auto verified{VerifiedByNode(tx, {far_as_known, shared_output})};
@@ -1532,8 +1533,8 @@ BOOST_AUTO_TEST_CASE(a_second_signer_that_spends_what_the_wallet_does_not_have)
     }};
     // The input may carry a signature made with a state, so the node runs its script. Against
     // an output that is not the one that was signed for the script fails, and nothing is told.
-    BOOST_CHECK(pqsig::MayCarryStatefulSignature(payment.vin[1].scriptSig));
-    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(payment.vin[0].scriptSig));
+    BOOST_CHECK(pqsig::MayCarryStatefulSignature(payment.vin[1].scriptWitness));
+    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(payment.vin[0].scriptWitness));
     BOOST_CHECK(!observe(payment, CTxOut{5 * COIN - 1, far_output.scriptPubKey}));
     BOOST_CHECK(!observe(payment, CTxOut{5 * COIN, CScript{} << OP_TRUE}));
     BOOST_CHECK(a.man.IsStatefulAllowed());
@@ -1559,11 +1560,12 @@ BOOST_AUTO_TEST_CASE(a_second_signer_that_spends_what_the_wallet_does_not_have)
     BOOST_REQUIRE(!stateless.man.IsStatefulAllowed());
     const Spend without_state{stateless.man, dest, 2};
     BOOST_REQUIRE(!without_state.IsStateful());
-    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(without_state.tx.vin[0].scriptSig));
+    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(without_state.tx.vin[0].scriptWitness));
     CTxIn zeroes{shared};
-    zeroes.scriptSig = CScript{} << std::vector<unsigned char>(64, 0) << std::vector<unsigned char>{0x51} << std::vector<unsigned char>{0xd1};
+    zeroes.scriptWitness.stack = {std::vector<unsigned char>(64, 0), std::vector<unsigned char>{0x51}, std::vector<unsigned char>{0xd1}};
+    zeroes.scriptSig = WitnessCommitmentScript(zeroes.scriptWitness);
     BOOST_CHECK(pqsig::HasPQSpendShape(zeroes));
-    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(zeroes.scriptSig));
+    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(zeroes.scriptWitness));
 }
 
 BOOST_AUTO_TEST_CASE(a_load_that_is_refused_changes_nothing)
@@ -1658,6 +1660,88 @@ BOOST_AUTO_TEST_CASE(the_two_leaf_address_follows_the_retirement)
     Spend both{w.man, hybrid};
     BOOST_CHECK(both.Verifies());
     BOOST_CHECK_EQUAL(both.SignatureSizes().size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
+{
+    TestWallet w{m_node.chain.get(), 7, true};
+    const CTxDestination dest{w.NewAddress(PQAddressType::MLDSA)};
+    BOOST_CHECK(!w.Info(dest).state_next);
+    const auto provider{w.man.GetSolvingProvider(GetScriptForDestination(dest))};
+    BOOST_REQUIRE(provider);
+    std::vector<pqsig::LeafSpend> leaves;
+    BOOST_REQUIRE(provider->GetPQLeafSpends(uint256{std::get<PQMerkleRoot>(dest)}, leaves));
+    BOOST_REQUIRE_EQUAL(leaves.size(), 2U);
+    const auto lattice_keys{pqsig::ParseAllOfLeafScript(leaves[0].script)};
+    const auto hash_keys{pqsig::ParseAllOfLeafScript(leaves[1].script)};
+    BOOST_REQUIRE(lattice_keys && hash_keys);
+    BOOST_CHECK_EQUAL(lattice_keys->at(0).at(0), pqsig::KEY_TYPE_MLDSA44);
+    BOOST_CHECK_EQUAL(hash_keys->at(0).at(0), pqsig::KEY_TYPE_SLHDSA_SHA2_128S);
+    // What the fee of a spend is worked out for is what the signature is
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(lattice_keys->at(0)), pqsig::MLDSA44_SIG_SIZE);
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(hash_keys->at(0)), pqsig::SLHDSA_SIG_SIZE);
+
+    Spend lattice{w.man, dest};
+    BOOST_CHECK(lattice.Verifies());
+    BOOST_CHECK_EQUAL(lattice.SignatureSizes().size(), 1U);
+    BOOST_CHECK_EQUAL(lattice.SignatureSizes().at(0), pqsig::MLDSA44_SIG_SIZE + 1);
+    BOOST_CHECK_EQUAL(lattice.tx.vin[0].scriptWitness.stack.back().size(), 1U + 32U);
+    // Its signature has a size that a SHRINCS signature made with a state can have. The leaf says
+    // that it is not one, and a node does not look closer at such a spend that it refuses; under
+    // a leaf that says nothing the same item is worth a look.
+    BOOST_CHECK(pqsig::HasPQSpendShape(lattice.tx.vin[0]));
+    BOOST_CHECK(!pqsig::MayCarryStatefulSignature(lattice.tx.vin[0].scriptWitness));
+    CScriptWitness under_another_leaf{lattice.tx.vin[0].scriptWitness};
+    under_another_leaf.stack[1] = {OP_DROP, OP_TRUE};
+    BOOST_CHECK(pqsig::MayCarryStatefulSignature(under_another_leaf));
+    // Signed again it is another signature: the wallet signs with fresh randomness
+    Spend again{w.man, dest};
+    BOOST_CHECK(again.Verifies());
+    BOOST_CHECK(again.tx.vin[0].scriptWitness.stack != lattice.tx.vin[0].scriptWitness.stack);
+
+    // An owner who no longer trusts the lattice scheme spends through the other leaf
+    w.man.SetAvoidMlDsa(true);
+    Spend hash_based{w.man, dest};
+    w.man.SetAvoidMlDsa(false);
+    BOOST_CHECK(hash_based.Verifies());
+    BOOST_CHECK_EQUAL(hash_based.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
+
+    // The record of such an address has its lattice key after what every record has; the
+    // record of another address is what it was before there were such addresses
+    const auto read_record{[&](PQAddressType type) {
+        PQKeyRecord record;
+        BOOST_REQUIRE(w.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(type), uint32_t{0})), record));
+        return record;
+    }};
+    const PQKeyRecord good{read_record(PQAddressType::MLDSA)};
+    BOOST_CHECK(good.mldsa == lattice_keys->at(0));
+    BOOST_CHECK(good.slhdsa == hash_keys->at(0));
+    w.NewAddress(PQAddressType::SLHDSA);
+    const PQKeyRecord plain{read_record(PQAddressType::SLHDSA)};
+    BOOST_CHECK(plain.mldsa.empty());
+    BOOST_CHECK_EQUAL(::GetSerializeSize(plain), ::GetSerializeSize(plain.shrincs) + ::GetSerializeSize(plain.slhdsa) + ::GetSerializeSize(plain.ecdsa) + sizeof(int64_t));
+
+    TestWallet loaded{m_node.chain.get(), 7, false};
+    PQKeyRecord without{good};
+    without.mldsa.clear();
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, without);
+    PQKeyRecord truncated{good};
+    truncated.mldsa.pop_back();
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, truncated);
+    PQKeyRecord other_scheme{good};
+    other_scheme.mldsa = good.slhdsa;
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, other_scheme);
+    PQKeyRecord swapped{good};
+    swapped.slhdsa = good.mldsa;
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, swapped);
+    // nor is a record of another address type with such a key in it
+    PQKeyRecord stray{plain};
+    stray.mldsa = good.mldsa;
+    loaded.man.LoadKey(PQAddressType::SLHDSA, 0, stray);
+    BOOST_CHECK(loaded.man.ListAddresses().empty());
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, good);
+    BOOST_CHECK_EQUAL(loaded.man.IsMine(dest), ISMINE_SPENDABLE);
+    BOOST_CHECK(Spend(loaded.man, dest).Verifies());
 }
 
 BOOST_AUTO_TEST_CASE(malformed_records_are_not_loaded)
