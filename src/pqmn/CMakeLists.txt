@@ -17,14 +17,19 @@ if(NOT TARGET dash_mldsa65)
   set_target_properties(dash_mldsa65 PROPERTIES EXPORT_COMPILE_COMMANDS OFF)
 endif()
 
+# ML-DSA-44 is also what cmake/mldsa.cmake builds for post-quantum outputs, with a configuration
+# file (pqsig/mldsa44_config.h) that differs from pqmn/mldsa44_config.h in its include guard only:
+# one build, one set of dash_mldsa44_* symbols.
 foreach(level 44 87)
-  add_library(dash_mldsa${level} STATIC EXCLUDE_FROM_ALL
-    ../pqattest/mldsa-native/mldsa/mldsa_native.c
-  )
-  target_compile_definitions(dash_mldsa${level} PRIVATE "MLD_CONFIG_FILE=\"pqmn/mldsa${level}_config.h\"")
-  target_include_directories(dash_mldsa${level} PRIVATE ${PROJECT_SOURCE_DIR}/src)
-  target_link_libraries(dash_mldsa${level} PRIVATE core_interface)
-  set_target_properties(dash_mldsa${level} PROPERTIES EXPORT_COMPILE_COMMANDS OFF)
+  if(NOT TARGET dash_mldsa${level})
+    add_library(dash_mldsa${level} STATIC EXCLUDE_FROM_ALL
+      ../pqattest/mldsa-native/mldsa/mldsa_native.c
+    )
+    target_compile_definitions(dash_mldsa${level} PRIVATE "MLD_CONFIG_FILE=\"pqmn/mldsa${level}_config.h\"")
+    target_include_directories(dash_mldsa${level} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(dash_mldsa${level} PRIVATE core_interface)
+    set_target_properties(dash_mldsa${level} PROPERTIES EXPORT_COMPILE_COMMANDS OFF)
+  endif()
 endforeach()
 
 add_library(dash_pqmn STATIC EXCLUDE_FROM_ALL

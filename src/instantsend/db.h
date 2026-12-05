@@ -127,6 +127,12 @@ public:
     //! (a bool in the place of the height would be taken for one)
     void WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock, bool) = delete;
     /**
+     * This method updates a DB entry for an InstantSend Lock from being not included in a block to being included in a block
+     * @param hash The hash of the InstantSend Lock
+     * @param nHeight The height that the transaction was included at
+     */
+    void WriteInstantSendLockMined(const uint256& hash, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /**
      * Records for a lock that is stored that no input of its transaction rests on ECDSA alone,
      * which a node knows from the scripts of the transaction: it has run them. A lock without
      * the record binds nothing once ECDSA is retired: see

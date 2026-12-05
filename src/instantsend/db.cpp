@@ -285,6 +285,14 @@ void CInstantSendDb::EraseInstantSendLockCache(const uint256& hash, const Instan
     }
 }
 
+void CInstantSendDb::WriteInstantSendLockMined(const uint256& hash, int nHeight)
+{
+    LOCK(cs_db);
+    CDBBatch batch(*db);
+    WriteInstantSendLockMined(batch, hash, nHeight);
+    db->WriteBatch(batch);
+}
+
 void CInstantSendDb::WriteInstantSendLockMined(CDBBatch& batch, const uint256& hash, int nHeight)
 {
     AssertLockHeld(cs_db);
