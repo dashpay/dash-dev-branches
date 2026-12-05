@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 The Dash Core developers
+# Distributed under the MIT software license, see the accompanying
+# file COPYING or http://www.opensource.org/licenses/mit-license.php.
+"""Test the block size limit that follows demand (deployment adaptive_blocksize).
+
+The limit is driven from the floor to the ceiling with real transactions through the mempool and
+the miner, and falls back to the floor. On the way, blocks larger than every bound that assumed
+2 MB are mined, relayed (compact and whole), served, stored, reindexed, synced by a node that
+joins late, pruned and reorganised, and every node's limit is compared at every block with an
+implementation of the algorithm in Python. A node built from develop (--developdashd, or the
+environment variable DEVELOP_DASHD) runs beside the others until the activation block.
+"""
+
+from contextlib import nullcontext
+from decimal import Decimal
+import os
+
+from test_framework.blocksize import AdaptiveBlockSize, block_from_template, pad_tx_to, split_sizes
+from test_framework.messages import (
+    CInv,
+    COIN,
+    CTxOut,
+    MSG_BLOCK,
+    msg_getdata,
+)
+from test_framework.p2p import P2PDataStore, P2PInterface
+from test_framework.script import CScript, OP_CHECKSIG
+from test_framework.test_framework import BitcoinTestFramework
+from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
+from test_framework.wallet import MiniWallet, MiniWalletMode
+
+ACTIVATION_HEIGHT = 150
+CEILING = 8000000
+FLOOR = 2000000
+RATE = 10
+# Block assembly keeps 1000 bytes for the coinbase and stops 1000 bytes short of the limit, and a
+# block may have to hold quorum commitments
+FILL_MARGIN = 5000
+
+# Transactions pay this many duffs per byte
+FEE_RATE = 2
+
+COMMON_ARGS = [
+    "-dip3params=2:2",
+    "-testactivationheight=v20@2",
+    "-vbparams=v24:0:999999999999:0:10:8:6:5:0",
+    "-acceptnonstdtxn=1",
+    "-limitancestorsize=2000",
+    "-limitdescendantsize=2000",
+    "-debug=cmpctblock",
+    "-whitelist=noban@127.0.0.1",
+]
+ADAPTIVE_ARGS = COMMON_ARGS + [f"-adaptiveblocksize={ACTIVATION_HEIGHT}:{CEILING}:{RATE}:{RATE}"]
+
+
+class AdaptiveBlockSizeTest(BitcoinTestFramework):
+    def add_options(self, parser):
+        parser.add_argument("--developdashd", dest="develop_dashd", default=os.getenv("DEVELOP_DASHD"),
+                            help="dashd built from develop, to run beside this build's nodes until activation")
+
+    def set_test_params(self):
+        self.setup_clean_chain = True
+        self.num_nodes = 4
+        self.extra_args = [ADAPTIVE_ARGS, ADAPTIVE_ARGS, ADAPTIVE_ARGS, COMMON_ARGS]
+        self.rpc_timeout = 480
+
+    def setup_network(self):
+        binary = None
+        self.have_develop = bool(self.options.develop_dashd)
+        if self.have_develop:
+            binary = [self.options.bitcoind] * 3 + [self.options.develop_dashd]
+        self.add_nodes(self.num_nodes, self.extra_args, binary=binary)
+        # Node 0 mines, node 1 follows it, node 2 joins late and node 3 is develop's
+        self.start_node(0)
+        self.start_node(1)
+        self.connect_nodes(1, 0)
+        if self.have_develop:
+            self.start_node(3)
+            self.connect_nodes(3, 0)
+
+    # --- helpers ---
+
+    def adaptive_nodes(self):
+        return [node for node in self.nodes[:3] if node.running]
+
+    def sync_adaptive(self):
+        self.sync_blocks(self.adaptive_nodes())
+
+    def make_tx(self, size, *, sigops=0, compressible=False):
+        """A transaction of exactly `size` bytes spending one of the pool's coins; its change is returned to the pool by the caller."""
+        utxo = self.pool.pop(0)
+        fee = Decimal(FEE_RATE * size) / COIN
+        tx = self.wallet.create_self_transfer(utxo_to_spend=utxo, fee=fee)
+        if sigops:
+            tx["tx"].vout.append(CTxOut(0, CScript([OP_CHECKSIG] * sigops)))
+        pad_tx_to(tx["tx"], size, compressible=compressible)
+        tx["new_utxo"]["txid"] = tx["tx"].hash
+        return tx["tx"], tx["new_utxo"]
+
+    def make_txs(self, counted, **kwargs):
+        """Transactions of `counted` bytes in all."""
+        txs, change = [], []
+        for size in split_sizes(counted):
+            tx, utxo = self.make_tx(size, **kwargs)
+            txs.append(tx)
+            change.append(utxo)
+        return txs, change
+
+    def fill_mempool(self, node, counted):
+        txs, change = self.make_txs(counted)
+        for tx in txs:
+            node.sendrawtransaction(hexstring=tx.serialize().hex(), maxfeerate=0)
+        return txs, change
+
+    def block_of_size(self, node, size, **kwargs):
+        """A block on node's tip that serializes to exactly `size` bytes, and the coins it returns."""
+        empty = block_from_template(node, [])
+        # Blocks built here are of data that compresses, those from the mempool of data that does not
+        txs, change = self.make_txs(size - len(empty.serialize()), compressible=True)
+        assert len(txs) < 253
+        block = block_from_template(node, txs, **kwargs)
+        assert_equal(len(block.serialize()), size)
+        return block, txs, change
+
+    def return_coins(self, txs):
+        """Put back the coins of transactions that will never be mined."""
+        for tx in reversed(txs):
+            prevout = tx.vin[0].prevout
+            value = Decimal(tx.vout[0].nValue + FEE_RATE * len(tx.serialize())) / COIN
+            self.pool.insert(0, {"txid": f"{prevout.hash:064x}", "vout": prevout.n, "value": value, "height": 0, "coinbase": False, "confirmations": 1})
+
+    def check_state(self, node, *, active=True):
+        """node's view of the next block's limit equals the Python implementation's."""
+        info = node.getblocksizeinfo()
+        assert_equal(info["active"], active)
+        assert_equal(info["floor"], FLOOR)
+        assert_equal(info["ceiling"], CEILING)
+        assert_equal(info["maxmessagelength"], CEILING * 3 // 2)
+        if active:
+            assert_equal((info["control"], info["buffer"]), self.state)
+            assert_equal(info["sizelimit"], self.model.limit(self.state))
+            assert_equal(info["sigoplimit"], self.model.sigops_limit(self.state))
+            assert_equal(info["neutralsize"], (self.state[0] * 128 // 192) >> 8)
+        else:
+            assert "control" not in info
+            assert_equal(info["sizelimit"], FLOOR)
+            assert_equal(info["sigoplimit"], FLOOR // 50)
+        tmpl = node.getblocktemplate()
+        assert_equal(tmpl["sizelimit"], info["sizelimit"])
+        assert_equal(tmpl["sigoplimit"], info["sigoplimit"])
+        return info["sizelimit"]
+
+    def advance(self, node, blockhash, *, own_counted=None):
+        """Check the coinbase of an accepted block against the model and step the model.
+
+        The block counts `own_counted` bytes of the test's transactions and whatever the node
+        had to put in the block itself, such as quorum commitments."""
+        block = node.getblock(blockhash, 1)
+        cbtx = block["cbTx"]
+        assert_equal(cbtx["version"], 5)
+        assert_equal((cbtx["blockSizeControl"], cbtx["blockSizeBuffer"]), self.state)
+        if own_counted is not None:
+            assert own_counted <= cbtx["blockSizeCounted"] <= own_counted + 2000
+        assert block["size"] <= self.model.limit(self.state)
+        self.state = self.model.next(self.state, cbtx["blockSizeCounted"])
+        return block
+
+    def mine_from_mempool(self, counted):
+        """Mine a block of `counted` bytes of transactions on node 0, relayed to node 1 as a compact block."""
+        node = self.nodes[0]
+        txs, change = self.fill_mempool(node, counted)
+        self.sync_mempools(self.nodes[:2])
+        blockhash = self.generate(node, 1, sync_fun=self.no_op)[0]
+        self.sync_blocks(self.nodes[:2])
+        assert_equal(node.getrawmempool(), [])
+        self.pool.extend(change)
+        return self.advance(node, blockhash, own_counted=counted)
+
+    # --- the test ---
+
+    def run_test(self):
+        node, peer = self.nodes[0], self.nodes[1]
+        self.model = AdaptiveBlockSize(ceiling=CEILING, gamma_reciprocal=RATE, theta_reciprocal=RATE)
+        self.state = self.model.initial()
+
+        self.wallet = MiniWallet(node, mode=MiniWalletMode.RAW_OP_TRUE)
+        self.generate(self.wallet, 105, sync_fun=self.no_op)
+        # A block at the ceiling holds 81 transactions of the largest size a transaction may have
+        self.pool = []
+        for coinbase in [self.wallet.get_utxo() for _ in range(5)]:
+            self.pool.extend(self.wallet.send_self_transfer_multi(from_node=node, utxos_to_spend=[coinbase], num_outputs=50)["new_utxos"])
+        self.generate(self.wallet, ACTIVATION_HEIGHT - 3 - 105, sync_fun=self.no_op)
+        self.sync_blocks(self.nodes[:2] + ([self.nodes[3]] if self.have_develop else []))
+        assert_equal(node.getdeploymentinfo()["deployments"]["v24"]["active"], True)
+        assert "adaptive_blocksize" not in node.getdeploymentinfo()["deployments"]
+
+        self.log.info("Before activation: today's limit, no state in the coinbase, and develop follows")
+        self.check_state(node, active=False)
+        txs, change = self.fill_mempool(node, FLOOR - FILL_MARGIN)
+        blockhash = self.generate(node, 1, sync_fun=self.no_op)[0]
+        self.pool.extend(change)
+        block = node.getblock(blockhash, 1)
+        assert_equal(block["cbTx"]["version"], 4)
+        assert "blockSizeControl" not in block["cbTx"]
+        assert_greater_than(block["size"], FLOOR - FILL_MARGIN)
+        self.sync_blocks(self.nodes[:2] + ([self.nodes[3]] if self.have_develop else []))
+        if self.have_develop:
+            assert_equal(self.nodes[3].getbestblockhash(), blockhash)
+
+        self.log.info("Before activation: a block over 2 MB and a block that carries the state are refused")
+        block, txs, _ = self.block_of_size(node, FLOOR + 1)
+        assert_equal(node.submitblock(block.serialize().hex()), "bad-blk-length")
+        self.return_coins(txs)
+        block = block_from_template(node, [], change_cbtx=lambda cbtx: setattr(cbtx, "nVersion", 5))
+        assert_equal(node.submitblock(block.serialize().hex()), "bad-cbtx-version")
+        block, txs, change = self.block_of_size(node, FLOOR)
+        assert_equal(node.submitblock(block.serialize().hex()), None)
+        self.pool.extend(change)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 1)
+        self.sync_blocks(self.nodes[:2] + ([self.nodes[3]] if self.have_develop else []))
+
+        self.log.info("Activation: the first block is mined under the initial state")
+        assert_equal(self.check_state(node), FLOOR)
+        if self.have_develop:
+            # A block without the state is a valid block to develop, which must not see it
+            self.disconnect_nodes(3, 0)
+        block = block_from_template(node, [], change_cbtx=lambda cbtx: setattr(cbtx, "nVersion", 4))
+        assert_equal(node.submitblock(block.serialize().hex()), "bad-cbtx-version")
+        block, txs, _ = self.block_of_size(node, FLOOR + 1)
+        assert_equal(node.submitblock(block.serialize().hex()), "bad-blk-length")
+        self.return_coins(txs)
+        if self.have_develop:
+            self.connect_nodes(3, 0)
+        self.mine_from_mempool(FLOOR - FILL_MARGIN)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT)
+        assert_greater_than(self.check_state(node), FLOOR + 400000)
+        self.check_state(peer)
+
+        if self.have_develop:
+            self.log.info("develop refuses the activation block, stays on the block before it and is stopped")
+            develop = self.nodes[3]
+            activation_hash = node.getblockhash(ACTIVATION_HEIGHT)
+            self.wait_until(lambda: any(tip["hash"] == activation_hash and tip["status"] == "invalid" for tip in develop.getchaintips()))
+            assert develop.is_node_stopped() is False
+            assert_equal(develop.getblockcount(), ACTIVATION_HEIGHT - 1)
+            assert_equal(develop.getbestblockhash(), node.getblockhash(ACTIVATION_HEIGHT - 1))
+            self.stop_node(3)
+
+        self.log.info("Demand drives the limit to the ceiling; each block is relayed as a compact block")
+        fetcher = peer.add_p2p_connection(P2PInterface())
+        submitter = node.add_p2p_connection(P2PDataStore())
+        checked_rules = False
+        while self.model.limit(self.state) < CEILING:
+            limit = self.check_state(node)
+            if limit > 3600000 and not checked_rules:
+                checked_rules = True
+                self.check_whole_block_relay(node, peer, submitter, fetcher)
+                self.check_rules_at(node, self.model.limit(self.state))
+                self.sync_blocks(self.nodes[:2])
+                continue
+            with peer.assert_debug_log(["Successfully reconstructed block"], timeout=60) if limit > 3000000 else nullcontext():
+                block = self.mine_from_mempool(limit - FILL_MARGIN)
+            assert_greater_than(block["size"], limit - FILL_MARGIN)
+            self.check_state(peer)
+        assert checked_rules
+        assert_equal(self.check_state(node), CEILING)
+        self.log.info(f"The ceiling was reached at height {node.getblockcount()}")
+
+        self.log.info("At the ceiling: a block of exactly 8 MB is accepted, one byte more is not, and the limit stays")
+        block, txs, _ = self.block_of_size(node, CEILING + 1)
+        assert_equal(node.submitblock(block.serialize().hex()), "bad-blk-length")
+        self.return_coins(txs)
+        block, txs, change = self.block_of_size(node, CEILING)
+        assert_equal(node.submitblock(block.serialize().hex()), None)
+        self.pool.extend(change)
+        self.advance(node, block.hash)
+        self.sync_blocks(self.nodes[:2])
+        assert_equal(self.check_state(node), CEILING)
+        # Enough of them to fill the first block file, which the pruning node will delete
+        for _ in range(8):
+            self.mine_from_mempool(CEILING - FILL_MARGIN)
+        assert_equal(self.check_state(peer), CEILING)
+        ceiling_tip = node.getbestblockhash()
+
+        self.log.info("Stored and loaded: a restart, a reindex and a reindex of the chainstate keep the chain and the limit")
+        for args in ([], ["-reindex"], ["-reindex-chainstate"]):
+            self.restart_node(1, ADAPTIVE_ARGS + args)
+            self.wait_until(lambda: peer.getbestblockhash() == ceiling_tip, timeout=240)
+            assert_equal(self.check_state(peer), CEILING)
+        self.connect_nodes(1, 0)
+
+        self.log.info("A node that joins late syncs through the activation and the largest blocks")
+        self.start_node(2)
+        late = self.nodes[2]
+        assert_equal(late.getblockcount(), 0)
+        self.connect_nodes(2, 0)
+        self.sync_blocks(self.nodes[:3], timeout=240)
+        assert_equal(self.check_state(late), CEILING)
+
+        self.log.info("Without demand the limit falls back to the floor")
+        blocks_down = 0
+        while self.model.limit(self.state) > FLOOR:
+            previous = self.model.limit(self.state)
+            for blockhash in self.generate(node, 3, sync_fun=self.no_op):
+                self.advance(node, blockhash, own_counted=0)
+            blocks_down += 3
+            assert self.model.limit(self.state) < previous
+            self.check_state(node)
+        self.sync_adaptive()
+        assert_equal(self.state, self.model.initial())
+        for n in self.nodes[:3]:
+            assert_equal(self.check_state(n), FLOOR)
+        self.log.info(f"The floor was reached after {blocks_down} empty blocks")
+
+        self.reorganise_across_limit_change()
+        self.reorganise_across_activation()
+        self.prune()
+
+    def check_rules_at(self, node, limit):
+        self.log.info(f"At a limit of {limit}: the block's own limit and the commitment are enforced")
+        block, txs, _ = self.block_of_size(node, limit + 1)
+        assert_equal(node.submitblock(block.serialize().hex()), "bad-blk-length")
+        self.return_coins(txs)
+        for field, delta, reason in (("blockSizeControl", 1, "bad-cbtx-blocksize-state"), ("blockSizeBuffer", -1, "bad-cbtx-blocksize-state"),
+                                     ("blockSizeCounted", 1, "bad-cbtx-blocksize-counted")):
+            block = block_from_template(node, [], change_cbtx=lambda cbtx: setattr(cbtx, field, getattr(cbtx, field) + delta))
+            assert_equal(node.submitblock(block.serialize().hex()), reason)
+
+        self.log.info("Signature operations follow the limit")
+        sigops_limit = limit // 50
+        assert_greater_than(sigops_limit, 40000 + 20000)
+        for sigops, reason in ((sigops_limit + 1, "bad-blk-sigops"), (sigops_limit, None)):
+            tx, utxo = self.make_tx(99000, sigops=sigops)
+            block = block_from_template(node, [tx])
+            assert_equal(node.submitblock(block.serialize().hex()), reason)
+            if reason:
+                self.return_coins([tx])
+            else:
+                self.pool.append(utxo)
+                self.advance(node, block.hash, own_counted=99000)
+
+    def check_whole_block_relay(self, node, peer, submitter, fetcher):
+        limit = self.check_state(node)
+        self.log.info(f"A block of {limit} bytes, larger than the P2P message limit of today, arrives whole over P2P and is served whole")
+        assert_greater_than(limit, 3 * 1024 * 1024)
+        block, txs, change = self.block_of_size(node, limit)
+        submitter.send_blocks_and_test([block], node, success=True, timeout=120)
+        self.pool.extend(change)
+        self.advance(node, block.hash)
+        # The peer has none of its transactions, so the compact block is completed by a request for them
+        self.sync_blocks(self.nodes[:2])
+        fetcher.send_and_ping(msg_getdata([CInv(MSG_BLOCK, block.sha256)]))
+        fetcher.wait_until(lambda: "block" in fetcher.last_message and fetcher.last_message["block"].block.rehash() == block.sha256, timeout=120)
+        assert_equal(len(fetcher.last_message["block"].block.serialize()), limit)
+
+    def reorganise_across_limit_change(self):
+        node, peer = self.nodes[0], self.nodes[1]
+        self.log.info("A reorganisation from a chain whose limit rose to a longer one whose limit did not")
+        self.disconnect_nodes(1, 0)
+        self.disconnect_nodes(2, 0)
+        self.connect_nodes(2, 1)
+        fork_state = self.state
+        for _ in range(3):
+            txs, change = self.fill_mempool(node, self.model.limit(self.state) - FILL_MARGIN)
+            self.advance(node, self.generate(node, 1, sync_fun=self.no_op)[0])
+            self.pool.extend(change)
+        risen_state, risen_tip = self.state, node.getbestblockhash()
+        assert_greater_than(self.check_state(node), FLOOR + 800000)
+        self.generate(peer, 5, sync_fun=lambda: self.sync_blocks(self.nodes[1:3]))
+        quiet_first = peer.getblockhash(peer.getblockcount() - 4)
+        self.connect_nodes(1, 0)
+        self.sync_blocks(self.nodes[:3])
+        self.state = fork_state
+        for n in self.nodes[:3]:
+            assert_equal(self.check_state(n), FLOOR)
+
+        self.log.info("The abandoned blocks' transactions are mined again, in blocks over the limit the other nodes' tip had")
+        assert_greater_than(len(node.getrawmempool()), 5)
+        while node.getrawmempool():
+            self.advance(node, self.generate(node, 1, sync_fun=self.no_op)[0])
+        long_state, long_tip = self.state, node.getbestblockhash()
+        assert_greater_than(self.model.limit(self.state), FLOOR + 400000)
+        self.sync_blocks(self.nodes[:3])
+        for n in self.nodes[:3]:
+            self.check_state(n)
+        self.recompute_from_chain(node)
+
+        self.log.info("And back to the chain whose limit rose, and forth again")
+        node.invalidateblock(quiet_first)
+        assert_equal(node.getbestblockhash(), risen_tip)
+        self.state = risen_state
+        self.check_state(node)
+        self.recompute_from_chain(node)
+        node.reconsiderblock(quiet_first)
+        assert_equal(node.getbestblockhash(), long_tip)
+        self.state = long_state
+        self.check_state(node)
+        self.recompute_from_chain(node)
+
+    def recompute_from_chain(self, node):
+        """The state after node's tip, recomputed from every block since activation."""
+        state = self.model.initial()
+        for height in range(ACTIVATION_HEIGHT, node.getblockcount() + 1):
+            block = node.getblock(node.getblockhash(height), 1)
+            cbtx = block["cbTx"]
+            assert_equal((cbtx["blockSizeControl"], cbtx["blockSizeBuffer"]), state)
+            assert block["size"] <= self.model.limit(state)
+            # The block is its header, its transaction count, its coinbase and what the coinbase counts
+            assert_greater_than(block["size"], cbtx["blockSizeCounted"] + 80)
+            state = self.model.next(state, cbtx["blockSizeCounted"])
+        assert_equal(state, self.state)
+
+    def reorganise_across_activation(self):
+        node, late = self.nodes[0], self.nodes[2]
+        self.log.info("A reorganisation across the activation height, and back")
+        old_tip, old_state = node.getbestblockhash(), self.state
+        self.disconnect_nodes(1, 0)
+        last_before = node.getblockhash(ACTIVATION_HEIGHT - 1)
+        node.invalidateblock(last_before)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT - 2)
+        self.check_state(node, active=False)
+        # Keep what the disconnected blocks returned to the mempool out of the new branch
+        for txid in node.getrawmempool():
+            node.prioritisetransaction(txid, -100 * COIN)
+        self.generate(node, 1, sync_fun=self.no_op)
+        self.state = self.model.initial()
+        assert_equal(self.check_state(node), FLOOR)
+        self.advance(node, self.generate(node, 1, sync_fun=self.no_op)[0], own_counted=0)
+        assert_equal(node.getblockcount(), ACTIVATION_HEIGHT)
+        self.check_state(node)
+        self.recompute_from_chain(node)
+        node.reconsiderblock(last_before)
+        assert_equal(node.getbestblockhash(), old_tip)
+        self.state = old_state
+        self.check_state(node)
+        self.recompute_from_chain(node)
+        assert_equal(node.getrawmempool(), [])
+        self.connect_nodes(1, 0)
+        self.sync_blocks(self.nodes[:3])
+        self.check_state(late)
+
+    def prune(self):
+        node, late = self.nodes[0], self.nodes[2]
+        self.log.info("A pruned node follows the limit without the blocks it came from")
+        self.generate(node, 1300 - node.getblockcount(), sync_fun=self.no_op)
+        self.sync_blocks(self.nodes[:3], timeout=240)
+        self.state = self.model.initial()
+        assert_equal(self.check_state(node), FLOOR)
+        self.restart_node(2, ADAPTIVE_ARGS + ["-prune=1"])
+        assert_greater_than(late.pruneblockchain(1000), ACTIVATION_HEIGHT + 5)
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", late.getblock, late.getblockhash(ACTIVATION_HEIGHT + 5))
+        self.connect_nodes(2, 0)
+        for _ in range(3):
+            txs, change = self.fill_mempool(node, self.model.limit(self.state) - FILL_MARGIN)
+            self.advance(node, self.generate(node, 1, sync_fun=self.no_op)[0])
+            self.pool.extend(change)
+        self.sync_blocks(self.nodes[:3], timeout=240)
+        assert_greater_than(self.check_state(late), FLOOR + 800000)
+        self.restart_node(2, ADAPTIVE_ARGS + ["-prune=1"])
+        self.check_state(late)
+
+
+if __name__ == '__main__':
+    AdaptiveBlockSizeTest().main()
