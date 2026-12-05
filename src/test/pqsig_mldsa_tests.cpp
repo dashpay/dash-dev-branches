@@ -243,13 +243,16 @@ BOOST_AUTO_TEST_CASE(signatures_that_only_a_loose_decoder_takes)
         changed[HINT_OFFSET + OMEGA + 1] = static_cast<uint8_t>(in_first - 1);
         refused(changed, "b21976a4d1b58fa5d5965926a0944915150bb3236962a2865c22a08063e335d2");
     }
-    // 5. A coefficient of z at its bound: the 18 bits of the first are all set
+    // 5. A coefficient of z at its bound exactly. A coefficient is written as 2^17 less its
+    // value, in 18 bits; its size has to be below 2^17 - 78. The first is made -(2^17 - 78),
+    // which is written as 2^18 - 78: a verifier that asks for "at most" takes it.
     {
         auto changed{sig};
-        changed[Z_OFFSET] = 0xff;
-        changed[Z_OFFSET + 1] = 0xff;
-        changed[Z_OFFSET + 2] |= 0x03;
-        refused(changed, "34ef3dfaecf4125ae4da0aeb2a262b45f71325323f3e01454b711376438dc928");
+        constexpr uint32_t AT_THE_BOUND{(1U << 18) - 78};
+        changed[Z_OFFSET] = AT_THE_BOUND & 0xff;
+        changed[Z_OFFSET + 1] = (AT_THE_BOUND >> 8) & 0xff;
+        changed[Z_OFFSET + 2] = static_cast<uint8_t>((changed[Z_OFFSET + 2] & ~0x03) | (AT_THE_BOUND >> 16));
+        refused(changed, "a418745c94d7b33c1aab12412323259b9f21896fef580fdb384b1f2e45fc01ad");
     }
 }
 

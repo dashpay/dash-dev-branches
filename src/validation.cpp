@@ -5524,10 +5524,11 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Where it is not known yet whether witnesses are active for the block, the block is held
     // to the rules of a block with witnesses. A block that keeps the rules without them keeps
     // these: it has no witness, and its weight is four times its size. A block that keeps only
-    // these has a witness, and is invalid by its scripts if witnesses turn out not to be active
-    // (an input with a witness has a scriptSig that fails without them), which ConnectBlock
-    // finds. What fails here in that state is not held against the block: the node looks at
-    // the block again when it knows.
+    // these has a witness. If witnesses turn out not to be active for it, ConnectBlock turns
+    // it away as these bytes are turned away here when the answer is known (no such block is
+    // valid in any form: an input with a witness has a scriptSig that fails without them).
+    // What fails here in that state is not held against the block: the node looks at the
+    // block again when it knows.
     const WitnessRule witness_rule{GetWitnessRule(pindexPrev, chainman)};
     const bool witness_active{witness_rule != WitnessRule::INACTIVE};
     const BlockValidationResult consensus_if_known{witness_rule == WitnessRule::UNKNOWN ? BlockValidationResult::BLOCK_MUTATED : BlockValidationResult::BLOCK_CONSENSUS};
