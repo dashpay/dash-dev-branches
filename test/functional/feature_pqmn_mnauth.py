@@ -124,8 +124,9 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         if pq_seed is not None:
             # as an operator keeps it: in a file of the node's seed directory, and not on its command line
             seed_dir = self.nodes[mn.nodeIdx].chain_path / "pqseeds"
-            seed_dir.mkdir(exist_ok=True)
+            seed_dir.mkdir(mode=0o700, exist_ok=True)
             (seed_dir / "operator.seed").write_text(pq_seed + "\n")
+            (seed_dir / "operator.seed").chmod(0o600)
             pq_args = ["-masternodepqkey=file:operator.seed"]
         self.restart_node(mn.nodeIdx, extra_args=self._masternode_start_args(mn, extra_args=pq_args))
         force_finish_mnsync(self.nodes[mn.nodeIdx])

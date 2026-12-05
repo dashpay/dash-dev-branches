@@ -376,8 +376,12 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
     const fs::path outside{m_args.GetDataDirBase() / "outside.seed"};
     fs::create_directories(dir / "sub");
     const auto write = [](const fs::path& path, const std::string& text) {
-        std::ofstream file{path};
-        file << text;
+        {
+            std::ofstream file{path};
+            file << text;
+        }
+        // a seed is its owner's to read and nobody else's
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
     };
     const auto read = [&](const std::string& spec, SeedCaller caller = SeedCaller::RPC) {
         return pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, spec, dir, caller, error);
@@ -413,6 +417,35 @@ BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_director
         BOOST_CHECK(!error.empty());
         BOOST_CHECK(error.find(hex) == std::string::npos);
     }
+#ifndef WIN32
+    // ... no file with a second name, which may be a file from elsewhere, none that its group
+    // or others can read, and none from a directory that others can write to
+    BOOST_CHECK(read("file:operator"));
+    fs::create_hard_link(dir / "operator", dir / "second-name");
+    for (const char* name : {"operator", "second-name"}) {
+        error.clear();
+        BOOST_CHECK(!read(std::string{"file:"} + name));
+        BOOST_CHECK(error.find("another name") != std::string::npos);
+    }
+    fs::remove(dir / "second-name");
+    BOOST_CHECK(read("file:operator"));
+    for (const fs::perms more : {fs::perms::group_read, fs::perms::others_read, fs::perms::group_write}) {
+        fs::permissions(dir / "operator", more, fs::perm_options::add);
+        error.clear();
+        BOOST_CHECK(!read("file:operator"));
+        BOOST_CHECK(error.find("chmod 600") != std::string::npos);
+        BOOST_CHECK(read("file:operator", SeedCaller::CONFIG)); // the operator answers for the file his configuration names
+        fs::permissions(dir / "operator", more, fs::perm_options::remove);
+    }
+    for (const fs::perms more : {fs::perms::group_write, fs::perms::others_write}) {
+        fs::permissions(dir, more, fs::perm_options::add);
+        error.clear();
+        BOOST_CHECK(!read("file:operator"));
+        BOOST_CHECK(error.find("writable by its owner only") != std::string::npos);
+        fs::permissions(dir, more, fs::perm_options::remove);
+    }
+    BOOST_CHECK(read("file:operator"));
+#endif
     // The node's own configuration names any file by its absolute path, or a file of the directory
     BOOST_CHECK(read("file:" + fs::PathToString(outside), SeedCaller::CONFIG));
     BOOST_CHECK(read("file:operator", SeedCaller::CONFIG));

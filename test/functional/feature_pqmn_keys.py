@@ -5,6 +5,8 @@
 """Lattice owner, voting and operator keys of a masternode: how they are set, what they
 sign from then on, what the keys they stand next to still sign, and what a node keeps of them."""
 
+import os
+
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
     NoClockJumpInFlight,
@@ -77,8 +79,9 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("A seed is given in hex or as a file of the node's seed directory; no command reads another file, or gives back a seed it did not make")
         seed_dir = node.chain_path / "pqseeds"
         outside = node.chain_path / "outside.seed"
-        seed_dir.mkdir()
+        seed_dir.mkdir(mode=0o700)
         (seed_dir / "owner.seed").write_text(owner_key.seed + "\n")
+        (seed_dir / "owner.seed").chmod(0o600)  # a seed is its owner's to read and nobody else's
         outside.write_text(owner_key.seed)
         (seed_dir / "link").symlink_to(outside)
         assert "seed" in node.protx("pq_keygen", "owner")
@@ -91,6 +94,25 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
             assert_raises_rpc_error(-8, reason, node.protx, "pq_pop", "owner", f"file:{name}", mn.pro_tx_hash)
             assert_raises_rpc_error(-8, reason, node.protx, "pq_sign", "owner", f"file:{name}", "pop",
                                     {"anchorType": 1, "anchor": mn.pro_tx_hash})
+
+        # ... nor a file that somebody else can read or could have put there
+        seed_file = seed_dir / "owner.seed"
+
+        def refused(reason):
+            assert_raises_rpc_error(-8, reason, node.protx, "pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)
+
+        for mode in (0o640, 0o604, 0o620):
+            seed_file.chmod(mode)
+            refused("chmod 600")
+        seed_file.chmod(0o600)
+        os.link(seed_file, seed_dir / "second-name")
+        refused("has another name")
+        (seed_dir / "second-name").unlink()
+        for mode in (0o720, 0o702):
+            seed_dir.chmod(mode)
+            refused("writable by its owner only")
+        seed_dir.chmod(0o700)
+        assert_equal(node.protx("pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)["publicKey"], owner_key.pubkey.hex())
 
         early = PqMasternode.__new__(PqMasternode)
         assert_raises_rpc_error(None, "bad-protx-payload", PqMasternode.__init__, early, self, bank, wallet, 21009,

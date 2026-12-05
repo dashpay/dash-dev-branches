@@ -24,6 +24,12 @@
 #include <fstream>
 #include <limits>
 
+#ifndef WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace pqmn {
 namespace {
 constexpr std::string_view CONTEXT_OWNER{"DashPQMN/owner/v1"};
@@ -304,21 +310,67 @@ std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, 
         } else {
             path = seed_dir / path;
         }
-        // For an RPC caller a link is no file of the directory: it may point anywhere. The
-        // node's operator may keep a seed behind one (a mounted secret is a link).
-        std::error_code ec;
-        if (!fs::is_regular_file(caller == SeedCaller::RPC ? fs::symlink_status(path, ec) : fs::status(path, ec))) {
-            error = strprintf("%s is not a regular file", fs::PathToString(path));
-            return std::nullopt;
-        }
-        std::ifstream file{path, std::ios::binary};
         // room for an end of line of either kind, and to see that nothing follows it
         std::array<char, 2 * MLDSA_SEED_SIZE + 8> buffer{};
+        size_t size{0};
+        bool at_end{false};
+        const auto refuse = [&](const char* why) {
+            error = strprintf("%s %s", fs::PathToString(path), why);
+            return std::nullopt;
+        };
+#ifndef WIN32
+        // What is read for an RPC caller is the file of that name in the directory and nothing
+        // a local user could put in its place: the directory is writable by its owner alone,
+        // the name is no link (to a file elsewhere) and has no second name (a hard link to
+        // one), and the file is its owner's to read and nobody else's. It is opened first and
+        // judged by what was opened. The node's operator may keep a seed behind a link (a
+        // mounted secret is one) and answers for who can read it.
+        const bool for_rpc{caller == SeedCaller::RPC};
+        struct stat info;
+        if (for_rpc && (stat(fs::PathToString(seed_dir).c_str(), &info) != 0 || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0)) {
+            error = strprintf("the seed directory %s must exist and be writable by its owner only",
+                              fs::PathToString(seed_dir));
+            return std::nullopt;
+        }
+        // (O_NONBLOCK: a FIFO of that name does not hold the caller)
+        const int fd{open(fs::PathToString(path).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (for_rpc ? O_NOFOLLOW : 0))};
+        if (fd < 0) return refuse("is not a regular file");
+        const bool regular{fstat(fd, &info) == 0 && S_ISREG(info.st_mode)};
+        const char* fault{nullptr};
+        if (!regular) {
+            fault = "is not a regular file";
+        } else if (for_rpc && info.st_nlink != 1) {
+            fault = "has another name (a hard link)";
+        } else if (for_rpc && info.st_uid != geteuid()) {
+            fault = "does not belong to the user the node runs as";
+        } else if (for_rpc && (info.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+            fault = "is accessible to its group or to others (chmod 600)";
+        }
+        if (fault == nullptr) {
+            ssize_t got;
+            while (size < buffer.size() && (got = read(fd, buffer.data() + size, buffer.size() - size)) > 0) {
+                size += static_cast<size_t>(got);
+            }
+            at_end = size < buffer.size();
+        }
+        close(fd);
+        if (fault != nullptr) {
+            memory_cleanse(buffer.data(), buffer.size());
+            return refuse(fault);
+        }
+#else
+        std::error_code ec;
+        if (!fs::is_regular_file(caller == SeedCaller::RPC ? fs::symlink_status(path, ec) : fs::status(path, ec))) {
+            return refuse("is not a regular file");
+        }
+        std::ifstream file{path, std::ios::binary};
         file.read(buffer.data(), buffer.size());
-        size_t size{static_cast<size_t>(file.gcount())};
+        size = static_cast<size_t>(file.gcount());
+        at_end = file.eof();
+#endif
         while (size > 0 && (buffer[size - 1] == '\n' || buffer[size - 1] == '\r'))
             --size;
-        const bool whole{file.eof() && size == hex.size()};
+        const bool whole{at_end && size == hex.size()};
         if (whole) std::copy_n(buffer.begin(), hex.size(), hex.begin());
         memory_cleanse(buffer.data(), buffer.size());
         if (!whole) {
