@@ -103,7 +103,8 @@ class Recorder(P2PInterface):
 
 # What the node says of a refused transaction whose scripts it ran (CheckRefusedPQSpend)
 SCRIPTS_RUN = re.compile(r"CheckRefusedPQSpend: [0-9a-f]{64}: (\d+) scripts run with (\d+) signature checks that had not passed before, (\d+) signatures made with a state verified")
-SIGNATURES_TOLD = re.compile(r"PQStatefulSignaturesVerified: (\d+) of \d+ signatures are told")
+# What it says when one of those is new, for its key and state, in what it records for the wallets
+LEDGER_CHANGED = "of which some are new under keys that a wallet named"
 NOT_AT_HAND = "which is not at hand: its scripts are not run"
 LEFT_UNLOOKED_AT = "the rest left unlooked at"
 
@@ -401,10 +402,10 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         found = [tuple(int(n) for n in match) for match in SCRIPTS_RUN.findall(node.debug_log_path.read_text())]
         return len(found), sum(f[1] for f in found), sum(f[2] for f in found)
 
-    def signatures_told(self, node):
-        """How many of those signatures the node has told its wallets: one is told once between two blocks."""
+    def ledger_changes(self, node):
+        """How often what the node records of such signatures for its wallets has changed."""
         node.syncwithvalidationinterfacequeue()
-        return sum(int(told) for told in SIGNATURES_TOLD.findall(node.debug_log_path.read_text()))
+        return node.debug_log_path.read_text().count(LEDGER_CHANGED)
 
     def signatures_found(self, node):
         """How many signatures made with a state the node has verified in refused transactions."""
@@ -573,17 +574,17 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         # Refused as conflicts with the payment in the mempool, and then as spends of what a
         # block has spent. The script of the post-quantum input is run for each, and its
         # signature verified for the first: after that it is known to have passed.
-        told = self.signatures_told(node)
+        recorded = self.ledger_changes(node)
         assert_equal(sent(variant(number) for number in range(1000, 1040)), (40, 1, 40))
-        # The wallets are told of it once, whatever they hold: what a wallet does follows the
+        # It is recorded once, whatever the wallets hold: what a wallet does follows the
         # signatures that were made, and not the transactions that anyone makes around one
-        assert_equal(self.signatures_told(node) - told, 1)
+        assert_equal(self.ledger_changes(node) - recorded, 1)
         self.generate(node, 1, sync_fun=self.no_op)
         assert_equal(sent(variant(number) for number in range(2000, 2040)), (40, 0, 40))
-        # and once more after a block, for a wallet that could not use it when it came
-        assert_equal(self.signatures_told(node) - told, 2)
+        # and a block changes nothing in that: what was recorded stays, and nothing is new
+        assert_equal(self.ledger_changes(node) - recorded, 1)
         assert peer.is_connected
-        # The wallet was told of its own signature twice, and wrote nothing down
+        # The wallet read of its own signature, and wrote nothing down
         info = wallet.pqgetwalletinfo()
         assert_equal((info["stateful_allowed"], self.reused(wallet)), (True, []))
         assert_equal(wallet.pqgetwalletinfo(True), records)

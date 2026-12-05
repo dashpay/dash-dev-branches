@@ -14,6 +14,7 @@
 #include <key_io.h>
 #include <policy/policy.h>
 #include <pow.h>
+#include <pqsig/ledger.h>
 #include <pqsig/pqscript.h>
 #include <pqsig/pqsig.h>
 #include <pqsig/retirement.h>
@@ -513,77 +514,158 @@ BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_b
 }
 
 namespace {
-struct SignatureListener final : CValidationInterface {
-    std::vector<uint256> told;
-    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override
+/** A signature as a node hands it on when it has verified it: made with this state of the key, for this message. */
+pqsig::VerifiedStatefulSignature VerifiedUnder(const ShrincsKey& key, uint64_t state, uint8_t message)
+{
+    pqsig::VerifiedStatefulSignature verified;
+    verified.pubkey = key.typed;
+    verified.message = uint256{message};
+    BOOST_REQUIRE(pqsig::SignTyped(pqsig::KEY_TYPE_SHRINCS, key.sk, state, std::array<uint8_t, 16>{}, verified.message, verified.signature));
+    verified.id = pqsig::SignatureId(verified.signature);
+    return verified;
+}
+
+/** The same signature as if it were under another key: the ledger verifies nothing, and reads the state from the signature. */
+pqsig::VerifiedStatefulSignature Under(pqsig::VerifiedStatefulSignature verified, uint32_t other_key)
+{
+    verified.pubkey.assign(49, 0);
+    verified.pubkey[0] = pqsig::KEY_TYPE_SHRINCS;
+    WriteLE32(verified.pubkey.data() + 1, other_key);
+    return verified;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(what_a_node_records_of_signatures_under_named_keys)
+{
+    // (keys of depth 4: their states 0 to 3 are read as those of a key of the wallet's depth)
+    const ShrincsKey named{MakeShrincsKey(1)}, stranger{MakeShrincsKey(2)};
+    pqsig::SignatureLedger ledger{/*k0=*/11, /*k1=*/12};
+    const size_t slots_at_start{ledger.TagSlots()};
+    BOOST_CHECK_EQUAL(slots_at_start, 4U * 8192U);
+
+    // Nothing is recorded under a key that nobody names
+    BOOST_CHECK(!ledger.Note(VerifiedUnder(named, 0, 1)));
+    ledger.Name({named.typed});
+    BOOST_CHECK(!ledger.Note(VerifiedUnder(stranger, 0, 1)));
+    BOOST_CHECK_EQUAL(ledger.Entries(), 0U);
+
+    // The first message for a key and state
+    const auto first{VerifiedUnder(named, 0, 1)};
+    BOOST_CHECK(ledger.Note(first));
+    auto entries{ledger.Since(0)};
+    BOOST_REQUIRE_EQUAL(entries.size(), 1U);
+    BOOST_CHECK(entries[0].pubkey == named.typed && entries[0].state == 0 && entries[0].message == first.message &&
+                entries[0].signature_id == first.id && !entries[0].second && entries[0].sequence == 1);
+    // The same signature again, and another signature for the same message, change nothing
+    BOOST_CHECK(!ledger.Note(first));
+    auto signed_again{first};
+    signed_again.id = uint256{77};
+    BOOST_CHECK(!ledger.Note(signed_again));
+    // A second message with the same state is the whole fact; a third adds nothing
+    const auto second{VerifiedUnder(named, 0, 2)};
+    BOOST_CHECK(ledger.Note(second));
+    BOOST_CHECK(!ledger.Note(second));
+    BOOST_CHECK(!ledger.Note(VerifiedUnder(named, 0, 3)));
+    BOOST_CHECK(!ledger.Note(first));
+    // Another state of the key
+    BOOST_CHECK(ledger.Note(VerifiedUnder(named, 3, 1)));
+    entries = ledger.Since(1);
+    BOOST_REQUIRE_EQUAL(entries.size(), 2U);
+    BOOST_CHECK(entries[0].state == 0 && entries[0].second && entries[0].message == second.message && entries[0].sequence == 2);
+    BOOST_CHECK(entries[1].state == 3 && !entries[1].second && entries[1].sequence == 3);
+    BOOST_CHECK(ledger.Since(3).empty());
+    // A signature whose state is not read as the wallet's key structure has it (the last one
+    // of this short key, and one made without a state) is not recorded
+    BOOST_CHECK(!ledger.Note(VerifiedUnder(named, 4, 1)));
+    pqsig::VerifiedStatefulSignature stateless{first};
+    BOOST_REQUIRE(pqsig::SignTyped(pqsig::KEY_TYPE_SHRINCS, named.sk, std::nullopt, std::array<uint8_t, 16>{}, stateless.message, stateless.signature));
+    BOOST_CHECK(!ledger.Note(stateless));
+    BOOST_CHECK_EQUAL(ledger.Entries(), 3U);
+
+    // The names are exact, however many there are: of 100,000 named keys each is known, and
+    // of 100,000 others none is taken for one. The table of tags is at most half full.
+    constexpr uint32_t MANY{100'000};
+    std::vector<std::vector<uint8_t>> many;
+    for (uint32_t i = 0; i < MANY; ++i) many.push_back(Under(first, i).pubkey);
+    ledger.Name(many);
+    BOOST_CHECK_EQUAL(ledger.NamedKeys(), MANY + 1U);
+    BOOST_CHECK_GE(ledger.TagSlots(), 2U * (MANY + 1));
+    BOOST_CHECK_LE(ledger.TagSlots(), 8U * (MANY + 1));
+    for (uint32_t i = MANY; i < 2 * MANY; ++i) BOOST_REQUIRE(!ledger.Note(Under(first, i)));
+    BOOST_CHECK_EQUAL(ledger.Entries(), 3U);
+    for (uint32_t i = 0; i < MANY; i += 997) BOOST_REQUIRE(ledger.Note(Under(first, i)));
+    BOOST_CHECK_EQUAL(ledger.Entries(), 3U + (MANY + 996) / 997);
+    BOOST_CHECK_EQUAL(ledger.Since(3).size(), (MANY + 996) / 997);
+
+    // A key that two wallets named stays until both have taken the name back; then what was
+    // recorded under it goes, and nothing is recorded under it any more
+    ledger.Name({named.typed});
+    ledger.Unname({named.typed});
+    BOOST_CHECK_EQUAL(ledger.Since(0).size(), 3U + (MANY + 996) / 997);
+    ledger.Unname({named.typed});
+    BOOST_CHECK_EQUAL(ledger.Since(0).size(), (MANY + 996) / 997);
+    BOOST_CHECK(!ledger.Note(first));
+    ledger.Unname({named.typed});
+    ledger.Unname(many);
+    BOOST_CHECK_EQUAL(ledger.NamedKeys(), 0U);
+    BOOST_CHECK_EQUAL(ledger.Entries(), 0U);
+    for (uint32_t i = 0; i < MANY; i += 997) BOOST_REQUIRE(!ledger.Note(Under(first, i)));
+    // Named again, a key starts with nothing
+    ledger.Name({named.typed});
+    BOOST_CHECK(ledger.Note(second));
+    entries = ledger.Since(0);
+    BOOST_REQUIRE_EQUAL(entries.size(), 1U);
+    BOOST_CHECK(!entries[0].second && entries[0].message == second.message);
+}
+
+namespace {
+struct LedgerReader final : CValidationInterface {
+    int notices{0};
+    uint64_t read_up_to{0};
+    std::vector<pqsig::LedgerEntry> read;
+    void PQSignatureLedgerChanged() override
     {
-        for (const auto& signature : verified) told.push_back(signature.id);
+        ++notices;
+        for (auto& entry : GetMainSignals().PQSignatureLedgerSince(read_up_to)) {
+            read_up_to = entry.sequence;
+            read.push_back(std::move(entry));
+        }
     }
 };
 } // namespace
 
-BOOST_FIXTURE_TEST_CASE(a_verified_signature_is_told_once_between_two_blocks, TestChain100Setup)
+BOOST_FIXTURE_TEST_CASE(a_listener_reads_what_was_recorded_however_long_it_was_busy, TestChain100Setup)
 {
-    const auto verified{[](uint8_t which) {
-        pqsig::VerifiedStatefulSignature signature;
-        signature.pubkey.assign(49, which);
-        signature.signature.assign(548, which);
-        signature.id = pqsig::SignatureId(signature.signature);
-        return std::vector<pqsig::VerifiedStatefulSignature>{signature};
-    }};
-    const auto first{std::make_shared<SignatureListener>()};
-    RegisterSharedValidationInterface(first);
-    // Of a signature under a key that no listener has asked to hear of nothing is queued,
-    // whoever sends it and however many of them he has
-    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    for (uint8_t which = 3; which < 250; ++which) GetMainSignals().PQStatefulSignaturesVerified(verified(which));
+    const ShrincsKey key{MakeShrincsKey(3)};
+    const auto first{VerifiedUnder(key, 0, 1)};
+    const auto reader{std::make_shared<LedgerReader>()};
+    RegisterSharedValidationInterface(reader);
+    // Of signatures under keys that nobody names nothing is recorded and nobody is told,
+    // whoever sends them and however many of them he has
+    for (uint32_t i = 0; i < 5000; ++i) GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)});
     SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(first->told.size(), 0U);
-    GetMainSignals().WatchPQStatefulKeys({std::vector<unsigned char>(49, 1), std::vector<unsigned char>(49, 2)});
-    // One signature, in however many refused transactions the node finds it
-    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    GetMainSignals().PQStatefulSignaturesVerified(verified(2));
-    for (uint8_t which = 3; which < 250; ++which) GetMainSignals().PQStatefulSignaturesVerified(verified(which));
+    BOOST_CHECK_EQUAL(reader->notices, 0);
+
+    constexpr uint32_t KEYS{3 * 4096};
+    std::vector<std::vector<uint8_t>> keys{key.typed};
+    for (uint32_t i = 0; i < KEYS; ++i) keys.push_back(Under(first, i).pubkey);
+    GetMainSignals().NamePQStatefulKeys(keys);
+    // One signature, in however many refused transactions the node finds it: one notice
+    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified({first});
     SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(first->told.size(), 2U);
-    BOOST_CHECK(first->told.at(0) != first->told.at(1));
+    BOOST_CHECK_EQUAL(reader->notices, 1);
+    BOOST_CHECK_EQUAL(reader->read.size(), 1U);
 
-    // A listener that comes later was told nothing: it is told when the signature comes again
-    const auto second{std::make_shared<SignatureListener>()};
-    RegisterSharedValidationInterface(second);
-    for (int i = 0; i < 3; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(second->told.size(), 1U);
-    BOOST_CHECK_EQUAL(first->told.size(), 3U);
-
-    // And after a block every listener is told again, once: one that could not use it when it
-    // came (a wallet that was still being loaded) can now
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    for (int i = 0; i < 3; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(second->told.size(), 2U);
-    BOOST_CHECK_EQUAL(first->told.size(), 4U);
-
-    UnregisterSharedValidationInterface(first);
-    UnregisterSharedValidationInterface(second);
-}
-
-BOOST_FIXTURE_TEST_CASE(no_more_signatures_wait_to_be_told_than_the_bound, TestChain100Setup)
-{
-    // While a listener is busy nothing leaves the queue. What waits there has a bound that
-    // does not depend on what is sent: signatures under one watched key, each another one
-    const std::vector<unsigned char> key(49, 7);
-    GetMainSignals().WatchPQStatefulKeys({key});
-    const auto slow{std::make_shared<SignatureListener>()};
-    RegisterSharedValidationInterface(slow);
+    // While a listener is busy, what is verified is recorded all the same, and no more than
+    // one notice waits whatever comes. Three times as many new signatures as any earlier bound
+    // of this channel: when the listener is free again it reads every one of them.
     std::promise<void> release;
     std::promise<void> entered;
-    // The queue of the other notifications is not what is held up: this one is, by its first entry
     struct Blocker final : CValidationInterface {
         std::shared_future<void> wait;
         std::promise<void>* entered;
         bool first{true};
-        void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>&) override
+        void PQSignatureLedgerChanged() override
         {
             if (!std::exchange(first, false)) return;
             entered->set_value();
@@ -594,27 +676,27 @@ BOOST_FIXTURE_TEST_CASE(no_more_signatures_wait_to_be_told_than_the_bound, TestC
     blocker->wait = release.get_future().share();
     blocker->entered = &entered;
     RegisterSharedValidationInterface(blocker);
-    const auto signature{[&](uint32_t which) {
-        pqsig::VerifiedStatefulSignature made;
-        made.pubkey = key;
-        made.signature.assign(548, 0);
-        WriteLE32(made.signature.data(), which);
-        made.id = pqsig::SignatureId(made.signature);
-        return std::vector<pqsig::VerifiedStatefulSignature>{made};
-    }};
-    GetMainSignals().PQStatefulSignaturesVerified(signature(0));
+    GetMainSignals().PQStatefulSignaturesVerified({VerifiedUnder(key, 1, 1)});
     entered.get_future().wait();
-    constexpr uint32_t SENT{3 * 4096};
-    for (uint32_t which = 1; which <= SENT; ++which) GetMainSignals().PQStatefulSignaturesVerified(signature(which));
+    for (uint32_t i = 0; i < KEYS; ++i) GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)});
     release.set_value();
     SyncWithPQSignaturesQueue();
-    // The first, which was being told, and no more than 4,096 that waited behind it
-    BOOST_CHECK_EQUAL(slow->told.size(), 4096U);
-    // One that found no room was not marked as told: it is taken when it is sent again
-    GetMainSignals().PQStatefulSignaturesVerified(signature(SENT));
+    BOOST_CHECK_EQUAL(reader->read.size(), 2U + KEYS);
+    BOOST_CHECK_LE(reader->notices, 3);
+
+    // A listener that comes later, and one after a block, reads the same from the start:
+    // nothing was held for anyone, and nothing was dropped
+    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    BOOST_CHECK_EQUAL(GetMainSignals().PQSignatureLedgerSince(0).size(), 2U + KEYS);
+    // What a peer sends again changes nothing and tells nobody
+    const int notices_before{reader->notices};
+    for (uint32_t i = 0; i < KEYS; i += 7) GetMainSignals().PQStatefulSignaturesVerified({Under(first, i)});
     SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(slow->told.size(), 4097U);
-    UnregisterSharedValidationInterface(slow);
+    BOOST_CHECK_EQUAL(reader->notices, notices_before);
+
+    GetMainSignals().UnnamePQStatefulKeys(keys);
+    BOOST_CHECK(GetMainSignals().PQSignatureLedgerSince(0).empty());
+    UnregisterSharedValidationInterface(reader);
     UnregisterSharedValidationInterface(blocker);
 }
 

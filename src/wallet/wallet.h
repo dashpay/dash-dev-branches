@@ -548,6 +548,8 @@ private:
     // The keys of the post-quantum addresses. Kept apart from m_spk_managers, whose members
     // are all descriptors in a descriptor wallet, and reached through m_cached_spks like them.
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
+    //! How far this wallet has read what the node recorded of signatures under named keys
+    uint64_t m_pq_ledger_sequence GUARDED_BY(cs_wallet){0};
     //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
     //! of them: all of them once the wallet is loaded.
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
@@ -945,7 +947,16 @@ public:
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress);
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
-    void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override;
+    void pqSignatureLedgerChanged() override;
+    /**
+     * Reads what the node has recorded, since this wallet read last, of signatures made with
+     * a state under the keys that wallets named to it, and compares it with what this wallet
+     * signed. When the node says that there is something new, when the wallet is loaded, and
+     * before it is unloaded.
+     */
+    void ReadPQSignatureLedger();
+    /** Reads it once more and takes back the names of this wallet's keys: the wallet is being unloaded. */
+    void LeavePQSignatureLedger();
     /**
      * The height a scan has to start at, or before, for the post-quantum keys that were made
      * after the wallet was allowed to sign with a state to sign with one; nullopt if no key

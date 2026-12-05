@@ -8,6 +8,7 @@
 #include <hash.h>
 #include <key.h>
 #include <policy/policy.h>
+#include <pqsig/ledger.h>
 #include <pqsig/pqscript.h>
 #include <pqsig/pqsig.h>
 #include <pqsig/shrincs.h>
@@ -87,6 +88,7 @@ protected:
             verified.pubkey.insert(verified.pubkey.end(), pubkey.begin(), pubkey.end());
             verified.signature.assign(sig.begin(), sig.end());
             verified.id = pqsig::SignatureId(sig);
+            verified.message = sighash;
             m_verified.push_back(std::move(verified));
         }
         return true;
@@ -95,6 +97,14 @@ protected:
 private:
     std::vector<pqsig::VerifiedStatefulSignature>& m_verified;
 };
+
+/** What a node records of a signature it verified, when it is the first for its key and state (pqsig::SignatureLedger). */
+std::optional<pqsig::LedgerEntry> AsRecorded(const pqsig::VerifiedStatefulSignature& verified)
+{
+    const auto state{shrincs::StateCounterFromSignature(verified.signature, pqsig::SignatureLedger::SHAPE, pqsig::SignatureLedger::DEPTH)};
+    if (!state) return std::nullopt;
+    return pqsig::LedgerEntry{verified.pubkey, *state, verified.message, verified.id, /*second=*/false, /*sequence=*/0};
+}
 
 std::vector<pqsig::VerifiedStatefulSignature> VerifiedByNode(const CMutableTransaction& tx, std::vector<CTxOut> spent)
 {
@@ -310,7 +320,9 @@ struct TestWallet {
     size_t ObserveRefused(const CTxDestination& dest, const CMutableTransaction& tx)
     {
         const auto verified{VerifiedByNode(tx, {CTxOut{COIN, GetScriptForDestination(dest)}})};
-        for (const auto& seen : verified) man.ObserveVerifiedSignature(seen);
+        for (const auto& seen : verified) {
+            if (const auto recorded{AsRecorded(seen)}) man.ObserveVerifiedSignature(*recorded);
+        }
         return verified.size();
     }
 
@@ -472,7 +484,9 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
     w.NewAddress(PQAddressType::SHRINCS);
     w.NewAddress(PQAddressType::SLHDSA);
     std::set<pqsig::TypedPubKey> named;
-    w.man.SetKeyWatcher([&named](const std::vector<pqsig::TypedPubKey>& keys) { named.insert(keys.begin(), keys.end()); });
+    w.man.SetKeyNamer([&named](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
+        for (const auto& key : keys) BOOST_CHECK_EQUAL(name ? named.insert(key).second : named.erase(key) == 1, true);
+    });
     // The one handed out and the ones that are ready; no key of the other type
     BOOST_CHECK_EQUAL(named.size(), 1U + TEST_KEYPOOL);
     for (const auto& key : named) BOOST_CHECK_EQUAL(key.front(), pqsig::KEY_TYPE_SHRINCS);
@@ -482,8 +496,16 @@ BOOST_AUTO_TEST_CASE(the_wallet_names_its_stateful_keys_to_whoever_watches)
     // A wallet that is opened names the same keys
     TestWallet again{m_node.chain.get(), 3, false, w.Records(), w.permit_dir};
     std::set<pqsig::TypedPubKey> named_again;
-    again.man.SetKeyWatcher([&named_again](const std::vector<pqsig::TypedPubKey>& keys) { named_again.insert(keys.begin(), keys.end()); });
+    again.man.SetKeyNamer([&named_again](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
+        for (const auto& key : keys) BOOST_CHECK_EQUAL(name ? named_again.insert(key).second : named_again.erase(key) == 1, true);
+    });
     BOOST_CHECK(named_again == named);
+    // And takes every name back when it is unloaded, each once
+    again.man.UnnameKeys();
+    BOOST_CHECK(named_again.empty());
+    again.man.UnnameKeys();
+    w.man.UnnameKeys();
+    BOOST_CHECK(named.empty());
 }
 
 BOOST_AUTO_TEST_CASE(stateless_unless_asked)
@@ -1468,7 +1490,7 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
         const Spend from_other{other.man, other_dest, 3};
         const auto verified{VerifiedByNode(from_other.tx, {CTxOut{COIN, GetScriptForDestination(other_dest)}})};
         BOOST_REQUIRE_EQUAL(verified.size(), 1U);
-        BOOST_CHECK(!a.man.ObserveVerifiedSignature(verified[0]));
+        BOOST_CHECK(!a.man.ObserveVerifiedSignature(AsRecorded(verified[0]).value()));
         BOOST_CHECK(a.Records() == untouched);
     }
 
@@ -1527,7 +1549,7 @@ BOOST_AUTO_TEST_CASE(a_second_signer_that_spends_what_the_wallet_does_not_have)
     const auto observe{[&](const CMutableTransaction& tx, const CTxOut& far_as_known) {
         const auto verified{VerifiedByNode(tx, {far_as_known, shared_output})};
         bool of_this_wallet{false};
-        for (const auto& seen : verified) of_this_wallet |= a.man.ObserveVerifiedSignature(seen);
+        for (const auto& seen : verified) of_this_wallet |= a.man.ObserveVerifiedSignature(AsRecorded(seen).value());
         return of_this_wallet;
     }};
     // The input may carry a signature made with a state, so the node runs its script. Against

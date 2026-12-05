@@ -531,7 +531,7 @@ void PQScriptPubKeyMan::IndexEntry(const KeyId& id, const Entry& entry)
     m_scripts.insert_or_assign(entry.script, id);
     if (!entry.record.shrincs.empty()) m_typed_keys[entry.record.shrincs] = id;
     if (!entry.record.slhdsa.empty()) m_typed_keys[entry.record.slhdsa] = id;
-    if (!entry.record.shrincs.empty() && m_key_watcher) m_key_watcher({entry.record.shrincs});
+    if (!entry.record.shrincs.empty()) NameKey(id, entry.record.shrincs);
     if (!entry.record.ecdsa.empty()) m_ecdsa_keys[CPubKey{entry.record.ecdsa}.GetID()] = id;
 }
 
@@ -1242,32 +1242,32 @@ void PQScriptPubKeyMan::ObserveSpend(WalletBatch& batch, const CScript& spent_sc
     }
 }
 
-bool PQScriptPubKeyMan::ObserveVerifiedSignature(const pqsig::VerifiedStatefulSignature& seen)
+bool PQScriptPubKeyMan::ObserveVerifiedSignature(const pqsig::LedgerEntry& seen)
 {
     LOCK(m_wallet_mutex);
     if (!m_load_committed) return false;
-    // Up to here every wallet does the same for every signature, its own or not
     const auto it = m_typed_keys.find(seen.pubkey);
     if (it == m_typed_keys.end()) return false;
     const KeyId id{it->second};
     if (m_entries.at(id).record.shrincs != seen.pubkey) return false;
-    const auto state = shrincs::StateCounterFromSignature(seen.signature, shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH);
-    if (!state) return true;
     // Of a key that is known to have signed twice there is nothing more to learn
     if (const auto state_it = m_states.find(id); state_it != m_states.end() && state_it->second.reused) return true;
-    // One that this wallet made, or has seen before, is known by its name: nothing is
-    // computed and nothing written for it, however often it is sent
-    if (const auto own_it = m_own_signature_ids.find({id, *state}); own_it != m_own_signature_ids.end() && own_it->second == seen.id) return true;
+    // What this wallet signed, or has seen before, costs a comparison and nothing is written
     if (const auto used_it = m_used.find(id); used_it != m_used.end()) {
-        const auto state_it = used_it->second.find(*state);
-        if (state_it != used_it->second.end() && state_it->second.kind == PQUsedState::SEEN && state_it->second.hash == seen.id) return true;
+        const auto state_it = used_it->second.find(seen.state);
+        if (state_it != used_it->second.end()) {
+            const PQUsedState& used{state_it->second};
+            if (used.kind == PQUsedState::SIGNED_HERE && used.hash == seen.message) return true;
+            if (used.kind == PQUsedState::SEEN && used.hash == seen.signature_id) return true;
+        }
     }
     WalletBatch batch(m_storage.GetDatabase());
-    NoteSignature(batch, id, *state, seen.signature, seen.id);
+    NoteSignature(batch, id, seen.state, {}, seen.signature_id, &seen.message);
     return true;
 }
 
-void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature, const uint256& signature_id)
+void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint64_t state, Span<const unsigned char> signature, const uint256& signature_id,
+                                      const uint256* verified_message)
 {
     const pqsig::TypedPubKey& pubkey{m_entries.at(id).record.shrincs};
     auto& known{m_used[id]};
@@ -1293,10 +1293,14 @@ void PQScriptPubKeyMan::NoteSignature(WalletBatch& batch, const KeyId& id, uint6
         return;
     }
     bool same;
-    if (used_it->second.kind == PQUsedState::SIGNED_HERE) {
-        // On record is the message this wallet signed with the state. The signature it made is
-        // known by its name from the signing, or from the first time it was seen: a signature
-        // with another name is verified for the message, once.
+    if (used_it->second.kind == PQUsedState::SIGNED_HERE && verified_message != nullptr) {
+        // On record is the message this wallet signed with the state, and a node has verified
+        // the signature for the message it gives: the two are compared.
+        same = used_it->second.hash == *verified_message;
+    } else if (used_it->second.kind == PQUsedState::SIGNED_HERE) {
+        // The signature is of a spend that a block or the mempool holds, and the wallet made
+        // it or not. The one it made is known by its name from the signing, or from the first
+        // time it was seen: a signature with another name is verified for the message, once.
         const auto own_it = m_own_signature_ids.find({id, state});
         same = own_it != m_own_signature_ids.end() && own_it->second == signature_id;
         if (!same) {
@@ -1321,6 +1325,10 @@ bool PQScriptPubKeyMan::SetReused(WalletBatch& batch, const KeyId& id, const std
     batch.WritePQState(static_cast<uint8_t>(id.first), id.second, key_state);
     LogPrintf("PQScriptPubKeyMan: %s\n", message);
     m_alerts.push_back(message);
+    // There is nothing more to learn of this key
+    if (const auto entry_it = m_entries.find(id); entry_it != m_entries.end() && m_key_namer && m_named_keys.erase(entry_it->second.record.shrincs) > 0) {
+        m_key_namer({entry_it->second.record.shrincs}, /*name=*/false);
+    }
     return true;
 }
 
@@ -1572,16 +1580,34 @@ std::vector<PQScriptPubKeyMan::AddressInfo> PQScriptPubKeyMan::ListAddresses() c
     return out;
 }
 
-void PQScriptPubKeyMan::SetKeyWatcher(std::function<void(const std::vector<pqsig::TypedPubKey>&)> watcher)
+void PQScriptPubKeyMan::SetKeyNamer(std::function<void(const std::vector<pqsig::TypedPubKey>&, bool)> namer)
 {
     LOCK(m_wallet_mutex);
-    m_key_watcher = std::move(watcher);
-    if (!m_key_watcher) return;
-    std::vector<pqsig::TypedPubKey> keys;
+    m_key_namer = std::move(namer);
     for (const auto& [id, entry] : m_entries) {
-        if (!entry.record.shrincs.empty()) keys.push_back(entry.record.shrincs);
+        if (!entry.record.shrincs.empty()) NameKey(id, entry.record.shrincs);
     }
-    if (!keys.empty()) m_key_watcher(keys);
+}
+
+void PQScriptPubKeyMan::NameKey(const KeyId& id, const pqsig::TypedPubKey& pubkey)
+{
+    if (!m_key_namer) return;
+    if (const auto state_it = m_states.find(id); state_it != m_states.end() && state_it->second.reused) return;
+    if (m_named_keys.insert(pubkey).second) m_key_namer({pubkey}, /*name=*/true);
+}
+
+void PQScriptPubKeyMan::UnnameKeys()
+{
+    LOCK(m_wallet_mutex);
+    if (m_key_namer && !m_named_keys.empty()) m_key_namer({m_named_keys.begin(), m_named_keys.end()}, /*name=*/false);
+    m_named_keys.clear();
+    m_key_namer = nullptr;
+}
+
+bool PQScriptPubKeyMan::IsLoadCommitted() const
+{
+    LOCK(m_wallet_mutex);
+    return m_load_committed;
 }
 
 void PQScriptPubKeyMan::SetChainPosition(std::function<std::optional<std::pair<int, uint256>>()> position)

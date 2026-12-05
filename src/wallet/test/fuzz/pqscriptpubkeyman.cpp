@@ -102,11 +102,14 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
         man.NotePaymentInBlock(info.script, provider.ConsumeIntegralInRange<int>(0, 1000));
     }
     {
-        // What a node says it verified, under a key that may be one of the wallet's
-        pqsig::VerifiedStatefulSignature seen;
+        // What a node says it recorded, under a key that may be one of the wallet's
+        pqsig::LedgerEntry seen;
         seen.pubkey = ConsumeRandomLengthByteVector(provider, 40);
-        seen.signature = ConsumeRandomLengthByteVector(provider, 600);
-        seen.id = pqsig::SignatureId(seen.signature);
+        seen.state = provider.ConsumeIntegralInRange<uint64_t>(0, 300);
+        seen.message = ConsumeUInt256(provider);
+        seen.signature_id = ConsumeUInt256(provider);
+        seen.second = provider.ConsumeBool();
+        seen.sequence = provider.ConsumeIntegral<uint64_t>();
         (void)man.ObserveVerifiedSignature(seen);
     }
     (void)man.KeyScheme();

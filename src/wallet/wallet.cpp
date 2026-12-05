@@ -206,6 +206,7 @@ bool RemoveWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet
     interfaces::Chain& chain = wallet->chain();
     std::string name = wallet->GetName();
     WITH_LOCK(wallet->cs_wallet, wallet->WriteBestBlock());
+    wallet->LeavePQSignatureLedger();
 
     // Unregister with the validation interface which also drops shared pointers.
     wallet->m_chain_notifications_handler.reset();
@@ -1824,15 +1825,31 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcce
     }
 }
 
-void CWallet::pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified)
+void CWallet::pqSignatureLedgerChanged()
+{
+    ReadPQSignatureLedger();
+}
+
+void CWallet::ReadPQSignatureLedger()
 {
     // The payment of a second signer with this wallet's keys looks like this when ours came
     // first: it is refused, and is in no mempool and no block the wallet is shown. The node
-    // has verified these signatures, for every node alike; the wallet compares each with what
-    // it signed with that key and state, and verifies nothing that anyone can make.
+    // has verified its signatures, for every node alike, and recorded for which message each
+    // verified; the wallet compares that with what it signed with that key and state, and
+    // verifies nothing. However long the wallet was busy, what the node recorded is there.
     LOCK(cs_wallet);
-    if (!m_pq_spk_man) return;
-    for (const auto& seen : verified) m_pq_spk_man->ObserveVerifiedSignature(seen);
+    if (!m_pq_spk_man || !HaveChain() || !m_pq_spk_man->IsLoadCommitted()) return;
+    for (const auto& seen : chain().pqSignatureLedgerSince(m_pq_ledger_sequence)) {
+        m_pq_spk_man->ObserveVerifiedSignature(seen);
+        m_pq_ledger_sequence = seen.sequence;
+    }
+}
+
+void CWallet::LeavePQSignatureLedger()
+{
+    ReadPQSignatureLedger();
+    LOCK(cs_wallet);
+    if (m_pq_spk_man) m_pq_spk_man->UnnameKeys();
 }
 
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {
@@ -4127,6 +4144,7 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
     NotifyWalletLoading(context, walletInstance);
 
     if (chain && !AttachChain(walletInstance, *chain, rescan_required, error, warnings)) {
+        walletInstance->LeavePQSignatureLedger();
         walletInstance->m_chain_notifications_handler.reset(); // Reset this pointer so that the wallet will actually be unloaded
         return nullptr;
     }
@@ -4339,6 +4357,9 @@ void CWallet::postInitProcess()
     // Add wallet transactions that aren't already in a block to mempool
     // Do this here as mempool requires genesis block to be loaded
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
+
+    // What the node recorded of this wallet's keys before the wallet could compare it
+    ReadPQSignatureLedger();
 
     // Update wallet transactions with current mempool transactions.
     LOCK(cs_wallet);
@@ -5443,9 +5464,9 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
                 return take(candidate);
             });
         });
-    // The node tells of verified signatures under the keys a wallet has made known to it
-    m_pq_spk_man->SetKeyWatcher([this](const std::vector<pqsig::TypedPubKey>& keys) {
-        if (HaveChain()) chain().pqWatchStatefulKeys(keys);
+    // The node records what it verifies of signatures under the keys a wallet has named to it
+    m_pq_spk_man->SetKeyNamer([this](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
+        if (HaveChain()) chain().pqNameStatefulKeys(keys, name);
     });
     m_pq_spk_man->SetChainPosition([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::optional<std::pair<int, uint256>> {
         if (!HaveChain() || m_last_block_processed_height < 0) return std::nullopt;

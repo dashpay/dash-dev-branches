@@ -43,7 +43,7 @@ namespace node {
 struct NodeContext;
 } // namespace node
 namespace pqsig {
-struct VerifiedStatefulSignature;
+struct LedgerEntry;
 } // namespace pqsig
 
 typedef std::shared_ptr<const CTransaction> CTransactionRef;
@@ -252,9 +252,14 @@ public:
     //! mempool transaction it spends from, is one that the retirement makes invalid.
     virtual bool leavesMempoolAtEcdsaRetirement(const uint256& txid) = 0;
 
-    //! Asks the node to tell of verified signatures under these typed SHRINCS public keys
-    //! (Notifications::pqStatefulSignaturesVerified). It tells of no others.
-    virtual void pqWatchStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys) = 0;
+    //! Names these typed SHRINCS public keys to the node, or takes names back that this
+    //! wallet gave. The node records what it verifies of signatures made with a state under
+    //! named keys (pqsig::SignatureLedger), and of no others.
+    virtual void pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) = 0;
+
+    //! What the node has recorded so after this sequence number, in its order
+    //! (Notifications::pqSignatureLedgerChanged).
+    virtual std::vector<pqsig::LedgerEntry> pqSignatureLedgerSince(uint64_t sequence) = 0;
 
     //! Whether the node refuses the transaction now because ECDSA is retired and an input of
     //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
@@ -365,13 +370,12 @@ public:
         virtual ~Notifications() {}
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
-        //! SHRINCS signatures made with a state that the node verified, each under the key
-        //! named with it, in a transaction that it refused for something other than its
-        //! scripts. The node does this for every such transaction, whatever wallets are
-        //! loaded and whatever they hold, and tells every wallet the same, one signature once
-        //! between two blocks. Called on a background thread and not in order with the other
-        //! notifications.
-        virtual void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {}
+        //! The node has recorded something new of the signatures made with a state under keys
+        //! that a wallet named (Chain::pqSignatureLedgerSince). It verified them in a
+        //! transaction that it refused for something other than its scripts, which it does for
+        //! every such transaction, whatever wallets are loaded and whatever they hold. Called
+        //! on a background thread and not in order with the other notifications.
+        virtual void pqSignatureLedgerChanged() {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}
         virtual void updatedBlockTip() {}

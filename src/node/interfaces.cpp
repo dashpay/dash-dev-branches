@@ -1378,9 +1378,9 @@ public:
     {
         m_notifications->transactionRemovedFromMempool(tx, reason);
     }
-    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override
+    void PQSignatureLedgerChanged() override
     {
-        m_notifications->pqStatefulSignaturesVerified(verified);
+        m_notifications->pqSignatureLedgerChanged();
     }
     void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* index) override
     {
@@ -1643,9 +1643,17 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->LeavesAtEcdsaRetirement(txid);
     }
-    void pqWatchStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys) override
+    void pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) override
     {
-        GetMainSignals().WatchPQStatefulKeys(typed_pubkeys);
+        if (name) {
+            GetMainSignals().NamePQStatefulKeys(typed_pubkeys);
+        } else {
+            GetMainSignals().UnnamePQStatefulKeys(typed_pubkeys);
+        }
+    }
+    std::vector<pqsig::LedgerEntry> pqSignatureLedgerSince(uint64_t sequence) override
+    {
+        return GetMainSignals().PQSignatureLedgerSince(sequence);
     }
     bool refusedForEcdsaRetirement(const CTransactionRef& tx) override
     {

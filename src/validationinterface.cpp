@@ -8,19 +8,15 @@
 #include <attributes.h>
 #include <chain.h>
 #include <consensus/validation.h>
-#include <crypto/siphash.h>
 #include <logging.h>
-#include <pqsig/pqsig.h>
+#include <pqsig/ledger.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <random.h>
 #include <scheduler.h>
-#include <span.h>
 
-#include <array>
-#include <deque>
+#include <atomic>
 #include <future>
-#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -52,65 +48,22 @@ public:
     // but must ensure all callbacks happen in-order, so we end up creating
     // our own queue here :(
     SingleThreadedSchedulerClient m_schedulerClient;
-    //! For PQStatefulSignaturesVerified alone. What a peer sends that the node refuses can be
-    //! made in any number at no cost, and the connection of blocks waits for m_schedulerClient
-    //! to be nearly empty (LimitValidationInterfaceQueue): it must not wait for these.
+    //! For PQSignatureLedgerChanged alone. A listener that holds its lock keeps the notice
+    //! waiting, and the connection of blocks waits for m_schedulerClient to be nearly empty
+    //! (LimitValidationInterfaceQueue): it must not wait for this.
     SingleThreadedSchedulerClient m_pq_signatures_client;
-    Mutex m_pq_signatures_mutex;
-    //! The signatures (by pqsig::SignatureId) that were queued in m_pq_signatures_client since
-    //! the last block was connected or an interface was registered: the last
-    //! MAX_PQ_SIGNATURES_TOLD of them
-    std::set<uint256> m_pq_signatures_told GUARDED_BY(m_pq_signatures_mutex);
-    std::deque<uint256> m_pq_signatures_told_order GUARDED_BY(m_pq_signatures_mutex);
-    static constexpr size_t MAX_PQ_SIGNATURES_TOLD{4096};
-    //! How many signatures are in m_pq_signatures_client and have not reached the listeners.
-    //! No more than MAX_PQ_SIGNATURES_QUEUED wait there, whatever is sent to the node.
-    size_t m_pq_signatures_queued GUARDED_BY(m_pq_signatures_mutex){0};
-    static constexpr size_t MAX_PQ_SIGNATURES_QUEUED{4096};
-    bool m_pq_signatures_dropped_logged GUARDED_BY(m_pq_signatures_mutex){false};
     /**
-     * The keys that the listeners have asked to hear of (CMainSignals::WatchPQStatefulKeys), as
-     * a filter of a fixed size with a salt of this process: three bits for a key. A signature
-     * under a key that nobody watches is not queued. Asking costs the same on every node and
-     * for every key: two keyed hashes of the key and three bits read, with no early way out,
-     * whether the filter holds a million keys or none. A key that was added stays; a few
-     * keys that nobody added pass too, which costs their signatures a place in the queue
-     * and tells nobody anything.
+     * What this node has verified of the signatures made with a state under the keys that
+     * wallets named to it. It is here on every node from the start, with its table of tags
+     * and two random numbers of this process, and is asked for every such signature in the
+     * same way whether a wallet is loaded or not.
      */
-    static constexpr size_t PQ_WATCHED_KEYS_BITS{size_t{1} << 23};
-    std::vector<uint64_t> m_pq_watched_keys GUARDED_BY(m_pq_signatures_mutex) = std::vector<uint64_t>(PQ_WATCHED_KEYS_BITS / 64, 0);
-    const uint64_t m_pq_watched_k0{GetRand<uint64_t>()};
-    const uint64_t m_pq_watched_k1{GetRand<uint64_t>()};
-
-    std::array<size_t, 3> WatchedKeyBits(Span<const unsigned char> pubkey) const
-    {
-        const uint64_t first{CSipHasher{m_pq_watched_k0, m_pq_watched_k1}.Write(pubkey).Finalize()};
-        const uint64_t second{CSipHasher{m_pq_watched_k1, m_pq_watched_k0}.Write(pubkey).Finalize()};
-        constexpr uint64_t mask{PQ_WATCHED_KEYS_BITS - 1};
-        return {static_cast<size_t>(first & mask), static_cast<size_t>((first >> 32) & mask), static_cast<size_t>(second & mask)};
-    }
-
-    void WatchPQStatefulKey(Span<const unsigned char> pubkey) EXCLUSIVE_LOCKS_REQUIRED(m_pq_signatures_mutex)
-    {
-        for (const size_t bit : WatchedKeyBits(pubkey)) m_pq_watched_keys[bit / 64] |= uint64_t{1} << (bit % 64);
-    }
-
-    bool IsPQStatefulKeyWatched(Span<const unsigned char> pubkey) const EXCLUSIVE_LOCKS_REQUIRED(m_pq_signatures_mutex)
-    {
-        uint64_t all{1};
-        for (const size_t bit : WatchedKeyBits(pubkey)) all &= m_pq_watched_keys[bit / 64] >> (bit % 64);
-        return all != 0;
-    }
+    pqsig::SignatureLedger m_pq_ledger{GetRand<uint64_t>(), GetRand<uint64_t>()};
+    //! Whether a notice that the ledger has changed waits in m_pq_signatures_client. One is
+    //! enough for any number of changes: it carries nothing, and a listener reads the ledger.
+    std::atomic<bool> m_pq_notice_waiting{false};
 
     explicit MainSignalsImpl(CScheduler& scheduler LIFETIMEBOUND) : m_schedulerClient(scheduler), m_pq_signatures_client(scheduler) {}
-
-    void TellPQSignaturesAgain() EXCLUSIVE_LOCKS_REQUIRED(!m_pq_signatures_mutex)
-    {
-        LOCK(m_pq_signatures_mutex);
-        m_pq_signatures_told.clear();
-        m_pq_signatures_told_order.clear();
-        m_pq_signatures_dropped_logged = false;
-    }
 
     void Register(std::shared_ptr<CValidationInterface> callbacks) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
@@ -194,8 +147,6 @@ void RegisterSharedValidationInterface(std::shared_ptr<CValidationInterface> cal
     // Each connection captures the shared_ptr to ensure that each callback is
     // executed before the subscriber is destroyed. For more details see #18338.
     g_signals.m_internals->Register(std::move(callbacks));
-    // (it was told nothing yet)
-    g_signals.m_internals->TellPQSignaturesAgain();
 }
 
 void RegisterValidationInterface(CValidationInterface* callbacks)
@@ -307,66 +258,39 @@ void CMainSignals::TransactionRemovedFromMempool(const CTransactionRef& tx, MemP
                           RemovalReasonToString(reason));
 }
 
-void CMainSignals::WatchPQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
-    if (!m_internals) return;
-    LOCK(m_internals->m_pq_signatures_mutex);
-    for (const auto& pubkey : pubkeys) m_internals->WatchPQStatefulKey(pubkey);
-    // What was sent while a key was not watched yet is told when it is sent again
-    m_internals->m_pq_signatures_told.clear();
-    m_internals->m_pq_signatures_told_order.clear();
+void CMainSignals::NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
+    if (m_internals) m_internals->m_pq_ledger.Name(pubkeys);
 }
 
-void CMainSignals::PQStatefulSignaturesVerified(std::vector<pqsig::VerifiedStatefulSignature>&& verified) {
-    // What waits in this queue must not depend on what a peer sends: anyone can have valid
-    // signatures of his own keys in any number, and while a listener is busy (a wallet that
-    // holds its lock) nothing leaves the queue. So only a signature under a key that a
-    // listener watches is queued. Such a signature was made by a holder of that key, which a
-    // peer is not; he can send again what the holder made, and one signature is told once to
-    // those who are registered, until the next block: what is queued, and what a listener
-    // does, follows the signatures that were made under watched keys and not how often one is
-    // sent. A listener that could not use it when it came (a wallet that was still being
-    // loaded) is told when it is sent again after a block. The queue has a bound of its own on
-    // top, which only the holders of watched keys can reach.
-    auto fresh{std::make_shared<std::vector<pqsig::VerifiedStatefulSignature>>()};
-    size_t unwatched{0}, dropped{0};
-    {
-        LOCK(m_internals->m_pq_signatures_mutex);
-        for (auto& signature : verified) {
-            if (!m_internals->IsPQStatefulKeyWatched(signature.pubkey)) {
-                ++unwatched;
-                continue;
-            }
-            if (m_internals->m_pq_signatures_told.count(signature.id) > 0) continue;
-            if (m_internals->m_pq_signatures_queued + fresh->size() >= MainSignalsImpl::MAX_PQ_SIGNATURES_QUEUED) {
-                // Not marked as told: it is taken when it is sent again and there is room
-                ++dropped;
-                continue;
-            }
-            m_internals->m_pq_signatures_told.insert(signature.id);
-            m_internals->m_pq_signatures_told_order.push_back(signature.id);
-            if (m_internals->m_pq_signatures_told_order.size() > MainSignalsImpl::MAX_PQ_SIGNATURES_TOLD) {
-                m_internals->m_pq_signatures_told.erase(m_internals->m_pq_signatures_told_order.front());
-                m_internals->m_pq_signatures_told_order.pop_front();
-            }
-            fresh->push_back(std::move(signature));
-        }
-        m_internals->m_pq_signatures_queued += fresh->size();
-        if (dropped > 0 && !std::exchange(m_internals->m_pq_signatures_dropped_logged, true)) {
-            LogPrintf("%s: %u signatures under watched keys wait to be told; no more are queued until some have been\n", __func__, m_internals->m_pq_signatures_queued);
-        }
-    }
-    LogPrint(BCLog::VALIDATION, "%s: %u of %u signatures are told, %u are under keys nobody watches, the others were told since the last block\n", __func__,
-             fresh->size(), verified.size(), unwatched);
-    if (fresh->empty()) return;
-    m_internals->m_pq_signatures_client.AddToProcessQueue([fresh, this] {
-        m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQStatefulSignaturesVerified(*fresh); });
-        LOCK(m_internals->m_pq_signatures_mutex);
-        m_internals->m_pq_signatures_queued -= fresh->size();
+void CMainSignals::UnnamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys) {
+    if (m_internals) m_internals->m_pq_ledger.Unname(pubkeys);
+}
+
+std::vector<pqsig::LedgerEntry> CMainSignals::PQSignatureLedgerSince(uint64_t sequence) {
+    if (!m_internals) return {};
+    return m_internals->m_pq_ledger.Since(sequence);
+}
+
+void CMainSignals::PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) {
+    // What a signature under a key that no wallet named makes the node do is the same on
+    // every node: the ledger asks its table of tags, and that is all. Anyone can have valid
+    // signatures of his own keys in any number; none of them is kept anywhere. A signature
+    // under a named key was made by a holder of that key, and is recorded where it is new.
+    // Nothing is queued for it: the listeners are told that the ledger has changed, once
+    // however much has, and read it when they can. A listener that holds its lock for a
+    // minute reads a minute later, and finds everything.
+    bool changed{false};
+    for (const auto& signature : verified) changed |= m_internals->m_pq_ledger.Note(signature);
+    LogPrint(BCLog::VALIDATION, "%s: %u signatures%s\n", __func__, verified.size(), changed ? ", of which some are new under keys that a wallet named" : "");
+    if (!changed || m_internals->m_pq_notice_waiting.exchange(true)) return;
+    m_internals->m_pq_signatures_client.AddToProcessQueue([this] {
+        // (before the listeners read: a change that comes while they do gets a notice of its own)
+        m_internals->m_pq_notice_waiting = false;
+        m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.PQSignatureLedgerChanged(); });
     });
 }
 
 void CMainSignals::BlockConnected(const std::shared_ptr<const CBlock> &pblock, const CBlockIndex *pindex) {
-    m_internals->TellPQSignaturesAgain();
     auto event = [pblock, pindex, this] {
         m_internals->Iterate([&](CValidationInterface& callbacks) { callbacks.BlockConnected(pblock, pindex); });
     };
