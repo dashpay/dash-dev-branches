@@ -224,6 +224,7 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
                 const auto locked{chainstate.m_special_tx.LockedCollateralFilter(index)};
                 return locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); });
             };
+            const CCoinsViewCache& coins{chainstate.CoinsTip()};
             const char* refusal{nullptr};
             if (spends_addressed_collateral(tip)) {
                 refusal = "spends a masternode collateral that has a predefined withdrawal address";
@@ -232,7 +233,7 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
                     refusal = "spent a masternode collateral that had a predefined withdrawal address";
                 }
             } else if (std::ranges::any_of(tx.vin, [&](const auto& in) {
-                           return !m_mempool.exists(in.prevout.hash) && !chainstate.CoinsTip().HaveCoin(in.prevout);
+                           return !m_mempool.exists(in.prevout.hash) && !coins.HaveCoin(in.prevout);
                        })) {
                 // The chain has spent an input, in a block that nobody has named yet: the block's
                 // own notification asks again and says which
