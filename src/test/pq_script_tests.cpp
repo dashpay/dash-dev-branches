@@ -1673,6 +1673,45 @@ struct SpendsOfEveryKind {
     }
 };
 
+// The count in bytes, for whoever makes it elsewhere: two implementations that count
+// differently do not agree on which blocks are within the limit. It is made of the item
+// before the last, read as a script from its first byte whatever the last item says of the
+// version of the leaf; of OP_CHECKSIG and OP_CHECKSIGVERIFY alone, run or not; up to the
+// first opcode that does not decode; and of the size of the stack as a transaction has it.
+BOOST_AUTO_TEST_CASE(the_signature_operations_of_a_witness_from_its_bytes)
+{
+    struct Vector {
+        std::vector<std::string> items;
+        size_t size;
+        unsigned int checks;
+        unsigned int counted;
+    };
+    const auto zeros{[](size_t bytes) { return std::string(2 * bytes, '0'); }};
+    const std::vector<Vector> vectors{
+        {{}, 1, 0, 0},
+        {{"acacac"}, 5, 0, 0},                    // one item is no leaf
+        {{"acacad", "d1"}, 7, 3, 3},
+        {{"acacad", "c1"}, 7, 3, 3},              // a version of the leaf that is not defined
+        {{"acacad", ""}, 6, 3, 3},                // or no control block
+        {{"00", "ac4c05acac", "d1"}, 11, 1, 1},   // a push that says five bytes and has two
+        {{"02acadac", "d1"}, 8, 1, 1},            // what a push holds is not an opcode
+        {{"63ac67ad68", "d1"}, 9, 2, 2},          // both branches of a condition
+        {{"aeafbabb", "d1"}, 8, 0, 0},            // OP_CHECKMULTISIG(VERIFY), OP_CHECKDATASIG(VERIFY)
+        {{zeros(391), "51", "d1"}, 399, 0, 0},
+        {{zeros(392), "51", "d1"}, 400, 0, 1},
+        {{zeros(791), "ac", "d1"}, 799, 1, 2},
+        {{zeros(792), "ac", "d1"}, 800, 1, 3},
+    };
+    for (const Vector& vector : vectors) {
+        CScriptWitness witness;
+        for (const std::string& item : vector.items) witness.stack.push_back(ParseHex(item));
+        const std::string name{vector.items.empty() ? "no items" : vector.items[vector.items.size() > 1 ? vector.items.size() - 2 : 0].substr(0, 16)};
+        BOOST_CHECK_MESSAGE(::GetSerializeSize(witness.stack) == vector.size, name << ": " << ::GetSerializeSize(witness.stack) << " bytes");
+        BOOST_CHECK_MESSAGE(CountPQLeafSigChecks(witness) == vector.checks, name << ": " << CountPQLeafSigChecks(witness) << " checks");
+        BOOST_CHECK_MESSAGE(GetPQWitnessSigOpCount(witness) == vector.counted, name << ": counted " << GetPQWitnessSigOpCount(witness));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(what_a_witness_counts_for_against_the_signature_operations_of_a_block)
 {
     const ShrincsKey shrincs_key = MakeShrincsKey(1);
