@@ -435,9 +435,11 @@ CDeterministicMNList CSpecialTxProcessor::BeginListForBlock(gsl::not_null<const 
             if (!dmn.pdmnState->pq.HasFullSet(dmn.pdmnState->IsShared())) without_keys.push_back(dmn.proTxHash);
         });
         for (const uint256& proTxHash : without_keys) {
-            auto newState = std::make_shared<CDeterministicMNState>(*newList.GetMN(proTxHash)->pdmnState);
+            // held across the update, which reads the entry it replaces
+            const CDeterministicMNCPtr dmn{newList.GetMN(proTxHash)};
+            auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
             newState->BanIfNotBanned(nHeight);
-            newList.UpdateMN(proTxHash, newState);
+            newList.UpdateMN(*dmn, newState);
         }
     }
 
@@ -1042,9 +1044,11 @@ bool CSpecialTxProcessor::FinishListForBlock(const CBlock& block, gsl::not_null<
             if (pq.quorumExcluded == pq.HasFullSet(dmn.pdmnState->IsShared())) changed.push_back(dmn.proTxHash);
         });
         for (const uint256& proTxHash : changed) {
-            auto newState = std::make_shared<CDeterministicMNState>(*newList.GetMN(proTxHash)->pdmnState);
+            // held across the update, which reads the entry it replaces
+            const CDeterministicMNCPtr dmn{newList.GetMN(proTxHash)};
+            auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
             newState->pq.quorumExcluded = !newState->pq.quorumExcluded;
-            newList.UpdateMN(proTxHash, newState);
+            newList.UpdateMN(*dmn, newState);
         }
     }
 
