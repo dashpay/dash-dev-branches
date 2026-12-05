@@ -125,9 +125,9 @@ static void ReadPQArgs(const ArgsManager& args, CChainParams::PQOptions& options
 {
     for (const std::string& arg : args.GetArgs("-pqvbparams")) {
         const std::vector<std::string> fields = SplitString(arg, ':');
-        if (fields.size() != 6) {
+        if (fields.size() != 6 && fields.size() != 7) {
             throw std::runtime_error("Post-quantum version bits parameters malformed, expecting "
-                                     "<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>");
+                                     "<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>[:<useehf>]");
         }
         Consensus::DeploymentPos pos;
         if (fields[0] == VersionBitsDeploymentInfo[Consensus::DEPLOYMENT_PQ].name) {
@@ -143,6 +143,10 @@ static void ReadPQArgs(const ArgsManager& args, CChainParams::PQOptions& options
             !ParseInt64(fields[4], &vb.window_size) || vb.window_size < 1 ||
             !ParseInt64(fields[5], &vb.threshold_start) || vb.threshold_start < 1 || vb.threshold_start > vb.window_size) {
             throw std::runtime_error(strprintf("Invalid -pqvbparams value (%s)", arg));
+        }
+        vb.use_ehf = 0;
+        if (fields.size() == 7 && (!ParseInt64(fields[6], &vb.use_ehf) || (vb.use_ehf != 0 && vb.use_ehf != 1))) {
+            throw std::runtime_error(strprintf("Invalid -pqvbparams value (%s): useehf is 0 or 1", arg));
         }
         options.version_bits_parameters[pos] = vb;
         LogPrintf("Setting version bits activation parameters for %s to start=%ld, timeout=%ld, min_activation_height=%ld, window=%ld, threshold=%ld\n",
@@ -406,7 +410,7 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-llmqchainlocks=<quorum name>", "Override the default LLMQ type used for ChainLocks. Allows using ChainLocks with smaller LLMQs. (default: llmq_devnet, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqdevnetparams=<size>:<threshold>", "Override the default LLMQ size for the LLMQ_DEVNET quorum (devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqinstantsenddip0024=<quorum name>", "Override the default LLMQ type used for InstantSendDIP0024. (default: llmq_devnet_dip0024, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqvbparams=<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>", "Set the version bits parameters of a post-quantum deployment, pq or pq_lockdown, which is otherwise never active. Activation is by miner signalling alone. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqvbparams=<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>[:<useehf>]", "Set the version bits parameters of a post-quantum deployment, pq or pq_lockdown, which is otherwise never active. Activation is by miner signalling alone, unless useehf is 1: miners then signal only from the block that has a signal of the masternodes for the deployment's bit. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqmnpayoutswithretirement", "Whether masternode payout scripts may be post-quantum outputs from the moment a retirement of ECDSA-only spending is foreseen, whatever -pqmnpayoutheight says (default: 1; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqretirementgrace=<n>", "Blocks between a tripwire proof or miner lockdown and ECDSA-only spends becoming invalid (default: 576 on devnet, 100 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-pqtesttripwirekey=<hex>", "Replace the post-quantum tripwire key, whose private key nobody has, with the given compressed secp256k1 public key, to rehearse a break of ECDSA (devnet and regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);

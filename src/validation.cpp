@@ -397,6 +397,40 @@ pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const
     return pqsig::GetRetirementState(pindexPrev, chainman.GetConsensus(), chainman.VersionBitsCacheFor(pindexPrev),
                                      chainman.m_blockman.m_pq_tripwire_blocks);
 }
+
+WitnessRule GetWitnessRule(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    if (!IsTxWitnessKnown() || pindexPrev == nullptr) return WitnessRule::INACTIVE;
+    const auto rule_after = [&](const CBlockIndex* prev) {
+        return GetPQRetirementState(prev, chainman).pq_active ? WitnessRule::ACTIVE : WitnessRule::INACTIVE;
+    };
+    const Consensus::BIP9Deployment& deployment{chainman.GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ]};
+    // Without a signal of masternodes the state follows from headers alone
+    if (!deployment.useEHF) return rule_after(pindexPrev);
+
+    const auto known_after = [&](const CBlockIndex* prev) -> std::optional<WitnessRule> {
+        try {
+            return rule_after(prev);
+        } catch (const EvoDbMissingStateError&) {
+        } catch (const evo::LocalStateError&) {
+        }
+        return std::nullopt;
+    };
+    if (const auto rule{known_after(pindexPrev)}) return *rule;
+    // What headers do show: no deployment starts before its start time, or is active before
+    // the height it may be active from
+    if (pindexPrev->GetMedianTimePast() < deployment.nStartTime || pindexPrev->nHeight + 1 < deployment.min_activation_height) {
+        return WitnessRule::INACTIVE;
+    }
+    // and a deployment that is active stays active: for a block above one that the node has
+    // connected, if it was active there
+    if (const CBlockIndex* connected{chainman.ActiveChain().FindFork(pindexPrev)}) {
+        if (known_after(connected) == WitnessRule::ACTIVE) return WitnessRule::ACTIVE;
+    }
+    return WitnessRule::UNKNOWN;
+}
+
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 static void LimitMempoolSize(CTxMemPool& pool, CCoinsViewCache& coins_cache)
@@ -5455,7 +5489,20 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0003);
 
-    const bool witness_active{GetPQRetirementState(pindexPrev, chainman).pq_active};
+    // Where it is not known yet whether witnesses are active for the block, the block is held
+    // to the rules of a block with witnesses. A block that keeps the rules without them keeps
+    // these: it has no witness, and its weight is four times its size. A block that keeps only
+    // these has a witness, and is invalid by its scripts if witnesses turn out not to be active
+    // (an input with a witness has a scriptSig that fails without them), which ConnectBlock
+    // finds. What fails here in that state is not held against the block: the node looks at
+    // the block again when it knows.
+    const WitnessRule witness_rule{GetWitnessRule(pindexPrev, chainman)};
+    const bool witness_active{witness_rule != WitnessRule::INACTIVE};
+    const BlockValidationResult consensus_if_known{witness_rule == WitnessRule::UNKNOWN ? BlockValidationResult::BLOCK_MUTATED : BlockValidationResult::BLOCK_CONSENSUS};
+    if (witness_rule == WitnessRule::UNKNOWN) {
+        LogPrint(BCLog::VALIDATION, "%s: it is not known yet whether witnesses are active for block %s at height %d: its parent is not connected\n",
+                 __func__, block.GetHash().ToString(), nHeight);
+    }
 
     // The witnesses first: whether they are the block's is a question about the bytes that
     // came, not about the block, and a block that fails here is not marked invalid.
@@ -5463,7 +5510,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
         TxValidationState tx_state;
         if (!CheckTransactionWitness(*tx, tx_state, witness_active, allow_stripped)) {
             const bool mutated{tx_state.GetResult() == TxValidationResult::TX_WITNESS_MUTATED || tx_state.GetResult() == TxValidationResult::TX_WITNESS_STRIPPED};
-            return state.Invalid(mutated ? BlockValidationResult::BLOCK_MUTATED : BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
+            return state.Invalid(mutated ? BlockValidationResult::BLOCK_MUTATED : consensus_if_known, tx_state.GetRejectReason(),
                                  strprintf("Witness check failed (tx hash %s) %s", tx->GetHash().ToString(), tx_state.GetDebugMessage()));
         }
     }
@@ -5473,9 +5520,9 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     if (witness_active) {
         const BlockCostLimits limits{GetBlockCostLimits(pindexPrev, chainman)};
         if (block.vtx.empty() || block.vtx.size() > nMaxBlockSize || GetBlockWeight(block) > limits.max_weight)
-            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-weight", "weight limit failed");
+            return state.Invalid(consensus_if_known, "bad-blk-weight", "weight limit failed");
         if (GetBlockWitnessSize(block) > limits.max_witness_size)
-            return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-witness-length", "witness size limit failed");
+            return state.Invalid(consensus_if_known, "bad-blk-witness-length", "witness size limit failed");
     } else if (block.vtx.empty() || block.vtx.size() > nMaxBlockSize || ::GetSerializeSize(block) > nMaxBlockSize) {
         return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length", "size limits failed");
     }

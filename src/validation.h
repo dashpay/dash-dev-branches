@@ -1462,6 +1462,23 @@ BlockCostLimits GetBlockCostLimits(const CBlockIndex* pindexPrev, const Chainsta
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+/** Whether witnesses are active for a block, as far as a node can tell before it has connected the block's parent. */
+enum class WitnessRule {
+    INACTIVE,
+    ACTIVE,
+    //! The deployment is started by a signal that masternodes sign and a block carries. Whether
+    //! it has come is in a record the node makes when it connects a block, and headers do not show it.
+    UNKNOWN,
+};
+
+/**
+ * Whether witnesses are active for the block built on pindexPrev, which need not be connected.
+ * Where the answer is UNKNOWN the caller asks for the block with its witnesses, holds it to what
+ * a block must keep under either answer, and marks nothing invalid: ConnectBlock decides.
+ */
+WitnessRule GetWitnessRule(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
 template<typename DEP>
 bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)
 {

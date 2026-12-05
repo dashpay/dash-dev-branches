@@ -158,7 +158,7 @@ void CChainParams::ApplyPQOptions(const PQOptions& opts)
         dep.nWindowSize = vb.window_size;
         dep.nThresholdStart = vb.threshold_start;
         dep.nThresholdMin = vb.threshold_start;
-        dep.useEHF = false;
+        dep.useEHF = vb.use_ehf > 0;
     }
     if (opts.retirement_grace) consensus.nPQRetirementGrace = *opts.retirement_grace;
     if (opts.masternode_payout_height) consensus.PQMasternodePayoutHeight = *opts.masternode_payout_height;

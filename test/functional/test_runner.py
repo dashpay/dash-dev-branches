@@ -111,6 +111,7 @@ BASE_SCRIPTS = [
     'feature_protx_version.py',
     'feature_pq_outputs.py --descriptors',
     'feature_pq_witness.py --descriptors',
+    'feature_pq_witness_ehf.py --descriptors',
     'p2p_pq_witness.py --descriptors',
     'feature_pq_retirement.py --descriptors',
     'feature_pq_lockdown.py --descriptors',

@@ -1632,8 +1632,9 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, bool peer_sends
                     }
                     return;
                 }
-                if (IsTxWitnessKnown() && GetPQRetirementState(pindex->pprev, m_chainman).pq_active) {
-                    // The block has to come with its witnesses. A peer that does not send
+                if (GetWitnessRule(pindex->pprev, m_chainman) != WitnessRule::INACTIVE) {
+                    // The block has to come with its witnesses (or it is not known yet whether
+                    // it has any, which is treated alike). A peer that does not send
                     // them is not asked for it, and one that does not keep them all
                     // (NODE_WITNESS) has those of the blocks near its tip only.
                     const bool near_tip{pindex->nHeight > state->pindexBestKnownBlock->nHeight - m_chainparams.MinBlocksToKeep() + 2};
@@ -2225,7 +2226,7 @@ std::optional<std::string> PeerManagerImpl::FetchBlock(NodeId peer_id, const CBl
     // Construct message to request the block
     const uint256& hash{block_index.GetBlockHash()};
     std::vector<CInv> invs{CInv(MSG_BLOCK, hash)};
-    const bool needs_witnesses{IsTxWitnessKnown() && GetPQRetirementState(block_index.pprev, m_chainman).pq_active};
+    const bool needs_witnesses{GetWitnessRule(block_index.pprev, m_chainman) != WitnessRule::INACTIVE};
     if (needs_witnesses && !m_connman.ForNode(peer_id, [](CNode* node) { return GetFetchFlags(*node) != 0; })) {
         RemoveBlockRequest(hash, peer_id);
         return "Peer does not send witnesses";
@@ -2511,7 +2512,7 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
     if (it != mapBlockSource.end())
         mapBlockSource.erase(it);
 
-    if (state.IsInvalid() && state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
+    if (state.IsInvalid() && state.GetResult() == BlockValidationResult::BLOCK_MUTATED && state.GetRejectReason() == "bad-witness-missing") {
         // What was stored of a block was not enough to connect it and has been given up. The
         // block may lie below the point from which blocks are fetched from a peer: look again.
         for (auto& [_, node_state] : m_node_states) {
@@ -3397,7 +3398,7 @@ void PeerManagerImpl::HeadersDirectFetchBlocks(CNode& pfrom, const Peer& peer, c
                     // Can't download any more from this peer
                     break;
                 }
-                if (GetFetchFlags(pfrom) == 0 && IsTxWitnessKnown() && GetPQRetirementState(pindex->pprev, m_chainman).pq_active) {
+                if (GetFetchFlags(pfrom) == 0 && GetWitnessRule(pindex->pprev, m_chainman) != WitnessRule::INACTIVE) {
                     // The block has to come with its witnesses, which this peer does not send
                     break;
                 }
