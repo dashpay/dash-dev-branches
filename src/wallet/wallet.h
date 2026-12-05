@@ -561,7 +561,9 @@ private:
     int m_pq_scan_failures GUARDED_BY(m_pq_scan_mutex){0};
     int m_pq_scan_skip GUARDED_BY(m_pq_scan_mutex){0};
     std::atomic<bool> m_pq_scan_running{false};
-    std::atomic<bool> m_pq_scan_failed{false};
+    //! How the last scan ended, until MaybeStartPQStatefulScan has looked: nothing to tell, not completed, completed
+    enum class PQScanOutcome { NONE, FAILED, COMPLETED };
+    std::atomic<PQScanOutcome> m_pq_scan_outcome{PQScanOutcome::NONE};
     //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
     //! of them: all of them once the wallet is loaded.
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);

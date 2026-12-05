@@ -2649,9 +2649,16 @@ void CWallet::MaybeStartPQStatefulScan()
     // The one before has ended. If it did not complete (another scan held the wallet, a block
     // could not be read), the next is tried after one call more than the time before.
     if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
-    if (m_pq_scan_failed.exchange(false)) {
+    switch (m_pq_scan_outcome.exchange(PQScanOutcome::NONE)) {
+    case PQScanOutcome::FAILED:
         m_pq_scan_failures = std::min(m_pq_scan_failures + 1, 60);
         m_pq_scan_skip = m_pq_scan_failures;
+        break;
+    case PQScanOutcome::COMPLETED:
+        m_pq_scan_failures = 0;
+        break;
+    case PQScanOutcome::NONE:
+        break;
     }
     if (m_pq_scan_skip > 0) {
         --m_pq_scan_skip;
@@ -2659,7 +2666,7 @@ void CWallet::MaybeStartPQStatefulScan()
     }
     m_pq_scan_running = true;
     m_pq_scan_thread = std::thread{&util::TraceThread, "pqscan", [this] {
-        m_pq_scan_failed = !ScanForPQStatefulKeys();
+        m_pq_scan_outcome = ScanForPQStatefulKeys() ? PQScanOutcome::COMPLETED : PQScanOutcome::FAILED;
         m_pq_scan_running = false;
     }};
 }

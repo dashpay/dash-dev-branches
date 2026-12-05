@@ -620,7 +620,10 @@ std::optional<CTxOut> NetInstantSend::OutputSpentInBlock(const CBlockIndex& inde
         m_spent_in_block.clear();
         CBlock block;
         CBlockUndo undo;
-        if (m_chainman.m_blockman.ReadBlockFromDisk(block, index) && m_chainman.m_blockman.UndoReadFromDisk(undo, index)) {
+        if (!m_chainman.m_blockman.ReadBlockFromDisk(block, index) || !m_chainman.m_blockman.UndoReadFromDisk(undo, index)) {
+            // (not kept: it is read again when it is asked for again)
+            m_spent_in_block_index = nullptr;
+        } else {
             for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
                 if (block.vtx[i]->GetHash() != spender.GetHash()) continue;
                 const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
