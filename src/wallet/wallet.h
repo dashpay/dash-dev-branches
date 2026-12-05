@@ -555,6 +555,9 @@ private:
     bool m_pq_retirement_seen GUARDED_BY(cs_wallet){false};
     //! ECDSA was retired when the wallet looked, and the wallet has not yet heard of every block up to the node's tip (FollowEcdsaRetirement)
     bool m_pq_asks_about_unconfirmed GUARDED_BY(cs_wallet){false};
+    //! The wallet's transactions that a block held which was disconnected since the wallet
+    //! last was where the node is
+    std::set<uint256> m_pq_left_a_block GUARDED_BY(cs_wallet);
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
     //! The seed this wallet generated in this session, if it did
@@ -768,6 +771,11 @@ public:
     bool HasHeardOfNodeTip() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** What a block that is connected or disconnected means for the wallet's payments that rest on ECDSA: taken up if the retirement is undone, put aside if it is there again. */
     void FollowEcdsaRetirement() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    /**
+     * After a reorganisation: asks the node about the wallet's transactions that a
+     * disconnected block held, once the wallet has heard of every block up to the node's tip.
+     */
+    void AskAboutWhatLeftABlock() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** Whether an unconfirmed transaction that this one spends from, directly or not, is refused by the node because ECDSA is retired. */
     bool SpendsFromLostToEcdsaRetirement(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool IsTxChainLocked(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

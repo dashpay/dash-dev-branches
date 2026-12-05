@@ -388,6 +388,32 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(third.gettransaction(owed_txid)["confirmations"], 0)
         self.assert_same_state(self.net())
 
+        self.log.info("A payment in the last block before the retirement, on a branch that is given up, is put aside as well")
+        # At that block ECDSA counts as retired already, for the block that follows: the wallets
+        # see ECDSA retired before the reorganisation and after it, and no change between
+        for n in self.net():
+            n.invalidateblock(boundary)
+            assert_equal(n.getpqinfo()["ecdsa_retired"], False)
+        self.wait_until(lambda: owed_put_aside() == [False, False])
+        self.generateblock(node, node.getnewaddress(), [legacy_node.gettransaction(owed_txid)["hex"]], sync_fun=lambda: self.sync_blocks(self.net()))
+        assert_equal((node.getblockcount(), node.getpqinfo()["ecdsa_retired"]), (retirement_height - 1, True))
+        self.wait_until(lambda: [wallet.gettransaction(owed_txid)["confirmations"] for wallet in (legacy_node, third)] == [1, 1])
+        for n in self.net():
+            n.reconsiderblock(boundary)
+        self.sync_blocks(self.net())
+        assert_equal(node.getbestblockhash(), tip)
+        for n in self.net():
+            n.syncwithvalidationinterfacequeue()
+        assert all(owed_txid not in n.getrawmempool() for n in self.net())
+        self.wait_until(lambda: owed_put_aside() == [True, True])
+        self.wait_until(lambda: owed_put_aside(timed_txid) == [True, True])
+        for wallet in (legacy_node, third):
+            entry = wallet.gettransaction(owed_txid)
+            assert_equal((entry["confirmations"], entry.get("abandoned_for")), (0, "ecdsa-retirement"))
+        assert_equal(legacy_node.getbalances()["mine"]["trusted"], spendable_before)
+        assert_equal(third.getreceivedbyaddress(owed_address, 0), 0)
+        self.assert_same_state(self.net())
+
         self.log.info("Nodes that restart, reindex or sync from nothing agree")
         self.restart_node(0, self.pq_args)
         self.restart_node(2, self.pq_args + ["-reindex"])

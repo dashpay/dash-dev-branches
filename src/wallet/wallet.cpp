@@ -1628,6 +1628,27 @@ void CWallet::FollowEcdsaRetirement()
     if (HasHeardOfNodeTip()) m_pq_asks_about_unconfirmed = false;
 }
 
+void CWallet::AskAboutWhatLeftABlock()
+{
+    AssertLockHeld(cs_wallet);
+    if (m_pq_left_a_block.empty() || !HasHeardOfNodeTip()) return;
+    // The wallet has heard of every block of the reorganisation. What a block of the chain
+    // that was left had taken, and no block and no mempool has now, went one of two ways: the
+    // node put it back in its mempool and will tell the wallet, or it refused it and tells
+    // nobody. With ECDSA retired it refuses what rests on ECDSA alone, for good, and that is
+    // asked of the node for exactly these transactions. Nothing here looks at what the state
+    // of the retirement was before: a block that is disconnected is reason enough to ask.
+    const std::set<uint256> left{std::exchange(m_pq_left_a_block, {})};
+    if (!m_pq_chain_state.ecdsa_retired) return;
+    for (const uint256& txid : left) {
+        const CWalletTx* const wtx{GetWalletTx(txid)};
+        if (wtx == nullptr || wtx->isConfirmed() || wtx->InMempool() || wtx->isAbandoned() || wtx->isBlockConflicted() || wtx->IsCoinBase()) continue;
+        if (!chain().refusedForEcdsaRetirement(wtx->tx) && !SpendsFromLostToEcdsaRetirement(*wtx)) continue;
+        WalletLogPrintf("Transaction %s was in a block that is no longer in the chain, and rests on ECDSA alone, which is retired, or spends from one that does: abandoning it\n", txid.ToString());
+        AbandonLostToEcdsaRetirement(txid);
+    }
+}
+
 bool CWallet::HasHeardOfNodeTip() const
 {
     AssertLockHeld(cs_wallet);
@@ -1899,6 +1920,7 @@ void CWallet::blockConnected(const interfaces::BlockInfo& block)
         transactionRemovedFromMempool(block.data->vtx[index], MemPoolRemovalReason::BLOCK);
     }
     FollowEcdsaRetirement();
+    AskAboutWhatLeftABlock();
 
     // Update on disk if this block resulted in us updating a tx, or periodically every 144 blocks (~1 day)
     if (wallet_updated || block.height % 144 == 0) {
@@ -1916,6 +1938,11 @@ void CWallet::blockDisconnected(const interfaces::BlockInfo& block)
     LOCK(cs_wallet);
     RefreshPQChainState();
     FollowEcdsaRetirement();
+    // What this block held of the wallet's transactions is asked about when the wallet has
+    // heard of the node's tip (AskAboutWhatLeftABlock)
+    for (const CTransactionRef& ptx : block.data->vtx) {
+        if (mapWallet.count(ptx->GetHash()) > 0) m_pq_left_a_block.insert(ptx->GetHash());
+    }
 
     // At block disconnection, this will change an abandoned transaction to
     // be unconfirmed, whether or not the transaction is added back to the mempool.
@@ -1959,6 +1986,8 @@ void CWallet::blockDisconnected(const interfaces::BlockInfo& block)
 
     // Update the best block
     SetLastBlockProcessed(block.height - 1, *Assert(block.prev_hash));
+    // A reorganisation that ends at a block the wallet already had ends here
+    AskAboutWhatLeftABlock();
 }
 
 void CWallet::updatedBlockTip()
