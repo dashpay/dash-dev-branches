@@ -166,6 +166,21 @@ void CChainParams::ApplyPQOptions(const PQOptions& opts)
     if (opts.test_tripwire_key) consensus.pqTestTripwirePubKey = *opts.test_tripwire_key;
 }
 
+int CChainParams::MinPQRetirementGrace() const
+{
+    const auto llmq{GetLLMQ(consensus.llmqTypeDIP0024InstantSend)};
+    assert(llmq.has_value());
+    return 2 * llmq->dkgInterval + llmq->dkgMiningWindowEnd + PQ_SIGN_HEIGHT_OFFSET;
+}
+
+void CChainParams::CheckPQRetirementGrace() const
+{
+    if (consensus.nPQRetirementGrace >= MinPQRetirementGrace()) return;
+    throw std::runtime_error(strprintf("The grace period before ECDSA is retired (%d blocks) is shorter than two DKG cycles of the InstantSend quorums, "
+                                       "their mining window and the signing offset (%d blocks)",
+                                       consensus.nPQRetirementGrace, MinPQRetirementGrace()));
+}
+
 void CChainParams::AddLLMQ(Consensus::LLMQType llmqType)
 {
     assert(!GetLLMQ(llmqType).has_value());
@@ -420,6 +435,7 @@ public:
                             //   (the tx=... number in the ChainStateFlushed debug.log lines)
                 0.1306891420721072,      // * estimated number of transactions per second after that timestamp
         };
+        CheckPQRetirementGrace();
     }
 };
 
@@ -519,7 +535,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 80;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
-        consensus.nPQRetirementGrace = 576;
+        consensus.nPQRetirementGrace = 864;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
@@ -629,6 +645,7 @@ public:
                             //   (the tx=... number in the ChainStateFlushed debug.log lines)
                 0.0139463532250889,       // * estimated number of transactions per second after that timestamp
         };
+        CheckPQRetirementGrace();
     }
 };
 
@@ -727,7 +744,7 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 96;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
         consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
-        consensus.nPQRetirementGrace = 576;
+        consensus.nPQRetirementGrace = 864;
         consensus.fPQMasternodePayoutsWithRetirement = true;
 
         consensus.nMinimumChainWork = uint256{};
@@ -798,6 +815,7 @@ public:
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
         ApplyPQOptions(opts.pq);
+        CheckPQRetirementGrace();
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;

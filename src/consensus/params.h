@@ -162,7 +162,8 @@ struct Params {
     int IPv4OptionalHeight;
     /** Blocks between the event that starts the retirement of ECDSA (a tripwire proof in a block, or
      *  DEPLOYMENT_PQ_LOCKDOWN becoming active) and the first block in which a spend that rests on
-     *  ECDSA signatures alone is invalid. At least 1. */
+     *  ECDSA signatures alone is invalid. At least 1, and on every chain but regtest at least
+     *  CChainParams::MinPQRetirementGrace(). */
     int nPQRetirementGrace{4032};
     /** Height from which a masternode's payout scripts may be post-quantum outputs. Separate from
      *  DEPLOYMENT_PQ because Dash Platform cannot parse such a masternode list entry until it is

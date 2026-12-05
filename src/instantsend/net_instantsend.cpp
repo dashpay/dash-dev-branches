@@ -47,6 +47,8 @@ constexpr auto WORK_THREAD_SLEEP_INTERVAL{std::chrono::milliseconds{100}};
 //! (CInstantSendManager::SetAsideLocksThatWaitedSince). A transaction follows its lock within
 //! seconds; this is an hour on mainnet.
 constexpr int MAX_BLOCKS_A_LOCK_WAITS_AT_ECDSA_RETIREMENT{24};
+//! What the shortest grace period before ECDSA is retired is counted with
+static_assert(CChainParams::PQ_SIGN_HEIGHT_OFFSET == llmq::SIGN_HEIGHT_OFFSET);
 } // namespace
 
 static std::optional<int> GetBlockHeight(llmq::CInstantSendManager& is_manager, const Chainstate& chainstate,

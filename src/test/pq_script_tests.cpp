@@ -323,6 +323,49 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
     BOOST_CHECK(!CChainParams::DevNet(devnet)->GetConsensus().fPQMasternodePayoutsWithRetirement);
 }
 
+BOOST_AUTO_TEST_CASE(the_grace_period_is_long_enough_for_two_cycles_of_new_quorums)
+{
+    // A lock of a quorum that was formed before the retirement was set is the one lock that a
+    // node cannot judge by the chain alone when ECDSA is retired. The grace period is long
+    // enough that, wherever in a DKG cycle the event falls, the quorums of two cycles that
+    // began after it can sign before the retirement: two cycles, the mining window of the
+    // second and the offset at which a signing quorum is chosen. Every chain but regtest
+    // refuses less.
+    const auto main{CreateChainParams(*m_node.args, ChainType::MAIN)};
+    const auto testnet{CreateChainParams(*m_node.args, ChainType::TESTNET)};
+    // (both sign locks with quorums of 288-block cycles whose mining window ends at block 50)
+    BOOST_CHECK_EQUAL(main->MinPQRetirementGrace(), 2 * 288 + 50 + 8);
+    BOOST_CHECK_EQUAL(testnet->MinPQRetirementGrace(), 634);
+    BOOST_CHECK_EQUAL(main->GetConsensus().nPQRetirementGrace, 4032);
+    // Three cycles on the test network: the least, and a cycle to spare
+    BOOST_CHECK_EQUAL(testnet->GetConsensus().nPQRetirementGrace, 864);
+
+    CChainParams::DevNetOptions devnet;
+    devnet.name = "pq";
+    // (the default quorums of a devnet: 48-block cycles, mining window to block 20)
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->MinPQRetirementGrace(), 2 * 48 + 20 + 8);
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().nPQRetirementGrace, 864);
+    devnet.pq.retirement_grace = 124;
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().nPQRetirementGrace, 124);
+    devnet.pq.retirement_grace = 123;
+    BOOST_CHECK_EXCEPTION(CChainParams::DevNet(devnet), std::runtime_error, HasReason("The grace period before ECDSA is retired (123 blocks) is shorter than two DKG cycles of the InstantSend quorums, their mining window and the signing offset (124 blocks)"));
+    // The rule follows the quorums a devnet is told to use, and its default passes with any of them
+    devnet.llmq_dip0024_instantsend = "llmq_60_75";
+    devnet.pq.retirement_grace = 633;
+    BOOST_CHECK_EXCEPTION(CChainParams::DevNet(devnet), std::runtime_error, HasReason("(634 blocks)"));
+    devnet.pq.retirement_grace = 634;
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->MinPQRetirementGrace(), 634);
+    devnet.pq.retirement_grace.reset();
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().nPQRetirementGrace, 864);
+
+    // Regtest is free: its tests retire ECDSA within a cycle
+    CChainParams::RegTestOptions regtest;
+    regtest.pq.retirement_grace = 1;
+    const auto short_grace{CChainParams::RegTest(regtest)};
+    BOOST_CHECK_EQUAL(short_grace->GetConsensus().nPQRetirementGrace, 1);
+    BOOST_CHECK_GT(short_grace->MinPQRetirementGrace(), 1);
+}
+
 BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
 {
     // What is recorded of a block holds under one value of this hash. Everything the

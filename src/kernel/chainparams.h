@@ -158,6 +158,18 @@ public:
     const std::string& SporkAddress() const { return strSporkAddress; }
     int CreditPoolPeriodBlocks() const { return nCreditPoolPeriodBlocks; }
     [[nodiscard]] std::optional<Consensus::LLMQParams> GetLLMQ(Consensus::LLMQType llmqType) const;
+    /** Blocks before the tip at which the quorum that signs is chosen (llmq::SIGN_HEIGHT_OFFSET). */
+    static constexpr int PQ_SIGN_HEIGHT_OFFSET{8};
+    /**
+     * The shortest grace period before ECDSA is retired that this chain's InstantSend quorums
+     * allow: two of their DKG cycles, the mining window of a cycle and the signing offset.
+     * The quorums of the first cycle that begins after the event can sign from the end of its
+     * mining window, and are chosen that many blocks later. With this much between the event
+     * and the retirement, wherever in a cycle the event falls, the quorums of two cycles that
+     * began after it can sign before the retirement, so one failed DKG does not leave a
+     * quorum from before the event signing locks when ECDSA is retired.
+     */
+    [[nodiscard]] int MinPQRetirementGrace() const;
 
     /**
      * VersionBitsParameters holds activation parameters
@@ -258,6 +270,8 @@ protected:
     CChainParams() {}
 
     void ApplyPQOptions(const PQOptions& opts);
+    /** Every chain but regtest refuses a grace period below MinPQRetirementGrace(). */
+    void CheckPQRetirementGrace() const;
 
     Consensus::Params consensus;
     MessageStartChars pchMessageStart;
