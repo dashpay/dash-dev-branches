@@ -349,9 +349,13 @@ bool ProduceSignature(const SigningProvider& provider, const BaseSignatureCreato
         result.emplace_back(subscript.begin(), subscript.end());
     }
     if (whichType == TxoutType::PQ_MERKLEROOT && !P2SH) {
+        // A post-quantum spend is whole or it is nothing. What the input came with stays where
+        // this provider cannot make one: a witness that could not be checked here, or the
+        // commitment of one that was stripped, which says that the input is signed.
+        if (!solved) return false;
         // The solution is the witness, and the scriptSig is the hash of it that the txid covers.
         sigdata.scriptWitness.stack = result;
-        sigdata.scriptSig = solved ? WitnessCommitmentScript(sigdata.scriptWitness) : CScript{};
+        sigdata.scriptSig = WitnessCommitmentScript(sigdata.scriptWitness);
     } else {
         sigdata.scriptWitness.SetNull();
         sigdata.scriptSig = PushAll(result);

@@ -1075,22 +1075,50 @@ static RPCHelpMan combinerawtransaction()
     // Use CTransaction for the constant parts of the
     // transaction to avoid rehashing.
     const CTransaction txConst(mergedTx);
-    // Sign what we can:
-    for (unsigned int i = 0; i < mergedTx.vin.size(); i++) {
-        CTxIn& txin = mergedTx.vin[i];
+    std::vector<CTxOut> spent_outputs;
+    spent_outputs.reserve(mergedTx.vin.size());
+    for (const CTxIn& txin : mergedTx.vin) {
         const Coin& coin = view.AccessCoin(txin.prevout);
         if (coin.IsSpent()) {
             throw JSONRPCError(RPC_VERIFY_ERROR, "Input not found or already spent");
         }
+        spent_outputs.push_back(coin.out);
+    }
+    // The signature of a post-quantum input covers every output that the transaction spends:
+    // without them no copy's witness can be told to be complete
+    std::vector<PrecomputedTransactionData> txdata(txVariants.size());
+    for (size_t v = 0; v < txVariants.size(); ++v) {
+        if (txVariants[v].vin.size() == spent_outputs.size()) {
+            txdata[v].Init(txVariants[v], std::vector<CTxOut>{spent_outputs}, true);
+        }
+    }
+    // Sign what we can:
+    for (unsigned int i = 0; i < mergedTx.vin.size(); i++) {
+        CTxIn& txin = mergedTx.vin[i];
+        const CTxOut& spent{spent_outputs[i]};
         SignatureData sigdata;
 
         // ... and merge in other signatures:
-        for (const CMutableTransaction& txv : txVariants) {
+        for (size_t v = 0; v < txVariants.size(); ++v) {
+            const CMutableTransaction& txv{txVariants[v]};
             if (txv.vin.size() > i) {
-                sigdata.MergeSignatureData(DataFromTransaction(txv, i, coin.out));
+                sigdata.MergeSignatureData(DataFromTransaction(txv, i, spent, txv.vin.size() == spent_outputs.size() ? &txdata[v] : nullptr));
             }
         }
-        ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(mergedTx, i, coin.out.nValue, 1), coin.out.scriptPubKey, sigdata);
+        if (!sigdata.complete && spent.scriptPubKey.IsPayToMerkleRoot()) {
+            // Nothing of a post-quantum spend can be merged: it is whole in one copy or in
+            // none. The first copy that has anything of it keeps it, so that a copy whose
+            // witness was stripped is still known as signed
+            for (const CMutableTransaction& txv : txVariants) {
+                if (txv.vin.size() > i && !(txv.vin[i].scriptSig.empty() && txv.vin[i].scriptWitness.IsNull())) {
+                    txin.scriptSig = txv.vin[i].scriptSig;
+                    txin.scriptWitness = txv.vin[i].scriptWitness;
+                    break;
+                }
+            }
+            continue;
+        }
+        ProduceSignature(DUMMY_SIGNING_PROVIDER, MutableTransactionSignatureCreator(mergedTx, i, spent.nValue, 1), spent.scriptPubKey, sigdata);
 
         UpdateInput(txin, sigdata);
     }
@@ -1149,6 +1177,10 @@ static RPCHelpMan signrawtransactionwithkey()
                                 {RPCResult::Type::STR_HEX, "txid", "The hash of the referenced, previous transaction"},
                                 {RPCResult::Type::NUM, "vout", "The index of the output to spent and used as input"},
                                 {RPCResult::Type::STR_HEX, "scriptSig", "The hex-encoded signature script"},
+                                {RPCResult::Type::ARR, "witness", /*optional=*/true, "The witness of the input, if it has one",
+                                {
+                                    {RPCResult::Type::STR_HEX, "", "An item of the witness"},
+                                }},
                                 {RPCResult::Type::NUM, "sequence", "Script sequence number"},
                                 {RPCResult::Type::STR, "error", "Verification or signing error related to the input"},
                             }},

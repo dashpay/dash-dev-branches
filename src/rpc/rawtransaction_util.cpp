@@ -16,6 +16,7 @@
 #include <rpc/util.h>
 #include <script/signingprovider.h>
 #include <univalue.h>
+#include <util/moneystr.h>
 #include <util/strencodings.h>
 #include <validation.h>
 #include <txmempool.h>
@@ -218,6 +219,18 @@ void ParsePrevouts(const UniValue& prevTxsUnival, FillableSigningProvider* keyst
                 newcoin.out.nValue = 0;
                 if (prevOut.exists("amount")) {
                     newcoin.out.nValue = AmountFromValue(prevOut.find_value("amount"));
+                }
+                if (IsTxWitnessKnown() && scriptPubKey.IsPayToMerkleRoot()) {
+                    // The signature of a post-quantum input covers the amount of every output
+                    // that the transaction spends. One made over another amount is of no use,
+                    // and may have cost a state of a key that has states
+                    const bool known{coin != coins.end() && !coin->second.IsSpent()};
+                    if (!prevOut.exists("amount")) {
+                        if (!known) throw JSONRPCError(RPC_INVALID_PARAMETER, "Missing amount for a post-quantum output");
+                        newcoin.out.nValue = coin->second.out.nValue;
+                    } else if (known && coin->second.out.nValue != newcoin.out.nValue) {
+                        throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("Previous output amount mismatch: %s vs %s", FormatMoney(coin->second.out.nValue), FormatMoney(newcoin.out.nValue)));
+                    }
                 }
                 newcoin.nHeight = 1;
                 coins[out] = std::move(newcoin);

@@ -25,6 +25,8 @@ went through without knowing the script. Such a key signs stateless until
 the wallet has looked through the chain for it.
 """
 
+import json
+import os
 import re
 import shutil
 import sqlite3
@@ -216,6 +218,76 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         check("the same with a key", lambda: refused_to_sign_again(lambda tx: node.signrawtransactionwithkey(tx, [])), expect_none=True)
         again = check("the whole transaction signed again", lambda: budget.signrawtransactionwithwallet(signed)["hex"], expect_none=True)
         assert_equal(again, signed)
+        # Whatever else puts the inputs of a transaction together keeps a witness that is whole,
+        # makes no second signature and takes no state
+
+        def kept(label, action, expected=signed):
+            assert_equal(check(label, action, expect_none=True), expected)
+
+        kept("combinerawtransaction of the signed transaction alone", lambda: node.combinerawtransaction([signed]))
+        kept("with a copy without witnesses after it", lambda: node.combinerawtransaction([signed, without_witnesses]))
+        kept("with that copy before it", lambda: node.combinerawtransaction([without_witnesses, signed]))
+        kept("with the unsigned transaction before it", lambda: node.combinerawtransaction([funded, signed]))
+        # Where no copy is whole, the one without its witnesses stays known as signed
+        kept("combinerawtransaction without a whole copy", lambda: node.combinerawtransaction([funded, without_witnesses]), without_witnesses)
+        kept("combinerawtransaction of the unsigned transaction", lambda: node.combinerawtransaction([funded]), funded)
+        check("what was combined is not signed again", lambda: refused_to_sign_again(lambda tx: budget.signrawtransactionwithwallet(node.combinerawtransaction([tx]))), expect_none=True)
+
+        prevtxs = []
+        for vin in node.decoderawtransaction(signed)["vin"]:
+            spent = node.gettxout(vin["txid"], vin["vout"])
+            prevtxs.append({"txid": vin["txid"], "vout": vin["vout"], "scriptPubKey": spent["scriptPubKey"]["hex"], "amount": spent["value"]})
+        without_amounts = [{name: value for name, value in prevtx.items() if name != "amount"} for prevtx in prevtxs]
+        for label, sign in (("signrawtransactionwithkey", lambda outputs: node.signrawtransactionwithkey(signed, [], outputs)),
+                            ("signrawtransactionwithwallet", lambda outputs: budget.signrawtransactionwithwallet(signed, outputs))):
+            def whole(outputs):
+                result = sign(outputs)
+                assert_equal(result["complete"], True)
+                return result["hex"]
+
+            kept(f"{label} told the spent outputs", lambda: whole(prevtxs))
+            # The signature covers the amounts: one that is not given is the chain's
+            kept(f"{label} told them without their amounts", lambda: whole(without_amounts))
+            wrong = [dict(prevtx, amount=prevtx["amount"] + 1) for prevtx in prevtxs]
+            check(f"{label} told another amount than the chain's", lambda: assert_raises_rpc_error(-22, "Previous output amount mismatch", sign, wrong), expect_none=True)
+        assert_raises_rpc_error(-8, "Missing amount for a post-quantum output", node.signrawtransactionwithkey, funded, [], [dict(without_amounts[0], txid="55" * 32)])
+        # dash-tx signs with the keys that it is given and has no chain: it is told of the
+        # deployment as a node is. An input that it has no key for stays as it came
+        dash_tx = self.config["environment"]["BUILDDIR"] + "/src/dash-tx" + self.config["environment"]["EXEEXT"]
+        if os.path.isfile(dash_tx):
+            def by_dash_tx(outputs, tx=signed):
+                args = [dash_tx, f"-chain={self.chain}", PQ_ARGS[0], tx, "set=privatekeys:[]", "set=prevtxs:" + json.dumps(outputs, default=str), "sign=ALL"]
+                return subprocess.run(args, check=True, capture_output=True, text=True).stdout.strip()
+
+            kept("dash-tx told the spent outputs", lambda: by_dash_tx(prevtxs))
+            kept("dash-tx told them without their amounts", lambda: by_dash_tx(without_amounts))
+            kept("dash-tx given a copy without witnesses", lambda: by_dash_tx(prevtxs, without_witnesses), without_witnesses)
+
+        refunded = check("fundrawtransaction of the signed transaction", lambda: budget.fundrawtransaction(signed, {"add_inputs": False, "fee_rate": 0})["hex"], expect_none=True)
+        inputs_before = {(vin["txid"], vin["vout"]): (vin["scriptSig"]["hex"], vin["txinwitness"]) for vin in node.decoderawtransaction(signed)["vin"]}
+        inputs_after = {(vin["txid"], vin["vout"]): (vin["scriptSig"]["hex"], vin.get("txinwitness")) for vin in node.decoderawtransaction(refunded)["vin"]}
+        assert_equal(inputs_after, inputs_before)
+        # A transaction that also spends an output that is gone. The signature of the
+        # post-quantum input covers that output too, so nothing tells whether it is whole: it stays
+        funder = node.get_wallet_rpc(self.default_wallet_name)
+        ours = budget.listunspent(1, 9999999, [address])[0]
+        theirs = funder.listunspent(1)[0]
+        both = [{"txid": coin["txid"], "vout": coin["vout"]} for coin in (ours, theirs)]
+        shared = node.createrawtransaction(both, {self.dest: ours["amount"] + theirs["amount"] - Decimal("0.01")})
+        shared = check("a transaction with an input of another wallet", lambda: budget.signrawtransactionwithwallet(shared)["hex"])
+        shared = funder.signrawtransactionwithwallet(shared)
+        assert_equal(shared["complete"], True)
+        elsewhere = funder.signrawtransactionwithwallet(node.createrawtransaction(both[1:], {self.dest: theirs["amount"] - Decimal("0.01")}))
+        node.sendrawtransaction(elsewhere["hex"])
+        self.generate(node, 1)
+
+        def with_an_input_gone():
+            result = budget.signrawtransactionwithwallet(shared["hex"])
+            assert_equal(result["complete"], False)
+            assert any("Input not found or already spent" in error["error"] for error in result["errors"]), result["errors"]
+            return result["hex"]
+
+        kept("the same once the other input's output is spent", with_an_input_gone, shared["hex"])
         # A transaction of a type that is never written with witnesses would lose the signature
         # it was given: none is made. (Below DIP0003 the type field of a version 2 transaction
         # says nothing else; 9 is the type of an asset unlock.)
@@ -236,6 +308,12 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         processed = check("walletprocesspsbt", lambda: node.finalizepsbt(budget.walletprocesspsbt(psbt)["psbt"])["hex"])
         again = check("the same PSBT processed again", lambda: node.finalizepsbt(budget.walletprocesspsbt(psbt)["psbt"])["hex"], expect_none=True)
         assert_equal(again, processed)
+        signed_psbt = budget.walletprocesspsbt(psbt)["psbt"]
+        for copies in ([psbt, signed_psbt], [signed_psbt, psbt], [signed_psbt, signed_psbt]):
+            kept("combinepsbt and finalizepsbt", lambda: node.finalizepsbt(node.combinepsbt(copies))["hex"], processed)
+        kept("finalizepsbt of what is final", lambda: node.finalizepsbt(node.finalizepsbt(signed_psbt, False)["psbt"])["hex"], processed)
+        # A PSBT is made of a signed transaction only by whoever says that its signatures may go
+        assert_raises_rpc_error(-22, "Inputs must not have scriptSigs and scriptWitnesses", node.converttopsbt, signed)
         # What was signed is on record in the wallet file: it is the same signature after a restart
         node.unloadwallet("budget")
         node.loadwallet("budget")
