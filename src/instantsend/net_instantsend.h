@@ -121,7 +121,7 @@ protected:
      * transaction, long mined, or by another; or they are not made yet. A node tells this
      * without an index of transactions.
      */
-    bool NamesNothingThisNodeSees(const instantsend::InstantSendLock& islock) const;
+    bool NamesNothingThisNodeSees(Span<const COutPoint> named) const;
     //! Whether ECDSA is retired for this block: the rule the block was judged by when it was connected
     bool IsEcdsaRetiredFor(const CBlockIndex& block) const;
     /**

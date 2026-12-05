@@ -1078,9 +1078,13 @@ BOOST_FIXTURE_TEST_CASE(locks_that_name_nothing_the_node_sees_are_a_class_of_the
         waiting.hash = ::SerializeHash(*islock);
         return waiting;
     }};
+    // (what the node sees of the outputs that a lock names is asked when the lock is about
+    // to be pushed out: here, whether it holds a lock that it can place for the transaction
+    // that makes the first of them)
+    const auto names_nothing_seen{[&](Span<const COutPoint> named) { return !isman.HoldsSeenLockForAny({named.front().hash}); }};
     const auto unseen{[&](size_t inputs) {
         const Waiting waiting{lock_for(inputs)};
-        isman.SetAsideUnseen(waiting.hash, *waiting.islock);
+        isman.SetAsideUnseen(waiting.hash, *waiting.islock, names_nothing_seen);
         return waiting;
     }};
     const auto in_the_queue{[&](size_t inputs) {
@@ -1149,6 +1153,32 @@ BOOST_FIXTURE_TEST_CASE(locks_that_name_nothing_the_node_sees_are_a_class_of_the
     // (and the place it had is free: 256 are kept again when one more comes)
     const Waiting one_more{unseen(1)};
     BOOST_CHECK(known(one_more) && known(many[345]));
+
+    // The lock of a payment that came before the lock of the payment it spends from: it
+    // names nothing the node sees when it comes. When the other lock is here, it is no
+    // longer one that the copies push out, in whichever order the two came, and it is joined
+    // to its payment when that comes.
+    {
+        const Waiting parent{lock_for(1)};
+        CMutableTransaction spending_it;
+        spending_it.vin.emplace_back(COutPoint{parent.tx->GetHash(), 0});
+        Waiting child;
+        child.tx = MakeTransactionRef(spending_it);
+        auto islock{std::make_shared<instantsend::InstantSendLock>()};
+        islock->txid = child.tx->GetHash();
+        islock->inputs.push_back(spending_it.vin[0].prevout);
+        child.islock = islock;
+        child.hash = ::SerializeHash(*islock);
+        isman.SetAsideUnseen(child.hash, *child.islock, names_nothing_seen);
+        const Waiting orphaned{unseen(1)};
+        isman.AddPendingISLock(parent.hash, parent.islock, /*from=*/0);
+        for (int i = 0; i < 600; ++i) unseen(1);
+        BOOST_CHECK(known(child) && isman.IsWaitingForTx(child.tx->GetHash()));
+        BOOST_CHECK(!known(orphaned));
+        // (it vouches in its turn for a lock that names what its payment makes)
+        BOOST_CHECK(isman.HoldsSeenLockForAny({child.tx->GetHash()}));
+        BOOST_CHECK(joined(child));
+    }
 }
 
 BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)

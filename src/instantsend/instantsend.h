@@ -186,8 +186,15 @@ public:
      * every lock that is set aside and among the last MAX_SET_ASIDE_UNSEEN of its kind. It
      * counts as known and is joined to its transaction when that comes, as a lock that waited
      * out the queue is.
+     *
+     * When there are more, the oldest goes; but first names_nothing_seen is asked of what
+     * it names (the outputs that are kept of it), outside the lock. A lock of which the node
+     * has come to see something since, because the lock of the payment it spends from came
+     * after it, is not pushed out: it is kept with the locks that waited out the queue, where
+     * it would be had the two come in the other order.
      */
-    void SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    void SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock, const std::function<bool(Span<const COutPoint>)>& names_nothing_seen)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool IsLocked(const uint256& txHash) const;
     /** Whether a lock waits for this transaction. in_queue: only one of the queue, not one that was set aside. */

@@ -527,20 +527,51 @@ bool CInstantSendManager::HoldsSeenLockForAny(const Uint256HashSet& txids) const
     return std::ranges::any_of(pendingNoTxInstantSendLocks, [&](const auto& waiting) { return txids.count(waiting.second.islock->txid) != 0; });
 }
 
-void CInstantSendManager::SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock)
+void CInstantSendManager::SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock, const std::function<bool(Span<const COutPoint>)>& names_nothing_seen)
 {
-    LOCK(cs_pendingLocks);
-    const auto first_inputs{Span{islock.inputs}.first(std::min(islock.inputs.size(), WAITING_INPUTS_LOOKED_AT))};
-    if (!m_set_aside.emplace(hash, SetAside{islock.nVersion, islock.txid, islock.cycleHash, islock.sig, {first_inputs.begin(), first_inputs.end()}, nullptr, /*unseen=*/true}).second) return;
-    m_set_aside_by_txid.emplace(islock.txid, hash);
-    m_set_aside_unseen_order.push_back(hash);
-    while (m_set_aside_unseen_order.size() > MAX_SET_ASIDE_UNSEEN) {
-        const uint256 oldest{m_set_aside_unseen_order.front()};
-        if (!Assume(m_set_aside.count(oldest) > 0)) {
-            m_set_aside_unseen_order.pop_front();
+    {
+        LOCK(cs_pendingLocks);
+        const auto first_inputs{Span{islock.inputs}.first(std::min(islock.inputs.size(), WAITING_INPUTS_LOOKED_AT))};
+        if (!m_set_aside.emplace(hash, SetAside{islock.nVersion, islock.txid, islock.cycleHash, islock.sig, {first_inputs.begin(), first_inputs.end()}, nullptr, /*unseen=*/true}).second) return;
+        m_set_aside_by_txid.emplace(islock.txid, hash);
+        m_set_aside_unseen_order.push_back(hash);
+    }
+    while (true) {
+        uint256 oldest;
+        std::vector<COutPoint> named;
+        {
+            LOCK(cs_pendingLocks);
+            if (m_set_aside_unseen_order.size() <= MAX_SET_ASIDE_UNSEEN) return;
+            oldest = m_set_aside_unseen_order.front();
+            const auto it{m_set_aside.find(oldest)};
+            if (!Assume(it != m_set_aside.end() && it->second.unseen)) {
+                m_set_aside_unseen_order.pop_front();
+                continue;
+            }
+            named = it->second.first_inputs;
+        }
+        const bool pushed_out{names_nothing_seen(named)};
+        LOCK(cs_pendingLocks);
+        const auto it{m_set_aside.find(oldest)};
+        // (its transaction may have come meanwhile)
+        if (it == m_set_aside.end() || !it->second.unseen) continue;
+        if (pushed_out) {
+            ForgetSetAside(oldest);
             continue;
         }
-        ForgetSetAside(oldest);
+        it->second.unseen = false;
+        if (const auto in_order{std::find(m_set_aside_unseen_order.begin(), m_set_aside_unseen_order.end(), oldest)}; in_order != m_set_aside_unseen_order.end()) {
+            m_set_aside_unseen_order.erase(in_order);
+        }
+        m_set_aside_order.push_back(oldest);
+        while (m_set_aside_order.size() > MAX_SET_ASIDE) {
+            const uint256 first{m_set_aside_order.front()};
+            if (!Assume(m_set_aside.count(first) > 0)) {
+                m_set_aside_order.pop_front();
+                continue;
+            }
+            ForgetSetAside(first);
+        }
     }
 }
 

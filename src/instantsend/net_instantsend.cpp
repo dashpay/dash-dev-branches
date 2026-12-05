@@ -478,17 +478,19 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             return;
         }
     } else {
-        if (ecdsa_retired && NamesNothingThisNodeSees(*islock)) {
+        if (ecdsa_retired && NamesNothingThisNodeSees(islock->inputs)) {
             // Anyone has a copy of the lock of a payment that is long in the chain, and a node
             // without an index of transactions does not find that payment: what it sees of
             // such a lock is that every output it names is gone. So it is of a lock whose
             // payment and the payments before it have not reached the node yet. The two are
             // kept apart from the locks that name something the node sees: among the last few
             // of their kind, where they wait for their transaction and take no place from the
-            // others, are passed on to nobody and make the node ask nobody.
+            // others, are passed on to nobody and make the node ask nobody. One of which the
+            // node comes to see something later (the lock of the payment it spends from came
+            // behind it) is not pushed out by the others.
             LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: names no output that this node sees in the chain or on its way there: set aside among the last %u such, peer=%d\n",
                      __func__, islock->txid.ToString(), hash.ToString(), llmq::CInstantSendManager::MAX_SET_ASIDE_UNSEEN, from);
-            m_is_manager.SetAsideUnseen(hash, *islock);
+            m_is_manager.SetAsideUnseen(hash, *islock, [this](Span<const COutPoint> named) { return NamesNothingThisNodeSees(named); });
             return;
         }
         m_is_manager.AddPendingISLock(hash, islock, from);
@@ -602,11 +604,11 @@ llmq::CInstantSendManager::LockedOutput NetInstantSend::ChainOutputAtTip(const C
     return llmq::CInstantSendManager::KindOfLockedOutput(made->vout[outpoint.n].scriptPubKey);
 }
 
-bool NetInstantSend::NamesNothingThisNodeSees(const instantsend::InstantSendLock& islock) const
+bool NetInstantSend::NamesNothingThisNodeSees(Span<const COutPoint> named) const
 {
-    if (islock.inputs.empty()) return false;
+    if (named.empty()) return false;
     Uint256HashSet made_by;
-    for (const COutPoint& outpoint : islock.inputs) {
+    for (const COutPoint& outpoint : named) {
         if (ChainOutputAtTip(outpoint) != llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN || m_mempool.exists(outpoint.hash) ||
             m_is_manager.UnlockedTxSpends(outpoint)) {
             return false;
@@ -859,8 +861,10 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
     // from before the retirement was set.)
     // Each block by its own height: one from before the retirement was judged by the rule of
     // before the retirement, and is held against a lock by that rule, whatever the tip is when
-    // the lock comes; one for which ECDSA is retired is held only against a lock that binds.
-    if (pqsig::IsEcdsaRetiredAtTip()) {
+    // the lock comes; one for which ECDSA is retired is held only against a lock that binds,
+    // also when the node's tip is below the retirement again and the block is one that it
+    // still has on record from the branch it left.
+    if (pqsig::AreOutputsActiveAtTip()) {
         std::optional<bool> binds_nothing;
         const size_t not_held{std::erase_if(conflicts, [&](const auto& conflict) {
             if (!IsEcdsaRetiredFor(*conflict.first)) return false;
