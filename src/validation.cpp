@@ -588,6 +588,12 @@ public:
          * policies such as mempool min fee and min relay fee.
          */
         const bool m_package_feerates;
+        /** Whether a provider transaction may take the place of waiting ones of its masternode
+         * (CTxMemPool::GetPqmnConflicts). Only for a transaction that is judged alone: inside
+         * a package nothing gives way, so that no member is judged on inputs or on a mempool
+         * that another member takes away.
+         */
+        const bool m_allow_provider_replacement;
 
         /** Parameters for single transaction mempool validation. */
         static ATMPArgs SingleAccept(const CChainParams& chainparams, int64_t accept_time,
@@ -600,6 +606,7 @@ public:
                             /* m_test_accept */ test_accept,
                             /* m_package_submission */ false,
                             /* m_package_feerates */ false,
+                            /* m_allow_provider_replacement */ true,
             };
         }
 
@@ -613,6 +620,7 @@ public:
                             /* m_test_accept */ true,
                             /* m_package_submission */ false, // not submitting to mempool
                             /* m_package_feerates */ false,
+                            /* m_allow_provider_replacement */ false,
             };
         }
 
@@ -626,6 +634,7 @@ public:
                             /* m_test_accept */ false,
                             /* m_package_submission */ true,
                             /* m_package_feerates */ true,
+                            /* m_allow_provider_replacement */ false,
             };
         }
 
@@ -638,6 +647,7 @@ public:
                             /* m_test_accept */ package_args.m_test_accept,
                             /* m_package_submission */ false,
                             /* m_package_feerates */ false, // only 1 transaction
+                            /* m_allow_provider_replacement */ false,
             };
         }
 
@@ -650,14 +660,16 @@ public:
                  std::vector<COutPoint>& coins_to_uncache,
                  bool test_accept,
                  bool package_submission,
-                 bool package_feerates)
+                 bool package_feerates,
+                 bool allow_provider_replacement)
             : m_chainparams{chainparams},
               m_accept_time{accept_time},
               m_bypass_limits{bypass_limits},
               m_coins_to_uncache{coins_to_uncache},
               m_test_accept{test_accept},
               m_package_submission{package_submission},
-              m_package_feerates{package_feerates}
+              m_package_feerates{package_feerates},
+              m_allow_provider_replacement{allow_provider_replacement}
         {
         }
     };
@@ -1142,11 +1154,17 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             })) {
             return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
         }
+        if (!args.m_allow_provider_replacement) {
+            // (not a matter of fees: a package that pays more does not change it)
+            return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-replacement-in-package");
+        }
         // It pays for what it sends away and for itself, so that nothing is relayed for free
         if (const CAmount required{pq_conflicts.fees + m_pool.m_min_relay_feerate.GetFee(ws.m_vsize)};
             ws.m_modified_fees < required) {
             return state.Invalid(TxValidationResult::TX_MEMPOOL_POLICY, "protx-replacement-fee",
-                                 strprintf("%d < %d", ws.m_modified_fees, required));
+                                 strprintf("%d < %d duffs: it must pay for the masternode's waiting transactions that it "
+                                           "replaces; raise the fee rate (settxfee), and -maxtxfee if that caps the fee",
+                                           ws.m_modified_fees, required));
         }
         for (const auto& it : pq_conflicts.entries)
             ws.m_pqmn_replaced.push_back(it->GetSharedTx());

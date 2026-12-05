@@ -10,6 +10,8 @@ the owner's lattice keys out for good with a service update that is always pendi
 transaction of the owner's authority sends away what waits with the operator's, pays for it, and
 is itself not sent away by the operator's."""
 
+from decimal import Decimal
+
 from test_framework.pqmn import (
     NoClockJumpInFlight,
     ANCHOR_PROTX,
@@ -92,8 +94,27 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
         assert_raises_rpc_error(-26, "protx-dup", service_update, fees[3])
         self.waits_everywhere([first])
         new_owner_key = PqKey(node, ROLE_OWNER)
-        rotation = node.sendrawtransaction(owner_update_raw(node, bank, mn, owner_key, [new_owner_key.entry(node, ANCHOR_PROTX, hash_to_bytes(mn.pro_tx_hash))], fee=30000))
+        rotation_raw = owner_update_raw(node, bank, mn, owner_key, [new_owner_key.entry(node, ANCHOR_PROTX, hash_to_bytes(mn.pro_tx_hash))], fee=30000)
+
+        self.log.info("... alone: inside a package nothing gives way, so no member is judged on an output that another member takes away")
+        waiting, replacing = node.getrawtransaction(first, 1), node.decoderawtransaction(rotation_raw)
+        inputs = [{"txid": tx["txid"], "vout": 0, "scriptPubKey": tx["vout"][0]["scriptPubKey"]["hex"], "amount": tx["vout"][0]["value"]}
+                  for tx in (waiting, replacing)]
+        child = node.createrawtransaction([{"txid": i["txid"], "vout": 0} for i in inputs],
+                                          {bank.getnewaddress(): sum(i["amount"] for i in inputs) - Decimal("0.001")})
+        child = bank.signrawtransactionwithwallet(wallet.signrawtransactionwithwallet(child, inputs)["hex"], inputs)
+        assert child["complete"]
+        dry_run = {result["txid"]: result for result in node.testmempoolaccept([rotation_raw, child["hex"]])}
+        assert_equal(dry_run[replacing["txid"]].get("reject-reason"), "protx-replacement-in-package")
+        assert not any(result.get("allowed") for result in dry_run.values())
+        assert_raises_rpc_error(-26, f"{replacing['txid']} failed: protx-replacement-in-package", node.submitpackage,
+                                [waiting["hex"], rotation_raw, child["hex"]])
+        self.waits_everywhere([first], absent=[replacing["txid"]])
+        assert_equal(len(node.getrawmempool()), 1)
+        assert_equal(node.testmempoolaccept([rotation_raw])[0]["allowed"], True)
+        rotation = node.sendrawtransaction(rotation_raw)
         self.waits_everywhere([rotation], absent=[first])
+        assert_raises_rpc_error(-25, "bad-txns-inputs-missingorspent", node.sendrawtransaction, child["hex"])
 
         self.mine()
         assert_equal(mn.state(node)["pq"]["ownerKeyId"], new_owner_key.key_id_hex)
