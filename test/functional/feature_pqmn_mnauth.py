@@ -243,6 +243,16 @@ class PqmnMnauthTest(DashTestFramework):
         assert_equal(len(self.verified_as(first)), 1)
         assert_equal(len(self.verified_as(second)), 1)
 
+        self.log.info("... or, if it came back with the BLS key alone, at the block from which the lattice key is required")
+        self.connect_nodes(third.nodeIdx, 0)
+        self.wait_until(lambda: len(self.verified_as(third)) == 1)
+        assert "verified_pq_operator_key" not in self.verified_as(third)[0]
+        with node.assert_debug_log(["that authenticated without the lattice key its entry names"], timeout=60):
+            self.mine(GRACE_BLOCKS, sync=False)
+            self.wait_until(lambda: self.verified_as(third) == [], timeout=30)
+        assert_equal(len(self.verified_as(first)), 1)
+        assert_equal(len(self.verified_as(second)), 1)
+
 
 if __name__ == '__main__':
     PqmnMnauthTest().main()

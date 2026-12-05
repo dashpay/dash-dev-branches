@@ -64,13 +64,18 @@ class PqmnDeadlineTest(DashTestFramework):
                 for name, llmq_type in QUORUM_TYPES.items()}
 
     def mine_quorums(self, **kwargs):
-        """One DKG cycle: every type has its session in it"""
+        """A DKG cycle in which every type has its session. Returns the new quorums by type."""
         before = {name: set(self.nodes[0].quorum("list")[name]) for name in QUORUM_TYPES}
         self.mine_quorum(llmq_type_name="llmq_test", llmq_type=100, **kwargs)
         self.mine(8)
         new = {name: set(self.nodes[0].quorum("list")[name]) - before[name] for name in QUORUM_TYPES}
-        for name in QUORUM_TYPES:
-            assert new[name], f"no new {name} quorum in this cycle"
+        for name, llmq_type in QUORUM_TYPES.items():
+            if not new[name]:
+                # its session fell behind the one the blocks were paced for: a cycle of its own
+                self.mine_quorum(llmq_type_name=name, llmq_type=llmq_type, **kwargs)
+                self.mine(8)
+                new[name] = set(self.nodes[0].quorum("list")[name]) - before[name]
+            assert new[name], f"no new {name} quorum"
         return new
 
     def run_test(self):
