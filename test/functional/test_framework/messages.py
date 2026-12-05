@@ -1338,8 +1338,12 @@ class CProRegTx:
         return r
 
 
+CBTX_EXT_BLOCK_SIZE_STATE = 1 << 2
+
+
 class CCbTx:
-    __slots__ = ("nVersion", "nHeight", "merkleRootMNList", "merkleRootQuorums", "bestCLHeightDiff", "bestCLSignature", "assetLockedAmount")
+    __slots__ = ("nVersion", "nHeight", "merkleRootMNList", "merkleRootQuorums", "bestCLHeightDiff", "bestCLSignature", "assetLockedAmount",
+                 "merkleRootAssetUnlocks", "extensions", "blockSizeControl", "blockSizeBuffer", "blockSizeCounted")
 
     def __init__(self, version=None, height=None, merkleRootMNList=None, merkleRootQuorums=None, bestCLHeightDiff=None, bestCLSignature=None, assetLockedAmount=None):
         self.set_null()
@@ -1366,6 +1370,11 @@ class CCbTx:
         self.bestCLHeightDiff = 0
         self.bestCLSignature = b'\x00' * 96
         self.assetLockedAmount = 0
+        self.merkleRootAssetUnlocks = 0
+        self.extensions = 0
+        self.blockSizeControl = 0
+        self.blockSizeBuffer = 0
+        self.blockSizeCounted = 0
 
     def deserialize(self, f):
         self.nVersion = int.from_bytes(f.read(2), "little")
@@ -1377,6 +1386,17 @@ class CCbTx:
                 self.bestCLHeightDiff = deser_compact_size(f)
                 self.bestCLSignature = f.read(96)
                 self.assetLockedAmount = int.from_bytes(f.read(8), "little", signed=True)
+                if self.nVersion >= 4:
+                    self.merkleRootAssetUnlocks = deser_uint256(f)
+                    if self.nVersion >= 5:
+                        # A mask of extensions, then the fields of each in ascending bit order.
+                        # Only bit 2, the block size state, is known: any other cannot be read.
+                        self.extensions = int.from_bytes(f.read(1), "little")
+                        assert self.extensions & ~CBTX_EXT_BLOCK_SIZE_STATE == 0
+                        if self.extensions & CBTX_EXT_BLOCK_SIZE_STATE:
+                            self.blockSizeControl = int.from_bytes(f.read(8), "little")
+                            self.blockSizeBuffer = int.from_bytes(f.read(8), "little")
+                            self.blockSizeCounted = int.from_bytes(f.read(4), "little")
 
     def serialize(self):
         r = b""
@@ -1389,6 +1409,14 @@ class CCbTx:
                 r += ser_compact_size(self.bestCLHeightDiff)
                 r += self.bestCLSignature
                 r += self.assetLockedAmount.to_bytes(8, "little", signed=True)
+                if self.nVersion >= 4:
+                    r += ser_uint256(self.merkleRootAssetUnlocks)
+                    if self.nVersion >= 5:
+                        r += self.extensions.to_bytes(1, "little")
+                        if self.extensions & CBTX_EXT_BLOCK_SIZE_STATE:
+                            r += self.blockSizeControl.to_bytes(8, "little")
+                            r += self.blockSizeBuffer.to_bytes(8, "little")
+                            r += self.blockSizeCounted.to_bytes(4, "little")
         return r
 
     def __repr__(self):

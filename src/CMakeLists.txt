@@ -91,6 +91,7 @@ set(consensus_sources
   bls/bls.cpp
   bls/legacy.cpp
   bls24/bls24.cpp
+  consensus/blocksize.cpp
   consensus/merkle.cpp
   consensus/tx_check.cpp
   hash.cpp

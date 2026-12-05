@@ -1182,12 +1182,16 @@ def message_vectors():
             "sum_of_signers_keys": encode(signers_key, 256).hex(), "quorum_signature": quorum_signature.hex(),
             "members_signature": encode(members_signature, 64).hex(), "serialised": serialised.hex()})
 
-    # Coinbase payload, version 5: without a ChainLock, and with the ChainLock above as the best one
+    # Coinbase payload, version 5: without a ChainLock, and with the ChainLock above as the best one.
+    # Version 5 is the fields of version 4, a mask of extensions (one byte) and the fields of each
+    # extension the mask names. The scheme of the best ChainLock is extension bit 0.
+    CBTX_EXT_CLSIG_SCHEME = 1 << 0
     merkle_mn, merkle_quorums, merkle_unlocks = test_hash(b"merkle root mn list"), test_hash(b"merkle root quorums"), test_hash(b"merkle root asset unlocks")
     out["coinbase_payloads"] = []
     for scheme, proof, diff, switch_height in ((0, b"", 0, 0), (1, chainlock_signature, 2, 1234600)):
         payload = ((5).to_bytes(2, "little") + (height + 3).to_bytes(4, "little", signed=True) + merkle_mn + merkle_quorums
                    + compact_size(diff) + bytes(96) + (987654321).to_bytes(8, "little", signed=True) + merkle_unlocks
+                   + bytes([CBTX_EXT_CLSIG_SCHEME])
                    + bytes([scheme]) + compact_size(len(proof)) + proof + switch_height.to_bytes(4, "little"))
         out["coinbase_payloads"].append({
             "height": height + 3, "merkle_root_mn_list": merkle_mn.hex(), "merkle_root_quorums": merkle_quorums.hex(),
@@ -1405,8 +1409,9 @@ def message_markdown(messages):
         out += ["", *block(*lines)]
     out += ["", "**Coinbase payload, version 5**: the version, the height, two Merkle roots, the distance to the best ChainLock,",
             "the 96 bytes of a signature of BLS12-381 (zeros when the best ChainLock is not of that curve, and when there is",
-            "none), the credit pool balance, the Merkle root of the asset unlocks, and then the scheme of the best ChainLock, its",
-            "proof as a byte string and the switch height. The first has no ChainLock; the second has the ChainLock above."]
+            "none), the credit pool balance, the Merkle root of the asset unlocks, the mask of extensions (one byte, here 01:",
+            "the scheme of the best ChainLock), and then the scheme of the best ChainLock, its proof as a byte string and the",
+            "switch height. The first has no ChainLock; the second has the ChainLock above."]
     for payload in messages["coinbase_payloads"]:
         out += ["", *block(f"height = {payload['height']}", f"distance to the best ChainLock = {payload['best_cl_height_diff']}",
                            f"credit pool balance = {payload['credit_pool_balance']}", f"scheme = {payload['best_cl_scheme']}",

@@ -719,16 +719,19 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     v4.merkleRootAssetUnlocks = InsecureRand256();
     const auto v4_bytes{RoundTrip(v4, 2 + 4 + 32 + 32 + 1 + SIG_381 + 8 + 32)};
 
-    // Version 5 with a ChainLock of BLS12-381: the fields of version 4, then scheme 0, no proof
-    // and the switch height
+    // Version 5 with a ChainLock of BLS12-381: the fields of version 4, the mask of extensions,
+    // then scheme 0, no proof and the switch height
     const size_t SWITCH{4};
     CCbTx v5{v4};
-    v5.nVersion = CCbTx::Version::CLSIG_SCHEME;
+    v5.nVersion = CCbTx::Version::EXTENSIONS;
+    v5.extensions = CCbTx::EXT_CLSIG_SCHEME;
+    const size_t scheme_at{v4_bytes.size() + 1};
     v5.bls24SwitchHeight = 0x01020304;
-    const auto v5_bytes{RoundTrip(v5, v4_bytes.size() + 1 + 1 + SWITCH)};
+    const auto v5_bytes{RoundTrip(v5, scheme_at + 1 + 1 + SWITCH)};
     BOOST_CHECK(std::equal(v4_bytes.begin() + 2, v4_bytes.end(), v5_bytes.begin() + 2));
-    BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size()], CCbTx::CL_SCHEME_BLS12_381);
-    BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size() + 1], 0);
+    BOOST_CHECK_EQUAL(v5_bytes[v4_bytes.size()], CCbTx::EXT_CLSIG_SCHEME);
+    BOOST_CHECK_EQUAL(v5_bytes[scheme_at], CCbTx::CL_SCHEME_BLS12_381);
+    BOOST_CHECK_EQUAL(v5_bytes[scheme_at + 1], 0);
     BOOST_CHECK_EQUAL(HexStr(Span{v5_bytes}.last(SWITCH)), "04030201");
     BOOST_CHECK_EQUAL(Read<CCbTx>(v5_bytes).bls24SwitchHeight, 0x01020304U);
 
@@ -736,15 +739,15 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     const CBLSSignature sig{NewKey().Sign(block_hash)};
     CCbTx v5_bls24{v5};
     v5_bls24.bestCLSignature.Set(sig);
-    const auto v5_bls24_bytes{RoundTrip(v5_bls24, v4_bytes.size() + 1 + 1 + SIG + SWITCH)};
+    const auto v5_bls24_bytes{RoundTrip(v5_bls24, scheme_at + 1 + 1 + SIG + SWITCH)};
     const size_t sig_offset{2 + 4 + 32 + 32 + 1};
     BOOST_CHECK(std::all_of(v5_bls24_bytes.begin() + sig_offset, v5_bls24_bytes.begin() + sig_offset + SIG_381,
                             [](uint8_t b) { return b == 0; }));
     // The credit pool balance and the root after it are where version 4 has them
     BOOST_CHECK(std::equal(v4_bytes.begin() + sig_offset + SIG_381, v4_bytes.end(),
                            v5_bls24_bytes.begin() + sig_offset + SIG_381));
-    BOOST_CHECK_EQUAL(v5_bls24_bytes[v4_bytes.size()], CCbTx::CL_SCHEME_BLS24_509);
-    BOOST_CHECK_EQUAL(v5_bls24_bytes[v4_bytes.size() + 1], SIG);
+    BOOST_CHECK_EQUAL(v5_bls24_bytes[scheme_at], CCbTx::CL_SCHEME_BLS24_509);
+    BOOST_CHECK_EQUAL(v5_bls24_bytes[scheme_at + 1], SIG);
     const CCbTx read{Read<CCbTx>(v5_bls24_bytes)};
     BOOST_CHECK(read.bestCLSignature.Get() == sig);
     BOOST_CHECK(read.bestCLSignature.Get().IsBls24());
@@ -755,19 +758,19 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     CCbTx v5_null{v5};
     v5_null.bestCLHeightDiff = 0;
     v5_null.bestCLSignature = CBLSLazySignature();
-    const auto v5_null_bytes{RoundTrip(v5_null, v4_bytes.size() + 2 + SWITCH)};
+    const auto v5_null_bytes{RoundTrip(v5_null, scheme_at + 2 + SWITCH)};
     BOOST_CHECK(!Read<CCbTx>(v5_null_bytes).bestCLSignature.Get().IsValid());
 
     TxValidationState state;
-    BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bls24_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, state));
-    BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, state));
+    BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bls24_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, /*extensions_in_force=*/CCbTx::EXT_CLSIG_SCHEME, state));
+    BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, /*extensions_in_force=*/CCbTx::EXT_CLSIG_SCHEME, state));
 
     // What version 5 does not read
     std::vector<uint8_t> bad{v5_bls24_bytes};
-    bad[v4_bytes.size()] = 2; // a scheme that is not known
+    bad[scheme_at] = 2; // a scheme that is not known
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bls24_bytes;
-    bad[v4_bytes.size()] = CCbTx::CL_SCHEME_BLS12_381; // a proof next to the scheme that has none
+    bad[scheme_at] = CCbTx::CL_SCHEME_BLS12_381; // a proof next to the scheme that has none
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bls24_bytes;
     std::copy(v4_bytes.begin() + sig_offset, v4_bytes.begin() + sig_offset + SIG_381, bad.begin() + sig_offset);
@@ -776,17 +779,23 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     std::fill(bad.end() - SWITCH - SIG, bad.end() - SWITCH, 0); // a proof of zeros
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bls24_bytes;
-    bad[v4_bytes.size() + 1] = SIG - 1; // a proof of the wrong size
+    bad[scheme_at + 1] = SIG - 1; // a proof of the wrong size
     bad.erase(bad.end() - SWITCH - 1);
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bytes;
-    bad[v4_bytes.size()] = CCbTx::CL_SCHEME_BLS24_509; // the scheme without its proof
+    bad[scheme_at] = CCbTx::CL_SCHEME_BLS24_509; // the scheme without its proof
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bytes;
     bad.pop_back(); // a switch height that is cut short
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bytes;
-    bad.resize(v4_bytes.size() + 2); // version 5 without the switch height
+    bad.resize(scheme_at + 2); // version 5 without the switch height
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bytes;
+    bad[v4_bytes.size()] |= CCbTx::EXT_P384_CHAINLOCK; // an extension that does not exist
+    BOOST_CHECK(!Reads<CCbTx>(bad));
+    bad = v5_bytes;
+    bad[v4_bytes.size()] = 0; // the fields of an extension that the mask does not name
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad.resize(v4_bytes.size()); // and without any of the new fields
     BOOST_CHECK(!Reads<CCbTx>(bad));
@@ -795,7 +804,8 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     bad[bad.size() - SWITCH - 1] ^= 1;
     BOOST_REQUIRE(Reads<CCbTx>(bad));
     TxValidationState bad_state;
-    BOOST_CHECK(!CheckCbTx(Read<CCbTx>(bad), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, bad_state));
+    BOOST_CHECK(!CheckCbTx(Read<CCbTx>(bad), /*pindexPrev=*/nullptr, /*is_v24_active=*/true,
+                           /*extensions_in_force=*/CCbTx::EXT_CLSIG_SCHEME, bad_state));
     BOOST_CHECK_EQUAL(bad_state.GetRejectReason(), "bad-cbtx-payload");
 
     // Earlier versions never write a signature of BLS24-509 into the 96 bytes
@@ -2048,7 +2058,8 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
     BOOST_REQUIRE_EQUAL(vectors["coinbase_payloads"].size(), 2U);
     for (const UniValue& vector : vectors["coinbase_payloads"].getValues()) {
         CCbTx cbtx;
-        cbtx.nVersion = CCbTx::Version::CLSIG_SCHEME;
+        cbtx.nVersion = CCbTx::Version::EXTENSIONS;
+        cbtx.extensions = CCbTx::EXT_CLSIG_SCHEME;
         cbtx.nHeight = vector["height"].getInt<int32_t>();
         cbtx.merkleRootMNList = hash_of(vector["merkle_root_mn_list"]);
         cbtx.merkleRootQuorums = hash_of(vector["merkle_root_quorums"]);

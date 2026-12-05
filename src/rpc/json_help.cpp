@@ -197,6 +197,10 @@ RPCResult CCbTx::GetJsonHelp(const std::string& key, bool optional)
         {RPCResult::Type::NUM, "bls24SwitchHeight", /*optional=*/true, "The height from which the quorums on BLS24-509 sign, 0 while the chain has not decided it"},
         {RPCResult::Type::NUM, "creditPoolBalance", /*optional=*/true, "Balance in the Platform credit pool"},
         {RPCResult::Type::STR_HEX, "merkleRootAssetUnlocks", /*optional=*/true, "Merkle root of the instance hashes of the block's version 2 asset unlock transactions"},
+        {RPCResult::Type::NUM, "extensions", /*optional=*/true, "Mask of the extensions a version 5 payload carries (4: the adaptive block size state)"},
+        {RPCResult::Type::NUM, "blockSizeControl", /*optional=*/true, "Control state of the adaptive block size limit the block is mined under, in 1/256 byte"},
+        {RPCResult::Type::NUM, "blockSizeBuffer", /*optional=*/true, "Buffer state of the adaptive block size limit the block is mined under, in 1/256 byte"},
+        {RPCResult::Type::NUM, "blockSizeCounted", /*optional=*/true, "Serialized size of the block's transactions other than the coinbase, in bytes"},
     }};
 }
 

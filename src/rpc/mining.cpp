@@ -26,7 +26,9 @@
 #include <key_io.h>
 #include <llmq/blockprocessor.h>
 #include <llmq/context.h>
+#include <evo/cbtx.h>
 #include <evo/evodb.h>
+#include <evo/specialtx.h>
 #include <masternode/sync.h>
 #include <net.h>
 #include <node/context.h>
@@ -397,6 +399,12 @@ static RPCHelpMan generateblock()
 
     // Add transactions
     block.vtx.insert(block.vtx.end(), txs.begin(), txs.end());
+    if (auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])}; cbtx && cbtx->HasBlockSizeState()) {
+        cbtx->blockSizeCounted = CalcBlockSizeCounted(block);
+        CMutableTransaction coinbase{*block.vtx[0]};
+        SetTxPayload(coinbase, *cbtx);
+        block.vtx[0] = MakeTransactionRef(std::move(coinbase));
+    }
 
     {
         BlockValidationState state;
@@ -1012,7 +1020,6 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("vbavailable", vbavailable);
     result.pushKV("vbrequired", int(0));
 
-    const bool fDIP0001Active_context{DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001)};
     result.pushKV("previousblockhash", pblock->hashPrevBlock.GetHex());
     result.pushKV("transactions", transactions);
     result.pushKV("coinbaseaux", aux);
@@ -1022,8 +1029,9 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("mintime", (int64_t)pindexPrev->GetMedianTimePast()+1);
     result.pushKV("mutable", aMutable);
     result.pushKV("noncerange", "00000000ffffffff");
-    result.pushKV("sigoplimit", (int64_t)MaxBlockSigOps(fDIP0001Active_context));
-    result.pushKV("sizelimit", (int64_t)MaxBlockSize(fDIP0001Active_context));
+    const uint64_t block_size_limit{GetBlockSizeLimit(pindexPrev, chainman.ActiveChainstate())};
+    result.pushKV("sigoplimit", int64_t(Consensus::BlockSigOpsLimit(block_size_limit)));
+    result.pushKV("sizelimit", int64_t(block_size_limit));
     if (witness_active) {
         const BlockCostLimits cost_limits{GetBlockCostLimits(pindexPrev, chainman)};
         result.pushKV("weightlimit", (int64_t)cost_limits.max_weight);

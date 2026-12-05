@@ -29,6 +29,7 @@
 #include <common/system.h>
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
+#include <consensus/merkle.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <hash.h>
@@ -73,6 +74,16 @@ bool CSpecialTxProcessor::ChainLocksAreCertificates(const CBlockIndex* pindexPre
 // EvoDB.
 static const std::string DB_BASE_COINBASE{"cb_S"};
 
+//! The coinbase payload extensions in force under `rules` for the block after pindexPrev
+static uint8_t CbTxExtensions(const SpecialTxRules& rules, const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock,
+    // once it has a ChainLock at all (v20)
+    const bool clsig_scheme{rules.bls24 && DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_V20)};
+    return (clsig_scheme ? CCbTx::EXT_CLSIG_SCHEME : uint8_t{0}) |
+           (rules.adaptive_blocksize ? CCbTx::EXT_BLOCK_SIZE_STATE : uint8_t{0});
+}
+
 CoinbaseChainlock CSpecialTxProcessor::GetCoinbaseChainlock(const CBlockIndex* pindex) const
 {
     CoinbaseChainlock result;
@@ -106,12 +117,112 @@ CoinbaseChainlock CSpecialTxProcessor::GetCoinbaseChainlock(const CBlockIndex* p
     return from_coinbase(*block.vtx[0]);
 }
 
+std::optional<CSpecialTxProcessor::BlockSizeCommitment> CSpecialTxProcessor::GetBlockSizeCommitment(gsl::not_null<const CBlockIndex*> pindex) const
+{
+    std::optional<BlockSizeCommitment> commitment;
+    if (LOCK(m_block_size_commitments_mutex); m_block_size_commitments.get(pindex->GetBlockHash(), commitment)) {
+        return commitment;
+    }
+    const auto from_coinbase = [&](const CTransaction& coinbase) {
+        const auto cbtx{DecodeCbTxPayload(coinbase)};
+        // A connected block has a payload that can be read. One that cannot is of another layout
+        // (a chain made by a build with other extensions) or damage: not a block without a state.
+        if (!cbtx && coinbase.IsSpecialTxVersion() && coinbase.nType == TRANSACTION_COINBASE) {
+            throw BlockDataReadError(
+                strprintf("coinbase payload of block %s cannot be read", pindex->GetBlockHash().ToString()));
+        }
+        if (cbtx && cbtx->HasBlockSizeState()) {
+            commitment = BlockSizeCommitment{{cbtx->blockSizeControl, cbtx->blockSizeBuffer}, cbtx->blockSizeCounted};
+            // No block is connected with such a state, so the stored coinbase is not the block's
+            if (!Consensus::IsBlockSizeStateInRange(m_consensus_params.adaptive_blocksize, commitment->state)) {
+                throw BlockDataReadError(
+                    strprintf("block size state of block %s is out of range", pindex->GetBlockHash().ToString()));
+            }
+        }
+        LOCK(m_block_size_commitments_mutex);
+        m_block_size_commitments.insert(pindex->GetBlockHash(), commitment);
+        return commitment;
+    };
+    if (pindex->nHeight == m_origin.SnapshotBaseHeight()) {
+        CMutableTransaction carried;
+        if (m_evodb.Read(std::make_pair(DB_BASE_COINBASE, pindex->GetBlockHash()), carried)) {
+            return from_coinbase(CTransaction{carried});
+        }
+    }
+    const auto [have_data, block_pos]{WITH_LOCK(::cs_main, return std::make_pair(
+        (pindex->nStatus & BLOCK_HAVE_DATA) != 0, pindex->GetBlockPos()))};
+    if (!have_data) {
+        throw BlockDataUnavailableError(
+            strprintf("block size state of block %s is not available", pindex->GetBlockHash().ToString()));
+    }
+    CBlock block;
+    // The state decides the validity of the next block, so the coinbase read back has to be the
+    // one the header commits to
+    if (m_blockman.ReadBlockFromDisk(block, block_pos) != pindex->GetBlockHash() || block.vtx.empty() ||
+        BlockMerkleRoot(block) != block.hashMerkleRoot) {
+        throw BlockDataReadError(strprintf("coinbase of block %s cannot be read", pindex->GetBlockHash().ToString()));
+    }
+    return from_coinbase(*block.vtx[0]);
+}
+
+std::optional<Consensus::BlockSizeState> CSpecialTxProcessor::GetBlockSizeState(const CBlockIndex* pindexPrev,
+                                                                                const SpecialTxRules& rules) const
+{
+    if (!rules.adaptive_blocksize) return std::nullopt;
+    const Consensus::AdaptiveBlockSizeParams& params{m_consensus_params.adaptive_blocksize};
+    const std::optional<BlockSizeCommitment> parent{pindexPrev == nullptr ? std::nullopt : GetBlockSizeCommitment(pindexPrev)};
+    if (!parent) return Consensus::InitialBlockSizeState(params);
+    return Consensus::NextBlockSizeState(params, parent->state, parent->counted);
+}
+
+std::optional<uint64_t> CSpecialTxProcessor::CheckBlockSize(const CBlock& block, gsl::not_null<const CBlockIndex*> pindex,
+                                                            const SpecialTxRules& rules, bool fJustCheck,
+                                                            BlockValidationState& state) const
+{
+    const auto expected{GetBlockSizeState(pindex->pprev, rules)};
+    if (!expected) return std::nullopt;
+
+    const auto cbtx{block.vtx.empty() ? std::nullopt : DecodeCbTxPayload(*block.vtx[0])};
+    if (!cbtx) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-payload");
+        return std::nullopt;
+    }
+    if (!cbtx->HasBlockSizeState()) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
+                      cbtx->nVersion < CCbTx::Version::EXTENSIONS ? "bad-cbtx-version" : "bad-cbtx-extensions");
+        return std::nullopt;
+    }
+    if (Consensus::BlockSizeState{cbtx->blockSizeControl, cbtx->blockSizeBuffer} != *expected) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-blocksize-state",
+                      strprintf("control %d buffer %d, expected control %d buffer %d", cbtx->blockSizeControl,
+                                cbtx->blockSizeBuffer, expected->control, expected->buffer));
+        return std::nullopt;
+    }
+    const uint64_t counted{CalcBlockSizeCounted(block)};
+    if (cbtx->blockSizeCounted != counted) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-blocksize-counted",
+                      strprintf("counted %d, expected %d", cbtx->blockSizeCounted, counted));
+        return std::nullopt;
+    }
+    const uint64_t size_limit{Consensus::BlockSizeLimit(*expected)};
+    if (::GetSerializeSize(block) > size_limit) {
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-length",
+                      strprintf("size limits failed: limit %d", size_limit));
+        return std::nullopt;
+    }
+    if (!fJustCheck) {
+        LOCK(m_block_size_commitments_mutex);
+        m_block_size_commitments.insert(pindex->GetBlockHash(), BlockSizeCommitment{*expected, cbtx->blockSizeCounted});
+    }
+    return size_limit;
+}
+
 bool CSpecialTxProcessor::SeedBaseCoinbase(const CBlockIndex* base, const CTransaction& coinbase)
 {
     if (!Assume(base != nullptr) || !Assume(m_evodb.HasActiveTransaction())) return false;
     m_evodb.Write(std::make_pair(DB_BASE_COINBASE, base->GetBlockHash()), CMutableTransaction{coinbase});
     // The block that decided the switch may be below the base, where this chainstate connects nothing
-    if (const auto cbtx{DecodeCbTxPayload(coinbase)}; cbtx && cbtx->nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+    if (const auto cbtx{DecodeCbTxPayload(coinbase)}; cbtx && cbtx->HasChainLockScheme()) {
         return llmq::RecordBls24Decision(m_chainman, *base, static_cast<int>(cbtx->bls24SwitchHeight));
     }
     return true;
@@ -480,7 +591,7 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-invalid");
             }
             if (const auto opt_cbTx = GetTxPayload<CCbTx>(tx)) {
-                return CheckCbTx(*opt_cbTx, pindexPrev, rules.v24, state, rules.bls24);
+                return CheckCbTx(*opt_cbTx, pindexPrev, rules.v24, CbTxExtensions(rules, pindexPrev, m_consensus_params), state);
             } else {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-payload");
             }
@@ -1466,7 +1577,7 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
             }
             if (opt_cbTx = GetTxPayload<CCbTx>(*tx); opt_cbTx) {
                 TxValidationState tx_state;
-                if (!CheckCbTx(*opt_cbTx, pindex->pprev, rules.v24, tx_state, rules.bls24)) {
+                if (!CheckCbTx(*opt_cbTx, pindex->pprev, rules.v24, CbTxExtensions(rules, pindex->pprev, m_consensus_params), tx_state)) {
                     assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS ||
                            tx_state.GetResult() == TxValidationResult::TX_BAD_SPECIAL);
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),
@@ -1646,7 +1757,7 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
                 return false;
             }
 
-            if (opt_cbTx->nVersion >= CCbTx::Version::CLSIG_SCHEME &&
+            if (opt_cbTx->HasChainLockScheme() &&
                 opt_cbTx->bls24SwitchHeight != static_cast<uint32_t>(ExpectedBls24SwitchHeight(pindex->pprev))) {
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-bls24-switch");
             }

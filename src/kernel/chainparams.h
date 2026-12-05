@@ -273,6 +273,20 @@ public:
     };
 
     /**
+     * AdaptiveBlockSizeOptions holds the devnet and regtest configuration of the adaptive block size limit
+     */
+    struct AdaptiveBlockSizeOptions {
+        //! Height from which the rules are in force
+        int activation_height;
+        std::optional<uint64_t> ceiling_bytes{};
+        std::optional<uint64_t> gamma_reciprocal{};
+        std::optional<uint64_t> theta_reciprocal{};
+
+        //! Whether a chain can be built from these values
+        [[nodiscard]] bool IsValid() const;
+    };
+
+    /**
      * DevNetOptions holds configurations for creating a devnet CChainParams.
      */
     struct DevNetOptions {
@@ -295,6 +309,7 @@ public:
         PQCLOptions pqcl{};
         Bls24Options bls24{};
         PQMNOptions pqmn{};
+        std::optional<AdaptiveBlockSizeOptions> adaptive_blocksize{};
     };
 
     /**
@@ -316,6 +331,7 @@ public:
         //! A checkpoint above the genesis block, for the rules that read the last checkpoint of a release
         std::optional<std::pair<int, uint256>> checkpoint{};
         PQMNOptions pqmn{};
+        std::optional<AdaptiveBlockSizeOptions> adaptive_blocksize{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);
@@ -327,6 +343,7 @@ protected:
     CChainParams() {}
 
     void ApplyPQOptions(const PQOptions& opts);
+    void UpdateAdaptiveBlockSize(const std::optional<AdaptiveBlockSizeOptions>& opts);
 
     Consensus::Params consensus;
     MessageStartChars pchMessageStart;

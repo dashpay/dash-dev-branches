@@ -155,14 +155,22 @@ UniValue CCbTx::ToJson() const
             ret.pushKV("creditPoolBalance", ValueFromAmount(creditPoolBalance));
             if (nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                 ret.pushKV("merkleRootAssetUnlocks", merkleRootAssetUnlocks.ToString());
-            }
-            if (nVersion >= CCbTx::Version::CLSIG_SCHEME) {
-                uint8_t scheme;
-                std::vector<uint8_t> proof;
-                GetChainLockProof(scheme, proof);
-                ret.pushKV("bestCLScheme", scheme);
-                ret.pushKV("bestCLProof", HexStr(proof));
-                ret.pushKV("bls24SwitchHeight", bls24SwitchHeight);
+                if (nVersion >= CCbTx::Version::EXTENSIONS && ExtensionsExist()) {
+                    ret.pushKV("extensions", extensions);
+                    if (HasChainLockScheme()) {
+                        uint8_t scheme;
+                        std::vector<uint8_t> proof;
+                        GetChainLockProof(scheme, proof);
+                        ret.pushKV("bestCLScheme", scheme);
+                        ret.pushKV("bestCLProof", HexStr(proof));
+                        ret.pushKV("bls24SwitchHeight", bls24SwitchHeight);
+                    }
+                    if (HasBlockSizeState()) {
+                        ret.pushKV("blockSizeControl", blockSizeControl);
+                        ret.pushKV("blockSizeBuffer", blockSizeBuffer);
+                        ret.pushKV("blockSizeCounted", blockSizeCounted);
+                    }
+                }
             }
         }
     }

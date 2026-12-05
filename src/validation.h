@@ -1333,6 +1333,10 @@ public:
     //! not an answer: read as "no switch", it would make the node refuse the chain.
     [[nodiscard]] bool LoadBls24Decisions() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
+    //! The size limit of the next block of the active chain, for those who scale by it without
+    //! holding cs_main. MAX_DIP0001_BLOCK_SIZE until the adaptive block size rules are in force.
+    std::atomic<uint64_t> m_next_block_size_limit{MAX_DIP0001_BLOCK_SIZE};
+
     VersionBitsCache& VersionBitsCacheFor(const CBlockIndex* pindexPrev) const
     {
         return m_ehf_router.BackgroundHolds(pindexPrev) ? m_background_versionbitscache : m_versionbitscache;
@@ -1591,6 +1595,15 @@ bool DeploymentEnabled(const ChainstateManager& chainman, DEP dep)
 
 /** The special transaction rules in force for the block after pindexPrev */
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
+
+/** Whether the adaptive block size rules are in force for the block after pindexPrev */
+bool AdaptiveBlockSizeInForce(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
+/** The block size state the block after pindexPrev is mined under, or nullopt where the adaptive
+ *  rules are not in force for it. Raises an evo::LocalStateError if pindexPrev's coinbase is
+ *  needed and this node does not have it. */
+std::optional<Consensus::BlockSizeState> GetBlockSizeState(const CBlockIndex* pindexPrev, const Chainstate& chainstate);
+/** The largest serialized size the block after pindexPrev may have */
+uint64_t GetBlockSizeLimit(const CBlockIndex* pindexPrev, const Chainstate& chainstate);
 
 /** Get highest permissible ProTx version based on deployment status
  *  Note: The override is needed because some RPCs need to use deployment status information for everything *except*

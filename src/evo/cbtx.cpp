@@ -22,11 +22,11 @@
 
 #include <algorithm>
 
-
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, TxValidationState& state,
-               bool is_bls24_active)
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, uint8_t extensions_in_force,
+               TxValidationState& state)
 {
-    if (cbTx.nVersion == CCbTx::Version::INVALID || cbTx.nVersion >= CCbTx::Version::UNKNOWN) {
+    const CCbTx::Version first_unknown{CCbTx::ExtensionsExist() ? CCbTx::Version::UNKNOWN : CCbTx::Version::EXTENSIONS};
+    if (cbTx.nVersion == CCbTx::Version::INVALID || cbTx.nVersion >= first_unknown) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
     }
 
@@ -45,24 +45,25 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
         }
 
-        // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock,
-        // so that it can carry one of BLS24-509 once those are signed. The version that does has the
-        // asset unlock commitment too, whether or not v24 is active: without v24 no block has an
-        // unlock the commitment is over, and it is null.
-        const bool requires_scheme{is_bls24_active && isV20};
-        if (requires_scheme) {
-            if (cbTx.nVersion != CCbTx::Version::CLSIG_SCHEME) {
-                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
-            }
-        } else {
-            // The asset unlock commitment extends the version 3 fields, so it is only required once
-            // both forks are active (tests may activate v24 on a chain where v20 never activates).
-            const bool requires_unlock_root{is_v24_active && isV20};
-            if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
-                (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
-                cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
-                return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
-            }
+        // The asset unlock commitment extends the version 3 fields, so it is only required once
+        // both forks are active (tests may activate v24 on a chain where v20 never activates).
+        // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock
+        // (extension EXT_CLSIG_SCHEME), so that it can carry one of BLS24-509 once those are
+        // signed. The version that does has the asset unlock commitment too, whether or not v24 is
+        // active: without v24 no block has an unlock the commitment is over, and it is null.
+        const bool requires_unlock_root{is_v24_active && isV20};
+        const bool unlock_root_by_extension{(extensions_in_force & CCbTx::EXT_CLSIG_SCHEME) != 0};
+        if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
+            (!requires_unlock_root && !unlock_root_by_extension && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS)) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+        }
+
+        const bool is_extended{cbTx.nVersion >= CCbTx::Version::EXTENSIONS};
+        if (is_extended != (extensions_in_force != 0)) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
+        }
+        if (is_extended && cbTx.extensions != extensions_in_force) {
+            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-extensions");
         }
     }
 
@@ -191,6 +192,15 @@ bool CalcCbTxMerkleRootQuorums(const CBlock& block, const CBlockIndex* pindexPre
     return true;
 }
 
+uint64_t CalcBlockSizeCounted(const CBlock& block)
+{
+    uint64_t counted{0};
+    for (size_t i{1}; i < block.vtx.size(); ++i) {
+        counted += block.vtx[i]->GetTotalSize();
+    }
+    return counted;
+}
+
 uint256 CalcCbTxMerkleRootAssetUnlocks(const CBlock& block)
 {
     // Instance hashes cover the quorum signing info that the txids of these transactions - and
@@ -209,9 +219,17 @@ uint256 CalcCbTxMerkleRootAssetUnlocks(const CBlock& block)
 
 std::string CCbTx::ToString() const
 {
-    return strprintf("CCbTx(nVersion=%d, nHeight=%d, merkleRootMNList=%s, merkleRootQuorums=%s, bestCLHeightDiff=%d, bestCLSig=%s, creditPoolBalance=%d.%08d, merkleRootAssetUnlocks=%s)",
+    std::string str{strprintf("CCbTx(nVersion=%d, nHeight=%d, merkleRootMNList=%s, merkleRootQuorums=%s, bestCLHeightDiff=%d, bestCLSig=%s, creditPoolBalance=%d.%08d, merkleRootAssetUnlocks=%s",
         static_cast<uint16_t>(nVersion), nHeight, merkleRootMNList.ToString(), merkleRootQuorums.ToString(), bestCLHeightDiff, bestCLSignature.ToString(),
-        creditPoolBalance / COIN, creditPoolBalance % COIN, merkleRootAssetUnlocks.ToString());
+        creditPoolBalance / COIN, creditPoolBalance % COIN, merkleRootAssetUnlocks.ToString())};
+    if (nVersion >= Version::EXTENSIONS && ExtensionsExist()) {
+        str += strprintf(", extensions=%d", extensions);
+        if (HasBlockSizeState()) {
+            str += strprintf(", blockSizeControl=%d, blockSizeBuffer=%d, blockSizeCounted=%d", blockSizeControl,
+                             blockSizeBuffer, blockSizeCounted);
+        }
+    }
+    return str + ")";
 }
 
 std::optional<CCbTx> DecodeCbTxPayload(const CTransaction& tx)

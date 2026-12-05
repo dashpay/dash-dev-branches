@@ -66,7 +66,7 @@ int64_t UpdateTime(CBlockHeader* pblock, const Consensus::Params& consensusParam
 
 static BlockAssembler::Options ClampOptions(BlockAssembler::Options options)
 {
-    options.nBlockMaxSize = std::clamp<size_t>(options.nBlockMaxSize, 1000, DEFAULT_BLOCK_MAX_SIZE);
+    options.nBlockMaxSize = std::clamp<size_t>(options.nBlockMaxSize, 1000, Consensus::AdaptiveBlockSizeParams::MAX_CEILING_BYTES);
     return options;
 }
 
@@ -87,6 +87,7 @@ void ApplyArgsManOptions(const ArgsManager& args, BlockAssembler::Options& optio
 {
     // Block resource limits
     options.nBlockMaxSize  = args.GetIntArg("-blockmaxsize", options.nBlockMaxSize);
+    options.block_max_size_set = options.block_max_size_set || args.IsArgSet("-blockmaxsize");
     if (const auto blockmintxfee{args.GetArg("-blockmintxfee")}) {
         if (const auto parsed{ParseMoney(*blockmintxfee)}) options.blockMinFeeRate = CFeeRate{*parsed};
     }
@@ -267,9 +268,15 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     const bool fBls24Active_context{DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
                                     DeploymentActiveAfter(pindexPrev, m_chainstate.m_chainman, Consensus::DEPLOYMENT_BLS24)};
 
-    // Limit size to between 1K and MaxBlockSize()-1K for sanity:
-    m_options.nBlockMaxSize = std::max<unsigned int>(1000, std::min<unsigned int>(MaxBlockSize(fDIP0001Active_context) - 1000, m_options.nBlockMaxSize));
-    m_options.nBlockMaxSigOps = MaxBlockSigOps(fDIP0001Active_context);
+    const std::optional<Consensus::BlockSizeState> block_size_state{GetBlockSizeState(pindexPrev, m_chainstate)};
+    const uint64_t max_block_size{block_size_state ? Consensus::BlockSizeLimit(*block_size_state)
+                                                   : MaxBlockSize(fDIP0001Active_context)};
+    const uint64_t own_max_block_size{block_size_state && !m_options.block_max_size_set ? max_block_size
+                                                                                         : m_options.nBlockMaxSize};
+    // Limit size to between 1K and the block size limit-1K for sanity:
+    m_options.nBlockMaxSize = std::max<uint64_t>(1000, std::min<uint64_t>(max_block_size - 1000, own_max_block_size));
+    m_options.nBlockMaxSigOps = block_size_state ? Consensus::BlockSigOpsLimit(max_block_size)
+                                                 : MaxBlockSigOps(fDIP0001Active_context);
     // The size that is counted is the virtual size, so a block within -blockmaxsize is within
     // the weight limit. The witnesses have a limit of their own.
     m_max_witness_size = GetBlockCostLimits(pindexPrev, m_chainstate.m_chainman).max_witness_size;
@@ -358,7 +365,18 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
         CCbTx cbTx;
 
         if (fV20Active_context && fBls24Active_context) {
-            cbTx.nVersion = CCbTx::Version::CLSIG_SCHEME;
+            cbTx.nVersion = CCbTx::Version::EXTENSIONS;
+            cbTx.extensions |= CCbTx::EXT_CLSIG_SCHEME;
+        }
+        if (block_size_state) {
+            cbTx.nVersion = CCbTx::Version::EXTENSIONS;
+            cbTx.extensions |= CCbTx::EXT_BLOCK_SIZE_STATE;
+            cbTx.blockSizeControl = block_size_state->control;
+            cbTx.blockSizeBuffer = block_size_state->buffer;
+            cbTx.blockSizeCounted = CalcBlockSizeCounted(*pblock);
+        }
+        if (cbTx.extensions != 0) {
+            // version EXTENSIONS, with the extensions in force for this block
         } else if (fV24Active_context && fV20Active_context) {
             cbTx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS;
         } else if (fV20Active_context) {
@@ -387,7 +405,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                 CBLSSignature best_cl_sig;
                 const bool has_best_cl{CalcCbTxBestChainlock(m_chainlocks, m_chainstate.m_special_tx, pindexPrev,
                                                              cbTx.bestCLHeightDiff, best_cl_sig,
-                                                             cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME)};
+                                                             cbTx.HasChainLockScheme())};
                 cbTx.bestCLSignature.Set(best_cl_sig);
                 if (has_best_cl) {
                     LogPrintf("CreateNewBlock() h[%d] CbTx bestCLHeightDiff[%d] CLSig[%s]\n", nHeight, cbTx.bestCLHeightDiff, cbTx.bestCLSignature.ToString());
@@ -406,7 +424,7 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
                 if (cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     cbTx.merkleRootAssetUnlocks = CalcCbTxMerkleRootAssetUnlocks(*pblock);
                 }
-                if (cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                if (cbTx.HasChainLockScheme()) {
                     cbTx.bls24SwitchHeight = m_chainstate.m_special_tx.ExpectedBls24SwitchHeight(pindexPrev);
                 }
             }

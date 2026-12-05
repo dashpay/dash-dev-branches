@@ -26,6 +26,8 @@ add_executable(test_bitcoin
   blockfilter_index_tests.cpp
   blockfilter_tests.cpp
   blockmanager_tests.cpp
+  blocksize_chain_tests.cpp
+  blocksize_tests.cpp
   bloom_tests.cpp
   bls_reference_tests.cpp
   bls_tests.cpp
@@ -199,6 +201,7 @@ target_json_data_sources(test_bitcoin
   data/bls24_vectors.json
   data/pqmn_mldsa44_acvp.json
   data/pqmn_mldsa87_acvp.json
+  data/blocksize_vectors.json
   data/proposals_invalid.json
   data/pqsig_shrincs.json
   data/pqsig_mldsa44_acvp.json
