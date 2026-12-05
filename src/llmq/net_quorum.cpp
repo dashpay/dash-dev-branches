@@ -78,6 +78,12 @@ void NetQuorum::ProcessMessage(CNode& pfrom, const std::string& msg_type, DataSt
 {
     if (msg_type == NetMsgType::QGETDATA) {
         if (!m_role || !m_role->IsMasternode() || (pfrom.GetVerifiedProRegTxHash().IsNull() && !pfrom.IsQuorumWatcher())) {
+            if (m_role && m_role->IsMasternode() && pfrom.qwatch) {
+                // An observer that sent QWATCH could query quorum data before the qwatch permission existed
+                LogPrint(BCLog::LLMQ, "NetQuorum::%s -- QGETDATA refused: peer=%d may not watch quorums\n", __func__,
+                         pfrom.GetId());
+                return;
+            }
             m_peer_manager->PeerMisbehaving(pfrom.GetId(), 10, "not a verified masternode or a qwatch connection");
             return;
         }
