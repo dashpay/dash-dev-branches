@@ -81,6 +81,16 @@ static const unsigned int MAX_INV_SZ = 50000;
 static constexpr auto EXTRA_BLOCK_RELAY_ONLY_PEER_INTERVAL = 5min;
 /** Maximum length of incoming protocol messages (no message over 3 MiB is currently acceptable). */
 static const unsigned int MAX_PROTOCOL_MESSAGE_LENGTH = 3 * 1024 * 1024;
+/** Maximum length of incoming protocol messages on the chain this node runs: MAX_PROTOCOL_MESSAGE_LENGTH
+ *  unless SetNetBlockSizeCeiling() made room for larger blocks. */
+unsigned int GetMaxProtocolMessageLength();
+/** Accept messages that carry a block of the largest size any rule of the chain allows. The length
+ *  follows that ceiling and not the limit of the moment: a node whose message limit trails a valid
+ *  block cannot receive the block that would raise it. */
+void SetNetBlockSizeCeiling(uint64_t max_block_size);
+/** The size limit of the next block, for scaling what is relayed. Not a limit on anything received. */
+uint64_t GetNetBlockSizeLimit();
+void SetNetBlockSizeLimit(uint64_t block_size_limit);
 /** Maximum length of the user agent string in `version` message */
 static const unsigned int MAX_SUBVERSION_LENGTH = 256;
 /** Maximum number of automatic outgoing nodes over which we'll relay everything (blocks, tx, addrs, etc) */
