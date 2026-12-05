@@ -579,11 +579,13 @@ struct PQSignalSnapshotTestSetup : TestChain100Setup {
     bool LoadWithHeadersAlone()
     {
         Consensus::Params& consensus{const_cast<Consensus::Params&>(Params().GetConsensus())};
-        const int v20_height{consensus.V20Height};
-        const bool loaded{CreateAndActivateUTXOSnapshot(
-            this, [&](AutoFile&, SnapshotMetadata&) { consensus.V20Height = 1; }, /*reset_chainstate=*/true)};
-        consensus.V20Height = v20_height;
-        return loaded;
+        struct V20HeightRestore {
+            Consensus::Params& params;
+            const int height;
+            ~V20HeightRestore() { params.V20Height = height; }
+        } v20_restore{consensus, consensus.V20Height};
+        return CreateAndActivateUTXOSnapshot(
+            this, [&](AutoFile&, SnapshotMetadata&) { consensus.V20Height = 1; }, /*reset_chainstate=*/true);
     }
 };
 struct PQStartedBySignalSetup : PQSignalSnapshotTestSetup {
@@ -596,7 +598,9 @@ struct PQNotYetStartedBySignalSetup : PQSignalSnapshotTestSetup {
 BOOST_FIXTURE_TEST_CASE(chainstatemanager_snapshot_where_a_signal_starts_post_quantum_outputs, PQStartedBySignalSetup)
 {
     ChainstateManager& chainman = *Assert(m_node.chainman);
-    // No signal was mined: a node that has connected the base knows that nothing is active
+    // A node that has connected the base knows that nothing is active. (No signal was mined,
+    // and signals are not read on this chain yet: what this shows is that the plain path
+    // loads a snapshot where the deployment waits for one.)
     BOOST_REQUIRE(WITH_LOCK(::cs_main, return GetWitnessRule(chainman.ActiveChain().Tip(), chainman)) == WitnessRule::INACTIVE);
     BOOST_CHECK(CreateAndActivateUTXOSnapshot(this));
     BOOST_CHECK(chainman.IsSnapshotActive());

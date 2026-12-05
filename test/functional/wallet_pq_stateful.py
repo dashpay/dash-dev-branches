@@ -232,6 +232,11 @@ class PQStatefulWalletTest(BitcoinTestFramework):
         kept("combinerawtransaction without a whole copy", lambda: node.combinerawtransaction([funded, without_witnesses]), without_witnesses)
         kept("combinerawtransaction of the unsigned transaction", lambda: node.combinerawtransaction([funded]), funded)
         check("what was combined is not signed again", lambda: refused_to_sign_again(lambda tx: budget.signrawtransactionwithwallet(node.combinerawtransaction([tx]))), expect_none=True)
+        # A copy of another transaction that spends the same coins has nothing to give
+        same_coins = [{"txid": vin["txid"], "vout": vin["vout"]} for vin in node.decoderawtransaction(funded)["vin"]]
+        another = check("another transaction of the same coins", lambda: budget.signrawtransactionwithwallet(node.createrawtransaction(same_coins, {self.dest: Decimal("0.5")}))["hex"])
+        for copy in (another, tx_from_hex(another).serialize_without_witness().hex()):
+            kept("combinerawtransaction with a copy of another transaction", lambda: node.combinerawtransaction([funded, copy]), funded)
 
         prevtxs = []
         for vin in node.decoderawtransaction(signed)["vin"]:

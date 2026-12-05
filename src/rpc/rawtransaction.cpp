@@ -1014,6 +1014,16 @@ static RPCHelpMan decodescript()
     };
 }
 
+/** What two copies of one transaction have in common: its hash without what its inputs are signed with. */
+static uint256 WithoutSignatures(CMutableTransaction tx)
+{
+    for (CTxIn& txin : tx.vin) {
+        txin.scriptSig.clear();
+        txin.scriptWitness.SetNull();
+    }
+    return tx.GetHash();
+}
+
 static RPCHelpMan combinerawtransaction()
 {
     return RPCHelpMan{"combinerawtransaction",
@@ -1092,27 +1102,34 @@ static RPCHelpMan combinerawtransaction()
             txdata[v].Init(txVariants[v], std::vector<CTxOut>{spent_outputs}, true);
         }
     }
+    // A copy of another transaction has nothing to give to a post-quantum input of this one
+    const uint256 unsigned_tx{WithoutSignatures(mergedTx)};
+    std::vector<bool> same_tx(txVariants.size());
+    for (size_t v = 0; v < txVariants.size(); ++v) same_tx[v] = WithoutSignatures(txVariants[v]) == unsigned_tx;
     // Sign what we can:
     for (unsigned int i = 0; i < mergedTx.vin.size(); i++) {
         CTxIn& txin = mergedTx.vin[i];
         const CTxOut& spent{spent_outputs[i]};
+        const bool pq_input{IsTxWitnessKnown() && spent.scriptPubKey.IsPayToMerkleRoot()};
         SignatureData sigdata;
 
         // ... and merge in other signatures:
         for (size_t v = 0; v < txVariants.size(); ++v) {
             const CMutableTransaction& txv{txVariants[v]};
-            if (txv.vin.size() > i) {
+            if (txv.vin.size() > i && (same_tx[v] || !pq_input)) {
                 sigdata.MergeSignatureData(DataFromTransaction(txv, i, spent, txv.vin.size() == spent_outputs.size() ? &txdata[v] : nullptr));
             }
         }
-        if (!sigdata.complete && spent.scriptPubKey.IsPayToMerkleRoot()) {
+        if (pq_input && !sigdata.complete) {
             // Nothing of a post-quantum spend can be merged: it is whole in one copy or in
             // none. The first copy that has anything of it keeps it, so that a copy whose
             // witness was stripped is still known as signed
-            for (const CMutableTransaction& txv : txVariants) {
-                if (txv.vin.size() > i && !(txv.vin[i].scriptSig.empty() && txv.vin[i].scriptWitness.IsNull())) {
-                    txin.scriptSig = txv.vin[i].scriptSig;
-                    txin.scriptWitness = txv.vin[i].scriptWitness;
+            for (size_t v = 0; v < txVariants.size(); ++v) {
+                if (!same_tx[v]) continue;
+                const CTxIn& copy{txVariants[v].vin[i]};
+                if (!copy.scriptSig.empty() || !copy.scriptWitness.IsNull()) {
+                    txin.scriptSig = copy.scriptSig;
+                    txin.scriptWitness = copy.scriptWitness;
                     break;
                 }
             }

@@ -2795,6 +2795,9 @@ void PeerManagerImpl::RelayInvFiltered(const CInv& inv, const CTransaction& rela
             if (!tx_relay->m_relay_txs) {
                 return;
             }
+            if (!PeerTakesTx(*pnode, relatedTx, tx_relay->m_bloom_filter != nullptr)) {
+                return;
+            }
             if (tx_relay->m_bloom_filter && !tx_relay->m_bloom_filter->IsRelevantAndUpdate(relatedTx)) {
                 return;
             }

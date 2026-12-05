@@ -625,18 +625,6 @@ static void MutateTxSign(CMutableTransaction& tx, const std::string& flagStr)
 
     bool fHashSingle = ((nHashType & ~SIGHASH_ANYONECANPAY) == SIGHASH_SINGLE);
 
-    // The signature of a post-quantum input covers every output that the transaction spends.
-    // Where prevtxs names them all, with their amounts, such an input is known as signed
-    std::vector<CTxOut> spent_outputs;
-    for (const CTxIn& txin : mergedTx.vin) {
-        const Coin& coin = view.AccessCoin(txin.prevout);
-        if (coin.IsSpent()) break;
-        spent_outputs.push_back(coin.out);
-    }
-    if (spent_outputs.size() != mergedTx.vin.size()) spent_outputs.clear();
-    PrecomputedTransactionData txdata;
-    txdata.Init(txv, std::move(spent_outputs), true);
-
     // Sign what we can:
     for (unsigned int i = 0; i < mergedTx.vin.size(); i++) {
         CTxIn& txin = mergedTx.vin[i];
@@ -647,10 +635,10 @@ static void MutateTxSign(CMutableTransaction& tx, const std::string& flagStr)
         const CScript& prevPubKey = coin.out.scriptPubKey;
         const CAmount& amount = coin.out.nValue;
 
-        SignatureData sigdata = DataFromTransaction(mergedTx, i, coin.out, &txdata);
+        SignatureData sigdata = DataFromTransaction(mergedTx, i, coin.out);
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mergedTx.vout.size()))
-            ProduceSignature(keystore, MutableTransactionSignatureCreator(mergedTx, i, amount, &txdata, nHashType), prevPubKey, sigdata);
+            ProduceSignature(keystore, MutableTransactionSignatureCreator(mergedTx, i, amount, nHashType), prevPubKey, sigdata);
 
         UpdateInput(txin, sigdata);
     }
