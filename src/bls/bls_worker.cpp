@@ -771,10 +771,9 @@ bool CBLSWorker::VerifyRevealedShares(Span<const CBLSId> forIds, const BLSVerifi
     std::vector<std::future<CBLSRevealedShares::Sum>> futures;
     futures.reserve(parts);
     for (size_t part{0}; part < parts; part++) {
-        futures.emplace_back(workerPool.push([&check, begin = points * part / parts, end = points * (part + 1) / parts](
-                                                 int) { return check->SumOf(begin, end); }));
+        futures.emplace_back(workerPool.push([check = *check, begin = points * part / parts,
+                                              end = points * (part + 1) / parts](int) { return check.SumOf(begin, end); }));
     }
-    // Every job is waited for: they hold a reference to the check
     std::vector<CBLSRevealedShares::Sum> sums;
     sums.reserve(parts);
     for (auto& future : futures) {
