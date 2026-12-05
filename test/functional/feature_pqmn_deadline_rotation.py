@@ -11,7 +11,9 @@ selection height on, and whatever leaves it out must leave it out the same way w
 built and where it is read back: here, with a third of the masternodes unregistered and so
 few with keys that the rotation has to take members again, every quarter that is built is
 found again, unchanged, in the three cycles after it, before the selection height, between the
-two heights and after the deadline."""
+two heights and after the deadline, and a node that starts again computes the same members.
+(The last check and the layout of six masternodes with four registered are those of the round 2
+reviewer's run, rv5a2_deadline_rotation.py, whose results this test asserts.)"""
 
 from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
@@ -92,6 +94,7 @@ class PqmnDeadlineRotationTest(NoClockJumpInFlight, DashTestFramework):
         selection -= selection % CYCLE + WORK_DIFF_DEPTH
         deadline = selection + QUORUM_LIFE
         heights = [f"-pqmnactivationheight={activation}", f"-pqmnregheight={activation + 1}", f"-pqmndeadlineheight={deadline}"]
+        node_args = []
         for i in range(len(self.nodes)):
             args = self.extra_args[i] + heights
             mn = next((mn for mn in self.mninfo if mn.nodeIdx == i), None)
@@ -99,6 +102,7 @@ class PqmnDeadlineRotationTest(NoClockJumpInFlight, DashTestFramework):
                 args = [f"-masternodeblsprivkey={mn.keyOperator}"] + args
                 if mn in registered:
                     args.append(f"-masternodepqkey={mn.pq_keys['operator'].seed}")
+            node_args.append(args)
             self.restart_node(i, extra_args=args)
             force_finish_mnsync(self.nodes[i])
         for i in range(1, len(self.nodes)):
@@ -147,6 +151,18 @@ class PqmnDeadlineRotationTest(NoClockJumpInFlight, DashTestFramework):
         self.lock_works()
         for n in self.nodes[1:3]:
             assert_equal(n.quorum("list")["llmq_test_dip0024"], node.quorum("list")["llmq_test_dip0024"])
+
+        self.log.info("A node that starts again computes the same members of every rotated quorum, from the lists and the snapshots")
+
+        def members():
+            return {quorum: [member["proTxHash"] for member in node.quorum("info", LLMQ_TYPE, quorum)["members"]]
+                    for quorum in node.quorum("list")["llmq_test_dip0024"]}
+
+        before_restart = members()
+        assert len(before_restart) >= 2
+        self.restart_node(0, extra_args=node_args[0])
+        force_finish_mnsync(node)
+        assert_equal(members(), before_restart)
 
 
 if __name__ == '__main__':
