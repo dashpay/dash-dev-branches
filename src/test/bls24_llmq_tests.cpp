@@ -148,8 +148,9 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
     size_t count{0};
     for (const auto& params : Consensus::available_llmqs) {
         const uint8_t value{static_cast<uint8_t>(params.type)};
-        // The numbers reserved for the curve: 110 to 119 and 140 to 149
-        BOOST_CHECK_EQUAL(params.bls24, value == 110 || (value >= 112 && value <= 119) || (value >= 140 && value <= 142));
+        // The numbers reserved for the curve: 110 to 119 and 140 to 149. 140 and 141 are retired
+        BOOST_CHECK_EQUAL(params.bls24, value == 110 || (value >= 112 && value <= 119) || (value >= 142 && value <= 144));
+        BOOST_CHECK(value != 140 && value != 141);
         BOOST_CHECK_EQUAL(Consensus::IsBls24LLMQ(params.type), params.bls24);
         BOOST_CHECK(llmq::GetBLSScheme(params.type) == (params.bls24 ? BLSScheme::Bls24 : BLSScheme::Basic));
         // A member left out of a commitment is penalised by a type on BLS12-381 until the quorums on BLS24-509 sign,
@@ -193,11 +194,46 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
             BOOST_CHECK_EQUAL(llmq::CommitmentPenalisesMembers(consensus, params, /*bls24_signing=*/true, height, /*switch_height=*/500), false);
         }
         consensus.bls24DkgPoSeAfterSwitch[params.type] = 300;
+        // What a type of mainnet's sizes is, for the members' connections and the relay of a recovered signature
+        BOOST_CHECK_EQUAL(Consensus::IsMainnetSizedLLMQ(params.type),
+                          params.size >= 100 || params.type == Consensus::LLMQType::LLMQ_NONE);
         if (!params.bls24) continue;
         count++;
-        // Each has the shape of the type whose name it extends
         const std::string_view name{params.name};
         BOOST_REQUIRE(name.ends_with("_bls24"));
+        // A complaint may name as many members as the quorum has above its threshold. Not fewer: members too few
+        // to keep the quorum from signing could then deal a member wrong shares that it may not complain of.
+        const size_t names{llmq::CDKGSession::MaxComplaintsOfMember(params, params.size)};
+        BOOST_CHECK_EQUAL(names + params.threshold, static_cast<size_t>(params.size));
+        BOOST_CHECK(names >= 1 && names >= static_cast<size_t>(params.size - params.minSize));
+        BOOST_CHECK_EQUAL(llmq::CDKGSession::MaxComplaintsOfMember(params, params.minSize),
+                          names - (params.size - params.minSize));
+        BOOST_CHECK_EQUAL(llmq::CDKGSession::MaxComplaintsOfMember(params, params.threshold), 0U);
+        BOOST_CHECK_EQUAL(params.dkgMiningWindowStart,
+                          5 * params.dkgPhaseBlocks + (params.useRotation ? params.signingActiveQuorumCount : 0));
+        BOOST_CHECK(params.dkgMiningWindowEnd < params.dkgInterval);
+        // Two types are shapes of their own, for the roles that types of 400 members have on BLS12-381: the life
+        // and the turnover of those, a quarter of the members, and phases as long as a member of 100 needs
+        if (params.type == Consensus::LLMQType::LLMQ_100_67_CL_BLS24 || params.type == Consensus::LLMQType::LLMQ_100_85_BLS24) {
+            const bool chainlocks{params.type == Consensus::LLMQType::LLMQ_100_67_CL_BLS24};
+            const auto& role{*std::ranges::find_if(Consensus::available_llmqs, [&](const auto& other) {
+                return other.type == (chainlocks ? Consensus::LLMQType::LLMQ_400_60 : Consensus::LLMQType::LLMQ_400_85);
+            })};
+            BOOST_CHECK_EQUAL(params.size, 100);
+            BOOST_CHECK_EQUAL(params.threshold, chainlocks ? 67 : 85);
+            BOOST_CHECK_EQUAL(params.minSize, chainlocks ? 80 : 88);
+            BOOST_CHECK(!params.useRotation);
+            BOOST_CHECK_EQUAL(params.dkgInterval, role.dkgInterval);
+            BOOST_CHECK_EQUAL(params.signingActiveQuorumCount, role.signingActiveQuorumCount);
+            BOOST_CHECK_EQUAL(params.keepOldConnections, role.keepOldConnections);
+            BOOST_CHECK_EQUAL(params.keepOldKeys, role.keepOldKeys);
+            BOOST_CHECK_EQUAL(params.dkgMiningWindowEnd - params.dkgMiningWindowStart,
+                              role.dkgMiningWindowEnd - role.dkgMiningWindowStart);
+            BOOST_CHECK_EQUAL(params.dkgPhaseBlocks, chainlocks ? 10 : 11);
+            BOOST_CHECK_EQUAL(names, chainlocks ? 33U : 15U);
+            continue;
+        }
+        // Every other has the shape of the type whose name it extends
         const auto base{std::ranges::find_if(Consensus::available_llmqs, [&](const auto& other) {
             return other.name == name.substr(0, name.size() - 6);
         })};
@@ -210,31 +246,19 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
         // BLS12-381 for the shapes of regtest and devnets and for 25 members, longer for 50 and more, and longer
         // again for the rotating type of 60, whose 32 DKGs of a cycle begin a block apart and overlap at a member.
         // A DKG is six phases and the blocks in which its commitment is mined, and all of it lies between two DKGs.
-        const int phase_blocks{params.size >= 400   ? (params.threshold > 300 ? 26 : 20)
-                               : params.size >= 100 ? 5
+        const int phase_blocks{params.size >= 100 ? 5
                                : params.size >= 50  ? (params.useRotation ? 6 : 3)
                                                     : 2};
         BOOST_CHECK_EQUAL(params.dkgPhaseBlocks, phase_blocks);
         BOOST_CHECK(params.dkgPhaseBlocks >= base->dkgPhaseBlocks);
-        BOOST_CHECK_EQUAL(params.dkgMiningWindowStart,
-                          5 * params.dkgPhaseBlocks + (params.useRotation ? params.signingActiveQuorumCount : 0));
         BOOST_CHECK_EQUAL(params.dkgMiningWindowEnd - params.dkgMiningWindowStart,
                           base->dkgMiningWindowEnd - base->dkgMiningWindowStart);
-        BOOST_CHECK(params.dkgMiningWindowEnd < params.dkgInterval);
         // One shape does not fit the time between two DKGs of its type on BLS12-381 and has twice that, with half
         // as many quorums for the same time
         const int stretch{params.type == Consensus::LLMQType::LLMQ_100_67_BLS24 ? 2 : 1};
         BOOST_CHECK_EQUAL(params.dkgInterval, stretch * base->dkgInterval);
         BOOST_CHECK_EQUAL(params.signingActiveQuorumCount * stretch, base->signingActiveQuorumCount);
-        // A complaint may name as many members as the quorum has above its threshold. Not fewer: members too few
-        // to keep the quorum from signing could then deal a member wrong shares that it may not complain of.
-        const size_t names{llmq::CDKGSession::MaxComplaintsOfMember(params, params.size)};
-        BOOST_CHECK_EQUAL(names + params.threshold, static_cast<size_t>(params.size));
-        BOOST_CHECK(names >= 1 && names >= static_cast<size_t>(params.size - params.minSize));
-        BOOST_CHECK_EQUAL(llmq::CDKGSession::MaxComplaintsOfMember(params, params.minSize),
-                          names - (params.size - params.minSize));
-        BOOST_CHECK_EQUAL(llmq::CDKGSession::MaxComplaintsOfMember(params, params.threshold), 0U);
-        if (params.type == Consensus::LLMQType::LLMQ_400_60_BLS24) BOOST_CHECK_EQUAL(names, 160U);
+        if (params.type == Consensus::LLMQType::LLMQ_100_67_BLS24) BOOST_CHECK_EQUAL(names, 33U);
         if (params.type == Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24) BOOST_CHECK_EQUAL(names, 1U);
     }
     BOOST_CHECK_EQUAL(count, 12U);
@@ -242,8 +266,9 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
 
     // The data of old quorums is cleaned up at a block at which no type of the chain is in a phase of a DKG. With
     // mainnet's types, which are on BLS12-381, that is block 58 of every 576, as develop has it. With the six
-    // shapes on BLS24-509 beside them it is 135: at 58 the last indices of the rotating type are in their
-    // commitment phase.
+    // shapes on BLS24-509 beside them it is 87: at 58 the last indices of the rotating type are in their
+    // commitment phase, and the next block at which every type is past its phases is the 40th of a DKG of the
+    // Platform shape, which runs one every 48 blocks.
     const auto main_params{CreateChainParams(ArgsManager{}, ChainType::MAIN)};
     std::vector<Consensus::LLMQParams> llmqs{main_params->GetConsensus().llmqs};
     BOOST_CHECK(std::ranges::none_of(llmqs, [](const auto& params) { return params.bls24; }));
@@ -253,7 +278,7 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
     }
     BOOST_CHECK_EQUAL(llmqs.size(), main_params->GetConsensus().llmqs.size() + 6);
     const int offset{llmq::QuorumDataCleanupOffset(llmqs)};
-    BOOST_CHECK_EQUAL(offset, 135);
+    BOOST_CHECK_EQUAL(offset, 87);
     for (const auto& params : llmqs) {
         BOOST_CHECK(offset % params.dkgInterval >= params.dkgMiningWindowStart);
         if (params.type == Consensus::LLMQType::LLMQ_60_75_BLS24) BOOST_CHECK(58 < params.dkgMiningWindowStart);
@@ -332,8 +357,20 @@ BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
         if (params.bls24 && params.size > 12) BOOST_CHECK(!devnet->GetConsensus().HasBls24Role(params.type));
     }
     BOOST_CHECK(devnet->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_DEVNET_BLS24));
-    devnet_options.bls24.llmq_chainlocks = "llmq_400_60_bls24";
-    BOOST_CHECK(CChainParams::DevNet(devnet_options)->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_400_60_BLS24));
+    devnet_options.bls24.llmq_chainlocks = "llmq_100_67_cl_bls24";
+    devnet_options.bls24.llmq_mnhf = "llmq_100_85_bls24";
+    const auto with_mainnet_shapes{CChainParams::DevNet(devnet_options)};
+    BOOST_CHECK(with_mainnet_shapes->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_100_67_CL_BLS24));
+    BOOST_CHECK(with_mainnet_shapes->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_100_85_BLS24));
+    BOOST_CHECK(!with_mainnet_shapes->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_100_67_BLS24));
+    BOOST_CHECK(with_mainnet_shapes->GetConsensus().ChainLocksType(/*bls24_signing=*/true) == Consensus::LLMQType::LLMQ_100_67_CL_BLS24);
+    BOOST_CHECK(with_mainnet_shapes->GetConsensus().ChainLocksType(/*bls24_signing=*/false) == Consensus::LLMQType::LLMQ_DEVNET);
+    BOOST_CHECK(with_mainnet_shapes->GetConsensus().MnhfType(/*bls24_signing=*/true) == Consensus::LLMQType::LLMQ_100_85_BLS24);
+    // The retired names are names of nothing
+    for (const char* retired : {"llmq_400_60_bls24", "llmq_400_85_bls24"}) {
+        devnet_options.bls24.llmq_chainlocks = retired;
+        BOOST_CHECK_THROW(CChainParams::DevNet(devnet_options), std::runtime_error);
+    }
 
     // What a block's EHF signals and asset unlocks are signed on follows the type of the role: BLS12-381 until the
     // quorums on BLS24-509 sign, and after that too where the role was left with it

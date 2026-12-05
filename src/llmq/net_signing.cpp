@@ -248,9 +248,7 @@ void NetSigning::ProcessRecoveredSig(std::shared_ptr<const CRecoveredSig> recove
     }
 
     // TODO refactor to use a better abstraction analogous to IsAllMembersConnectedEnabled
-    auto proactive_relay = consider_proactive_relay && recovered_sig->getLlmqType() != Consensus::LLMQType::LLMQ_100_67 &&
-                           recovered_sig->getLlmqType() != Consensus::LLMQType::LLMQ_400_60 &&
-                           recovered_sig->getLlmqType() != Consensus::LLMQType::LLMQ_400_85;
+    auto proactive_relay = consider_proactive_relay && !Consensus::IsMainnetSizedLLMQ(recovered_sig->getLlmqType());
     GetMainSignals().NotifyRecoveredSig(recovered_sig, recovered_sig->GetHash().ToString(), proactive_relay);
 }
 

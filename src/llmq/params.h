@@ -48,9 +48,20 @@ enum class LLMQType : uint8_t {
     // for devnets only. rotated version (v2) for devnets
     LLMQ_DEVNET_DIP0024 = 105, // 8 members, 4 (50%) threshold, one per hour. Params might differ when -llmqdevnetparams is used
 
-    // Quorums on BLS24-509. Each has the shape of the BLS12-381 type it is named after and takes
-    // over that type's role once the bls24 deployment has switched signing. 111 is skipped: it is
-    // taken outside of Dash Core.
+    // Quorums on BLS24-509. A type number means one curve and one shape for ever: the sign hash of a quorum
+    // has the number in it and nothing else of the curve. Numbers by range, here and outside this file:
+    //     7 to 99     types on BLS12-381 for networks with users (1 to 6 are taken)
+    //   100 to 107    types on BLS12-381 for tests and devnets
+    //   110 to 119    BLS24-509: the shapes of regtest, devnets and testnet. Full. 111 is never used: it is
+    //                 taken outside of Dash Core
+    //   120 to 129    reserved for the quorum types of another curve (120 to 123 are taken there)
+    //   130 to 139    reserved for attestation quorums (130 to 137 are taken there)
+    //   140 to 149    BLS24-509: the shapes of mainnet. 140 and 141 are retired and never assigned again
+    //                 (they were LLMQ_400_60 and LLMQ_400_85 on this curve; no network gave them a role).
+    //                 145 is kept for a type of 200 members with a threshold of 170, should that shape be
+    //                 chosen for EHF signals in place of 144
+    // The types 110 to 119 and 142 have the shape of the BLS12-381 type they are named after. 143 and 144 are
+    // shapes of their own. Each takes over a role once the bls24 deployment has switched signing.
     LLMQ_TEST_BLS24 = 110,            // as LLMQ_TEST
     LLMQ_TEST_DIP0024_BLS24 = 112,    // as LLMQ_TEST_DIP0024
     LLMQ_TEST_PLATFORM_BLS24 = 113,   // as LLMQ_TEST_PLATFORM
@@ -61,9 +72,9 @@ enum class LLMQType : uint8_t {
     LLMQ_60_75_BLS24 = 118,           // as LLMQ_60_75
     LLMQ_25_67_BLS24 = 119,           // as LLMQ_25_67
     // The shapes of mainnet. No network has them among its types by default.
-    LLMQ_400_60_BLS24 = 140,          // as LLMQ_400_60
-    LLMQ_400_85_BLS24 = 141,          // as LLMQ_400_85
-    LLMQ_100_67_BLS24 = 142,          // as LLMQ_100_67
+    LLMQ_100_67_BLS24 = 142,          // as LLMQ_100_67: Platform, if it moves
+    LLMQ_100_67_CL_BLS24 = 143,       // 100 members, 67 (67%) threshold, one every 12 hours: ChainLocks
+    LLMQ_100_85_BLS24 = 144,          // 100 members, 85 (85%) threshold, one every 24 hours: EHF signals
 };
 
 // Configures a LLMQ and its DKG
@@ -787,64 +798,6 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
     },
 
     /**
-     * LLMQ_400_60 on BLS24-509
-     */
-    LLMQParams{
-        .type = LLMQType::LLMQ_400_60_BLS24,
-        .name = "llmq_400_60_bls24",
-        .useRotation = false,
-        .size = 400,
-        .minSize = 300,
-        .threshold = 240,
-
-        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
-        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
-        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
-        .dkgInterval = 24 * 12, // one DKG every 12 hours
-        .dkgPhaseBlocks = 20,
-        .dkgMiningWindowStart = 100, // dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 108,
-        .dkgBadVotesThreshold = 300,
-
-        .signingActiveQuorumCount = 4, // two days worth of LLMQs
-
-        .keepOldConnections = 5,
-        .keepOldKeys = 8,
-        .recoveryMembers = 100,
-        .bls24 = true,
-        .dkgPoSePenalty = false,
-    },
-
-    /**
-     * LLMQ_400_85 on BLS24-509
-     */
-    LLMQParams{
-        .type = LLMQType::LLMQ_400_85_BLS24,
-        .name = "llmq_400_85_bls24",
-        .useRotation = false,
-        .size = 400,
-        .minSize = 350,
-        .threshold = 340,
-
-        // Longer phases than the type of BLS12-381: what a member of this shape needs for its part of a DKG on a
-        // node of four cores at 3 G instructions a second, twice over, in all but one phase in a hundred (DIP,
-        // "DKG phases, PoSe and the hardware a shape needs"). From a model: no DKG of this size has run.
-        .dkgInterval = 24 * 24, // one DKG every 24 hours
-        .dkgPhaseBlocks = 26,
-        .dkgMiningWindowStart = 130, // dkgPhaseBlocks * 5 = after finalization
-        .dkgMiningWindowEnd = 158,   // give it a larger mining window to make sure it is mined
-        .dkgBadVotesThreshold = 300,
-
-        .signingActiveQuorumCount = 4, // four days worth of LLMQs
-
-        .keepOldConnections = 5,
-        .keepOldKeys = 8,
-        .recoveryMembers = 100,
-        .bls24 = true,
-        .dkgPoSePenalty = false,
-    },
-
-    /**
      * LLMQ_100_67 on BLS24-509
      */
     LLMQParams{
@@ -876,7 +829,84 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
         .dkgPoSePenalty = false,
     },
 
+    /**
+     * ChainLocks on BLS24-509: a type of its own, not the shape of LLMQ_400_60 nor Platform's type of this size.
+     * Used on mainnet, from the block at which the bls24 deployment switches signing.
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_100_67_CL_BLS24,
+        .name = "llmq_100_67_cl_bls24",
+        .useRotation = false,
+        .size = 100,
+        // A DKG in which more than 20 of the drawn members take no part makes no quorum, and the quorums that
+        // exist go on: 6 in 10,000 DKGs with a tenth of all masternodes away, one in sixteen with 15%. A quorum
+        // that forms with 80 members signs while 67 of them answer.
+        .minSize = 80,
+        .threshold = 67,
+
+        // The life and the turnover of LLMQ_400_60: four quorums, one new every 12 hours.
+        .dkgInterval = 24 * 12,
+        // A member's contribution phase is 78 s on a node of four cores at 3 G instructions a second, measured as
+        // one member's replay. For a node of half that speed, in all but one phase in a hundred: 5 blocks at a block
+        // every 150 s, 7 at every 75 s, 10 if six blocks may also come within a minute. The interval has room for
+        // the last. No DKG of this type has run on a network.
+        .dkgPhaseBlocks = 10,
+        .dkgMiningWindowStart = 50, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 58,
+        .dkgBadVotesThreshold = 80,
+
+        .signingActiveQuorumCount = 4, // two days worth of LLMQs
+
+        .keepOldConnections = 5,
+        .keepOldKeys = 8,
+        .recoveryMembers = 50,
+        .bls24 = true,
+        .dkgPoSePenalty = false,
+    },
+
+    /**
+     * EHF signals on BLS24-509: a type of its own, in the place of LLMQ_400_85.
+     * Used on mainnet, from the block at which the bls24 deployment switches signing.
+     */
+    LLMQParams{
+        .type = LLMQType::LLMQ_100_85_BLS24,
+        .name = "llmq_100_85_bls24",
+        .useRotation = false,
+        .size = 100,
+        // The threshold and three more, the proportion LLMQ_400_85 has (350 for 340): a quorum that forms can lose
+        // members and still sign.
+        .minSize = 88,
+        .threshold = 85,
+
+        // The life and the turnover of LLMQ_400_85: four quorums, one new every 24 hours.
+        .dkgInterval = 24 * 24,
+        // 96 s for a member's contribution phase, measured and reckoned as for LLMQ_100_67_CL_BLS24: 6, 8 and 11
+        // blocks. No DKG of this type has run on a network.
+        .dkgPhaseBlocks = 11,
+        .dkgMiningWindowStart = 55, // dkgPhaseBlocks * 5 = after finalization
+        .dkgMiningWindowEnd = 83,   // the larger mining window of LLMQ_400_85, to make sure it is mined
+        .dkgBadVotesThreshold = 80,
+
+        .signingActiveQuorumCount = 4, // four days worth of LLMQs
+
+        .keepOldConnections = 5,
+        .keepOldKeys = 8,
+        .recoveryMembers = 50,
+        .bls24 = true,
+        .dkgPoSePenalty = false,
+    },
+
 }; // available_llmqs
+
+//! The types of mainnet's sizes. Where SPORK_21 has the value 1 their members are not all connected to each other,
+//! and a recovered signature of theirs is not sent to peers ahead of being asked for. The types on BLS24-509 that
+//! take their roles are among them: a hundred members and more.
+[[nodiscard]] constexpr bool IsMainnetSizedLLMQ(LLMQType type)
+{
+    return type == LLMQType::LLMQ_100_67 || type == LLMQType::LLMQ_400_60 || type == LLMQType::LLMQ_400_85 ||
+           type == LLMQType::LLMQ_100_67_BLS24 || type == LLMQType::LLMQ_100_67_CL_BLS24 ||
+           type == LLMQType::LLMQ_100_85_BLS24;
+}
 
 //! Whether a quorum type is on BLS24-509. A type that Dash Core does not know is not.
 [[nodiscard]] constexpr bool IsBls24LLMQ(LLMQType type)
