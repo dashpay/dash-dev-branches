@@ -68,8 +68,10 @@ class PqmnDeadlineTest(DashTestFramework):
         before = {name: set(self.nodes[0].quorum("list")[name]) for name in QUORUM_TYPES}
         self.mine_quorum(llmq_type_name="llmq_test", llmq_type=100, **kwargs)
         self.mine(8)
+        new = {name: set(self.nodes[0].quorum("list")[name]) - before[name] for name in QUORUM_TYPES}
         for name in QUORUM_TYPES:
-            assert set(self.nodes[0].quorum("list")[name]) != before[name], f"no new {name} quorum in this cycle"
+            assert new[name], f"no new {name} quorum in this cycle"
+        return new
 
     def run_test(self):
         node = self.nodes[0]
@@ -135,9 +137,13 @@ class PqmnDeadlineTest(DashTestFramework):
         self.services_work("at the selection height")
         after_selection = dict(mninfos_valid=self.registered, mninfos_online=self.registered, expected_members=3,
                                expected_contributions=3, expected_commitments=3, expected_connections=2)
+        unregistered = {mn.proTxHash for mn in self.unregistered}
         while sum(self.unregistered_members().values()) > 0:
             assert node.getblockcount() + 60 < deadline
-            self.mine_quorums(**after_selection)
+            for name, quorum_hashes in self.mine_quorums(**after_selection).items():
+                for quorum_hash in quorum_hashes:
+                    members = {member["proTxHash"] for member in node.quorum("info", QUORUM_TYPES[name], quorum_hash)["members"]}
+                    assert not members & unregistered, f"a {name} quorum formed after the selection height has an unregistered member"
         self.log.info(f"   at height {node.getblockcount()} no quorum that signs has one of them as a member; the deadline is {deadline}")
         self.services_work("between the two heights")
 
