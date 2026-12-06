@@ -1349,17 +1349,19 @@ BOOST_AUTO_TEST_CASE(validation_budget)
         }};
         BOOST_CHECK(run_future(1) == SCRIPT_ERR_OK);
         BOOST_CHECK(run_future(14) == SCRIPT_ERR_PQ_VALIDATION_BUDGET);
-        BOOST_CHECK_EQUAL(PQ_VALIDATION_COST_UNKNOWN, std::min({PQ_VALIDATION_COST_ECDSA, PQ_VALIDATION_COST_SHRINCS, PQ_VALIDATION_COST_SLHDSA, PQ_VALIDATION_COST_MLDSA44}));
+        BOOST_CHECK_EQUAL(PQ_VALIDATION_COST_UNKNOWN, std::min({PQ_VALIDATION_COST_ECDSA, PQ_VALIDATION_COST_SHRINCS, PQ_VALIDATION_COST_SLHDSA, PQ_VALIDATION_COST_MLDSA44, PQ_VALIDATION_COST_MLDSA65}));
     }
 
     // Every post-quantum signature is larger than what its check costs.
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SHRINCS, int64_t{shrincs::STATEFUL_SIG_SIZE_MIN});
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SLHDSA, int64_t{pqsig::SLHDSA_SIG_SIZE});
     BOOST_CHECK_LT(PQ_VALIDATION_COST_MLDSA44, int64_t{pqsig::MLDSA44_SIG_SIZE});
+    BOOST_CHECK_LT(PQ_VALIDATION_COST_MLDSA65, int64_t{pqsig::MLDSA65_SIG_SIZE});
 
     // No leaf can ask for more ML-DSA-44 checks than its witness pays for: a signature cannot be
     // copied, nor can a key, so every check that is not of an empty signature brings both
     BOOST_CHECK_LT(PQ_VALIDATION_COST_MLDSA44, int64_t{pqsig::MLDSA44_PUBKEY_SIZE});
+    BOOST_CHECK_LT(PQ_VALIDATION_COST_MLDSA65, int64_t{pqsig::MLDSA65_PUBKEY_SIZE});
     {
         const MlDsaKey mldsa_key = MakeMlDsaKey(4);
         const pqsig::ScriptTree tree = SingleLeaf(CScript{} << OP_DUP << mldsa_key.typed << OP_CHECKSIGVERIFY << mldsa_key.typed << OP_CHECKSIG);

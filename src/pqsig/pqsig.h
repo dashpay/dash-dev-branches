@@ -104,9 +104,9 @@ inline constexpr size_t SIGN_RANDOM_SIZE{32};
  *
  * shrincs_state is the SHRINCS state counter to use, which the caller must
  * have recorded as used, or nullopt for the stateless path. It is ignored for
- * the other two. random is SIGN_RANDOM_SIZE fresh random bytes that hedge the signatures
- * that are not a function of key, state and message: ML-DSA takes all of them, the
- * other two the first 16. The caller cleanses them.
+ * the other schemes. random is SIGN_RANDOM_SIZE fresh random bytes that hedge the signatures
+ * that are not a function of key, state and message: ML-DSA takes all of them, SHRINCS
+ * and SLH-DSA the first 16. The caller cleanses them.
  */
 bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint64_t> shrincs_state,
                Span<const uint8_t> random, Span<const uint8_t> message, std::vector<uint8_t>& signature);

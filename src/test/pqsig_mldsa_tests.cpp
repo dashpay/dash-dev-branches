@@ -432,4 +432,48 @@ BOOST_AUTO_TEST_CASE(signatures_that_only_a_loose_decoder_takes)
     }
 }
 
+// The same strict reading of the hint for ML-DSA-65: a challenge of 48 bytes, 5 polynomials of
+// 640 bytes for z, 55 index bytes and the counts of 6 polynomials
+BOOST_AUTO_TEST_CASE(the_hint_of_an_ml_dsa_65_signature_is_read_strictly)
+{
+    constexpr size_t HINT_OFFSET{48 + 5 * 640};
+    constexpr size_t OMEGA{55};
+    constexpr size_t K{6};
+    BOOST_REQUIRE_EQUAL(HINT_OFFSET + OMEGA + K, pqsig::MLDSA65_SIG_SIZE);
+
+    std::vector<uint8_t> seed(pqsig::MLDSA65_SEED_SIZE);
+    for (size_t i = 0; i < seed.size(); ++i) seed[i] = static_cast<uint8_t>(i);
+    const std::vector<uint8_t> zero_rnd(pqsig::MLDSA65_RND_SIZE, 0);
+    pqsig::MlDsa65SecKey seckey;
+    pqsig::MlDsa65PubKey pubkey;
+    BOOST_REQUIRE(pqsig::MlDsa65KeyGen(seed, seckey, pubkey));
+
+    std::vector<uint8_t> msg(32, 0x5a);
+    std::vector<uint8_t> sig;
+    for (int first = 0; first < 256; ++first) {
+        msg[0] = static_cast<uint8_t>(first);
+        BOOST_REQUIRE(pqsig::MlDsa65Sign(msg, seckey, zero_rnd, sig));
+        if (sig[HINT_OFFSET + OMEGA] >= 2 && sig[HINT_OFFSET + OMEGA + K - 1] < OMEGA) break;
+    }
+    const size_t in_first{sig[HINT_OFFSET + OMEGA]};
+    const size_t total{sig[HINT_OFFSET + OMEGA + K - 1]};
+    BOOST_REQUIRE(in_first >= 2 && total < OMEGA);
+    BOOST_REQUIRE(pqsig::MlDsa65Verify(msg, sig, pubkey));
+
+    std::vector<std::vector<uint8_t>> changes(4, sig);
+    // Two indices of the first polynomial change places
+    std::swap(changes[0][HINT_OFFSET], changes[0][HINT_OFFSET + 1]);
+    // An index byte that is not used is not zero
+    BOOST_REQUIRE_EQUAL(changes[1][HINT_OFFSET + total], 0);
+    changes[1][HINT_OFFSET + total] = 1;
+    // More indices than a signature may have
+    changes[2][HINT_OFFSET + OMEGA + K - 1] = OMEGA + 1;
+    // A count that goes down
+    changes[3][HINT_OFFSET + OMEGA + 1] = static_cast<uint8_t>(in_first - 1);
+    for (size_t i = 0; i < changes.size(); ++i) {
+        BOOST_CHECK(changes[i] != sig);
+        BOOST_CHECK_MESSAGE(!pqsig::MlDsa65Verify(msg, changes[i], pubkey), "change " << i);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
