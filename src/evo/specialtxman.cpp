@@ -440,16 +440,34 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
         case TRANSACTION_PROVIDER_REGISTER:
             return CheckProRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs, check_pops);
         case TRANSACTION_PROVIDER_UPDATE_SERVICE:
+        case TRANSACTION_PROVIDER_UPDATE_REVOKE:
+            // The operator authorises both with a BLS signature and nothing else. Once ECDSA is
+            // frozen that key is taken as broken too: whoever can forge it could redirect the
+            // operator's payout, or revoke a masternode that could then never be restored, as
+            // the owner's update is refused as well. The registered set changes only through
+            // transactions whose inputs authorise the change.
+            if (rules.ecdsa_frozen) {
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-bls-retired");
+            }
+            if (tx.nType == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
+                return CheckProUpRevTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules, state, check_sigs);
+            }
             return CheckProUpServTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_REGISTRAR:
             return CheckProUpRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
-        case TRANSACTION_PROVIDER_UPDATE_REVOKE:
-            return CheckProUpRevTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_PROVIDER_DISSOLVE:
-            return CheckProDisTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SHARE:
-            return CheckProUpShareTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR:
+            // The share owners authorise all three with ECDSA signatures and nothing else
+            if (rules.ecdsa_frozen) {
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
+            }
+            if (tx.nType == TRANSACTION_PROVIDER_DISSOLVE) {
+                return CheckProDisTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
+            }
+            if (tx.nType == TRANSACTION_PROVIDER_UPDATE_SHARE) {
+                return CheckProUpShareTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
+            }
             return CheckProUpSharedRegTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs,
                                          rules.bls24_signing);
         case TRANSACTION_PROVIDER_UPDATE_PQ:
@@ -498,6 +516,12 @@ bool CSpecialTxProcessor::CheckSpecialTx(const CTransaction& tx, const CBlockInd
 {
     AssertLockHeld(::cs_main);
     return CheckSpecialTxInner(nullptr, tx, pindexPrev, rules, view, std::nullopt, check_sigs, state, check_pops);
+}
+
+// cppcheck-suppress functionStatic
+std::function<bool(const COutPoint&)> CSpecialTxProcessor::EcdsaFreezeExemptFilter(gsl::not_null<const CBlockIndex*> pindexPrev) const
+{
+    return {};
 }
 
 static void HandleQuorumCommitment(const llmq::CFinalCommitment& qc, const std::vector<CDeterministicMNCPtr>& members,
@@ -1910,6 +1934,10 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-version-disallowed");
     }
 
+    if (!rules.pq_mn_payouts && HasPostQuantumPayout(GetOwnerPayouts(*opt_ptx))) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-payee");
+    }
+
     if (opt_ptx->nType == MnType::Evo && !rules.evo_shares) {
         if (opt_ptx->IsShared()) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shares-evo");
@@ -1949,6 +1977,12 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         if (!keyForPayloadSig) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-collateral-pkh");
         }
+        // The proof of ownership is an ECDSA signature by the collateral key and nothing else.
+        // Once ECDSA is frozen, a collateral must come in with the registration, which the
+        // scripts of its inputs authorise.
+        if (rules.ecdsa_frozen) {
+            return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
+        }
 
         collateralOutpoint = opt_ptx->collateralOutpoint;
     } else {
@@ -1964,7 +1998,10 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
             if (!IsSharedCollateralScript(tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey)) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shares-collateral-script");
             }
-        } else if (!ExtractLegacyDestination(tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey, collateralTxDest)) {
+        } else if (const CScript& collateral_script{tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey};
+                   !ExtractLegacyDestination(collateral_script, collateralTxDest) &&
+                   !(rules.pq_mn_payouts && collateral_script.IsPayToMerkleRoot() &&
+                     ExtractDestination(collateral_script, collateralTxDest))) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-collateral-dest");
         }
 
@@ -2251,7 +2288,8 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
             // don't allow setting operator reward payee in case no operatorReward was set
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-operator-payee");
         }
-        if (!opt_ptx->scriptOperatorPayout.IsPayToPublicKeyHash() && !opt_ptx->scriptOperatorPayout.IsPayToScriptHash()) {
+        if (!opt_ptx->scriptOperatorPayout.IsPayToPublicKeyHash() && !opt_ptx->scriptOperatorPayout.IsPayToScriptHash() &&
+            !(rules.pq_mn_payouts && opt_ptx->scriptOperatorPayout.IsPayToMerkleRoot())) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-operator-payee");
         }
     }
@@ -2293,6 +2331,14 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
     // ProUpSharedRegTx exclusively
     if (dmn->pdmnState->IsShared()) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shared-mn");
+    }
+
+    if (!rules.pq_mn_payouts && HasPostQuantumPayout(GetOwnerPayouts(*opt_ptx))) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-payee");
+    }
+    // The owner key is an ECDSA key, and its signature is all that authorises this transaction.
+    if (rules.ecdsa_frozen) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
     }
 
     if (!IsVersionChangeValid(dmn->pdmnState->nVersion, opt_ptx->nVersion, rules.v24, state)) {
@@ -2350,7 +2396,8 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
 
     // don't allow reuse of collateral key for other keys (don't allow people to put the collateral key onto an online server)
     CTxDestination collateralTxDest;
-    if (!ExtractLegacyDestination(coin.out.scriptPubKey, collateralTxDest)) {
+    if (!ExtractLegacyDestination(coin.out.scriptPubKey, collateralTxDest) &&
+        !(coin.out.scriptPubKey.IsPayToMerkleRoot() && ExtractDestination(coin.out.scriptPubKey, collateralTxDest))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-collateral-dest");
     }
     const bool check_payout_collateral_reuse{

@@ -115,6 +115,13 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
 
 private:
+    /**
+     * Whether the ECDSA freeze is locked in and the transaction gets no lock for it: one in the
+     * mempool that leaves it once the freeze applies, by the mempool's record of it and of what
+     * it spends from there. A transaction that is not in the mempool, such as one in a block, is
+     * not refused here.
+     */
+    [[nodiscard]] bool IsLostToEcdsaFreeze(const CTransaction& tx) const;
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
     //! A transaction of a block of `chain` above `final_height`, and that block
     [[nodiscard]] std::pair<CTransactionRef, const CBlockIndex*> FindInBlocksAbove(const uint256& txid, const CChain& chain,

@@ -2265,6 +2265,18 @@ std::optional<CTxMemPool::txiter> CTxMemPool::GetIter(const uint256& txid) const
     return std::nullopt;
 }
 
+bool CTxMemPool::LeavesAtEcdsaFreeze(const uint256& txid, const std::function<bool(const COutPoint&)>& exempt) const
+{
+    AssertLockHeld(cs);
+    const auto it{GetIter(txid)};
+    if (!it) return false;
+    const auto leaves{[&](const CTxMemPoolEntry& entry) { return entry.GetPQFacts().FrozenUnless(exempt); }};
+    if (leaves(**it)) return true;
+    if ((*it)->GetCountWithAncestors() <= 1) return false;
+    const setEntries ancestors{AssumeCalculateMemPoolAncestors(__func__, **it, Limits::NoLimits(), /*fSearchForParents=*/false)};
+    return std::any_of(ancestors.begin(), ancestors.end(), [&](txiter ancestor) { return leaves(*ancestor); });
+}
+
 CTxMemPool::setEntries CTxMemPool::GetIterSet(const std::set<uint256>& hashes) const
 {
     CTxMemPool::setEntries ret;

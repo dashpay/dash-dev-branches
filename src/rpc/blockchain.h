@@ -20,6 +20,7 @@
 
 class CBlock;
 class CBlockIndex;
+class ChainstateManager;
 class Chainstate;
 class CCoinsView;
 namespace chainlock { class Chainlocks; }
@@ -79,5 +80,6 @@ std::optional<kernel::CCoinsStats> GetUTXOStats(CCoinsView* view, node::BlockMan
                                                 const std::function<void()>& interruption_point = {},
                                                 const CBlockIndex* pindex = nullptr,
                                                 bool index_requested = true);
+
 
 #endif // BITCOIN_RPC_BLOCKCHAIN_H

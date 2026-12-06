@@ -64,6 +64,11 @@ struct SpecialTxRules {
     //! Scheme for operator signatures in provider transactions. Commitment signatures are derived
     //! by the quorum block processor from BLSSchemeAfter.
     BLSScheme bls_scheme{BLSScheme::Basic};
+    //! Masternode payout and collateral scripts may be post-quantum outputs
+    bool pq_mn_payouts{false};
+    //! The ECDSA freeze is active: a provider transaction authorised by an ECDSA signature or a
+    //! BLS operator signature alone is invalid
+    bool ecdsa_frozen{false};
     //! The pqai2 deployment is active: a masternode with an operator key on BLS24-509 is operated with it
     bool bls24{false};
     //! The quorums on BLS24-509 sign: BLS12-381 is no longer relied on
@@ -139,6 +144,8 @@ public:
     bool CheckSpecialTx(const CTransaction& tx, const CBlockIndex* pindexPrev, const SpecialTxRules& rules,
                         const CCoinsViewCache& view, bool check_sigs, TxValidationState& state,
                         bool check_pops = true) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** For the block after pindexPrev: which inputs the ECDSA freeze exempts, empty where none is (pqsig/rules.h) */
+    [[nodiscard]] std::function<bool(const COutPoint&)> EcdsaFreezeExemptFilter(gsl::not_null<const CBlockIndex*> pindexPrev) const;
     bool ProcessSpecialTxsInBlock(Chainstate& chainstate, const CChain& chain, const CBlock& block,
                                   const CBlockIndex* pindex, const SpecialTxRules& rules, const CCoinsViewCache& view,
                                   CAmount blockSubsidy, bool fJustCheck, bool fCheckCbTxMerkleRoots,

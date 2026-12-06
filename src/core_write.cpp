@@ -160,18 +160,24 @@ void ScriptToUniv(const CScript& script, UniValue& out, bool include_hex, bool i
 {
     CTxDestination address;
 
+    std::vector<std::vector<unsigned char>> solns;
+    TxoutType type{Solver(script, solns)};
+    // A post-quantum output on a chain where such outputs are not active yet: anyone can spend
+    // it, and it is described as what it is to the rules in force
+    const bool not_yet{type == TxoutType::PQ_MERKLEROOT && !ArePQOutputsDescribed()};
+    if (not_yet) type = TxoutType::NONSTANDARD;
+
     out.pushKV("asm", ScriptToAsmStr(script));
     if (include_address) {
-        out.pushKV("desc", InferDescriptor(script, provider ? *provider : DUMMY_SIGNING_PROVIDER)->ToString());
+        const std::string raw{"raw(" + HexStr(script) + ")"};
+        out.pushKV("desc", not_yet ? raw + "#" + GetDescriptorChecksum(raw)
+                                   : InferDescriptor(script, provider ? *provider : DUMMY_SIGNING_PROVIDER)->ToString());
     }
     if (include_hex) {
         out.pushKV("hex", HexStr(script));
     }
 
-    std::vector<std::vector<unsigned char>> solns;
-    const TxoutType type{Solver(script, solns)};
-
-    if (include_address && ExtractDestination(script, address) && type != TxoutType::PUBKEY) {
+    if (include_address && !not_yet && ExtractDestination(script, address) && type != TxoutType::PUBKEY) {
         out.pushKV("address", EncodeDestination(address));
     }
     out.pushKV("type", GetTxnOutputType(type));

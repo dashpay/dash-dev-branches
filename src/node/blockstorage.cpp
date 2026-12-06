@@ -775,6 +775,24 @@ bool BlockManager::LoadBlockIndex()
     return true;
 }
 
+void BlockManager::ClearPQChecks()
+{
+    AssertLockHeld(::cs_main);
+    for (auto& [hash, block_index] : m_block_index) {
+        if (!(block_index.nStatus & (BLOCK_PQ_DRAFT_MARK | BLOCK_PQ_CHECKED))) continue;
+        block_index.nStatus &= ~(BLOCK_PQ_DRAFT_MARK | BLOCK_PQ_CHECKED);
+        m_dirty_blockindex.insert(&block_index);
+    }
+}
+
+void BlockManager::SetPQChecked(CBlockIndex& block_index)
+{
+    AssertLockHeld(::cs_main);
+    if (block_index.nStatus & BLOCK_PQ_CHECKED) return;
+    block_index.nStatus |= BLOCK_PQ_CHECKED;
+    m_dirty_blockindex.insert(&block_index);
+}
+
 bool BlockManager::WriteBlockIndexDB()
 {
     AssertLockHeld(::cs_main);

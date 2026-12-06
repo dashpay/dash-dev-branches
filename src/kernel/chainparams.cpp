@@ -141,6 +141,12 @@ bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
     return true;
 }
 
+void CChainParams::ApplyPQOptions(const PQOptions& opts)
+{
+    if (opts.masternode_payout_height) consensus.PQMasternodePayoutHeight = *opts.masternode_payout_height;
+    if (opts.masternode_payouts_with_freeze) consensus.fPQMasternodePayoutsWithFreeze = *opts.masternode_payouts_with_freeze;
+}
+
 void CChainParams::AddLLMQ(Consensus::LLMQType llmqType)
 {
     assert(!GetLLMQ(llmqType).has_value());
@@ -339,6 +345,14 @@ public:
 
         consensus.nBls24SwitchDelay = 2304; // 4 days before the first block that may decide the switch
         consensus.nBls24SwitchWindow = 288; // half a day between the decision and the switch
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].bit = 18;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE; // TODO(ecdsa-freeze): the v25.1 release time
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nWindowSize = 4032;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdStart = 3226;     // 80% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdMin = 2420;       // 60% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].useEHF = true;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -382,6 +396,8 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x88, 0xB2, 0x1E};
         // Dash BIP32 prvkeys start with 'xprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x88, 0xAD, 0xE4};
+        // Dash post-quantum output addresses start with 'Xq'
+        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {208, 102};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "dash";
@@ -583,6 +599,14 @@ public:
 
         consensus.nBls24SwitchDelay = 2304;
         consensus.nBls24SwitchWindow = 288;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].bit = 18;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE; // TODO(ecdsa-freeze): the v25.1 release time
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nWindowSize = 100;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdStart = 80;       // 80% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdMin = 60;         // 60% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].useEHF = true;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
@@ -621,6 +645,8 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
         // Testnet Dash BIP32 prvkeys start with 'tprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
+        // Testnet Dash post-quantum output addresses start with 'Tq'
+        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {181, 91};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "tdash";
@@ -801,6 +827,15 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].bit = 18;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nWindowSize = 120;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdStart = 96;       // 80% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdMin = 72;         // 60% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].useEHF = true;
+        consensus.fPQMasternodePayoutsWithFreeze = true;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -840,6 +875,8 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
         // Testnet Dash BIP32 prvkeys start with 'tprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
+        // Testnet Dash post-quantum output addresses start with 'Tq'
+        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {181, 91};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "tdash";
@@ -884,6 +921,7 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
+        ApplyPQOptions(opts.pq);
         CheckPQMNDeadlineDelay(consensus);
 
         fDefaultConsistencyChecks = false;
@@ -1154,6 +1192,15 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].bit = 18;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].useEHF = true;
+        consensus.fPQMasternodePayoutsWithFreeze = true;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -1171,6 +1218,7 @@ public:
         m_assumed_chain_state_size = 0;
 
         UpdateActivationParameters(opts);
+        ApplyPQOptions(opts.pq);
         UpdateDIP3Parameters(opts);
         UpdateBudgetParameters(opts);
 
@@ -1240,6 +1288,8 @@ public:
         base58Prefixes[EXT_PUBLIC_KEY] = {0x04, 0x35, 0x87, 0xCF};
         // Regtest Dash BIP32 prvkeys start with 'tprv' (Bitcoin defaults)
         base58Prefixes[EXT_SECRET_KEY] = {0x04, 0x35, 0x83, 0x94};
+        // Testnet Dash post-quantum output addresses start with 'Tq'
+        base58Prefixes[PQ_MERKLEROOT_ADDRESS] = {181, 91};
 
         // DIP-18 Dash Platform address HRP (bech32m)
         bech32_platform_hrp = "tdash";

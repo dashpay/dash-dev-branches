@@ -225,6 +225,11 @@ public:
     std::atomic<bool> m_importing{false};
 
     BlockMap m_block_index GUARDED_BY(cs_main);
+
+    /** Forget that any block was connected under the post-quantum rules: the parameters that was recorded under no longer hold. */
+    void ClearPQChecks() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    /** Record that the block was connected under the post-quantum rules (BLOCK_PQ_CHECKED). */
+    void SetPQChecked(CBlockIndex& block_index) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
     PrevBlockMap m_prev_block_index GUARDED_BY(cs_main);
 
     std::vector<CBlockIndex*> GetAllBlockIndices() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

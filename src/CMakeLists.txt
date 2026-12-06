@@ -93,6 +93,8 @@ set(consensus_sources
   hash.cpp
   primitives/block.cpp
   primitives/transaction.cpp
+  pqsig/pqsig.cpp
+  pqsig/shrincs.cpp
   pubkey.cpp
   script/bitcoinconsensus.cpp
   script/interpreter.cpp
@@ -119,6 +121,7 @@ target_link_libraries(bitcoin_consensus
     bls24
     blst
     secp256k1
+    slhdsa_c
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
 )
 
@@ -145,6 +148,7 @@ if(BUILD_CONSENSUS_LIB)
     PRIVATE
       core_interface
       secp256k1
+      slhdsa_c
   )
   # Releases built with Autotools installed libdashconsensus.so.0.0.0 with an
   # .so.0 soname (libtool's 0:0:0). Keep that, otherwise consumers linked
@@ -245,6 +249,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   policy/policy.cpp
   pqmn/bls24_seam.cpp
   pqmn/keys.cpp
+  pqsig/pqscript.cpp
   protocol.cpp
   psbt.cpp
   rpc/external_signer.cpp
@@ -446,6 +451,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   policy/packages.cpp
   policy/settings.cpp
   pow.cpp
+  pqsig/rules.cpp
   rest.cpp
   rpc/blockchain.cpp
   rpc/coinjoin.cpp
@@ -459,6 +465,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   rpc/net.cpp
   rpc/node.cpp
   rpc/output_script.cpp
+  rpc/pq.cpp
   rpc/quorums.cpp
   rpc/rawtransaction.cpp
   rpc/server.cpp

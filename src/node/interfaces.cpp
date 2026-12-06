@@ -60,6 +60,7 @@
 #include <policy/fees.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pqsig/rules.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <rpc/protocol.h>
@@ -1631,6 +1632,25 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->exists(txid);
     }
+    bool leavesMempoolAtEcdsaFreeze(const uint256& txid) override
+    {
+        if (!m_node.mempool) return false;
+        LOCK(::cs_main);
+        const CBlockIndex* const tip{chainman().ActiveChain().Tip()};
+        if (tip == nullptr) return false;
+        const auto exempt{chainman().ActiveChainstate().m_special_tx.EcdsaFreezeExemptFilter(gsl::not_null{tip})};
+        LOCK(m_node.mempool->cs);
+        return m_node.mempool->LeavesAtEcdsaFreeze(txid, exempt);
+    }
+    bool refusedForEcdsaFreeze(const CTransactionRef& tx) override
+    {
+        if (!m_node.mempool) return false;
+        LOCK(::cs_main);
+        // Without the fee limits, which come before the scripts.
+        const MempoolAcceptResult result{chainman().ProcessTransaction(tx, /*test_accept=*/true, /*bypass_limits=*/true)};
+        return result.m_result_type == MempoolAcceptResult::ResultType::INVALID &&
+               result.m_state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE;
+    }
     bool hasDescendantsInMempool(const uint256& txid) override
     {
         if (!m_node.mempool) return false;
@@ -1715,6 +1735,16 @@ public:
     bool isInitialBlockDownload() override
     {
         return chainman().IsInitialBlockDownload();
+    }
+    PQState pqState() override
+    {
+        LOCK(::cs_main);
+        const CBlockIndex* const tip{chainman().ActiveChain().Tip()};
+        const pqsig::PQState state{GetPQState(tip, chainman())};
+        return {.active = state.pq_active,
+                .freeze_locked_in = state.freeze_locked_in,
+                .freeze_active = state.freeze_active,
+                .height = tip ? tip->nHeight : -1};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }
     void initMessage(const std::string& message) override { ::uiInterface.InitMessage(message); }

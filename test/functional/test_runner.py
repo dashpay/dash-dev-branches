@@ -109,6 +109,13 @@ BASE_SCRIPTS = [
     'feature_llmq_simplepose_capabilities.py', # NOTE: needs dash_hash to pass
     'p2p_instantsend.py',
     'feature_protx_version.py',
+    'feature_pq_outputs.py --descriptors',
+    'feature_ecdsa_freeze.py --descriptors',
+    'feature_ecdsa_freeze_wallet.py --descriptors',
+    'feature_pq_provider_txs.py --descriptors',
+    'feature_pq_masternodes.py --descriptors',
+    'feature_pq_downgrade.py --descriptors',
+    'rpc_pq_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass
     'feature_bls24_quorums.py', # NOTE: needs dash_hash to pass

@@ -349,11 +349,19 @@ static bool getIndexKey(const std::string& str, uint160& hashBytes, AddressType&
         type = AddressType::UNKNOWN;
         return false;
     }
-    const PKHash *pkhash = std::get_if<PKHash>(&dest);
-    const ScriptHash *scriptID = std::get_if<ScriptHash>(&dest);
-    type = pkhash ? AddressType::P2PK_OR_P2PKH : AddressType::P2SH;
-    hashBytes = pkhash ? uint160(*pkhash) : uint160(*scriptID);
-    return true;
+    if (const PKHash* pkhash = std::get_if<PKHash>(&dest)) {
+        type = AddressType::P2PK_OR_P2PKH;
+        hashBytes = uint160(*pkhash);
+        return true;
+    }
+    if (const ScriptHash* scriptID = std::get_if<ScriptHash>(&dest)) {
+        type = AddressType::P2SH;
+        hashBytes = uint160(*scriptID);
+        return true;
+    }
+    // The address index knows no other kind of address
+    type = AddressType::UNKNOWN;
+    return false;
 }
 
 static bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint160, AddressType> > &addresses)
