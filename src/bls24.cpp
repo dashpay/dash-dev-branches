@@ -103,6 +103,7 @@ static_assert(RLC_ALLOC == RLC_AUTO);
 //! storage, which may already be gone.
 void ReleaseContext(void* ctx)
 {
+    if (!ctx) return;
     Cleanse(ctx, sizeof(ctx_t));
     delete static_cast<ctx_t*>(ctx);
 }

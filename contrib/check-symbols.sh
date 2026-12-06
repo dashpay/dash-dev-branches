@@ -15,8 +15,13 @@ if [ $# -ne 1 ]; then
   echo "usage: $0 <libbls24.a>" >&2
   exit 1
 fi
-outside="$(nm -g --defined-only "$1" | awk 'NF == 3 && $2 !~ /^[WVu]$/ { print $3 }' |
-  grep -Ev '^(bls24_|_ZN5bls24|_ZNK5bls24)' | sort -u || true)"
+symbols="$(nm -g --defined-only "$1")"
+defined="$(awk 'NF == 3 && $2 !~ /^[WVu]$/ { print $3 }' <<<"$symbols")"
+if ! grep -q '^bls24_' <<<"$defined"; then
+  echo "$1: no symbol of the C interface, so not the library" >&2
+  exit 1
+fi
+outside="$(grep -Ev '^(bls24_|_ZN5bls24|_ZNK5bls24)' <<<"$defined" | sort -u || true)"
 if [ -n "$outside" ]; then
   echo "$1 defines symbols outside bls24_ and the namespace bls24:" >&2
   echo "$outside" >&2

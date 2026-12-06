@@ -86,7 +86,7 @@ the seven highest bits cleared, drawn again until the number is in `[1, r - 1]`.
 | Operation | |
 |---|---|
 | Sums of secret keys, the polynomial a secret share is a value of (`fr.h`) | Constant time: the same instructions on the same number of words whatever the values; intermediates are wiped |
-| A secret key from a seed | HMAC-SHA-384 by RELIC's code, which does not wipe its copies of the key on the stack; the library wipes its own buffers. The reduction modulo `r` as the line above |
+| A secret key from a seed | HMAC-SHA-384 by RELIC's code, which wipes its copies of the key; the library wipes its own buffers. The reduction modulo `r` as the line above |
 | A point times a secret: public key, signature, proof of possession | A fixed sequence of point operations (RELIC's regular recoding) on field arithmetic that is not constant time; RELIC's temporaries are not wiped |
 | Everything else: decoding, verification, sums with public factors, recovery, the check of revealed shares | Variable time, on public values only |
 
@@ -103,7 +103,8 @@ checks a built library.
 **Threads.** Every function may be called from any thread. RELIC keeps its
 state in a context per thread of about 258 kB; the library allocates it at a
 thread's first call and keeps it as the value of a POSIX thread key, whose
-destructor wipes and frees it when the thread ends. No object with a destructor
+destructor wipes and frees it when the thread ends (the main thread's is left
+to the end of the process: it holds curve parameters, no secret). No object with a destructor
 is `thread_local`. The library needs POSIX threads, which a MinGW-w64 build has
 through winpthreads.
 
