@@ -33,7 +33,10 @@
 #include <hash.h>
 #include <node/blockstorage.h>
 #include <primitives/block.h>
+#include <streams.h>
 #include <util/time.h>
+
+#include <algorithm>
 
 CSpecialTxProcessor::CSpecialTxProcessor(CEvoDB& evodb, CDeterministicMNManager& dmnman,
                                          llmq::CQuorumBlockProcessor& qblockman, llmq::CQuorumSnapshotManager& qsnapman,
@@ -1651,15 +1654,36 @@ static bool CheckHashSig(const ProTx& proTx, const CBLSPublicKey& pubKey, const 
     return true;
 }
 
-//! The operator's BLS signature on a provider transaction, by OperatorBlsKeyFor(). Without such a
-//! key no signature is the operator's, whether or not signatures are checked.
+//! Whether a payload is encoded as it reads back: an empty BLS signature as its zero bytes, not as
+//! an encoding of the other scheme that also reads as empty and gives the transaction another txid
 template <typename ProTx>
-static bool CheckOperatorSig(const ProTx& proTx, const CDeterministicMNState& mn_state, const SpecialTxRules& rules,
-                             TxValidationState& state, bool check_sigs)
+static bool IsEncodedAsRead(const CTransaction& tx, const ProTx& proTx)
 {
+    DataStream ds{};
+    ds << proTx;
+    return std::ranges::equal(MakeUCharSpan(ds), tx.vExtraPayload);
+}
+
+//! The operator's BLS signature on a provider transaction, by OperatorBlsKeyFor(). From the switch
+//! there is no such key: the operator's lattice key alone authorises (CheckOperatorPqAuth), and the
+//! BLS signature is empty. Which of the two a transaction needs is a matter of the tip, which a peer
+//! one block away may see otherwise.
+template <typename ProTx>
+static bool CheckOperatorSig(const CTransaction& tx, const ProTx& proTx, const CDeterministicMNState& mn_state,
+                             const SpecialTxRules& rules, TxValidationState& state, bool check_sigs)
+{
+    if (rules.bls24_signing) {
+        if (proTx.sig.IsValid()) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-bls-retired");
+        if (!IsEncodedAsRead(tx, proTx)) return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-sig");
+        // Role 3 only: the operator's key on BLS24-509 (role 4) signs no provider transaction
+        if (!mn_state.pq.HasOperatorKey()) return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-bls-retired");
+        return true;
+    }
+    if (rules.bls24 && !proTx.sig.IsValid()) {
+        return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-sig-before-switch");
+    }
     const CBLSPublicKey& key{OperatorBlsKeyFor(mn_state, rules.bls24_signing)};
     if (!key.IsValid()) {
-        // A matter of the tip, which a peer one block behind may see otherwise
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-no-operator-key");
     }
     return !check_sigs || CheckHashSig(proTx, key, rules.bls_scheme, state);
@@ -2237,7 +2261,7 @@ bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> 
         // pass the state returned by the function above
         return false;
     }
-    if (!CheckOperatorSig(*opt_ptx, *dmn->pdmnState, rules, state, check_sigs)) {
+    if (!CheckOperatorSig(tx, *opt_ptx, *dmn->pdmnState, rules, state, check_sigs)) {
         // pass the state returned by the function above
         return false;
     }
@@ -2402,7 +2426,7 @@ bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
         // pass the state returned by the function above
         return false;
     }
-    if (!CheckOperatorSig(*opt_ptx, *dmn->pdmnState, rules, state, check_sigs)) {
+    if (!CheckOperatorSig(tx, *opt_ptx, *dmn->pdmnState, rules, state, check_sigs)) {
         // pass the state returned by the function above
         return false;
     }
