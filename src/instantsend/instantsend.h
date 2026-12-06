@@ -87,6 +87,9 @@ private:
     std::unordered_map<COutPoint, uint256, SaltedOutpointHasher> nonLockedTxsByOutpoints GUARDED_BY(cs_nonLocked);
 
     mutable Mutex cs_pendingRetry;
+    mutable Mutex cs_bind_nothing;
+    //! Transactions in no block whose lock binds nothing after the tip (SetLocksThatBindNothing)
+    Uint256HashSet m_locks_that_bind_nothing GUARDED_BY(cs_bind_nothing);
     Uint256HashSet pendingRetryTxs GUARDED_BY(cs_pendingRetry);
 
     mutable Mutex cs_timingsTxSeen;
@@ -122,6 +125,15 @@ public:
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool IsLocked(const uint256& txHash) const;
+    /**
+     * Whether the transaction counts as InstantSend-locked: IsLocked(), less the transactions in
+     * no block whose lock binds nothing after the tip once ECDSA is retired.
+     */
+    bool CountsAsLocked(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_bind_nothing);
+    /** Which transactions in no block have a lock that binds nothing after the tip, as the tip or the locks last changed */
+    void SetLocksThatBindNothing(Uint256HashSet txids) EXCLUSIVE_LOCKS_REQUIRED(!cs_bind_nothing);
+    void AddLockThatBindsNothing(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_bind_nothing);
+    std::vector<instantsend::InstantSendLockPtr> GetUnminedLocks() const { return db.UnminedLocks(); }
     /**
      * A lock to pass over: one that binds nothing where it is asked about (see
      * ISLockBindsBlockAfter). It may run while cs_pendingLocks is held, so it takes cs_main only

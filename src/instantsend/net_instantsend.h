@@ -117,6 +117,8 @@ private:
      * bind nothing, and queues again the locks held back for them; once. Whether it did.
      */
     bool RemoveLocksThatBindNothing(const CBlockIndex* chainlocked) EXCLUSIVE_LOCKS_REQUIRED(!m_retirement_mutex);
+    /** Tells the manager which transactions in no block have a lock that binds nothing after the tip (CountsAsLocked). */
+    void RefreshLocksThatBindNothing();
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
     /** Of locks that were forgotten: the masternodes may lock what else spends their inputs. */

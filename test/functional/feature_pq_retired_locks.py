@@ -199,8 +199,14 @@ class PQRetiredLocksTest(DashTestFramework):
         self.log.info("Below the retirement height such a lock binds: a block that spends its coin otherwise is refused")
         self.mine(retirement - 2 - node.getblockcount())
         self.refused_for_a_lock(other_of_kept_out)
+        assert_equal(node.getmempoolentry(swept)["instantlock"], "true")
         self.mine()
         assert_equal(node.getblockcount(), retirement - 1)
+        self.log.info("From then on a lock that binds nothing counts as none, for the node's RPCs as for its wallet")
+        for n in self.others():
+            assert self.has_lock(n, swept)
+            self.wait_until(lambda: n.getmempoolentry(swept)["instantlock"] == "false")
+            assert_equal(n.getrawtransaction(swept, True)["instantlock"], False)
 
         self.log.info("What rests on ECDSA alone leaves the mempools; a spend of its coin through the post-quantum leaf is not locked while the old lock stands")
         self.wait_until(lambda: all(ecdsa_only not in n.getrawmempool() for n in self.others()))

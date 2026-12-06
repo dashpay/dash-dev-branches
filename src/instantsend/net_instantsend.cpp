@@ -470,10 +470,19 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
                          __func__, islock->txid.ToString(), hash.ToString(), hashBlock.ToString(), from);
                 return;
             }
-            LOCK(m_mempool.cs);
-            m_mempool.PinInstantSendLocked(islock->txid);
-            m_is_manager.WriteNewISLock(hash, islock, minedHeight);
-            left_mempool = hashBlock.IsNull() && !m_mempool.exists(islock->txid);
+            {
+                LOCK(m_mempool.cs);
+                m_mempool.PinInstantSendLocked(islock->txid);
+                m_is_manager.WriteNewISLock(hash, islock, minedHeight);
+                left_mempool = hashBlock.IsNull() && !m_mempool.exists(islock->txid);
+            }
+            // (after the write, and under cs_main as RefreshLocksThatBindNothing: neither loses it)
+            if (!minedHeight.has_value()) {
+                LOCK(::cs_main);
+                if (!ISLockBindsBlockAfter(islock->cycleHash, m_chainman.ActiveChain().Tip(), m_chainman)) {
+                    m_is_manager.AddLockThatBindsNothing(islock->txid);
+                }
+            }
         } else {
             m_is_manager.AddPendingISLock(hash, islock, from);
             // The transaction may have arrived since it was looked up, too early to find this lock.
@@ -657,6 +666,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         }
     }
     m_is_manager.WriteBlockISLocks(pblock, pindex);
+    RefreshLocksThatBindNothing();
 }
 
 void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected)
@@ -664,6 +674,7 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
     m_is_manager.CacheDisconnectBlock(pindexDisconnected);
     m_is_manager.CacheTipHeight(pindexDisconnected->pprev);
     m_is_manager.RemoveBlockISLocks(pblock, pindexDisconnected);
+    RefreshLocksThatBindNothing();
 }
 
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)
@@ -671,9 +682,23 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
     HandleFullyConfirmedBlock(pindex);
     // A transaction that a lock that binds nothing kept from being locked can be locked now
     if (!RemoveLocksThatBindNothing(pindex)) return;
+    RefreshLocksThatBindNothing();
     if (m_signer) {
         m_signer->ProcessPendingRetryLockTxs(m_is_manager.GetUnminedNonLockedTxs());
     }
+}
+
+void NetInstantSend::RefreshLocksThatBindNothing()
+{
+    Uint256HashSet txids;
+    LOCK(::cs_main);
+    const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
+    if (tip != nullptr && GetPQRetirementState(tip, m_chainman).ecdsa_retired) {
+        for (const auto& islock : m_is_manager.GetUnminedLocks()) {
+            if (!ISLockBindsBlockAfter(islock->cycleHash, tip, m_chainman)) txids.insert(islock->txid);
+        }
+    }
+    m_is_manager.SetLocksThatBindNothing(std::move(txids));
 }
 
 bool NetInstantSend::IsDroppedOnArrival(const instantsend::InstantSendLock& islock) const

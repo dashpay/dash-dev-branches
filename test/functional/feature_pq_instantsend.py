@@ -339,11 +339,14 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             peer.peer_disconnect()
         # A quorum signs for an input once. The coin that was in a locked payment is spent without
         # a lock, and is in a block when it has waited like any payment without one; a coin of a
-        # payment that never had a lock is locked as ever.
+        # payment that never had a lock is locked as ever, by a quorum from before the retirement
+        # here: the nodes hold its lock, which binds no block from now on, and count it as none.
         again = self.pay([late_mixed_pq_coin], receiver_address, 1)
+        self.bump_mocktime(30)
         self.sync_mempools()
-        self.wait_for_instantlock(again)
-        assert_equal([n.getrawtransaction(respent, True)["instantlock"] for n in holders], [False] * 3)
+        self.wait_until(lambda: all(n.getislocks([again])[0] != "None" for n in holders))
+        for txid in (again, respent):
+            assert_equal([n.getrawtransaction(txid, True)["instantlock"] for n in holders], [False] * 3)
 
         self.log.info("A wallet that was not there finds out when it is loaded, and has its post-quantum coins back")
         self.nodes[1].loadwallet("away")
@@ -377,7 +380,9 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         sent = restored.send(outputs={receiver_address: 1}, options={"inputs": [untouched], "add_inputs": False})
         assert sent["complete"]
         self.sync_mempools()
-        self.wait_for_instantlock(sent["txid"])
+        # (locked by a quorum from before the retirement, as everything here: held, counted as none)
+        self.bump_mocktime(30)
+        self.wait_until(lambda: all(n.getislocks([sent["txid"]])[0] != "None" for n in holders))
         self.generate(node, 1)
         assert_equal(restored.gettransaction(sent["txid"])["confirmations"], 1)
         self.nodes[1].unloadwallet("restored")

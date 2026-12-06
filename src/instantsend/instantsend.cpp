@@ -446,6 +446,23 @@ bool CInstantSendManager::IsLocked(const uint256& txHash) const
     return db.KnownInstantSendLock(db.GetInstantSendLockHashByTxid(txHash));
 }
 
+bool CInstantSendManager::CountsAsLocked(const uint256& txHash) const
+{
+    return IsLocked(txHash) && WITH_LOCK(cs_bind_nothing, return m_locks_that_bind_nothing.count(txHash) == 0);
+}
+
+void CInstantSendManager::SetLocksThatBindNothing(Uint256HashSet txids)
+{
+    LOCK(cs_bind_nothing);
+    m_locks_that_bind_nothing = std::move(txids);
+}
+
+void CInstantSendManager::AddLockThatBindsNothing(const uint256& txid)
+{
+    LOCK(cs_bind_nothing);
+    m_locks_that_bind_nothing.insert(txid);
+}
+
 bool CInstantSendManager::IsWaitingForTx(const uint256& txHash, const DisregardLock& disregard) const
 {
     if (!IsInstantSendEnabled()) {
