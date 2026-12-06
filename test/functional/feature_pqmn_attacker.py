@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
 from test_framework.pqmn import (
+    pqai_args,
     NoClockJumpInFlight,
     ANCHOR_REGISTRATION,
     AUTH_PQ_OWNER,
@@ -46,7 +47,7 @@ class PqmnAttackerTest(NoClockJumpInFlight, DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        self.set_dash_test_params(2, 0, extra_args=[[f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 2)
+        self.set_dash_test_params(2, 0, extra_args=[[pqai_args(PQMN_HEIGHT)]] * 2)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -93,9 +94,10 @@ class PqmnAttackerTest(NoClockJumpInFlight, DashTestFramework):
         self.bank, wallet = setup_wallets(self, node)
         bank = self.bank
         self.generate(node, PQMN_HEIGHT - node.getblockcount() + 1)
-        info = node.getdeploymentinfo()["deployments"]["pqmn"]
-        assert_equal((info["type"], info["height"], info["active"]), ("buried", PQMN_HEIGHT, True))
-        assert_equal((info["registration_height"], info["deadline_height"]), (-1, -1))
+        info = node.getdeploymentinfo()["deployments"]["pqai"]
+        assert_equal((info["type"], info["height"], info["active"]), ("bip9", PQMN_HEIGHT, True))
+        status = node.protx("pq_status")
+        assert_equal((status["activationHeight"], status["deadlineHeight"]), (PQMN_HEIGHT, PQMN_HEIGHT + 1000))
 
         self.log.info("Three masternodes: with the keys it always had, with a lattice owner key, and with a predefined withdrawal address as well")
         plain = PqMasternode(self, bank, wallet, 21001)

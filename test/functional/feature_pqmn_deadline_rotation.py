@@ -15,7 +15,7 @@ two heights and after the deadline, and a node that starts again computes the sa
 (The last check and the layout of six masternodes with four registered are those of the round 2
 reviewer's run, rv5a2_deadline_rotation.py, whose results this test asserts.)"""
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight, pqai_args, reconnect_all
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
@@ -86,14 +86,18 @@ class PqmnDeadlineRotationTest(NoClockJumpInFlight, DashTestFramework):
         self.generate(node, 1)
         for mn in registered:
             mn.pq_keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
-        activation = node.getblockcount() + 3
-        # A cycle's new quarter is selected from the list of the block WORK_DIFF_DEPTH below its
-        # first block. The selection height is such a block: its list is the first with the flag,
-        # and the cycle that begins eight blocks later is the first that selects without them.
-        selection = activation + 11 * CYCLE
-        selection -= selection % CYCLE + WORK_DIFF_DEPTH
-        deadline = selection + QUORUM_LIFE
-        heights = [f"-pqmnactivationheight={activation}", f"-pqmnregheight={activation + 1}", f"-pqmndeadlineheight={deadline}"]
+        # Regtest's deadline is 1,000 blocks after pqai's activation, and the selection height one
+        # quorum life before it. A cycle's new quarter is selected from the list of the block
+        # WORK_DIFF_DEPTH below its first block: with the activation on a multiple of 120 (pqai's
+        # window of 10 here, and the cycle of 24) the selection height is such a block, its list is
+        # the first with the flag, and the cycle that begins eight blocks later is the first that
+        # selects without them.
+        activation = node.getblockcount() + 30
+        activation += -activation % 120
+        deadline = activation + 1000
+        selection = deadline - QUORUM_LIFE
+        assert_equal(selection % CYCLE, CYCLE - WORK_DIFF_DEPTH)
+        heights = [pqai_args(activation)]
         node_args = []
         for i in range(len(self.nodes)):
             args = self.extra_args[i] + heights
@@ -110,14 +114,15 @@ class PqmnDeadlineRotationTest(NoClockJumpInFlight, DashTestFramework):
                 self.connect_nodes(i, j)
         self.bump_mocktime(1)
         self.sync_blocks()
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["selection_height"], selection)
         self.mine_to(activation)
+        assert_equal(node.protx("pq_status")["selectionHeight"], selection)
         for mn, fee in zip(registered, fees):
             node.protx("pq_register", mn.proTxHash, {role: key.seed for role, key in mn.pq_keys.items()}, "", "", fee)
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, 1)
         status = node.protx("pq_status")
         assert_equal((status["total"], status["fullSet"]), (6, 4))
+        reconnect_all(self)
 
         self.log.info("Before the selection height: quarters from all six, each found again in the next three cycles")
         while self.next_cycle() < selection:

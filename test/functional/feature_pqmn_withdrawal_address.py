@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
+    pqai_args,
     NoClockJumpInFlight,
     ANCHOR_PROTX,
     LOCK_UNKNOWN,
@@ -45,7 +46,7 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        self.set_dash_test_params(2, 0, extra_args=[[f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 2)
+        self.set_dash_test_params(2, 0, extra_args=[[pqai_args(PQMN_HEIGHT)]] * 2)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()

@@ -2399,7 +2399,7 @@ static RPCHelpMan protx_shared_dissolve_prepare()
 }
 #endif // ENABLE_WALLET
 
-// ---- Lattice (ML-DSA) masternode keys and the predefined withdrawal address (DEPLOYMENT_PQMN) ----
+// ---- Lattice (ML-DSA) masternode keys and the predefined withdrawal address (DEPLOYMENT_PQAI) ----
 
 //! `with_bls24`: whether the operator's key on BLS24-509 is one of the roles asked for
 static pqmn::Role ParsePqRole(const UniValue& value, bool with_bls24 = false)
@@ -2415,9 +2415,8 @@ static pqmn::Role ParsePqRole(const UniValue& value, bool with_bls24 = false)
 
 static pqmn::CSecretKey ParsePqSeed(const UniValue& value, pqmn::Role role, const std::string& name)
 {
-    std::string error;
-    const auto key{pqmn::SecretKeyFromSpec(role, value.get_str(), pqmn::SeedDir(gArgs), pqmn::SeedCaller::RPC, error)};
-    if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s: %s", name, error));
+    const auto key{pqmn::SecretKeyFromHex(role, value.get_str())};
+    if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("%s: a 32-byte seed in hex is expected", name));
     return *key;
 }
 
@@ -2507,22 +2506,18 @@ static RPCHelpMan protx_pq_keygen()
 {
     return RPCHelpMan{
         "protx pq_keygen",
-        "\nMakes a lattice (ML-DSA) masternode key for a role: from 32 fresh random bytes, which are returned as the\n"
-        "seed, or from the given seed, which is not returned. The seed is the secret; nothing is stored.\n",
+        "\nMakes a masternode key for a role (ML-DSA, or BLS24-509 for operatorBls24): from 32 fresh random bytes,\n"
+        "which are returned as the seed, or from the given seed, which is not returned. The seed is the secret;\n"
+        "nothing is stored.\n",
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner (ML-DSA-87), voting (ML-DSA-44), operator (ML-DSA-65) or operatorBls24 (BLS24-509)"},
             {"seed", RPCArg::Type::STR_HEX, RPCArg::Default{""},
-             "A 32-byte seed in hex, to learn its public key. Random if empty. Not a file: this command reads none."},
+             "A 32-byte seed in hex, to learn its public key. Random if empty."},
         },
         PqKeyResult(/*with_seed=*/true),
         RPCExamples{HelpExampleCli("protx", "pq_keygen owner")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
             const pqmn::Role role{ParsePqRole(request.params[0], /*with_bls24=*/true)};
-            // What prints a seed prints none it was handed, and reads no file: nobody learns a
-            // seed from this command who did not have it
-            if (!request.params[1].isNull() && request.params[1].get_str().starts_with("file:")) {
-                throw JSONRPCError(RPC_INVALID_PARAMETER, "seed: a seed in hex is expected");
-            }
             const auto given{ParseOptionalPqSeed(request.params[1], role, "seed")};
             return given ? PqKeyToJson(*given, /*with_seed=*/false)
                          : PqKeyToJson(pqmn::CSecretKey::Generate(role), /*with_seed=*/true);
@@ -2540,7 +2535,7 @@ static RPCHelpMan protx_pq_sign()
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner, voting, operator or operatorBls24 (which signs only \"pop\")"},
             {"seed", RPCArg::Type::STR, RPCArg::Optional::NO,
-             "The key's 32-byte seed in hex, or file:<name> of a file in the seed directory (-pqseeddir) that holds it"},
+             "The key's 32-byte seed in hex"},
             {"purpose", RPCArg::Type::STR, RPCArg::Optional::NO,
              "What is signed: \"protx\" (a provider transaction), \"pop\" (a proof of possession), \"vote\" (a "
              "governance vote),\n"
@@ -2623,6 +2618,7 @@ static RPCHelpMan protx_pq_sign()
             std::vector<uint8_t> sig;
             if (role == pqmn::Role::BLS24_OPERATOR) {
                 sig = pqmn::Bls24ProvePossession(key.SecretKey(), message);
+                if (sig.empty()) throw JSONRPCError(RPC_INTERNAL_ERROR, "signing failed");
             } else if (!key.Sign(message, sig)) {
                 throw JSONRPCError(RPC_INTERNAL_ERROR, "signing failed");
             }
@@ -2664,7 +2660,7 @@ static RPCHelpMan protx_pq_pop()
 {
     return RPCHelpMan{
         "protx pq_pop",
-        "\nMakes the proof of possession that registers a lattice key for an existing masternode. Its result,\n"
+        "\nMakes the proof of possession that registers a key for an existing masternode. Its result,\n"
         "without the seed, is what the holder of the key hands to whoever sends the transaction.\n",
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner, voting, operator or operatorBls24"},
@@ -2706,7 +2702,7 @@ static RPCHelpMan protx_pq_pop_registration()
 {
     return RPCHelpMan{
         "protx pq_pop_registration",
-        "\nMakes the proof of possession that registers a lattice key in a new registration (a ProRegTx), which\n"
+        "\nMakes the proof of possession that registers a key in a new registration (a ProRegTx), which\n"
         "is named by its owner address, its operator BLS key and its voting address.\n",
         {
             {"role", RPCArg::Type::STR, RPCArg::Optional::NO, "owner, voting, operator or operatorBls24"},
@@ -2760,14 +2756,17 @@ static RPCHelpMan protx_pq_status()
     return RPCHelpMan{
         "protx pq_status",
         "\nReturns how far the masternodes of the list at the chain tip have registered lattice keys and set a\n"
-        "predefined withdrawal address, and the heights of the deployment.\n",
+        "predefined withdrawal address, and the heights of the rules where pqai is active.\n",
         {},
         RPCResult{RPCResult::Type::OBJ, "", "",
                   {
-                      {RPCResult::Type::BOOL, "active", "Whether lattice masternode keys can be registered in the next block"},
+                      {RPCResult::Type::BOOL, "active", "Whether lattice masternode keys can be registered in the next block (pqai is active)"},
                       {RPCResult::Type::NUM, "height", "The height of the chain tip"},
-                      {RPCResult::Type::NUM, "registrationHeight", "From this height a registration must carry lattice keys (-1: never)"},
-                      {RPCResult::Type::NUM, "deadlineHeight", "At this height masternodes without lattice keys are banned (-1: never)"},
+                      {RPCResult::Type::NUM, "activationHeight", "The height pqai activated at (-1: not active)"},
+                      {RPCResult::Type::NUM, "selectionHeight",
+                       "From this height a registration must carry lattice keys and a masternode without them is selected for no\n"
+                       "new quorum (-1: pqai not active)"},
+                      {RPCResult::Type::NUM, "deadlineHeight", "At this height masternodes without lattice keys are banned (-1: pqai not active)"},
                       {RPCResult::Type::NUM, "total", "Masternodes in the list"},
                       {RPCResult::Type::NUM, "valid", "Of those, not banned"},
                       {RPCResult::Type::NUM, "validEvo",
@@ -2807,12 +2806,13 @@ static RPCHelpMan protx_pq_status()
                     ++(dmn.nType == MnType::Evo ? valid_full_evo : valid_full_regular);
                 }
             });
-            const Consensus::PQMNParams& params{chainman.GetConsensus().pqmn};
+            const auto schedule{WITH_LOCK(::cs_main, return PqmnScheduleAfter(tip, chainman))};
             UniValue obj(UniValue::VOBJ);
-            obj.pushKV("active", tip != nullptr && IsPqmnActiveAfter(tip, chainman));
+            obj.pushKV("active", schedule.has_value());
             obj.pushKV("height", tip ? tip->nHeight : -1);
-            obj.pushKV("registrationHeight", params.registrationHeight);
-            obj.pushKV("deadlineHeight", params.deadlineHeight);
+            obj.pushKV("activationHeight", schedule ? schedule->activation : -1);
+            obj.pushKV("selectionHeight", schedule ? schedule->selection : -1);
+            obj.pushKV("deadlineHeight", schedule ? schedule->deadline : -1);
             obj.pushKV("total", total);
             obj.pushKV("valid", valid);
             obj.pushKV("validEvo", valid_evo);

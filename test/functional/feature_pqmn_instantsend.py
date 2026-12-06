@@ -11,6 +11,7 @@ any coin, and from it on no lock decides anything about the collateral. No lock 
 spend of a collateral that has an address in the tip's list."""
 
 from test_framework.pqmn import (
+    pqai_args,
     NoClockJumpInFlight,
     PqKey,
     PqMasternode,
@@ -59,7 +60,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
     def set_test_params(self):
         # the last node is the masternode, which is the whole quorum
         self.set_dash_test_params(4, 1, [["-llmqtestinstantsenddip0024=llmq_test_instantsend",
-                                          f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 4)
+                                          pqai_args(PQMN_HEIGHT)]] * 4)
         self.set_dash_llmq_test_params(1, 1)
 
     def skip_test_if_missing_module(self):

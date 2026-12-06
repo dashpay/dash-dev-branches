@@ -3626,19 +3626,15 @@ BOOST_FIXTURE_TEST_CASE(a_seeded_lattice_key_is_found_by_its_identifier, Testing
     const auto key{pqmn::CSecretKey::FromSeed(pqmn::Role::VOTING, std::vector<uint8_t>(32, 3))};
     BOOST_REQUIRE(key);
     BOOST_CHECK(dmnman.GetPqKey(key->GetKeyId()) == nullptr);
-    BOOST_CHECK(!dmnman.PqmnMark());
     {
         LOCK(::cs_main);
         auto transaction{evodb.BeginTransaction()};
         BOOST_CHECK(dmnman.SeedPqKey(pqmn::Role::VOTING, key->PubKey()));
-        dmnman.MarkPqmnActive(123);
-        dmnman.MarkPqmnActive(456); // the first mark stays
         transaction->Commit();
     }
     const auto found{dmnman.GetPqKey(key->GetKeyId())};
     BOOST_REQUIRE(found != nullptr);
     BOOST_CHECK(*found == key->PubKey());
-    BOOST_CHECK_EQUAL(*dmnman.PqmnMark(), 123);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

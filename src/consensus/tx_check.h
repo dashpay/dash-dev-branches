@@ -19,7 +19,7 @@ class TxValidationState;
 /** `pqmn_payload`: whether a lattice key update (special transaction type 19) may carry up to
  *  MAX_TX_EXTRA_PAYLOAD_PQMN bytes of payload, and a masternode registration (type 1)
  *  MAX_PROREG_PQMN_SECTION bytes more than it always could. True only where the caller knows
- *  that the pqmn deployment is active for the transaction, or cannot know and checks again
+ *  that pqai is active for the transaction, or cannot know and checks again
  *  where it can. */
 bool CheckTransaction(const CTransaction& tx, TxValidationState& state, bool pqmn_payload = false);
 

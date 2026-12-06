@@ -13,8 +13,8 @@ from hashlib import sha256
 
 from .address import address_to_scriptpubkey
 from .blocktools import create_block, create_coinbase
-from .messages import CTxOut, hash256, ser_string, tx_from_hex
-from .script import CScript
+from .messages import COIN, CBlock, CProRegTx, CTxOut, from_hex, hash256, ser_string, tx_from_hex
+from .script import OP_TRUE, CScript, hash160
 
 ROLE_OWNER = 1
 ROLE_VOTING = 2
@@ -44,6 +44,12 @@ TX_TYPE_PROUPPQ = 19
 
 # The genesis block of regtest, as the hash is serialized
 REGTEST_CHAIN_ID = bytes.fromhex("000008ca1832a4baf228eb1553c03d3a2c8e02399550dd6ea8d65cec3ef23d2e")[::-1]
+
+
+def pqai_args(height):
+    """Options that activate pqai, and with it the post-quantum masternode rules, at `height` (a
+    multiple of 10, 30 or more) by miners' version bits, without masternodes' EHF signal"""
+    return f"-vbparams=pqai:0:999999999999:{height}:10:8:6:5:0"
 
 
 def hash_to_bytes(hex_hash):
@@ -80,11 +86,9 @@ def mnauth_message(chain_id, pro_tx_hash, sign_hash):
     return _tagged("DashPQMN/mnauth/v1", chain_id, ROLE_OPERATOR, pro_tx_hash + sign_hash)
 
 
-def mnauth_required_height(pro_tx_hash, operator_key_height, grace_blocks):
-    """The height from which a masternode's peers ask for its operator lattice key: the grace after
-    the block that gave it the key, and up to a quarter of the grace more by a hash of the two"""
-    spread = hash256(ser_string(b"pqmn mnauth height") + hash_to_bytes(pro_tx_hash) + operator_key_height.to_bytes(4, "little", signed=True))
-    return operator_key_height + grace_blocks + int.from_bytes(spread[:8], "little") % (grace_blocks // 4 + 1)
+def mnauth_required_height(operator_key_height, grace_blocks):
+    """The height from which a masternode's peers ask for its operator lattice key"""
+    return operator_key_height + grace_blocks
 
 
 def registration_anchor(key_id_owner, bls_operator_key, key_id_voting):
@@ -402,8 +406,9 @@ def flip_last_byte(payload):
     return payload[:-1] + bytes([payload[-1] ^ 1])
 
 
-def block_with(node, *raw_txs, time_offset=0):
-    """A block on the tip with the transactions in it, as a miner who ignores the rules makes it"""
+def block_with(node, *raw_txs, time_offset=0, parent=None):
+    """A block on the tip, or on `parent` (a block hash) where it has the tip's list, with the
+    transactions in it, as a miner who ignores the rules makes it"""
     bt = node.getblocktemplate()
     coinbase = create_coinbase(bt["height"])
     coinbase.vout = []
@@ -417,7 +422,7 @@ def block_with(node, *raw_txs, time_offset=0):
     coinbase.nType = 5
     coinbase.vExtraPayload = bytes.fromhex(bt["coinbase_payload"])
     coinbase.rehash()
-    block = create_block(int(bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"] + time_offset, version=bt["version"])
+    block = create_block(int(parent or bt["previousblockhash"], 16), coinbase, ntime=bt["curtime"] + time_offset, version=bt["version"])
     for tx_obj in bt["transactions"]:
         tx = tx_from_hex(tx_obj["data"])
         if tx.nType == 6:
@@ -470,3 +475,54 @@ def owner_update_raw(node, wallet, mn, owner_key, keys=None, lock_address=None, 
         return payload.serialize()
 
     return make_special_tx(wallet, TX_TYPE_PROUPPQ, signed_payload, fee=fee)
+
+
+def registration_with_keys(node, bank, keys):
+    """A registration with its own collateral and a section of lattice keys `keys` (none: no
+    section), made here and signed by `bank`"""
+    coins = []
+    while sum(c["amount"] for c in coins) < 1001:
+        coins.append(take_coin(bank))
+    tx = tx_from_hex(bank.createrawtransaction([{"txid": c["txid"], "vout": c["vout"]} for c in coins],
+                                               {bank.getnewaddress(): 1000}))
+    tx.vout.append(CTxOut(int(sum(c["amount"] for c in coins) * COIN) - 1000 * COIN - 100000,
+                          address_to_scriptpubkey(bank.getrawchangeaddress())))
+    payload = CProRegTx(collateralIndex=0, port=22000 + len(keys),
+                        keyIDOwner=hash160(bytes.fromhex(bank.getaddressinfo(bank.getnewaddress())["pubkey"])),
+                        pubKeyOperator=bytes.fromhex(bank.bls("generate")["public"]),
+                        keyIDVoting=hash160(bytes.fromhex(bank.getaddressinfo(bank.getnewaddress())["pubkey"])),
+                        scriptPayout=address_to_scriptpubkey(bank.getnewaddress()))
+    payload.set_inputs_hash(tx)
+    anchor = registration_anchor(payload.keyIDOwner, payload.pubKeyOperator, payload.keyIDVoting)
+    tx.nVersion = 3
+    tx.nType = TX_TYPE_PROREG
+    tx.vExtraPayload = payload.serialize()
+    if keys:
+        tx.vExtraPayload += ser_proregtx_pq_section([key.entry(node, ANCHOR_REGISTRATION, anchor) for key in keys])
+    signed = bank.signrawtransactionwithwallet(tx.serialize().hex())
+    assert signed["complete"]
+    return signed["hex"]
+
+
+def reconnect_all(test):
+    """Closes every connection and connects the nodes to each other again. A masternode whose
+    operator lattice key was mined after it authenticated is dropped at a random time within the
+    mnauth grace; a connection made once the key is mined authenticates with it."""
+    for n in test.nodes:
+        n.setnetworkactive(False)
+    for n in test.nodes:
+        test.wait_until(lambda n=n: n.getconnectioncount() == 0)
+        n.setnetworkactive(True)
+    for i in range(1, len(test.nodes)):
+        for j in range(i):
+            test.connect_nodes(i, j)
+
+
+def rival_of_tip(node):
+    """A block with the tip's parent and transactions, and another coinbase: it has the same list"""
+    block = from_hex(CBlock(), node.getblock(node.getbestblockhash(), 0))
+    block.vtx[0].vin[0].scriptSig += bytes([OP_TRUE])
+    block.vtx[0].rehash()
+    block.hashMerkleRoot = block.calc_merkle_root()
+    block.solve()
+    return block

@@ -160,10 +160,13 @@ bool ContextUnchangedUntil(const ChainstateManager& chainman, const CBlockIndex*
     if ((base_height >= consensus.DIP0024QuorumsHeight) != (target_height >= consensus.DIP0024QuorumsHeight)) {
         return false;
     }
-    // The heights of pqmn: what a registration must carry, and which masternodes are banned
-    for (const int height : {consensus.pqmn.activationHeight, consensus.pqmn.registrationHeight, consensus.pqmn.deadlineHeight}) {
-        if (height == Consensus::PQMNParams::NEVER) continue;
-        if ((base_height + 1 >= height) != (target_height + 1 >= height)) return false;
+    // The heights of the post-quantum masternode rules, once pqai is active (its activation is
+    // a version bit state, which the loop below covers): what a registration must carry, and
+    // which masternodes are banned
+    if (const auto schedule{PqmnScheduleAfter(base_index, chainman)}) {
+        for (const int height : {schedule->selection, schedule->deadline}) {
+            if ((base_height + 1 >= height) != (target_height + 1 >= height)) return false;
+        }
     }
     for (int pos{0}; pos < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++pos) {
         const auto dep{static_cast<Consensus::DeploymentPos>(pos)};
@@ -969,10 +972,6 @@ bool SeedEvoSnapshotState(const EvoSnapshot& snapshot, CSpecialTxProcessor& spec
     for (const auto& key : snapshot.lattice_keys) {
         if (!dmnman.SeedPqKey(static_cast<pqmn::Role>(key.role), key.pubkey))
             return fail("failed to seed a lattice key");
-    }
-    if (const Consensus::Params& consensus{special_tx.ConsensusParams()};
-        !snapshot.lattice_keys.empty() || consensus.pqmn.ActiveByHeight(base_index->nHeight + 1)) {
-        dmnman.MarkPqmnActive(consensus.pqmn.activationHeight);
     }
     for (const auto& modifier : snapshot.quorum_modifiers) {
         if (!qsnapman.SeedQuorumModifier(modifier.llmq_type, modifier.work_block_hash, modifier.modifier)) {

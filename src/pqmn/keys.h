@@ -13,7 +13,7 @@
 #include <span.h>
 #include <support/allocators/secure.h>
 #include <uint256.h>
-#include <util/fs.h>
+#include <util/check.h>
 
 #include <array>
 #include <concepts>
@@ -29,7 +29,6 @@ namespace Consensus {
 struct Params;
 } // namespace Consensus
 
-class ArgsManager;
 
 /** Lattice (ML-DSA) keys of a masternode: the roles, what each key signs, and the records
  *  that provider transactions and the masternode state carry. */
@@ -111,12 +110,8 @@ enum class Anchor : uint8_t {
 [[nodiscard]] uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const uint256& sign_hash);
 
 /** The height from which the peers of a masternode ask for the signature of its operator
- *  lattice key: the grace after the block that gave it the key, and up to a quarter of the
- *  grace more, by a hash of the masternode and of that block's height. Masternodes whose keys
- *  were registered in one block, and whose nodes do not get them, then do not all lose their
- *  connections in one block. A function of the masternode's entry alone: every node, and
- *  the masternode itself, computes the same height. */
-[[nodiscard]] int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_height, int32_t grace_blocks);
+ *  lattice key: the grace after the block that gave it the key. */
+[[nodiscard]] int32_t MnAuthRequiredHeight(int32_t operator_key_height, int32_t grace_blocks);
 
 /** Verifies a signature of a key of `role` over a 32-byte message. Wrong sizes fail. */
 [[nodiscard]] bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig);
@@ -134,7 +129,7 @@ public:
     CSecretKey() = default;
     /** Expands a seed. Returns nullopt for a seed that is not 32 bytes and for a role this code does not know. */
     [[nodiscard]] static std::optional<CSecretKey> FromSeed(Role role, Span<const uint8_t> seed);
-    /** A key from 32 fresh random bytes, of a lattice key's role. */
+    /** A key from 32 fresh random bytes. */
     [[nodiscard]] static CSecretKey Generate(Role role);
 
     [[nodiscard]] bool IsValid() const { return !m_pubkey.empty(); }
@@ -147,23 +142,8 @@ public:
     [[nodiscard]] bool Sign(const uint256& message, std::vector<uint8_t>& sig) const;
 };
 
-inline constexpr const char* DEFAULT_SEED_DIR{"pqseeds"};
-/** The directory of the seed files (-pqseeddir; relative to the data directory of the network). */
-[[nodiscard]] fs::path SeedDir(const ArgsManager& args);
-
-/** Whose word a seed is taken from: who may make this node read a file. */
-enum class SeedCaller {
-    RPC,    //!< `file:` names a file of the seed directory, and no path
-    CONFIG, //!< the node's own command line or configuration: an absolute path as well
-};
-
-/** A secret key from what a user gives for its seed: 64 hex characters, or `file:<name>` for a
- *  file of `seed_dir` that holds them (so that the seed is in no argument list, shell history
- *  or console history). The name is a file name and nothing else, and for an RPC caller the
- *  file is a regular file that is no link: whoever may call an RPC makes the node read no
- *  other file. What is read is wiped. nullopt and `error` otherwise. */
-[[nodiscard]] std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, const fs::path& seed_dir,
-                                                          SeedCaller caller, std::string& error);
+/** A secret key from its seed in hex (64 characters), or nullopt */
+[[nodiscard]] std::optional<CSecretKey> SecretKeyFromHex(Role role, std::string_view hex);
 
 /** A key as it is registered: role, public key, proof of possession. */
 class CKeyEntry
@@ -283,6 +263,7 @@ public:
         READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight,
                   obj.operatorKeyHeight, obj.quorumExcluded, obj.bls24OperatorKey, obj.lockSetHeight);
         SER_READ(obj, obj.ThrowIfMalformed());
+        SER_WRITE(obj, Assume(obj.scriptLock.empty() == (obj.lockSetHeight == -1)));
     }
     void ThrowIfMalformed() const
     {

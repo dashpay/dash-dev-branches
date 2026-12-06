@@ -364,7 +364,7 @@ static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
 /** Functions for validating blocks and updating the block tree */
 
 /** Context-independent validity checks */
-/** `pqmn_payload`: whether DEPLOYMENT_PQMN is active for the block (IsPqmnActiveAfter() of its
+/** `pqmn_payload`: whether DEPLOYMENT_PQAI is active for the block (IsPqmnActiveAfter() of its
  *  parent), which lets two transaction types carry larger payloads. False where the parent is
  *  not known: the block then gets the answer it always got. */
 bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensus::Params& consensusParams,

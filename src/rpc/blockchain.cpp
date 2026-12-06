@@ -32,7 +32,6 @@
 #include <node/transaction.h>
 #include <node/utxo_snapshot.h>
 #include <merkleblock.h>
-#include <pqmn/deployment.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
@@ -1633,59 +1632,30 @@ RPCHelpMan getblockchaininfo()
 namespace {
 const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
-    {RPCResult::Type::NUM, "height", /*optional=*/true,
-     "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type "
-     "with \"active\" status)"},
+    {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
-    {RPCResult::Type::OBJ,
-     "bip9",
-     /*optional=*/true,
-     "status of bip9 softforks (only for \"bip9\" type)",
-     {
-         {RPCResult::Type::NUM, "bit", /*optional=*/true,
-          "the bit (0-28) in the block version field used to signal this softfork (only for \"started\" and "
-          "\"locked_in\" status)"},
-         {RPCResult::Type::NUM_TIME, "start_time",
-          "the minimum median time past of a block at which the bit gains its meaning"},
-         {RPCResult::Type::NUM_TIME, "timeout",
-          "the median time past of a block at which the deployment is considered failed if not yet locked in"},
-         {RPCResult::Type::BOOL, "ehf", "returns true for EHF activated forks"},
-         {RPCResult::Type::NUM, "ehf_height", /*optional=*/true,
-          "the minimum height when miner's signals for the deployment matter. Below this height miner signaling cannot "
-          "trigger hard fork lock-in. Not specified for non-EHF forks"},
-         {RPCResult::Type::NUM, "activation_height", /*optional=*/true,
-          "expected activation height for this softfork (only for \"locked_in\" status)"},
-         {RPCResult::Type::NUM, "min_activation_height", "minimum height of blocks for which the rules may be enforced"},
-         {RPCResult::Type::STR, "status",
-          "status of deployment at specified block (one of \"defined\", \"started\", \"locked_in\", \"active\", "
-          "\"failed\")"},
-         {RPCResult::Type::NUM, "since", "height of the first block to which the status applies"},
-         {RPCResult::Type::STR, "status_next", "status of deployment at the next block"},
-         {RPCResult::Type::OBJ,
-          "statistics",
-          /*optional=*/true,
-          "numeric statistics about signalling for a softfork (only for \"started\" and \"locked_in\" status)",
-          {
-              {RPCResult::Type::NUM, "period", "the length in blocks of the signalling period"},
-              {RPCResult::Type::NUM, "threshold", /*optional=*/true,
-               "the number of blocks with the version bit set required to activate the feature (only for \"started\" "
-               "status)"},
-              {RPCResult::Type::NUM, "elapsed", "the number of blocks elapsed since the beginning of the current period"},
-              {RPCResult::Type::NUM, "count", "the number of blocks with the version bit set in the current period"},
-              {RPCResult::Type::BOOL, "possible", /*optional=*/true,
-               "returns false if there are not enough blocks left in this period to pass activation threshold (only "
-               "for \"started\" status)"},
-          }},
-         {RPCResult::Type::STR, "signalling", /*optional=*/true,
-          "indicates blocks that signalled with a # and blocks that did not with a -"},
-     }},
-    {RPCResult::Type::NUM, "registration_height", /*optional=*/true,
-     "(pqmn only) the height from which a masternode registration must carry lattice keys, -1 for never"},
-    {RPCResult::Type::NUM, "selection_height", /*optional=*/true,
-     "(pqmn only) the height from which masternodes without lattice keys are selected for no new quorum (one quorum "
-     "life before the deadline), -1 for never"},
-    {RPCResult::Type::NUM, "deadline_height", /*optional=*/true,
-     "(pqmn only) the height at which masternodes without lattice keys are banned, -1 for never"},
+    {RPCResult::Type::OBJ, "bip9", /*optional=*/true, "status of bip9 softforks (only for \"bip9\" type)",
+    {
+        {RPCResult::Type::NUM, "bit", /*optional=*/true, "the bit (0-28) in the block version field used to signal this softfork (only for \"started\" and \"locked_in\" status)"},
+        {RPCResult::Type::NUM_TIME, "start_time", "the minimum median time past of a block at which the bit gains its meaning"},
+        {RPCResult::Type::NUM_TIME, "timeout", "the median time past of a block at which the deployment is considered failed if not yet locked in"},
+        {RPCResult::Type::BOOL, "ehf", "returns true for EHF activated forks"},
+        {RPCResult::Type::NUM, "ehf_height", /*optional=*/true, "the minimum height when miner's signals for the deployment matter. Below this height miner signaling cannot trigger hard fork lock-in. Not specified for non-EHF forks"},
+        {RPCResult::Type::NUM, "activation_height", /*optional=*/true, "expected activation height for this softfork (only for \"locked_in\" status)"},
+        {RPCResult::Type::NUM, "min_activation_height", "minimum height of blocks for which the rules may be enforced"},
+        {RPCResult::Type::STR, "status", "status of deployment at specified block (one of \"defined\", \"started\", \"locked_in\", \"active\", \"failed\")"},
+        {RPCResult::Type::NUM, "since", "height of the first block to which the status applies"},
+        {RPCResult::Type::STR, "status_next", "status of deployment at the next block"},
+        {RPCResult::Type::OBJ, "statistics", /*optional=*/true, "numeric statistics about signalling for a softfork (only for \"started\" and \"locked_in\" status)",
+        {
+            {RPCResult::Type::NUM, "period", "the length in blocks of the signalling period"},
+            {RPCResult::Type::NUM, "threshold", /*optional=*/true, "the number of blocks with the version bit set required to activate the feature (only for \"started\" status)"},
+            {RPCResult::Type::NUM, "elapsed", "the number of blocks elapsed since the beginning of the current period"},
+            {RPCResult::Type::NUM, "count", "the number of blocks with the version bit set in the current period"},
+            {RPCResult::Type::BOOL, "possible", /*optional=*/true, "returns false if there are not enough blocks left in this period to pass activation threshold (only for \"started\" status)"},
+        }},
+        {RPCResult::Type::STR, "signalling", /*optional=*/true, "indicates blocks that signalled with a # and blocks that did not with a -"},
+    }},
 };
 
 UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signals& ehf_signals, const ChainstateManager& chainman)
@@ -1718,25 +1688,6 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
                              Consensus::DEPLOYMENT_PQAI2,
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
-    }
-    // Lattice masternode keys and the predefined withdrawal address, where the chain can have them at all.
-    // With its own heights: the one from which registrations must carry the keys, and the one
-    // at which masternodes without them are banned (-1: never).
-    if (const Consensus::Params& consensus{chainman.GetConsensus()}; blockindex != nullptr && consensus.PqmnCanActivate()) {
-        UniValue rv(UniValue::VOBJ);
-        if (consensus.pqmn.activationHeight != Consensus::PQMNParams::NEVER) {
-            rv.pushKV("type", "buried");
-            rv.pushKV("height", consensus.pqmn.activationHeight);
-            rv.pushKV("active", IsPqmnActiveAfter(blockindex, chainman));
-        } else {
-            UniValue by_bit(UniValue::VOBJ);
-            SoftForkDescPushBack(blockindex, ehf_signals, by_bit, chainman, Consensus::DEPLOYMENT_PQMN);
-            rv = by_bit[DeploymentName(Consensus::DEPLOYMENT_PQMN)];
-        }
-        rv.pushKV("registration_height", consensus.pqmn.registrationHeight);
-        rv.pushKV("selection_height", consensus.PqmnSelectionHeight());
-        rv.pushKV("deadline_height", consensus.pqmn.deadlineHeight);
-        softforks.pushKV(DeploymentName(Consensus::DEPLOYMENT_PQMN), rv);
     }
     return softforks;
 }

@@ -8,6 +8,7 @@ the key itself, and a change of operator by the share owners removes it."""
 
 from test_framework.messages import COIN, tx_from_hex
 from test_framework.pqmn import (
+    pqai_args,
     NoClockJumpInFlight,
     ANCHOR_PROTX,
     ANCHOR_REGISTRATION,
@@ -37,7 +38,7 @@ class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
 
     def set_test_params(self):
         self.set_dash_test_params(2, 0, extra_args=[[
-            f"-pqmnactivationheight={PQMN_HEIGHT}",
+            pqai_args(PQMN_HEIGHT),
             f"-vbparams=v24:{self.mocktime}:999999999999:0:10:8:6:5:0",
         ]] * 2)
 
@@ -82,7 +83,7 @@ class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
             self.mine(10)
         if node.getblockcount() <= PQMN_HEIGHT:
             self.mine(PQMN_HEIGHT - node.getblockcount() + 1)
-        assert node.getdeploymentinfo()["deployments"]["pqmn"]["active"]
+        assert node.getdeploymentinfo()["deployments"]["pqai"]["active"]
 
         self.log.info("A shared masternode is registered as it always was")
         bls = node.bls("generate")

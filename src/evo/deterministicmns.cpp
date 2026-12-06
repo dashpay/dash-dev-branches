@@ -35,7 +35,6 @@ static const std::string DB_LIST_SNAPSHOT = "dmn_S3";
 static const std::string DB_LIST_DIFF = "dmn_D4";        // Bumped for nVersion-first format
 static const std::string DB_LIST_DIFF_LEGACY = "dmn_D3"; // Legacy format key
 static const std::string DB_PQ_KEY = "dmn_PQ";        // lattice masternode key by identifier
-static const std::string DB_PQ_MARK = "dmn_PQm";      // the database was written with DEPLOYMENT_PQMN active
 static const std::string DB_LIST_REPAIRED = "dmn_R1";
 
 uint64_t CDeterministicMN::GetInternalId() const
@@ -1792,18 +1791,6 @@ void CDeterministicMNManager::StorePqKeys(const CTransaction& tx)
         if (m_pq_keys.size() >= MAX_CACHED_PQ_KEYS) m_pq_keys.clear();
         m_pq_keys.insert_or_assign(key_id, std::make_shared<const std::vector<uint8_t>>(key.pubKey));
     }
-}
-
-void CDeterministicMNManager::MarkPqmnActive(int activation_height)
-{
-    if (!m_evoDb.Exists(DB_PQ_MARK)) m_evoDb.Write(DB_PQ_MARK, activation_height);
-}
-
-std::optional<int> CDeterministicMNManager::PqmnMark() const
-{
-    int activation_height;
-    if (!m_evoDb.Read(DB_PQ_MARK, activation_height)) return std::nullopt;
-    return activation_height;
 }
 
 bool CDeterministicMNManager::SeedPqKey(pqmn::Role role, const std::vector<uint8_t>& pubkey)

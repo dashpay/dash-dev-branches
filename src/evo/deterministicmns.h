@@ -149,7 +149,7 @@ inline void SerReadWrite(Stream& s, immer::map<K, T, Hash, Equal>& obj, ActionUn
 //! encoding: the same key under legacy and under basic occupies two slots.
 using OperatorKeySlot = BLSEncoded<const CBLSLazyPublicKey>;
 
-//! The identifier of an operator lattice key (DEPLOYMENT_PQMN) as a unique property of the
+//! The identifier of an operator lattice key (DEPLOYMENT_PQAI) as a unique property of the
 //! list: one such key is one masternode's. A type of its own, so that its slot is the hash of
 //! a tagged value and never the slot of another 32-byte property.
 struct PqOperatorKeySlot {
@@ -924,7 +924,7 @@ public:
     };
     CDeterministicMNList GetListAtChainTip() EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
-    /** The table of lattice masternode keys (DEPLOYMENT_PQMN). The masternode list names each
+    /** The table of lattice masternode keys (DEPLOYMENT_PQAI). The masternode list names each
      *  key by its identifier; the key itself is in the transaction that registered it, and is
      *  kept here for what verifies a signature that carries no key (votes, mnauth). An entry
      *  is addressed by its content and is never removed. */
@@ -935,12 +935,6 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!m_pq_keys_mutex);
     //! A key that a snapshot of the Evo state carries for its masternode list
     bool SeedPqKey(pqmn::Role role, const std::vector<uint8_t>& pubkey);
-    //! Record, once, that this database holds state made under DEPLOYMENT_PQMN, with the
-    //! activation height the chain was started with (PQMNParams::NEVER: by version bit).
-    //! Inside the EvoDB transaction of a block. A node that is later started without the
-    //! deployment, or with another height, must not run on this database.
-    void MarkPqmnActive(int activation_height);
-    [[nodiscard]] std::optional<int> PqmnMark() const;
 
     void SetListForBlockForTesting(const CDeterministicMNList& list) EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {
@@ -1002,7 +996,7 @@ private:
 };
 class TxValidationState;
 
-/** Consensus rule (DEPLOYMENT_PQMN): a transaction that spends the collateral of a masternode
+/** Consensus rule (DEPLOYMENT_PQAI): a transaction that spends the collateral of a masternode
  *  whose entry in `prev_list` (the list of the block before the transaction's) has an address
  *  in force at the transaction's height (lockSetHeight + the lock delay) pays at least the
  *  collateral's value to that script. Applies to every transaction; callers gate on the

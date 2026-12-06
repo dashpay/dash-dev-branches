@@ -64,7 +64,7 @@ struct SpecialTxRules {
     //! Scheme for operator signatures in provider transactions. Commitment signatures are derived
     //! by the quorum block processor from BLSSchemeAfter.
     BLSScheme bls_scheme{BLSScheme::Basic};
-    //! DEPLOYMENT_PQMN: lattice masternode keys and the collateral lock
+    //! DEPLOYMENT_PQAI: lattice masternode keys and the collateral lock
     bool pqmn{false};
     //! A registration must carry the masternode's lattice keys
     bool pqmn_keys_required{false};
@@ -163,7 +163,7 @@ public:
     bool SpendsLockedCollateral(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev) const;
     /** For the block after pindexPrev: which outpoints are collaterals whose address binds it. An
      *  InstantSend lock decides nothing about such an input. Empty (no outpoint is) where
-     *  DEPLOYMENT_PQMN is not active. */
+     *  DEPLOYMENT_PQAI is not active. */
     [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
     bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;

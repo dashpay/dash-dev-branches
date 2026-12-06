@@ -313,7 +313,7 @@ CActiveMasternodeManager::PqKeyStatus CActiveMasternodeManager::GetPqKeyStatus()
     if (pro_tx_hash.IsNull()) return status;
     if (const auto dmn{m_dmnman.GetListAtChainTip().GetMN(pro_tx_hash)}; dmn && dmn->pdmnState->pq.HasOperatorKey()) {
         status.registered = dmn->pdmnState->pq.operatorKeyId;
-        status.required_height = pqmn::MnAuthRequiredHeight(pro_tx_hash, dmn->pdmnState->pq.operatorKeyHeight,
+        status.required_height = pqmn::MnAuthRequiredHeight(dmn->pdmnState->pq.operatorKeyHeight,
                                                             Params().GetConsensus().pqmn.mnauthGraceBlocks);
     }
     return status;

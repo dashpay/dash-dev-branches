@@ -25,12 +25,12 @@ import json
 
 from test_framework.governance import prepare_object
 from test_framework.messages import uint256_to_string
-from test_framework.pqmn import NoClockJumpInFlight, PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING
+from test_framework.pqmn import pqai_args, NoClockJumpInFlight, PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING
 from test_framework.test_framework import DashTestFramework, SkipTest
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync, initialize_datadir, satoshi_round
 
 PQMN_HEIGHT = 140
-ARGS = ["-budgetparams=10:10:10", f"-pqmnactivationheight={PQMN_HEIGHT}", "-pqmnmnauthgrace=0"]
+ARGS = ["-budgetparams=10:10:10", pqai_args(PQMN_HEIGHT)]
 SB_CYCLE = 20
 EVO_MARKER = b"DASHEVO\x00"
 EVO_VERSION_WITHOUT_KEYS = 4
@@ -131,12 +131,12 @@ class PqmnAssumeutxoTest(NoClockJumpInFlight, DashTestFramework):
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 4070908800)
         self.wait_for_sporks_same()
         self.mine(max(0, PQMN_HEIGHT - 10 - node.getblockcount()))
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], False)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], False)
 
         self.log.info("A snapshot from before the activation: its list names no lattice key, and its evo section is as it always was")
         before = self.dump("before.dat", EVO_VERSION_WITHOUT_KEYS)
         self.mine(PQMN_HEIGHT - node.getblockcount())
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], True)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], True)
 
         self.log.info("Every masternode gets its three lattice keys, and a proposal waits for their votes")
         payout_address = node.getnewaddress()
@@ -207,10 +207,8 @@ class PqmnAssumeutxoTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("... and judges the votes, the trigger and the superblock as the others do")
         self.connect_nodes(len(self.nodes) - 1, 0)
         self.follows(from_after, proposal, payout_address, superblock_height)
-        self.log.info("... on a data directory that is marked as one with these rules")
-        self.stop_node(len(self.nodes) - 1)
-        from_after.assert_start_raises_init_error([arg for arg in from_after_args if not arg.startswith("-pqmnactivationheight")])
-        self.start_node(len(self.nodes) - 1, extra_args=from_after_args)
+        self.log.info("... also after a restart")
+        self.restart_node(len(self.nodes) - 1, extra_args=from_after_args)
         self.has_every_key(self.nodes[-1])
 
         self.log.info("A node that loads the base before the activation gets the keys from the blocks above its base")

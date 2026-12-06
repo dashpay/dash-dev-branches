@@ -7,6 +7,7 @@ and that the owner's decisions remove what the operator's BLS12-381 key set."""
 
 from test_framework.script import hash160
 from test_framework.pqmn import (
+    pqai_args,
     ANCHOR_PROTX,
     ANCHOR_REGISTRATION,
     NoClockJumpInFlight,
@@ -35,7 +36,7 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
 
     def set_test_params(self):
         args = [f"-vbparams=v24:{self.mocktime}:999999999999:{V24_ACTIVATION_THRESHOLD}:10:8:6:5:0",
-                f"-pqmnactivationheight={PQMN_HEIGHT}"]
+                pqai_args(PQMN_HEIGHT)]
         self.set_dash_test_params(1, 0, extra_args=[args])
 
     def skip_test_if_missing_module(self):

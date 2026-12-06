@@ -458,7 +458,8 @@ CDeterministicMNList CSpecialTxProcessor::BeginListForBlock(gsl::not_null<const 
 
     // The deadline for lattice keys: every masternode without its keys is banned in this block,
     // before the block's own transactions are looked at
-    if (m_consensus_params.pqmn.IsDeadline(nHeight) && IsPqmnActiveAfter(pindexPrev, m_chainman)) {
+    const auto pqmn_schedule{PqmnScheduleAfter(pindexPrev, m_chainman)};
+    if (pqmn_schedule && pqmn_schedule->IsDeadline(nHeight)) {
         std::vector<uint256> without_keys;
         newList.ForEachMN(/*onlyValid=*/true, [&](const CDeterministicMN& dmn) {
             if (!dmn.pdmnState->pq.HasFullSet(dmn.pdmnState->IsShared())) without_keys.push_back(dmn.proTxHash);
@@ -1071,9 +1072,8 @@ bool CSpecialTxProcessor::FinishListForBlock(const CBlock& block, gsl::not_null<
     // From the selection height on a masternode that lacks a lattice key it needs at the
     // deadline is selected for no new quorum, so that when the deadline bans it, it is in no
     // quorum that still signs. The flag follows the keys block by block.
-    if (const int selection_height{m_consensus_params.PqmnSelectionHeight()};
-        selection_height != Consensus::PQMNParams::NEVER && nHeight >= selection_height &&
-        IsPqmnActiveAfter(pindexPrev, m_chainman)) {
+    if (const auto pqmn_schedule{PqmnScheduleAfter(pindexPrev, m_chainman)};
+        pqmn_schedule && pqmn_schedule->KeysRequiredAt(nHeight)) {
         std::vector<uint256> changed;
         newList.ForEachMN(/*onlyValid=*/false, [&](const CDeterministicMN& dmn) {
             const pqmn::CMnState& pq{dmn.pdmnState->pq};
@@ -1149,7 +1149,8 @@ bool CMNListBuilder::Finish(const CBlock& block, BlockValidationState& state, CD
 
 bool CSpecialTxProcessor::PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const
 {
-    return m_consensus_params.pqmn.DeadlinePassedAt(pindexPrev->nHeight + 1) && IsPqmnActiveAfter(pindexPrev, m_chainman);
+    const auto schedule{PqmnScheduleAfter(pindexPrev, m_chainman)};
+    return schedule && schedule->DeadlinePassedAt(pindexPrev->nHeight + 1);
 }
 
 bool CSpecialTxProcessor::CheckCollateralLockSpends(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
@@ -1315,7 +1316,6 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
                 return false;
             }
             if (rules.pqmn && !fJustCheck) {
-                m_dmnman.MarkPqmnActive(m_consensus_params.pqmn.activationHeight);
                 // The list holds identifiers. The keys of this block go where votes and
                 // connections, which carry no key, find them.
                 for (const auto& ptr_tx : block.vtx) {
@@ -1496,7 +1496,7 @@ static bool CheckHashSig(const ProTx& proTx, const CBLSPublicKey& pubKey, const 
     return true;
 }
 
-//! Whether a payload ends in a section that exists only with DEPLOYMENT_PQMN
+//! Whether a payload ends in a section that exists only with DEPLOYMENT_PQAI
 template <typename ProTx>
 static bool HasPqSection(const ProTx& ptx)
 {

@@ -19,15 +19,16 @@ import time
 
 from test_framework.messages import NODE_BLOOM, NODE_HEADERS_COMPRESSED, NODE_NETWORK
 from test_framework.p2p import MESSAGEMAP, P2PInterface, p2p_lock
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight, mnauth_required_height
+from test_framework.pqmn import pqai_args, PqKey, ROLE_OPERATOR, NoClockJumpInFlight, mnauth_required_height
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, p2p_port
 
 PQMN_HEIGHT = 140
-GRACE_BLOCKS = 4
-GRACE_SECONDS = GRACE_BLOCKS * 150
+GRACE_BLOCKS = 48  # regtest's mnauth grace
+# DropBlsOnlyPeers closes such a connection at a random time within this, from when it first looks
+DROP_WINDOW_SECONDS = GRACE_BLOCKS * 150 // 2
 SERVICES = NODE_NETWORK | NODE_BLOOM | NODE_HEADERS_COMPRESSED
-ARGS = ["-budgetparams=10:10:10", f"-pqmnactivationheight={PQMN_HEIGHT}", f"-pqmnmnauthgrace={GRACE_BLOCKS}", "-debug=net"]
+ARGS = ["-budgetparams=10:10:10", pqai_args(PQMN_HEIGHT), "-debug=net"]
 NO_LATTICE_SIGNATURE = "mnauth without the lattice signature"
 
 
@@ -122,12 +123,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
     def restart_masternode(self, mn, pq_seed=None):
         pq_args = None
         if pq_seed is not None:
-            # as an operator keeps it: in a file of the node's seed directory, and not on its command line
-            seed_dir = self.nodes[mn.nodeIdx].chain_path / "pqseeds"
-            seed_dir.mkdir(mode=0o700, exist_ok=True)
-            (seed_dir / "operator.seed").write_text(pq_seed + "\n")
-            (seed_dir / "operator.seed").chmod(0o600)
-            pq_args = ["-masternodepqkey=file:operator.seed"]
+            pq_args = [f"-masternodepqkey={pq_seed}"]
         self.restart_node(mn.nodeIdx, extra_args=self._masternode_start_args(mn, extra_args=pq_args))
         force_finish_mnsync(self.nodes[mn.nodeIdx])
 
@@ -146,7 +142,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 4070908800)
         self.wait_for_sporks_same()
         self.mine(max(0, PQMN_HEIGHT - node.getblockcount()))
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], True)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], True)
         mn_version = self.nodes[1].getnetworkinfo()["protocolversion"]
         fees = [node.getnewaddress() for _ in range(4)]
         node.sendmany("", {address: 1 for address in fees})
@@ -158,7 +154,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
         assert "pqOperatorKey" not in status
         key_height = self.register_operator_key(first, fees[0])
         # every masternode has a height of its own, a function of its entry: not all that were registered in one block end in one
-        required_height = mnauth_required_height(first.proTxHash, key_height, GRACE_BLOCKS)
+        required_height = mnauth_required_height(key_height, GRACE_BLOCKS)
         assert required_height in (key_height + GRACE_BLOCKS, key_height + GRACE_BLOCKS + 1)
         status = self.nodes[first.nodeIdx].masternode("status")["pqOperatorKey"]
         assert_equal((status["registeredKeyId"], status["missing"], status["requiredFromHeight"]),
@@ -261,13 +257,14 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("... and is lost at a random time within the grace period if the masternode does not come")
         assert_equal(len(self.verified_as(third)), 1)
-        third_required_height = mnauth_required_height(third.proTxHash, self.register_operator_key(third, fees[2], sync=False), GRACE_BLOCKS)
+        third_required_height = mnauth_required_height(self.register_operator_key(third, fees[2], sync=False), GRACE_BLOCKS)
         self.wait_until(lambda: self.nodes[third.nodeIdx].getbestblockhash() == node.getbestblockhash())
         assert_equal(len(self.verified_as(third)), 1)
         with node.assert_debug_log(["that authenticated without the lattice key its entry names"], timeout=60):
             # the node looks every few seconds: once to choose the time, once more when it has come
             time.sleep(6)
-            self.bump_mocktime(GRACE_SECONDS + 10)
+            for _ in range(2):  # (the scheduler moves an hour at most at a time)
+                self.bump_mocktime(DROP_WINDOW_SECONDS // 2 + 5)
             self.wait_until(lambda: self.verified_as(third) == [], timeout=30)
         assert_equal(len(self.verified_as(first)), 1)
         assert_equal(len(self.verified_as(second)), 1)

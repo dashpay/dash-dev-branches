@@ -80,7 +80,7 @@ public:
     uint16_t platformHTTPPort{0};
 
     //! Identifiers of the masternode's lattice keys and the destination its collateral is
-    //! locked to (DEPLOYMENT_PQMN). keyIDOwner and keyIDVoting stay what they were: they name
+    //! locked to (DEPLOYMENT_PQAI). keyIDOwner and keyIDVoting stay what they were: they name
     //! the masternode's owner and voter, and authorise nothing once the lattice key is set.
     pqmn::CMnState pq;
 

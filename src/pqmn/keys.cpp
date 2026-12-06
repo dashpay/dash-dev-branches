@@ -7,7 +7,6 @@
 #include <addresstype.h>
 #include <arith_uint256.h>
 #include <chainparams.h>
-#include <common/args.h>
 #include <consensus/params.h>
 #include <hash.h>
 #include <key_io.h>
@@ -23,15 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <fstream>
 #include <limits>
-
-#ifndef WIN32
-#include <cerrno>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 namespace pqmn {
 namespace {
@@ -157,11 +148,9 @@ uint256 MnAuthMessage(const uint256& chain_id, const uint256& pro_tx_hash, const
     return (Tagged(PURPOSE_MNAUTH, chain_id, Role::OPERATOR) << pro_tx_hash << sign_hash).GetHash();
 }
 
-int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_height, int32_t grace_blocks)
+int32_t MnAuthRequiredHeight(int32_t operator_key_height, int32_t grace_blocks)
 {
-    const uint256 hash{(HashWriter{} << std::string{"pqmn mnauth height"} << pro_tx_hash << operator_key_height).GetHash()};
-    const int64_t height{int64_t{operator_key_height} + grace_blocks + static_cast<int64_t>(hash.GetUint64(0) % (grace_blocks / 4 + 1))};
-    return static_cast<int32_t>(std::min<int64_t>(height, std::numeric_limits<int32_t>::max()));
+    return static_cast<int32_t>(std::min<int64_t>(int64_t{operator_key_height} + grace_blocks, std::numeric_limits<int32_t>::max()));
 }
 
 bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig)
@@ -332,123 +321,14 @@ UniValue CMnState::ToJson() const
     return obj;
 }
 
-fs::path SeedDir(const ArgsManager& args)
+std::optional<CSecretKey> SecretKeyFromHex(Role role, std::string_view hex)
 {
-    return AbsPathForConfigVal(args, args.GetPathArg("-pqseeddir", fs::PathFromString(DEFAULT_SEED_DIR)));
-}
-
-std::optional<CSecretKey> SecretKeyFromSpec(Role role, const std::string& spec, const fs::path& seed_dir,
-                                            SeedCaller caller, std::string& error)
-{
-    static constexpr std::string_view FILE_PREFIX{"file:"};
-    std::array<char, 2 * MLDSA_SEED_SIZE> hex{};
-    std::string_view hex_view;
-    if (spec.starts_with(FILE_PREFIX)) {
-        const std::string name{spec.substr(FILE_PREFIX.size())};
-        fs::path path{fs::PathFromString(name)};
-        if (caller == SeedCaller::CONFIG && path.is_absolute()) {
-            // the node's operator names any file
-        } else if (name.empty() || name == "." || name == ".." || name.find_first_of(std::string_view{"/\\:\0", 4}) != std::string::npos) {
-            // (a colon: on Windows a drive letter in front of a name leaves the directory)
-            error = strprintf("file:<name> names a file in %s, without a path", fs::PathToString(seed_dir));
-            return std::nullopt;
-        } else {
-            path = seed_dir / path;
-        }
-        // room for an end of line of either kind, and to see that nothing follows it
-        std::array<char, 2 * MLDSA_SEED_SIZE + 8> buffer{};
-        size_t size{0};
-        bool at_end{false};
-        const auto refuse = [&](const char* why) {
-            error = strprintf("%s %s", fs::PathToString(path), why);
-            return std::nullopt;
-        };
-#ifndef WIN32
-        // What is read for an RPC caller is the file of that name in the directory and nothing
-        // a local user could put in its place: the directory is writable by its owner alone,
-        // the name is no link (to a file elsewhere) and has no second name (a hard link to
-        // one), and the file is its owner's to read and nobody else's. It is opened first and
-        // judged by what was opened. The node's operator may keep a seed behind a link (a
-        // mounted secret is one) and answers for who can read it.
-        const bool for_rpc{caller == SeedCaller::RPC};
-        // (O_NONBLOCK: a FIFO of that name does not hold the caller)
-        constexpr int FLAGS{O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY};
-        int fd{-1};
-        struct stat info;
-        if (for_rpc) {
-            const int dir_fd{open(fs::PathToString(seed_dir).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-            const bool dir_ok{dir_fd >= 0 && fstat(dir_fd, &info) == 0 && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0};
-            if (dir_ok) fd = openat(dir_fd, name.c_str(), FLAGS | O_NOFOLLOW);
-            if (dir_fd >= 0) close(dir_fd);
-            if (!dir_ok) {
-                error = strprintf("the seed directory %s must exist and must not be writable by its group or by others",
-                                  fs::PathToString(seed_dir));
-                return std::nullopt;
-            }
-        } else {
-            fd = open(fs::PathToString(path).c_str(), FLAGS);
-        }
-        if (fd < 0) return refuse("is not a regular file");
-        const char* fault{nullptr};
-        if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
-            fault = "is not a regular file";
-        } else if (for_rpc && info.st_nlink != 1) {
-            fault = "has another name (a hard link)";
-        } else if (for_rpc && info.st_uid != geteuid()) {
-            fault = "does not belong to the user the node runs as";
-        } else if (for_rpc && (info.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
-            fault = "is accessible to its group or to others (chmod 600)";
-        }
-        while (fault == nullptr && size < buffer.size()) {
-            const ssize_t got{read(fd, buffer.data() + size, buffer.size() - size)};
-            if (got > 0) {
-                size += static_cast<size_t>(got);
-            } else if (got == 0) {
-                at_end = true;
-                break;
-            } else if (errno != EINTR) {
-                fault = "could not be read";
-            }
-        }
-        close(fd);
-        if (fault != nullptr) {
-            memory_cleanse(buffer.data(), buffer.size());
-            return refuse(fault);
-        }
-#else
-        std::error_code ec;
-        if (!fs::is_regular_file(caller == SeedCaller::RPC ? fs::symlink_status(path, ec) : fs::status(path, ec))) {
-            return refuse("is not a regular file");
-        }
-        std::ifstream file{path, std::ios::binary};
-        file.read(buffer.data(), buffer.size());
-        size = static_cast<size_t>(file.gcount());
-        at_end = file.eof();
-#endif
-        while (size > 0 && (buffer[size - 1] == '\n' || buffer[size - 1] == '\r'))
-            --size;
-        const bool whole{at_end && size == hex.size()};
-        if (whole) std::copy_n(buffer.begin(), hex.size(), hex.begin());
-        memory_cleanse(buffer.data(), buffer.size());
-        if (!whole) {
-            error = strprintf("%s does not hold a 32-byte seed in hex and nothing else", fs::PathToString(path));
-            return std::nullopt;
-        }
-        hex_view = std::string_view{hex.data(), hex.size()};
-    } else {
-        hex_view = spec;
+    if (hex.size() != 2 * MLDSA_SEED_SIZE || !IsHex(hex)) return std::nullopt;
+    std::vector<uint8_t, secure_allocator<uint8_t>> seed(MLDSA_SEED_SIZE);
+    for (size_t i{0}; i < seed.size(); ++i) {
+        seed[i] = static_cast<uint8_t>((HexDigit(hex[2 * i]) << 4) | HexDigit(hex[2 * i + 1]));
     }
-    std::optional<CSecretKey> key;
-    if (hex_view.size() == hex.size() && IsHex(hex_view)) {
-        std::vector<uint8_t, secure_allocator<uint8_t>> seed(MLDSA_SEED_SIZE);
-        for (size_t i{0}; i < seed.size(); ++i) {
-            seed[i] = static_cast<uint8_t>((HexDigit(hex_view[2 * i]) << 4) | HexDigit(hex_view[2 * i + 1]));
-        }
-        key = CSecretKey::FromSeed(role, seed);
-    }
-    memory_cleanse(hex.data(), hex.size());
-    if (!key) error = "a 32-byte seed in hex, or file:<name> of a file in the seed directory that holds one, is expected";
-    return key;
+    return CSecretKey::FromSeed(role, seed);
 }
 
 static std::atomic<bool> g_shows_lattice_payloads{false};

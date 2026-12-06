@@ -16,7 +16,7 @@ import struct
 from test_framework import p2p
 from test_framework.messages import CGovernanceVote, CInv, COutPoint, hash256, msg_inv
 from test_framework.p2p import P2PInterface
-from test_framework.pqmn import PqKey, PqMasternode, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, setup_wallets
+from test_framework.pqmn import pqai_args, PqKey, PqMasternode, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, setup_wallets
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal
 
@@ -69,7 +69,7 @@ class PqmnOrphanVotesTest(DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        self.set_dash_test_params(2, 0, extra_args=[[f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 2)
+        self.set_dash_test_params(2, 0, extra_args=[[pqai_args(PQMN_HEIGHT)]] * 2)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()

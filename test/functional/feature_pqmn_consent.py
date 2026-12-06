@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from test_framework.descriptors import descsum_create
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
+    pqai_args,
     ANCHOR_PROTX,
     LOCK_UNKNOWN,
     NoClockJumpInFlight,
@@ -61,7 +62,7 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        self.set_dash_test_params(2, 0, extra_args=[[f"-pqmnactivationheight={PQMN_HEIGHT}"]] * 2)
+        self.set_dash_test_params(2, 0, extra_args=[[pqai_args(PQMN_HEIGHT)]] * 2)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -87,7 +88,7 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         self.bank, wallet = setup_wallets(self, node)
         bank = self.bank
         self.generate(node, PQMN_HEIGHT - node.getblockcount() + 1)
-        assert node.getdeploymentinfo()["deployments"]["pqmn"]["active"]
+        assert node.getdeploymentinfo()["deployments"]["pqai"]["active"]
 
         def set_raw(mn, owner_key, address, consent, fee=100000, keys=None):
             return owner_update_raw(node, bank, mn, owner_key, keys=keys, lock_address=address, fee=fee, consent=consent)

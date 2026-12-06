@@ -2,8 +2,8 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""A node on a chain where the pqmn deployment cannot activate, and one where it is scheduled
-and not yet active, do what a node without the code does.
+"""A node on a chain where pqai cannot activate, and one where it is scheduled and not yet
+active, do what a node without the code does.
 
 Node 0 has no parameter of the deployment, node 1 has an activation height far ahead. With
 --develop=<dashd> a node of that binary joins: every answer is then compared with its answer,
@@ -12,37 +12,34 @@ and each binary is started once on a data directory the other one wrote.
 
 import struct
 
-from test_framework.messages import COIN, CProRegTx, CTxOut, msg_generic, ser_string, tx_from_hex
+from test_framework.messages import msg_generic, ser_string, tx_from_hex
 from test_framework.p2p import P2PInterface
 from test_framework.pqmn import (
     NoClockJumpInFlight,
-    ANCHOR_REGISTRATION,
     PqKey,
     PqMasternode,
     ROLE_OPERATOR,
     ROLE_OWNER,
     ROLE_VOTING,
-    TX_TYPE_PROREG,
     block_with,
     fund_fee_addresses,
     owner_update_raw,
-    registration_anchor,
+    pqai_args,
+    registration_with_keys,
     rewrite_payload,
+    rival_of_tip,
     ser_pq_auth,
-    ser_proregtx_pq_section,
     setup_wallets,
-    take_coin,
 )
-from test_framework.address import address_to_scriptpubkey
-from test_framework.script import hash160
-from test_framework.test_node import ErrorMatch
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync, initialize_datadir
 
 FAR_AHEAD = 100000000
-SCHEDULED = [f"-pqmnactivationheight={FAR_AHEAD}", f"-pqmnregheight={FAR_AHEAD}", f"-pqmndeadlineheight={FAR_AHEAD + 1000}"]
+# as mainnet and testnet are until pqai's dates are set
+NEVER = ["-vbparams=pqai:-2:-2"]
+SCHEDULED = [pqai_args(FAR_AHEAD)]
 # ... and as a release for mainnet would schedule it: by its version bit, with a start time far ahead
-SCHEDULED_BY_BIT = ["-vbparams=pqmn:4000000000:4100000000"]
+SCHEDULED_BY_BIT = ["-vbparams=pqai:4000000000:4100000000"]
 
 
 class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
@@ -52,31 +49,10 @@ class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
                             help="dashd of the develop branch, to compare every answer with")
 
     def set_test_params(self):
-        self.set_dash_test_params(3, 0, extra_args=[[], SCHEDULED, SCHEDULED_BY_BIT])
+        self.set_dash_test_params(3, 0, extra_args=[NEVER, SCHEDULED, SCHEDULED_BY_BIT])
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
-
-    def registration_with_keys(self, keys):
-        node, bank = self.nodes[0], self.bank
-        coins = [take_coin(bank) for _ in range(3)]
-        tx = tx_from_hex(bank.createrawtransaction([{"txid": c["txid"], "vout": c["vout"]} for c in coins],
-                                                   {bank.getnewaddress(): 1000}))
-        tx.vout.append(CTxOut(int(sum(c["amount"] for c in coins) * COIN) - 1000 * COIN - 100000,
-                              address_to_scriptpubkey(bank.getrawchangeaddress())))
-        payload = CProRegTx(collateralIndex=0, port=22000 + len(keys),
-                            keyIDOwner=hash160(bytes.fromhex(bank.getaddressinfo(bank.getnewaddress())["pubkey"])),
-                            pubKeyOperator=bytes.fromhex(bank.bls("generate")["public"]),
-                            keyIDVoting=hash160(bytes.fromhex(bank.getaddressinfo(bank.getnewaddress())["pubkey"])),
-                            scriptPayout=address_to_scriptpubkey(bank.getnewaddress()))
-        payload.set_inputs_hash(tx)
-        anchor = registration_anchor(payload.keyIDOwner, payload.pubKeyOperator, payload.keyIDVoting)
-        tx.nVersion = 3
-        tx.nType = TX_TYPE_PROREG
-        tx.vExtraPayload = payload.serialize() + ser_proregtx_pq_section([key.entry(node, ANCHOR_REGISTRATION, anchor) for key in keys])
-        signed = bank.signrawtransactionwithwallet(tx.serialize().hex())
-        assert signed["complete"]
-        return signed["hex"]
 
     def answers(self, n, raw_tx):
         """What a node says to a transaction in the mempool and in a block. The block is its own
@@ -95,8 +71,7 @@ class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
 
     def run_test(self):
         node, scheduled, by_bit = self.nodes
-        self.bank, wallet = setup_wallets(self, node)
-        bank = self.bank
+        bank, wallet = setup_wallets(self, node)
         nodes = list(self.nodes)
         develop = None
         if self.options.develop:
@@ -112,18 +87,20 @@ class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("The deployment is not there, or is there and not active")
         deployments = node.getdeploymentinfo()["deployments"]
-        assert "pqmn" not in deployments
-        info = scheduled.getdeploymentinfo()["deployments"]
-        assert_equal(info.pop("pqmn"), {"type": "buried", "height": FAR_AHEAD, "active": False,
-                                        "registration_height": FAR_AHEAD, "selection_height": FAR_AHEAD + 1000 - 144,
-                                        "deadline_height": FAR_AHEAD + 1000})
-        assert_equal(info, deployments)
-        info = by_bit.getdeploymentinfo()["deployments"]
-        waiting = info.pop("pqmn")
-        assert_equal((waiting["type"], waiting["active"], waiting["bip9"]["status"]), ("bip9", False, "defined"))
-        assert_equal(info, deployments)
+        assert "pqai" not in deployments
+        for other, status in ((scheduled, ("started", "locked_in")), (by_bit, ("defined",))):
+            info = other.getdeploymentinfo()["deployments"]
+            pqai = info.pop("pqai")
+            assert_equal(pqai["active"], False)
+            assert pqai["bip9"]["status"] in status, pqai
+            assert_equal(info, deployments)
+        for n in (node, scheduled, by_bit):
+            assert_equal(n.protx("pq_status")["active"], False)
         if develop:
-            assert_equal(develop.getdeploymentinfo()["deployments"], deployments)
+            # (develop may not have the deployments this branch merged)
+            on_develop = develop.getdeploymentinfo()["deployments"]
+            common = on_develop.keys() & deployments.keys()
+            assert_equal({name: on_develop[name] for name in common}, {name: deployments[name] for name in common})
         assert_equal(node.protx("pq_status")["active"], False)
         assert_equal(scheduled.protx("pq_status")["active"], False)
         assert_equal(by_bit.protx("pq_status")["active"], False)
@@ -157,8 +134,8 @@ class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
         keys = [PqKey(node, role) for role in (ROLE_OWNER, ROLE_VOTING, ROLE_OPERATOR)]
         for raw_tx, expected in (
             (owner_update_raw(node, bank, mn, keys[0], lock_address=bank.getnewaddress(), fee=100000), "bad-txns-type"),
-            (self.registration_with_keys(keys[1:2]), "bad-protx-payload"),
-            (self.registration_with_keys(keys), "bad-txns-payload-oversize"),
+            (registration_with_keys(node, bank, keys[1:2]), "bad-protx-payload"),
+            (registration_with_keys(node, bank, keys), "bad-txns-payload-oversize"),
         ) + tuple(
             (rewrite_payload(wallet, raw, lambda payload, key=key: payload + ser_pq_auth(key.pubkey, key.sign_protx(node, 2, b"\x00" * 32, b"\x00" * 32))),
              "bad-protx-payload")
@@ -175,12 +152,21 @@ class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
         assert_raises_rpc_error(None, "bad-tx-type-check", mn.pq_register, {"owner": keys[0].seed})
 
         self.log.info("A block with a transaction that is wrong twice is refused for the reason that always came first")
-        twice = tx_from_hex(self.registration_with_keys(keys[1:2]))
+        twice = tx_from_hex(registration_with_keys(node, bank, keys[1:2]))
         twice.vExtraPayload += b"\x00" * (10001 - len(twice.vExtraPayload))
         twice.vout[0].nValue = -1
         for n in nodes:
             assert_equal(n.submitblock(block_with(node, twice.serialize().hex(), time_offset=1 + self.nodes.index(n))),
                          "bad-txns-payload-oversize")
+
+        self.log.info("... also a block whose parent the node stored and never connected: the payload's size")
+        too_large = registration_with_keys(node, bank, keys)
+        rival = rival_of_tip(node)
+        child = block_with(node, too_large, parent=rival.hash)
+        for n in nodes:
+            assert n.submitblock(rival.serialize().hex()) in (None, "inconclusive", "duplicate")
+            assert_equal(n.submitblock(child), "bad-txns-payload-oversize")
+        self.generate(node, 1)
 
         self.log.info("A vote with a signature of a lattice key's size is the malformed message it always was")
         for n in nodes:
@@ -214,14 +200,6 @@ class PqmnDormancyTest(NoClockJumpInFlight, DashTestFramework):
                 self.connect_nodes(index, 0)
             self.generate(node, 2)
             assert_equal(self.nodes[1].getbestblockhash(), self.nodes[3].getbestblockhash())
-
-        self.log.info("A chain that was validated without the rules is not continued with them from a height it has passed")
-        self.stop_node(0)
-        node.assert_start_raises_init_error(
-            extra_args=["-pqmnactivationheight=10", "-pqmnregheight=10", "-pqmndeadlineheight=1000"], match=ErrorMatch.PARTIAL_REGEX,
-            expected_msg="written without the pqmn deployment past the height 10 ")
-        self.start_node(0)
-
 
 if __name__ == '__main__':
     PqmnDormancyTest().main()

@@ -180,17 +180,6 @@ public:
     };
 
     /**
-     * PQMNOptions holds the heights of DEPLOYMENT_PQMN that -pqmnactivationheight,
-     * -pqmnregheight and -pqmndeadlineheight set on a devnet or on regtest
-     */
-    struct PQMNOptions {
-        std::optional<int> activation_height{};
-        std::optional<int> registration_height{};
-        std::optional<int> deadline_height{};
-        std::optional<int> mnauth_grace_blocks{};
-    };
-
-    /**
      * LLMQParameters holds the tweakable size and threshold of a test/devnet LLMQ
      */
     struct LLMQParameters {
@@ -232,7 +221,6 @@ public:
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
-        PQMNOptions pqmn{};
     };
 
     /**
@@ -248,7 +236,6 @@ public:
         std::unordered_map<Consensus::LLMQType, LLMQParameters> llmq_test_parameters{};
         //! Name of the LLMQ to use for InstantSend (DIP0024)
         std::optional<std::string> llmq_dip0024_instantsend{};
-        PQMNOptions pqmn{};
         //! Extra exact snapshot authorizations, keyed by base height
         std::vector<std::pair<int, AssumeutxoData>> assumeutxo_data{};
     };

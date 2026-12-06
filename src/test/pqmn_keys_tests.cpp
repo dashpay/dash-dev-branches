@@ -25,13 +25,11 @@
 #include <test/util/setup_common.h>
 #include <uint256.h>
 #include <util/chaintype.h>
-#include <util/fs.h>
 #include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
 #include <array>
-#include <fstream>
 #include <limits>
 #include <set>
 #include <string>
@@ -536,93 +534,18 @@ BOOST_AUTO_TEST_CASE(a_consent_signature_has_one_encoding)
     BOOST_CHECK(!pqmn::IsCanonicalConsentSignature(short_one));
 }
 
-BOOST_AUTO_TEST_CASE(a_seed_is_read_from_hex_or_from_a_file_of_the_seed_directory)
+BOOST_AUTO_TEST_CASE(a_seed_is_64_hex_characters)
 {
-    using pqmn::SeedCaller;
-    const std::string hex(64, '7');
-    std::string error;
-    const fs::path dir{m_args.GetDataDirBase() / "seeds"};
-    const fs::path outside{m_args.GetDataDirBase() / "outside.seed"};
-    fs::create_directories(dir / "sub");
-    const auto write = [](const fs::path& path, const std::string& text) {
-        {
-            std::ofstream file{path};
-            file << text;
-        }
-        // a seed is its owner's to read and nobody else's
-        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
-    };
-    const auto read = [&](const std::string& spec, SeedCaller caller = SeedCaller::RPC) {
-        return pqmn::SecretKeyFromSpec(pqmn::Role::OPERATOR, spec, dir, caller, error);
-    };
-    const auto from_hex{read(hex)};
-    BOOST_REQUIRE(from_hex);
-    BOOST_CHECK(from_hex->GetKeyId() == KeyFromByte(pqmn::Role::OPERATOR, 0x77).GetKeyId());
-    for (const char* ending : {"", "\n", "\r\n"}) {
-        write(dir / "operator", hex + ending);
-        const auto from_file{read("file:operator")};
-        BOOST_REQUIRE(from_file);
-        BOOST_CHECK(from_file->GetKeyId() == from_hex->GetKeyId());
-    }
-    write(dir / "long", hex + "00\n");
-    BOOST_CHECK(!read("file:long"));
-    BOOST_CHECK(!read("file:none"));
-    BOOST_CHECK(!read(std::string(63, '7')));
-    BOOST_CHECK(!read(std::string(64, 'g')));
-
-    // An RPC caller names a file of the directory, and the node reads no other file for it:
-    // no path, nothing above the directory, no directory, and no link to a file elsewhere
-    write(outside, hex);
-    write(dir / "sub" / "inner", hex);
-#ifndef WIN32
-    write(dir / "C:operator", hex); // a name that only the rule about colons refuses
-#endif
-    fs::create_symlink(outside, dir / "link");
-    for (const std::string& name : {fs::PathToString(outside), std::string{"../outside.seed"}, std::string{"sub/inner"},
-                                    std::string{"sub\\inner"}, std::string{"sub"}, std::string{"."}, std::string{".."},
-                                    std::string{""}, std::string{"link"}, std::string{"C:operator"},
-                                    std::string{"operator\0x", 10}}) {
-        error.clear();
-        BOOST_CHECK_MESSAGE(!read("file:" + name), name);
-        BOOST_CHECK(!error.empty());
-        BOOST_CHECK(error.find(hex) == std::string::npos);
-    }
-#ifndef WIN32
-    // ... no file with a second name, which may be a file from elsewhere, none that its group
-    // or others can read, and none from a directory that others can write to
-    BOOST_CHECK(read("file:operator"));
-    fs::create_hard_link(dir / "operator", dir / "second-name");
-    for (const char* name : {"operator", "second-name"}) {
-        error.clear();
-        BOOST_CHECK(!read(std::string{"file:"} + name));
-        BOOST_CHECK(error.find("another name") != std::string::npos);
-    }
-    fs::remove(dir / "second-name");
-    BOOST_CHECK(read("file:operator"));
-    for (const fs::perms more : {fs::perms::group_read, fs::perms::others_read, fs::perms::group_write}) {
-        fs::permissions(dir / "operator", more, fs::perm_options::add);
-        error.clear();
-        BOOST_CHECK(!read("file:operator"));
-        BOOST_CHECK(error.find("chmod 600") != std::string::npos);
-        BOOST_CHECK(read("file:operator", SeedCaller::CONFIG)); // the operator answers for the file his configuration names
-        fs::permissions(dir / "operator", more, fs::perm_options::remove);
-    }
-    for (const fs::perms more : {fs::perms::group_write, fs::perms::others_write}) {
-        fs::permissions(dir, more, fs::perm_options::add);
-        error.clear();
-        BOOST_CHECK(!read("file:operator"));
-        BOOST_CHECK(error.find("must not be writable by its group or by others") != std::string::npos);
-        fs::permissions(dir, more, fs::perm_options::remove);
-    }
-    BOOST_CHECK(read("file:operator"));
-#endif
-    // The node's own configuration names any file by its absolute path, or a file of the directory
-    BOOST_CHECK(read("file:" + fs::PathToString(outside), SeedCaller::CONFIG));
-    BOOST_CHECK(read("file:operator", SeedCaller::CONFIG));
-    BOOST_CHECK(!read("file:../outside.seed", SeedCaller::CONFIG));
-    // ... also behind a link, as a mounted secret is
-    BOOST_CHECK(read("file:link", SeedCaller::CONFIG));
-    BOOST_CHECK(read("file:" + fs::PathToString(dir / "link"), SeedCaller::CONFIG));
+    const std::string hex(64, 'a');
+    const auto key{pqmn::SecretKeyFromHex(pqmn::Role::OPERATOR, hex)};
+    BOOST_REQUIRE(key);
+    BOOST_CHECK(key->PubKey() == pqmn::CSecretKey::FromSeed(pqmn::Role::OPERATOR, std::vector<uint8_t>(32, 0xaa))->PubKey());
+    BOOST_CHECK(pqmn::SecretKeyFromHex(pqmn::Role::BLS24_OPERATOR, hex));
+    BOOST_CHECK(!pqmn::SecretKeyFromHex(pqmn::Role::OPERATOR, hex.substr(1)));
+    BOOST_CHECK(!pqmn::SecretKeyFromHex(pqmn::Role::OPERATOR, hex + "aa"));
+    BOOST_CHECK(!pqmn::SecretKeyFromHex(pqmn::Role::OPERATOR, std::string(63, 'a') + "g"));
+    BOOST_CHECK(!pqmn::SecretKeyFromHex(pqmn::Role::OPERATOR, "file:operator"));
+    BOOST_CHECK(!pqmn::SecretKeyFromHex(static_cast<pqmn::Role>(0), hex));
 }
 
 BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternode_list)
@@ -766,28 +689,12 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     BOOST_CHECK(!Decodes(five_keys, decoded));
 }
 
-BOOST_AUTO_TEST_CASE(the_height_that_requires_an_operator_key_is_the_masternodes_own)
+BOOST_AUTO_TEST_CASE(the_operator_key_is_required_a_grace_after_its_block)
 {
-    // without a grace the key is required from its own block, for everyone
-    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 0), 1000);
-    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, 3), 1003);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(1000, 0), 1000);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(1000, 576), 1576);
     // a grace that no chain lives to see is no height at all, and no overflow
-    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("02"), 1000, std::numeric_limits<int32_t>::max()),
-                      std::numeric_limits<int32_t>::max());
-    // Masternodes that got their keys in one block: each is required at a height of its own
-    // within a quarter of the grace after it, the same whoever computes it
-    std::set<int32_t> heights;
-    for (int i{1}; i <= 200; ++i) {
-        const uint256 pro_tx_hash{ArithToUint256(arith_uint256(i))};
-        const int32_t height{pqmn::MnAuthRequiredHeight(pro_tx_hash, 1000, 576)};
-        BOOST_CHECK(height >= 1576 && height <= 1576 + 144);
-        BOOST_CHECK_EQUAL(height, pqmn::MnAuthRequiredHeight(pro_tx_hash, 1000, 576));
-        heights.insert(height);
-    }
-    BOOST_CHECK_GT(heights.size(), 100U);
-    // ... and a new key of the same masternode in another block has another
-    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1000, 576), 1000 + 576 + 135);
-    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(uint256S("01"), 1001, 576), 1001 + 576 + 116);
+    BOOST_CHECK_EQUAL(pqmn::MnAuthRequiredHeight(1000, std::numeric_limits<int32_t>::max()), std::numeric_limits<int32_t>::max());
 }
 
 BOOST_AUTO_TEST_CASE(a_spend_of_collaterals_pays_each_predefined_withdrawal_address_what_it_is_owed)
@@ -897,56 +804,36 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
             BOOST_CHECK_THROW(bad >> refused, std::ios_base::failure);
         }
     }
-
-    Consensus::PQMNParams params;
-    BOOST_CHECK(!params.ActiveByHeight(1000000) && !params.KeysRequiredAt(1000000) && !params.DeadlinePassedAt(1000000));
-    params.activationHeight = 100;
-    params.registrationHeight = 110;
-    params.deadlineHeight = 120;
-    BOOST_CHECK(!params.ActiveByHeight(99) && params.ActiveByHeight(100));
-    BOOST_CHECK(!params.KeysRequiredAt(109) && params.KeysRequiredAt(110));
-    BOOST_CHECK(!params.IsDeadline(119) && params.IsDeadline(120) && !params.IsDeadline(121));
-    BOOST_CHECK(!params.DeadlinePassedAt(119) && params.DeadlinePassedAt(120) && params.DeadlinePassedAt(121));
 }
 
-BOOST_AUTO_TEST_CASE(the_version_bit_is_an_unknown_bit_where_the_deployment_cannot_activate)
+BOOST_AUTO_TEST_CASE(the_heights_of_the_rules_follow_from_pqai_and_the_chain)
 {
-    // A masternode hard fork signal for a bit no deployment has is valid; one for the bit of a
-    // deployment that is not activated by such signals is not. Where pqmn cannot activate, its
-    // bit is still the first kind.
-    const int bit{Params().GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQMN].bit};
-    BOOST_CHECK_EQUAL(bit, 20);
-    const int64_t some_time{1800000000};
-    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
-        const auto params{CreateChainParams(ArgsManager{}, chain)};
-        BOOST_CHECK(!params->GetConsensus().PqmnCanActivate());
-        BOOST_CHECK(params->IsValidMNActivation(bit, some_time));
+    // pqai can activate on devnets and regtest only, until its dates are set
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET}) {
+        BOOST_CHECK(!CreateChainParams(ArgsManager{}, chain)->GetConsensus().PqmnCanActivate());
     }
-    ArgsManager args;
-    args.ForceSetArg("-pqmnactivationheight", "100");
-    const auto scheduled{CreateChainParams(args, ChainType::REGTEST)};
-    BOOST_CHECK(scheduled->GetConsensus().PqmnCanActivate());
-    BOOST_CHECK(!scheduled->IsValidMNActivation(bit, some_time));
+    const auto regtest{CreateChainParams(ArgsManager{}, ChainType::REGTEST)};
+    const Consensus::Params& consensus{regtest->GetConsensus()};
+    BOOST_CHECK(consensus.PqmnCanActivate());
 
-    // A deadline needs the two heights before it
-    args.ForceSetArg("-pqmndeadlineheight", "200");
-    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
-    // ... and lies a life of the chain's longest-lived quorum above the registration height, so that
-    // the height from which a masternode without keys is no longer selected is not before it
-    args.ForceSetArg("-pqmnregheight", "150");
-    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
-    args.ForceSetArg("-pqmndeadlineheight", "293");
-    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
-    args.ForceSetArg("-pqmndeadlineheight", "294");
-    const auto with_deadline{CreateChainParams(args, ChainType::REGTEST)};
-    BOOST_CHECK_EQUAL(with_deadline->GetConsensus().PqmnQuorumLifeBlocks(), 144);
-    BOOST_CHECK_EQUAL(with_deadline->GetConsensus().PqmnSelectionHeight(), 150);
-    args.ForceSetArg("-pqmnregheight", "151");
-    BOOST_CHECK_THROW(CreateChainParams(args, ChainType::REGTEST), std::runtime_error);
-
-    // On mainnet the longest life is that of the 400-member quorums: 576 blocks a cycle, signingActiveQuorumCount of them in use and two to spare
-    BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, ChainType::MAIN)->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
+    // On mainnet the longest life is that of the 400-member quorums: 576 blocks a cycle,
+    // signingActiveQuorumCount of them in use and two to spare
+    const auto main{CreateChainParams(ArgsManager{}, ChainType::MAIN)};
+    BOOST_CHECK_EQUAL(main->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
     BOOST_CHECK_EQUAL(CreateChainParams(ArgsManager{}, ChainType::TESTNET)->GetConsensus().PqmnQuorumLifeBlocks(), 3456);
+    BOOST_CHECK_EQUAL(main->GetConsensus().pqmn.deadlineDelayBlocks, 24192);
+    BOOST_CHECK_EQUAL(main->GetConsensus().pqmn.lockDelayBlocks, 576);
+    BOOST_CHECK_EQUAL(main->GetConsensus().pqmn.mnauthGraceBlocks, 576);
+
+    // Regtest: the deadline 1,000 blocks after the activation, the selection one quorum life before it
+    BOOST_CHECK_EQUAL(consensus.PqmnQuorumLifeBlocks(), 144);
+    const Consensus::PqmnSchedule schedule{consensus.PqmnScheduleFrom(300)};
+    BOOST_CHECK_EQUAL(schedule.activation, 300);
+    BOOST_CHECK_EQUAL(schedule.deadline, 1300);
+    BOOST_CHECK_EQUAL(schedule.selection, 1300 - 144);
+    BOOST_CHECK(!schedule.KeysRequiredAt(1155) && schedule.KeysRequiredAt(1156));
+    BOOST_CHECK(!schedule.IsDeadline(1299) && schedule.IsDeadline(1300) && !schedule.IsDeadline(1301));
+    BOOST_CHECK(!schedule.DeadlinePassedAt(1299) && schedule.DeadlinePassedAt(1300) && schedule.DeadlinePassedAt(1301));
 }
 
 BOOST_AUTO_TEST_CASE(votes_with_lattice_signatures_are_read_only_where_masternodes_can_have_lattice_keys)

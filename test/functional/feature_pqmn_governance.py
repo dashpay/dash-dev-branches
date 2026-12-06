@@ -12,14 +12,14 @@ import struct
 
 from test_framework.governance import prepare_object
 from test_framework.messages import hash256, uint256_to_string
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, NoClockJumpInFlight
+from test_framework.pqmn import pqai_args, PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, hash_to_bytes, NoClockJumpInFlight
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync, satoshi_round
 
 PQMN_HEIGHT = 140
-# No blocks of grace for a masternode's node to get its operator's lattice key (feature_pqmn_mnauth.py has those)
-ARGS = ["-budgetparams=10:10:10", f"-pqmnactivationheight={PQMN_HEIGHT}", "-pqmnmnauthgrace=0"]
+ARGS = ["-budgetparams=10:10:10", pqai_args(PQMN_HEIGHT)]
 SB_CYCLE = 20
+MNAUTH_GRACE = 48  # regtest's blocks for a masternode's node to get its operator's lattice key
 
 
 class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
@@ -68,7 +68,7 @@ class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 4070908800)
         self.wait_for_sporks_same()
         self.mine(max(0, PQMN_HEIGHT - node.getblockcount()))
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], True)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], True)
 
         self.log.info("A proposal, and coins for the transactions of the masternodes")
         payout_address = node.getnewaddress()
@@ -89,6 +89,9 @@ class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.no_op)
         self.sync_blocks()
+        # from the end of the grace the BLS key alone authenticates nobody (whole superblock cycles,
+        # so that the steps below keep their places in the cycle)
+        self.generate(node, MNAUTH_GRACE + -MNAUTH_GRACE % SB_CYCLE, sync_fun=self.no_op)
         first, second, third = self.mninfo
         with node.assert_debug_log(["mnauth without the lattice signature of the operator"], timeout=30):
             self.restart_masternode(first)

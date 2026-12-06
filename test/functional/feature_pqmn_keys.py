@@ -5,10 +5,10 @@
 """Lattice owner, voting and operator keys of a masternode: how they are set, what they
 sign from then on, what the keys they stand next to still sign, and what a node keeps of them."""
 
-import os
 
 from test_framework.messages import tx_from_hex
 from test_framework.pqmn import (
+    pqai_args,
     NoClockJumpInFlight,
     ANCHOR_PROTX,
     AUTH_PQ_OWNER,
@@ -50,7 +50,7 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
     def set_test_params(self):
         self.set_dash_test_params(2, 0, extra_args=[[
             f"-vbparams=v24:{self.mocktime}:999999999999:{V24_ACTIVATION_THRESHOLD}:10:8:6:5:0",
-            f"-pqmnactivationheight={PQMN_HEIGHT}",
+            pqai_args(PQMN_HEIGHT),
         ]] * 2)
 
     def skip_test_if_missing_module(self):
@@ -66,8 +66,8 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         assert node.getblockcount() < PQMN_HEIGHT - 20
 
         self.log.info("Before the deployment is active nothing of it is valid")
-        info = node.getdeploymentinfo()["deployments"]["pqmn"]
-        assert_equal((info["type"], info["height"], info["active"]), ("buried", PQMN_HEIGHT, False))
+        info = node.getdeploymentinfo()["deployments"]["pqai"]
+        assert_equal((info["type"], info["active"]), ("bip9", False))
         mn = PqMasternode(self, bank, wallet, 21001)
         fees = fund_fee_addresses(self, bank, wallet, 12)
         owner_key = PqKey(node, ROLE_OWNER)
@@ -75,43 +75,13 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         operator_key = PqKey(node, ROLE_OPERATOR)
         assert_raises_rpc_error(None, "bad-tx-type-check", mn.pq_register, {"owner": owner_key.seed})
 
-        self.log.info("A seed is given in hex or as a file of the node's seed directory; no command reads another file, or gives back a seed it did not make")
-        seed_dir = node.chain_path / "pqseeds"
-        outside = node.chain_path / "outside.seed"
-        seed_dir.mkdir(mode=0o700)
-        (seed_dir / "owner.seed").write_text(owner_key.seed + "\n")
-        (seed_dir / "owner.seed").chmod(0o600)  # a seed is its owner's to read and nobody else's
-        outside.write_text(owner_key.seed)
-        (seed_dir / "link").symlink_to(outside)
+        self.log.info("A seed is given in hex; no command gives back a seed it did not make")
         assert "seed" in node.protx("pq_keygen", "owner")
         derived = node.protx("pq_keygen", "owner", owner_key.seed)
         assert_equal((derived["publicKey"], derived["keyId"], "seed" in derived), (owner_key.pubkey.hex(), owner_key.key_id_hex, False))
-        assert_raises_rpc_error(-8, "a seed in hex is expected", node.protx, "pq_keygen", "owner", "file:owner.seed")
-        assert_equal(node.protx("pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)["publicKey"], owner_key.pubkey.hex())
-        for name, reason in ((str(outside), "without a path"), ("../outside.seed", "without a path"), ("", "without a path"),
-                             ("link", "is not a regular file"), ("none", "is not a regular file")):
-            assert_raises_rpc_error(-8, reason, node.protx, "pq_pop", "owner", f"file:{name}", mn.pro_tx_hash)
-            assert_raises_rpc_error(-8, reason, node.protx, "pq_sign", "owner", f"file:{name}", "pop",
-                                    {"anchorType": 1, "anchor": mn.pro_tx_hash})
-
-        # ... nor a file that somebody else can read or could have put there
-        seed_file = seed_dir / "owner.seed"
-
-        def refused(reason):
-            assert_raises_rpc_error(-8, reason, node.protx, "pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)
-
-        for mode in (0o640, 0o604, 0o620):
-            seed_file.chmod(mode)
-            refused("chmod 600")
-        seed_file.chmod(0o600)
-        os.link(seed_file, seed_dir / "second-name")
-        refused("has another name")
-        (seed_dir / "second-name").unlink()
-        for mode in (0o720, 0o702):
-            seed_dir.chmod(mode)
-            refused("must not be writable by its group or by others")
-        seed_dir.chmod(0o700)
-        assert_equal(node.protx("pq_pop", "owner", "file:owner.seed", mn.pro_tx_hash)["publicKey"], owner_key.pubkey.hex())
+        for wrong in ("file:owner.seed", owner_key.seed[1:], owner_key.seed + "00"):
+            assert_raises_rpc_error(-8, "a 32-byte seed in hex is expected", node.protx, "pq_pop", "owner", wrong, mn.pro_tx_hash)
+        assert_equal(node.protx("pq_pop", "owner", owner_key.seed, mn.pro_tx_hash)["publicKey"], owner_key.pubkey.hex())
 
         early = PqMasternode.__new__(PqMasternode)
         assert_raises_rpc_error(None, "bad-protx-payload", PqMasternode.__init__, early, self, bank, wallet, 21009,
@@ -119,9 +89,9 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(node.protx("pq_status")["active"], False)
 
         self.generate(node, PQMN_HEIGHT - node.getblockcount() - 2)
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], False)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], False)
         self.generate(node, 1)
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqmn"]["active"], True)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], True)
         state_before = mn.state(node)
         assert "pq" not in state_before
 
@@ -320,7 +290,9 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         status = node.protx("pq_status")
         assert_equal((status["active"], status["total"], status["ownerKey"], status["votingKey"], status["operatorKey"]),
                      (True, 5, 5, 3, 3))
-        assert_equal((status["fullSet"], status["withWithdrawalAddress"], status["registrationHeight"], status["deadlineHeight"]), (2, 0, -1, -1))
+        # the deadline 1,000 blocks after the activation on regtest, the selection one quorum life (144) before it
+        assert_equal((status["fullSet"], status["withWithdrawalAddress"], status["activationHeight"], status["selectionHeight"],
+                      status["deadlineHeight"]), (2, 0, PQMN_HEIGHT, PQMN_HEIGHT + 856, PQMN_HEIGHT + 1000))
 
         self.log.info("A block that is disconnected takes its keys with it; connected again it brings them back")
         tip_state = mn.state(node)

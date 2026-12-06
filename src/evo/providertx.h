@@ -172,7 +172,7 @@ public:
     CAmount nEarlyPenalty{0};
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig;
-    //! Lattice keys the masternode is registered with (DEPLOYMENT_PQMN). Part of the signed
+    //! Lattice keys the masternode is registered with (DEPLOYMENT_PQAI). Part of the signed
     //! payload; absent from the encoding when empty.
     std::vector<pqmn::CKeyEntry> pqKeys;
     //! Signature of the lattice owner key of the masternode whose collateral this registration
@@ -315,7 +315,7 @@ public:
     uint256 inputsHash; // replay protection
     CBLSSignature sig;
     //! Signature of the operator's lattice key, required next to `sig` once the masternode
-    //! has one (DEPLOYMENT_PQMN); absent from the encoding otherwise
+    //! has one (DEPLOYMENT_PQAI); absent from the encoding otherwise
     pqmn::CAuth pqAuth;
 
     SERIALIZE_METHODS(CProUpServTx, obj)
@@ -386,7 +386,7 @@ public:
     uint256 inputsHash; // replay protection
     std::vector<unsigned char> vchSig;
     //! Signature of the owner's lattice key, which replaces `vchSig` once the masternode has
-    //! one (DEPLOYMENT_PQMN); absent from the encoding otherwise
+    //! one (DEPLOYMENT_PQAI); absent from the encoding otherwise
     pqmn::CAuth pqAuth;
 
     SERIALIZE_METHODS(CProUpRegTx, obj)
@@ -456,7 +456,7 @@ public:
     uint256 inputsHash; // replay protection
     CBLSSignature sig;
     //! Signature of the operator's lattice key, required next to `sig` once the masternode
-    //! has one (DEPLOYMENT_PQMN); absent from the encoding otherwise
+    //! has one (DEPLOYMENT_PQAI); absent from the encoding otherwise
     pqmn::CAuth pqAuth;
 
     SERIALIZE_METHODS(CProUpRevTx, obj)
@@ -621,7 +621,7 @@ public:
 };
 
 /** Sets or replaces a masternode's lattice keys and commits or removes the destination of its
- *  collateral (DEPLOYMENT_PQMN). */
+ *  collateral (DEPLOYMENT_PQAI). */
 class CProUpPqTx
 {
 public:

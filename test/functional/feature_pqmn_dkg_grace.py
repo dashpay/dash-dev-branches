@@ -5,18 +5,18 @@
 """A masternode whose entry names an operator lattice key that its node does not have yet.
 
 Its operator registered the key and has not restarted the node with -masternodepqkey. For a time
-after the registration (-pqmnmnauthgrace blocks) its peers accept its BLS key alone, so that it
+after the registration (the mnauth grace, 48 blocks on regtest) its peers accept its BLS key alone, so that it
 stays a verified member of its quorums and is not punished in the next DKG, and `masternode
 status` and its log tell the operator what is missing and from which height it counts."""
 
 import time
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, NoClockJumpInFlight, mnauth_required_height
+from test_framework.pqmn import pqai_args, PqKey, ROLE_OPERATOR, NoClockJumpInFlight, mnauth_required_height
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
 PQMN_HEIGHT = 150
-MNAUTH_GRACE = 576  # the default
+MNAUTH_GRACE = 48  # regtest's
 
 
 class PqmnDkgGraceTest(NoClockJumpInFlight, DashTestFramework):
@@ -24,7 +24,7 @@ class PqmnDkgGraceTest(NoClockJumpInFlight, DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        self.set_dash_test_params(6, 5, [["-testactivationheight=dip0024@9999", f"-pqmnactivationheight={PQMN_HEIGHT}", "-debug=net"]] * 6)
+        self.set_dash_test_params(6, 5, [["-testactivationheight=dip0024@9999", pqai_args(PQMN_HEIGHT), "-debug=net"]] * 6)
         self.set_dash_llmq_test_params(5, 3)
         self.delay_v20_and_mn_rr(height=9999)
 
@@ -91,8 +91,7 @@ class PqmnDkgGraceTest(NoClockJumpInFlight, DashTestFramework):
         status = mn_node.masternode("status")["pqOperatorKey"]
         registered_at = node.getblockcount() - node.getrawtransaction(registration, 1)["confirmations"] + 1
         assert_equal((status["registeredKeyId"], status["missing"], status["requiredFromHeight"]),
-                     (key.key_id_hex, True, mnauth_required_height(mn.proTxHash, registered_at, MNAUTH_GRACE)))
-        assert registered_at + MNAUTH_GRACE <= status["requiredFromHeight"] <= registered_at + MNAUTH_GRACE + MNAUTH_GRACE // 4
+                     (key.key_id_hex, True, mnauth_required_height(registered_at, MNAUTH_GRACE)))
         assert status["status"].startswith("MISSING")
         with mn_node.assert_debug_log(["WARNING: operator lattice key MISSING"]):
             self.bump_mocktime(1)

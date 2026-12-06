@@ -13,7 +13,7 @@ no quorum that signs has it as a member."""
 
 import random
 
-from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight
+from test_framework.pqmn import PqKey, ROLE_OPERATOR, ROLE_OWNER, ROLE_VOTING, NoClockJumpInFlight, pqai_args, reconnect_all
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, force_finish_mnsync
 
@@ -101,14 +101,17 @@ class PqmnDeadlineTest(NoClockJumpInFlight, DashTestFramework):
         self.mine()
         for mn in self.registered:
             mn.pq_keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
-        activation = node.getblockcount() + 3
-        # A quorum's members are selected from the list of the block WORK_DIFF_DEPTH below the
-        # first block of its cycle. The selection height is such a block, so that the cycle
-        # that begins eight blocks later is the first without them and none is spent waiting.
-        selection = activation + 6 * CYCLE
-        selection -= selection % CYCLE + WORK_DIFF_DEPTH
-        deadline = selection + QUORUM_LIFE
-        heights = [f"-pqmnactivationheight={activation}", f"-pqmnregheight={activation + 1}", f"-pqmndeadlineheight={deadline}"]
+        # Regtest's deadline is 1,000 blocks after pqai's activation, and the selection height one
+        # quorum life before it. A quorum's members are selected from the list of the block
+        # WORK_DIFF_DEPTH below the first block of its cycle: with the activation on a multiple of
+        # 120 (pqai's window of 10 here, and the cycle of 24) the selection height is such a block,
+        # so that the cycle that begins eight blocks later is the first without them.
+        activation = node.getblockcount() + 30
+        activation += -activation % 120
+        deadline = activation + 1000
+        selection = deadline - QUORUM_LIFE
+        assert_equal(selection % CYCLE, CYCLE - WORK_DIFF_DEPTH)
+        heights = [pqai_args(activation)]
         for i in range(len(self.nodes)):
             args = self.extra_args[0] + heights
             mn = next((mn for mn in self.mninfo if mn.nodeIdx == i), None)
@@ -123,16 +126,16 @@ class PqmnDeadlineTest(NoClockJumpInFlight, DashTestFramework):
                 self.connect_nodes(i, j)
         self.bump_mocktime(1)
         self.sync_blocks()
-        pqmn = node.getdeploymentinfo()["deployments"]["pqmn"]
-        assert_equal(pqmn["selection_height"], selection)
 
         self.mine_to(activation)
+        assert_equal(node.protx("pq_status")["selectionHeight"], selection)
         for mn, fee in zip(self.registered, fees):
             node.protx("pq_register", mn.proTxHash, {role: key.seed for role, key in mn.pq_keys.items()}, "", "", fee)
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, 1)
         status = node.protx("pq_status")
         assert_equal((status["total"], status["fullSet"]), (6, 4))
+        reconnect_all(self)
 
         self.log.info("Before the selection height quorums are formed from all six")
         self.mine_quorums()

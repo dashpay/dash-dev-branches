@@ -304,7 +304,7 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
     return (nPrevoutHeight > -1 && active_chainstate.m_chain.Tip()) ? active_chainstate.m_chain.Height() - nPrevoutHeight + 1 : -1;
 }
 
-/** `pqmn_active`: whether DEPLOYMENT_PQMN is active for the block after pindexPrev. Until it is,
+/** `pqmn_active`: whether DEPLOYMENT_PQAI is active for the block after pindexPrev. Until it is,
  *  special transaction type 19 is an unknown type and no payload is larger than it ever was. */
 static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool pqmn_active)
 {
@@ -861,7 +861,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     TxValidationState& state = ws.m_state;
     std::unique_ptr<CTxMemPoolEntry>& entry = ws.m_entry;
 
-    // Whether the rules of DEPLOYMENT_PQMN hold for the next block. Until they do, what exists
+    // Whether the rules of DEPLOYMENT_PQAI hold for the next block. Until they do, what exists
     // only with them is refused where and how a node without the deployment refuses it.
     const bool pqmn_active{IsPqmnActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman)};
     if (!CheckTransaction(tx, state, pqmn_active)) {
@@ -2785,8 +2785,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     // Also, currently the rule against blocks more than 2 hours in the future
     // is enforced in ContextualCheckBlockHeader(); we wouldn't want to
     // re-enforce that rule here.
-    if (!CheckBlock(block, state, params.GetConsensus(), !fJustCheck, !fJustCheck, nullptr,
-                    IsPqmnActiveAfter(pindex->pprev, m_chainman))) {
+    const bool pqmn_active{IsPqmnActiveAfter(pindex->pprev, m_chainman)};
+    if (!CheckBlock(block, state, params.GetConsensus(), !fJustCheck, !fJustCheck, nullptr, pqmn_active)) {
         if (state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
             // We don't write down blocks to disk if they may have been
             // corrupted, so this should be impossible unless we're having hardware
@@ -2795,6 +2795,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
         LogError("%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
+    }
+    // CheckBlock() remembers a pass, which may have been made before the parent was connected,
+    // with pqai's payload limits (PqmnMayBeActiveAfter())
+    if (!pqmn_active && params.GetConsensus().PqmnCanActivate() &&
+        std::ranges::any_of(block.vtx, [](const auto& tx) { return tx->vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD; })) {
+        LogError("%s: a payload is larger than pqai's absence allows\n", __func__);
+        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-payload-oversize");
     }
 
     if (pindex->pprev && pindex->phashBlock && m_chainlocks.HasConflictingChainLock(pindex->nHeight, pindex->GetBlockHash())) {
@@ -4699,7 +4706,7 @@ bool CheckBlock(const CBlock& block, BlockValidationState& state, const Consensu
 
     // Check transactions
     // Must check for duplicate inputs (see CVE-2018-17144)
-    // The caller says whether DEPLOYMENT_PQMN is active for this block. Where it is not, no
+    // The caller says whether DEPLOYMENT_PQAI is active for this block. Where it is not, no
     // payload is larger than it ever was, and a block that is invalid for two reasons is
     // refused for the one it always was refused for.
     for (const auto& tx : block.vtx) {
@@ -4821,6 +4828,22 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
     return true;
 }
 
+/** Whether pqai's rules may apply to the block after `pindexPrev`, for the checks made before the
+ *  block is connected. A parent that was never connected has no signal record to tell; the
+ *  block is then checked as if pqai were active, and ConnectBlock() checks the payload limits
+ *  and the special transactions with the exact state. */
+static bool PqmnMayBeActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    if (pindexPrev == nullptr) return false;
+    try {
+        return IsPqmnActiveAfter(pindexPrev, chainman);
+    } catch (const EvoDbMissingStateError&) {
+        return true;
+    } catch (const BlockDataUnavailableError&) {
+        return true;
+    }
+}
+
 /** NOTE: This function is not currently invoked by ConnectBlock(), so we
  *  should consider upgrade issues if we change which consensus rules are
  *  enforced in this function (eg by adding a new consensus rule). See comment
@@ -4855,7 +4878,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Check that all transactions are finalized and not over-sized
     // Also count sigops
     unsigned int nSigOps = 0;
-    const bool pqmn_active{IsPqmnActiveAfter(pindexPrev, chainman)};
+    const bool pqmn_active{PqmnMayBeActiveAfter(pindexPrev, chainman)};
     for (const auto& tx : block.vtx) {
         if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
@@ -5118,7 +5141,7 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     const CChainParams& params{GetParams()};
 
-    if (!CheckBlock(block, state, params.GetConsensus(), true, true, &hash, IsPqmnActiveAfter(pindex->pprev, *this)) ||
+    if (!CheckBlock(block, state, params.GetConsensus(), true, true, &hash, PqmnMayBeActiveAfter(pindex->pprev, *this)) ||
         !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
@@ -5186,7 +5209,7 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         // not very expensive, the anti-DoS benefits of caching failure (of a definitely-invalid block) are not substantial.
         const CBlockIndex* prev_index{m_blockman.LookupBlockIndex(block->hashPrevBlock)};
         bool ret = CheckBlock(*block, state, GetConsensus(), true, true, nullptr,
-                              prev_index != nullptr && IsPqmnActiveAfter(prev_index, *this));
+                              PqmnMayBeActiveAfter(prev_index, *this));
         if (ret) {
             // Store to disk
             ret = AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block);
@@ -5389,7 +5412,7 @@ VerifyDBResult CVerifyDB::VerifyDB(
         }
         // check level 1: verify block validity
         if (nCheckLevel >= 1 && !CheckBlock(block, state, consensus_params, true, true, nullptr,
-                                            IsPqmnActiveAfter(pindex->pprev, chainstate.m_chainman))) {
+                                            PqmnMayBeActiveAfter(pindex->pprev, chainstate.m_chainman))) {
             LogError("Verification error: found bad block at %d, hash=%s (%s)\n",
                       pindex->nHeight, pindex->GetBlockHash().ToString(), state.ToString());
             return VerifyDBResult::CORRUPTED_BLOCK_DB;
@@ -7371,25 +7394,30 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
 
 bool IsPqmnActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
+    // Where pqai cannot activate no version bit state is computed for it, so that a chain
+    // without it does what it always did
+    return chainman.GetConsensus().PqmnCanActivate() && DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI);
+}
+
+std::optional<Consensus::PqmnSchedule> PqmnScheduleAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    if (!IsPqmnActiveAfter(pindexPrev, chainman)) return std::nullopt;
     const Consensus::Params& params{chainman.GetConsensus()};
-    // Where the deployment cannot activate no version bit state is computed for it, so that a
-    // chain without it does what it always did
-    if (!params.PqmnCanActivate()) return false;
-    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
-    return params.pqmn.ActiveByHeight(height) || DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQMN);
+    return params.PqmnScheduleFrom(
+        chainman.VersionBitsCacheFor(pindexPrev).StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQAI));
 }
 
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
-    const bool pqmn{IsPqmnActiveAfter(pindexPrev, chainman)};
+    const auto schedule{PqmnScheduleAfter(pindexPrev, chainman)};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
-        .pqmn = pqmn,
-        .pqmn_keys_required = pqmn && chainman.GetConsensus().pqmn.KeysRequiredAt(height),
+        .pqmn = schedule.has_value(),
+        .pqmn_keys_required = schedule && schedule->KeysRequiredAt(height),
     };
 }
 
