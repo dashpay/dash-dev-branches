@@ -132,23 +132,6 @@ public:
     virtual void PeerRelayDSQ(const CCoinJoinQueue& queue) = 0;
     virtual void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
     virtual void PeerAskPeersForTransaction(const uint256& txid) = 0;
-    /** The peers that can be asked for InstantSend locks by their transactions: those that relay transactions
-     *  with this node. `chosen` is a connection this node made to an address it picked or was told (full relay
-     *  or manual): who is at the other end of an inbound connection is the choice of whoever opened it. */
-    struct LockSource {
-        NodeId id;
-        bool chosen;
-    };
-    virtual std::vector<LockSource> PeerLockSources() = 0;
-    /** Ask a peer for the InstantSend locks of BLS24-509 of these transactions: a getdata of MSG_ISDLOCK that
-     *  names the transaction where it otherwise names the lock. A peer that has such a lock answers with it;
-     *  one that has none, or that does not know the request, answers notfound. False if the peer has left. */
-    virtual bool PeerAskForLocksOfTxs(NodeId peer, const std::vector<uint256>& txids) = 0;
-    /** Ask this peer for a transaction, as if it had announced it: the request is one of the node's requests for
-     *  transactions, with their turn and with the limits of what one peer announces (as many kept for a peer, and
-     *  the delay of a peer with many requests under way). Not all of what holds for an announcement: the peer is
-     *  asked as one that the node prefers, whoever it is. False if the peer has left. */
-    virtual bool PeerAskPeerForTransaction(NodeId peer, const uint256& txid) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;
 };
@@ -180,9 +163,6 @@ public:
 
     // It should return true, if there's data has been pushed
     virtual bool ProcessGetData(CNode& pfrom, const CInv& inv) { return false; }
-
-    // A peer said that it has none of these
-    virtual void ProcessNotFound(NodeId from, const std::vector<CInv>& invs) {}
 protected:
     PeerManagerInternal* m_peer_manager;
 };

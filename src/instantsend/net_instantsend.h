@@ -5,14 +5,11 @@
 #ifndef BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
-#include <instantsend/relock_walk.h>
 #include <llmq/params.h>
 #include <net_processing.h>
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
-#include <atomic>
-#include <map>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -62,21 +59,13 @@ public:
     {
         workInterrupt.reset();
     }
-    void ProcessMessage(CNode& pfrom, const std::string& msg_type, DataStream& vRecv) override
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    void ProcessNotFound(NodeId from, const std::vector<CInv>& invs) override EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    void ProcessMessage(CNode& pfrom, const std::string& msg_type, DataStream& vRecv) override;
 
     void Start() override;
     void Stop() override;
     void Interrupt() override { workInterrupt(); };
 
-    void WorkThreadMain() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-
-    //! Whether a ChainLock binds the block below the switch, or one above it, on this node's chain: from then
-    //! on a lock of BLS12-381 binds no block that is not final for the node, and none is taken
-    [[nodiscard]] static bool ChainLockedBelowSwitch(const ChainstateManager& chainman,
-                                                     const chainlock::Chainlocks& chainlocks, const CBlockIndex* tip,
-                                                     int switch_height);
+    void WorkThreadMain();
 
 protected:
     // -- CValidationInterface
@@ -86,8 +75,7 @@ protected:
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
-    void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;
     void BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected) override;
     void NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig) override;
 
@@ -101,118 +89,28 @@ private:
     std::unique_ptr<BatchVerificationData> BuildVerificationBatch(const Consensus::LLMQParams& llmq_params,
                                                                   int signOffset, bool ban,
                                                                   const std::vector<instantsend::PendingISLockEntry>& pend);
-    Uint256HashSet ApplyVerificationResults(const Consensus::LLMQParams& llmq_params, bool ban, BatchVerificationData& data,
-                                            const std::vector<instantsend::PendingISLockEntry>& pend)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    Uint256HashSet ApplyVerificationResults(
+        const Consensus::LLMQParams& llmq_params, bool ban,
+        BatchVerificationData& data,
+        const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
     //! The locks signed by one quorum type
-    void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    void ProcessPendingISLocks(Consensus::LLMQType llmqType, std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
+    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
-    //! Lists what waits in the mempool without a lock of BLS24-509 once the chain has decided the switch: for the
-    //! signer to lock again, and for every node to ask its peers for the locks it has not got
-    void ListWaitingForBls24(const CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! Starts the next of them, as many as fit the budget of signing sessions, and tries again those that ran out
-    void RelockStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! Each of these transactions with what it spends below the basis (instantsend::RelockWeight), read from
-    //! the unspent outputs of this node's chain
-    [[nodiscard]] std::vector<std::pair<uint256, uint64_t>> RelockWeights(const uint256& basis, int basis_height,
-                                                                          const std::vector<CTransactionRef>& txs)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! Seconds of the clock that the lengths of time of the walk and of its lists are measured on
-    [[nodiscard]] static int64_t RelockSeconds();
-    //! Asks a peer for the locks of BLS24-509 of the next of them
-    void FetchStep() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! A quorum member asks its peers for the transactions that it has a lock of BLS12-381 for and does not
-    //! have, which it could not sign for again
-    void AskForLockedTxs() EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! Unverified locks of BLS24-509 on these transactions were dropped with the source that sent them. Those
-    //! that this node has in its mempool are listed with what it asks its peers for, whatever the height.
-    void ListAgain(const std::vector<uint256>& txids) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! The peer sent the lock of this transaction, or said that it has none: the request it was sent is answered
-    //! for this transaction
-    void FetchAnswered(NodeId from, const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
-    //! Whether the node has the transaction in its mempool without a lock of BLS24-509
-    [[nodiscard]] bool WaitsForBls24Lock(const uint256& txid) const;
 
-    mutable Mutex cs_relock;
-    //! The transactions that wait with a lock of BLS12-381, and which of them this member signs for now
-    instantsend::RelockWalk m_relock GUARDED_BY(cs_relock);
-    //! What the listed transactions with no lock spend under the basis of the last list
-    uint256 m_relock_weights_basis GUARDED_BY(cs_relock);
-    Uint256HashMap<uint64_t> m_relock_weights GUARDED_BY(cs_relock);
-    //! Transactions whose coins are read while cs_main is held once
-    static constexpr size_t RELOCK_WEIGHTS_AT_ONCE{256};
-    //! Transactions asked for in one request, and the time between two requests: a request of 36 bytes for a
-    //! transaction, answered with the lock by a peer that has it. The locks that come back are unverified locks of
-    //! that one peer, so a request asks for fewer than a peer may have waiting
-    //! (CInstantSendManager::MAX_PENDING_BLS24_LOCKS_OF_SOURCE, 64), or the rest would be refused.
-    static constexpr size_t FETCH_BATCH{48};
-    //! Entries of the list that one step looks at for a request: the next step goes on from there
-    static constexpr size_t FETCH_LOOK{1024};
-    static constexpr int64_t FETCH_INTERVAL_SECONDS{2};
-    //! The one list of what is asked for: transactions of this node's mempool, in the order of their hashes.
-    //! Nothing is asked for, kept or queued under a transaction that only a peer has named.
-    std::vector<uint256> m_fetch_queue GUARDED_BY(cs_relock);
-    //! ListAgain: transactions of the mempool whose unverified lock was dropped with its source. Each until every
-    //! peer has been asked for it once (FetchStep): then the peers have no lock of it. A subset of the mempool: an
-    //! entry goes when its transaction does, at the next list.
-    Uint256HashSet m_list_again GUARDED_BY(cs_relock);
-    //! What a peer was asked for and has not answered yet. It answers for a transaction with its lock or by
-    //! naming it in a notfound, and is asked again when it has answered for each. One that has not after
-    //! FETCH_ANSWER_SECONDS is not asked again for FETCH_SILENT_SECONDS, and what is left is asked of another
-    //! peer first.
-    struct FetchAsk {
-        std::vector<uint256> txids; //!< sorted
-        int64_t asked_at{0};
-    };
-    static constexpr int64_t FETCH_ANSWER_SECONDS{10};
-    static constexpr int64_t FETCH_SILENT_SECONDS{600};
-    std::map<NodeId, FetchAsk> m_fetch_asks GUARDED_BY(cs_relock);
-    std::map<NodeId, int64_t> m_fetch_silent_until GUARDED_BY(cs_relock);
-    std::vector<uint256> m_fetch_unanswered GUARDED_BY(cs_relock);
-    //! The peers that have answered for a listed transaction that still waits: with a notfound, or with a lock
-    //! that was not taken. Each is asked for it once; the peers that connected to this node when every chosen peer
-    //! that answers has; and all of them again when all of them have, or this many.
-    static constexpr size_t MAX_FETCH_ANSWERED{32};
-    std::map<uint256, std::vector<NodeId>> m_fetch_answered GUARDED_BY(cs_relock);
-    //! The inbound peers that are still to be asked in this round through them, and whose turn it is: theirs or
-    //! the chosen peers'
-    std::vector<NodeId> m_fetch_inbound_round GUARDED_BY(cs_relock);
-    bool m_fetch_inbound_turn GUARDED_BY(cs_relock){false};
-    NodeId m_fetch_last_peer GUARDED_BY(cs_relock){-1};
-    size_t m_fetch_next GUARDED_BY(cs_relock){0};
-    //! The last transaction of the list that was asked for: the list is in the order of the hashes
-    uint256 m_fetch_cursor GUARDED_BY(cs_relock);
-    int64_t m_fetch_asked GUARDED_BY(cs_relock){0};
-    //! The list is made at each block, and again when it is this old
-    static constexpr int64_t RELIST_SECONDS{60};
-    std::atomic<int64_t> m_listed_waiting_at{-RELIST_SECONDS};
-    //! The locks that AskForLockedTxs reads from the database at a time, the transactions it asks for at a time,
-    //! and how long it waits before the next time
-    static constexpr size_t MISSING_READ{2048};
-    static constexpr size_t MISSING_ASK{16};
-    static constexpr int64_t MISSING_SECONDS{30};
-    //! The block below the switch, once a ChainLock was found to bind it (SynchronousUpdatedBlockTip)
-    std::atomic<const CBlockIndex*> m_chainlocked_below_switch{nullptr};
-    //! The last lock that it read, when it last asked, and whose turn it is among the peers
-    uint256 m_missing_cursor GUARDED_BY(cs_relock);
-    int64_t m_missing_asked_at GUARDED_BY(cs_relock){-MISSING_SECONDS};
-    size_t m_missing_turn GUARDED_BY(cs_relock){0};
-
-    Uint256HashSet ProcessPendingInstantSendLocks(const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
-                                                  const std::vector<instantsend::PendingISLockEntry>& pend)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_relock);
+    Uint256HashSet ProcessPendingInstantSendLocks(
+        const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
+        const std::vector<instantsend::PendingISLockEntry>& pend);
 
     void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 
     void HandleFullyConfirmedBlock(const CBlockIndex* pindex);
+    //! At the block below the switch to BLS24-509: the signer signs for what waits in the mempool with no lock
+    void SignWaitingAtSwitch();
     void ClearConflicting(const Uint256HashMap<CTransactionRef>& to_delete);
 
     llmq::CInstantSendManager& m_is_manager;

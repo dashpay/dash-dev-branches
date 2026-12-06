@@ -128,7 +128,6 @@
 #include <llmq/context.h>
 #include <llmq/dkgsessionmgr.h>
 #include <llmq/signing.h>
-#include <llmq/utils.h>
 #include <llmq/net_dkg.h>
 #include <llmq/net_quorum.h>
 #include <llmq/net_signing.h>
@@ -2584,15 +2583,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // Seed InstantSend tip-height cache; NetInstantSend receives future
         // updates via CValidationInterface but misses InitializeCurrentBlockTip.
         // TODO: move cache updates from NetInstantSend to g_ds_notification due to specific of Tip's processing
-        {
-            const CBlockIndex* const is_tip{WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip())};
-            node.isman->CacheTipHeight(is_tip);
-            const int switch_height{llmq::GetInstantSendSwitchHeight(chainman, is_tip)};
-            const auto& consensus{chainman.GetConsensus()};
-            node.isman->UpdateView(is_tip, switch_height,
-                                   NetInstantSend::ChainLockedBelowSwitch(chainman, *node.chainlocks, is_tip, switch_height),
-                                   consensus.nBls24SwitchWindow * consensus.nPowTargetSpacing);
-        }
+        node.isman->CacheTipHeight(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()));
 
         if (skip_evodb_repair_on_reindex) {
             LogPrintf("Skipping evodb repair during reindex\n");

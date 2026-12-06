@@ -5,16 +5,12 @@
 #include <instantsend/lock.h>
 
 #include <chain.h>
-#include <coins.h>
 #include <hash.h>
-#include <instantsend/relock_walk.h>
 #include <primitives/transaction.h>
 #include <util/hasher.h>
 
-#include <limits>
 #include <string_view>
 #include <unordered_set>
-#include <utility>
 
 static constexpr std::string_view INPUTLOCK_REQUESTID_PREFIX{"inlock"};
 static constexpr std::string_view ISLOCK_REQUESTID_PREFIX{"islock"};
@@ -69,18 +65,5 @@ std::vector<COutPoint> GetLockInputs(const CTransaction& tx)
 bool HasLockInputs(const CTransaction& tx)
 {
     return !tx.IsCoinBase() && (!tx.vin.empty() || IsAssetUnlockPayload(tx));
-}
-
-std::optional<uint64_t> RelockWeight(const CTransaction& tx, const CCoinsView& coins, int basis_height)
-{
-    if (IsAssetUnlockPayload(tx)) return std::numeric_limits<uint64_t>::max();
-    std::vector<std::pair<int64_t, int>> spent;
-    spent.reserve(tx.vin.size());
-    for (const CTxIn& in : tx.vin) {
-        Coin coin;
-        if (!coins.GetCoin(in.prevout, coin)) return std::nullopt;
-        spent.emplace_back(coin.out.nValue, static_cast<int>(coin.nHeight));
-    }
-    return RelockWalk::Weight(spent, tx.vin.size() + 1, basis_height);
 }
 } // namespace instantsend

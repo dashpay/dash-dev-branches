@@ -234,6 +234,10 @@ struct Params {
      *  seen from there as from the height itself: the distance between the decision and the
      *  switch covers that. */
     int nBls24SwitchWindow{24};
+    /** For this many blocks below the switch no InstantSend lock is signed: the last locks of BLS12-381 reach
+     *  every node while it still takes them, which it does for the blocks below the switch. Four blocks are ten
+     *  minutes, and a lock takes seconds to be signed and relayed. */
+    static constexpr int BLS24_INSTANTSEND_PAUSE{4};
     /** The share of the valid masternodes, in percent, that must have registered an operator key
      *  on BLS24-509 for the switch to be decided and, until it is, for a quorum on BLS24-509 to
      *  take members at all. Members are drawn from the registered masternodes only, so with a
@@ -294,6 +298,22 @@ struct Params {
     [[nodiscard]] LLMQType ChainLocksType(bool bls24_signing) const
     {
         return bls24_signing && llmqTypeChainLocksBls24 != LLMQType::LLMQ_NONE ? llmqTypeChainLocksBls24 : llmqTypeChainLocks;
+    }
+    /** The quorum type that signs InstantSend locks for a block at next_height on a chain that decided
+     *  switch_height (0: none): the one of BLS12-381 until BLS24_INSTANTSEND_PAUSE blocks below the switch, none
+     *  from there, the one of BLS24-509 from the switch */
+    [[nodiscard]] LLMQType InstantSendSigningType(int switch_height, int next_height) const
+    {
+        if (switch_height == 0) return llmqTypeDIP0024InstantSend;
+        if (next_height >= switch_height) return llmqTypeDIP0024InstantSendBls24;
+        return next_height >= switch_height - BLS24_INSTANTSEND_PAUSE ? LLMQType::LLMQ_NONE : llmqTypeDIP0024InstantSend;
+    }
+    /** Whether a node takes an InstantSend lock of the curve while the next block is at next_height: one of
+     *  BLS12-381 below the switch, one of BLS24-509 once the chain has decided it, so that a node that trails
+     *  the signers by a block loses none. A lock that was taken binds until its transaction is mined. */
+    [[nodiscard]] static bool TakesInstantSendLock(bool bls24_lock, int switch_height, int next_height)
+    {
+        return bls24_lock ? switch_height != 0 : switch_height == 0 || next_height < switch_height;
     }
     [[nodiscard]] LLMQType InstantSendType(bool bls24_signing) const
     {

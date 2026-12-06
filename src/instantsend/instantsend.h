@@ -15,7 +15,6 @@
 #include <threadsafety.h>
 #include <unordered_lru_cache.h>
 
-#include <atomic>
 #include <map>
 #include <optional>
 #include <utility>
@@ -95,32 +94,7 @@ private:
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingInstantSendLocks GUARDED_BY(cs_pendingLocks);
     // Tried to verify but there is no tx yet
     Uint256HashMap<instantsend::PendingISLockFromPeer> pendingNoTxInstantSendLocks GUARDED_BY(cs_pendingLocks);
-    //! A lock of BLS24-509 that arrived while this node's chain had not decided the switch: the
-    //! node may be behind the signers. It is kept and judged when the tip changes: never dropped
-    //! because of the tip it arrived at.
-    struct HeldLock {
-        instantsend::PendingISLockFromPeer pending;
-        int64_t held_since{0};
-    };
-    //! What a node that trails the deciding block has to keep is what the signers lock meanwhile:
-    //! the transactions that wait with a lock of BLS12-381, locked again, and the new ones. A peer
-    //! may fill a quarter of the room.
-    static constexpr size_t MAX_HELD_LOCKS{16384};
-    static constexpr size_t MAX_HELD_LOCKS_PER_PEER{MAX_HELD_LOCKS / 4};
-    static constexpr size_t MAX_HELD_LOCK_INPUTS{8 * instantsend::InstantSendLock::MAX_INPUTS};
-    static constexpr size_t MAX_HELD_LOCK_INPUTS_PER_PEER{MAX_HELD_LOCK_INPUTS / 4};
-    struct HeldFromPeer {
-        size_t locks{0};
-        size_t inputs{0};
-    };
-    Uint256HashMap<HeldLock> m_held_locks GUARDED_BY(cs_pendingLocks); //!< by the hash of the lock
     std::map<Source, int64_t> m_discredited_until GUARDED_BY(cs_pendingLocks);
-    std::map<NodeId, HeldFromPeer> m_held_from_peer GUARDED_BY(cs_pendingLocks);
-    size_t m_held_lock_inputs GUARDED_BY(cs_pendingLocks){0};
-    //! Held locks are checked as room appears, and leave this much of the room to the locks that arrive meanwhile
-    static constexpr size_t MAX_PENDING_FROM_HELD{MAX_PENDING_INSTANTSEND_LOCKS / 2};
-    void EraseHeldLock(Uint256HashMap<HeldLock>::iterator it) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
-    void ReleaseHeldLocks() EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks);
     // Regtest-only: when false, FetchPendingLocks() hands out nothing so tests can queue a deterministic batch
     bool m_fetch_pending_active GUARDED_BY(cs_pendingLocks){true};
 
@@ -148,17 +122,6 @@ private:
         GUARDED_BY(cs_height_cache);
     mutable int m_cached_tip_height GUARDED_BY(cs_height_cache){-1};
 
-    //! The tip and the switch its chain has decided (llmq::GetInstantSendSwitchHeight), as of the
-    //! last change of the tip: what a lock binds in the next block is judged by these
-    std::atomic<int> m_view_tip_height{-1};
-    std::atomic<int> m_view_switch_height{0};
-    //! The last checkpoint of the release on a network with quorums on BLS24-509, at or below which a lock of
-    //! BLS12-381 binds nothing (instantsend::InstantSendLock::IsSupersededByCheckpoint); -1 for none
-    const int m_checkpoint_height;
-    //! A ChainLock at or above the block below the switch is known: nothing below the switch can
-    //! change any more, so that a lock of BLS12-381 has nothing left to bind
-    std::atomic<bool> m_bls12_locks_final{false};
-
 public:
     CInstantSendManager() = delete;
     CInstantSendManager(const CInstantSendManager&) = delete;
@@ -182,39 +145,10 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks);
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
-    /** Whether the transaction is InstantSend-final: it has a lock that binds the next block and
-     *  that will still bind when the quorums of BLS12-381 are relied on no more. Once the chain
-     *  has decided the switch that is a lock of BLS24-509 alone, so that nobody is told "locked"
-     *  on the strength of a lock that ends at a height known in advance. This is what a wallet,
-     *  an RPC and a signer that builds on a parent ask. */
     bool IsLocked(const uint256& txHash) const;
-    /** Whether the transaction has a lock that binds the block at block_height on a chain that
-     *  decided switch_height (instantsend::InstantSendLock::Binds): what block validity, the
-     *  miner and the ChainLock signer ask. */
-    bool IsLocked(const uint256& txHash, int switch_height, int block_height) const;
-    //! The same for the next block
-    bool HasBindingLock(const uint256& txHash) const;
     bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    //! The lock on another transaction that spends an input of this one, if it binds that block
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx) const;
-    instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, int switch_height, int block_height) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(const CTransaction& tx) const;
-    std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(const CTransaction& tx,
-                                                                                               int switch_height,
-                                                                                               int block_height) const;
-    //! Whether a lock of this version binds the block after the tip
-    bool BindsNextBlock(uint8_t version) const;
-    //! Whether a lock of this version makes its transaction InstantSend-final (IsLocked)
-    bool IsFinalVersion(uint8_t version) const;
-    //! The tip changed: what the locks bind from here, and the held locks that can be judged now.
-    //! held_lock_lifetime is how long a held lock waits for that: the time of a decision interval.
-    void UpdateView(const CBlockIndex* tip, int switch_height, bool bls12_locks_final, int64_t held_lock_lifetime)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    void SetBls12LocksFinal() { m_bls12_locks_final = true; }
-    [[nodiscard]] bool Bls12LocksFinal() const { return m_bls12_locks_final; }
-    //! Keep a lock of BLS24-509 that came before this node's chain decided the switch. False if there is no room.
-    bool HoldLock(NodeId from, const uint256& hash, instantsend::InstantSendLockPtr islock, bool limited,
-                  const uint256& masternode) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
@@ -227,10 +161,8 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     //! A lock of BLS24-509 of this source was verified against the quorum of its own cycle and refused: no honest
     //! peer relays such a lock. For BLS24_DISCREDIT_SECONDS nothing of the curve is taken from the source, and what
-    //! it has waiting or held, unverified, is not verified for it. Returns the transactions of those locks: a
-    //! source relays locks it did not make, and they are asked for again from other peers.
-    [[nodiscard]] std::vector<uint256> DiscreditSource(const instantsend::PendingISLockFromPeer& of)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    //! it has waiting, unverified, is dropped.
+    void DiscreditSource(const instantsend::PendingISLockFromPeer& of) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     [[nodiscard]] bool IsDiscredited(NodeId from, const uint256& masternode) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void SetFetchPendingActive(bool active) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
@@ -239,40 +171,16 @@ public:
 
     void RemoveBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
     void WriteBlockISLocks(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex);
-    //! `kept`: as PreVerifyIsLock found
-    void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
-                        std::optional<int> minedHeight, bool kept = false);
+    void WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, std::optional<int> minedHeight);
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
-    //! `kept`: the lock is one of BLS12-381 and a lock of BLS24-509 has its transaction or an input of it: it is
-    //! kept beside that one (instantsend::CInstantSendDb::WriteNewInstantSendLock) and binds where that one does not
-    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from, bool& kept) const;
-    //! Whether a lock of this version binds the block at block_height on a chain that decided switch_height:
-    //! instantsend::InstantSendLock::Binds, less the blocks that the release gives
-    [[nodiscard]] bool Binds(uint8_t version, int switch_height, int block_height) const;
-    //! Whether a lock of BLS12-381 that is kept beside the lock of BLS24-509 that took its place binds that block
-    [[nodiscard]] bool KeptLocksBind(int switch_height, int block_height) const;
-    //! The same for the block after the tip
-    [[nodiscard]] bool KeptLocksBindNextBlock() const;
-    //! Whether this node takes a lock of BLS12-381 that it is sent: until none of the blocks that such a lock
-    //! binds can change. Nothing is asked of what this node alone knows (its tip, the headers it was given,
-    //! whether it has synchronised): two nodes of one release on the same chain that are offered the same lock
-    //! both take it, or both hold a ChainLock at or above the block below the switch.
-    [[nodiscard]] bool TakesBls12Locks() const;
+    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
 
     bool AlreadyHave(const CInv& inv) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     bool GetInstantSendLockByHash(const uint256& hash, instantsend::InstantSendLock& ret) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     instantsend::InstantSendLockPtr GetInstantSendLockByTxid(const uint256& txid) const;
-    //! The lock of BLS24-509 on the transaction, for a peer that asks for it by the transaction: a node whose
-    //! chain has decided the switch asks so for what it has no such lock of (NetInstantSend::FetchStep)
-    bool GetBls24LockOfTx(const uint256& txid, instantsend::InstantSendLock& ret) const;
-    //! The lock of BLS12-381 that is kept beside the lock of BLS24-509 on the transaction, if there is one
-    instantsend::InstantSendLockPtr GetKeptLockByTxid(const uint256& txid) const;
-    //! The same for a lock that is sent to a peer, to send with it: none for a lock of BLS12-381, and none once
-    //! a lock of that curve is taken no more
-    instantsend::InstantSendLockPtr GetKeptLockBesideOf(const instantsend::InstantSendLock& islock) const;
 
     void TransactionIsRemoved(const CTransactionRef& tx)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
@@ -282,9 +190,6 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     size_t GetInstantSendLockCount() const;
-    //! CInstantSendDb::GetBls12LocksAfter
-    std::vector<instantsend::InstantSendLockPtr> GetBls12LocksAfter(const uint256& after, size_t max_read,
-                                                                   uint256& last_read) const;
 
     struct Counts {
         size_t m_verified{0};

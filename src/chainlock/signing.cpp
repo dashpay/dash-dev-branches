@@ -148,11 +148,8 @@ void ChainLockSigner::TrySignChainTip()
                 continue;
             }
 
-            // A transaction counts as locked by a lock that binds its block
-            const int lock_switch_height{llmq::GetInstantSendSwitchHeight(m_chainman, pindexWalk->pprev)};
             for (const auto& txid : *txids) {
-                if (!m_clhandler.IsTxSafeForMining(txid) &&
-                    !m_isman.IsLocked(txid, lock_switch_height, pindexWalk->nHeight)) {
+                if (!m_clhandler.IsTxSafeForMining(txid) && !m_isman.IsLocked(txid)) {
                     LogPrint(BCLog::CHAINLOCKS,
                              "%s -- not signing block %s due to TX %s not being islocked and not old enough.\n",
                              __func__, pindexWalk->GetBlockHash().ToString(), txid.ToString());

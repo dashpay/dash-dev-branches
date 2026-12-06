@@ -86,14 +86,8 @@ public:
 
     void ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
-    //! `resign_lock`: where the lock itself was signed for before, it is signed for again
-    void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params, bool resign_lock = false)
+    void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
-    //! Signs for a transaction that waits with a lock of BLS12-381, with the quorum type that signs
-    //! now, and signs again where a vote was cast before and its session ran out: for the inputs, and
-    //! for the lock once the inputs have their signatures. False if the transaction cannot be signed
-    //! for now: a parent of it in the mempool has no final lock yet.
-    [[nodiscard]] bool Relock(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests, !cs_creating);
 
 private:
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
@@ -115,7 +109,8 @@ private:
     [[nodiscard]] bool TrySignInputLocks(const CTransaction& tx, bool allowResigning, Consensus::LLMQType llmqType,
                                          const Consensus::Params& params)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests);
-    void TrySignInstantSendLock(const CTransaction& tx, bool resign = false) EXCLUSIVE_LOCKS_REQUIRED(!cs_creating);
+    void TrySignInstantSendLock(const CTransaction& tx, Consensus::LLMQType llmqType)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating);
 };
 } // namespace instantsend
 

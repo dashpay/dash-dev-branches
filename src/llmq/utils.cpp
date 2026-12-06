@@ -715,14 +715,16 @@ Consensus::LLMQType GetChainLocksType(const ChainstateManager& chainman, const C
     return chainman.GetConsensus().ChainLocksType(chainman.IsBls24SigningActive(pindexPrev));
 }
 
-int GetInstantSendSwitchHeight(const ChainstateManager& chainman, const CBlockIndex* known)
-{
-    return chainman.InstantSendSwitchHeight(known);
-}
-
 Consensus::LLMQType GetInstantSendType(const ChainstateManager& chainman, const CBlockIndex* tip)
 {
-    return chainman.GetConsensus().InstantSendType(GetInstantSendSwitchHeight(chainman, tip) != 0);
+    return chainman.GetConsensus().InstantSendSigningType(chainman.InstantSendSwitchHeight(tip),
+                                                          tip != nullptr ? tip->nHeight + 1 : 0);
+}
+
+bool TakesInstantSendLock(const ChainstateManager& chainman, const CBlockIndex* tip, bool bls24_lock)
+{
+    return Consensus::Params::TakesInstantSendLock(bls24_lock, chainman.InstantSendSwitchHeight(tip),
+                                                   tip != nullptr ? tip->nHeight + 1 : 0);
 }
 
 Consensus::LLMQType GetPlatformType(const ChainstateManager& chainman, const CBlockIndex* pindexPrev)

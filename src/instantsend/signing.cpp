@@ -129,7 +129,9 @@ void InstantSendSigner::HandleNewInputLockRecoveredSig(const llmq::CRecoveredSig
         }
     }
 
-    TrySignInstantSendLock(*tx);
+    const Consensus::LLMQType llmqType{
+        llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
+    if (llmqType != Consensus::LLMQType::LLMQ_NONE) TrySignInstantSendLock(*tx, llmqType);
 }
 
 void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs)
@@ -329,7 +331,9 @@ void InstantSendSigner::HandleNewInstantSendLockRecoveredSig(const llmq::CRecove
     {
         LOCK(cs_creating);
         auto it = creatingInstantSendLocks.find(recoveredSig.getId());
-        if (it == creatingInstantSendLocks.end()) {
+        // A lock that was begun on one curve is made of a signature of that curve alone
+        if (it == creatingInstantSendLocks.end() ||
+            it->second.nVersion != InstantSendLock::VersionFor(recoveredSig.getLlmqType())) {
             return;
         }
 
@@ -356,8 +360,7 @@ void InstantSendSigner::HandleNewInstantSendLockRecoveredSig(const llmq::CRecove
     m_isman.TryEmplacePendingLock(/*hash=*/::SerializeHash(*islock), /*id=*/-1, islock);
 }
 
-void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params,
-                                  bool resign_lock)
+void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
 {
     if (!m_isman.IsInstantSendEnabled() || !m_mn_sync.IsBlockchainSynced()) {
         return;
@@ -388,24 +391,18 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
 
     const Consensus::LLMQType llmqType{
         llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
+    if (llmqType == Consensus::LLMQType::LLMQ_NONE) {
+        LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: no lock is signed in the blocks before the switch to BLS24-509\n",
+                 __func__, tx.GetHash().ToString());
+        return;
+    }
     if (!TrySignInputLocks(tx, fRetroactive, llmqType, params)) {
         return;
     }
 
     // We might have received all input locks before we got the corresponding TX. In this case, we have to sign the
     // islock now instead of waiting for the input locks.
-    TrySignInstantSendLock(tx, resign_lock);
-}
-
-bool InstantSendSigner::Relock(const CTransaction& tx)
-{
-    if (!IsInstantSendMempoolSigningEnabled()) return false;
-    // Not while a parent in the mempool has no lock that is final: signing would be refused, and nothing started
-    if (!CheckCanLock(tx, /*printDebug=*/false, Params().GetConsensus())) return false;
-    // Signing again is allowed at both stages: this member may have signed before, in a session that ran out or
-    // before a restart, and a vote that is there is no reason to stay silent
-    ProcessTx(tx, /*fRetroactive=*/true, Params().GetConsensus(), /*resign_lock=*/true);
-    return true;
+    TrySignInstantSendLock(tx, llmqType);
 }
 
 bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroactive, Consensus::LLMQType llmqType,
@@ -437,9 +434,8 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
             return false;
         }
 
-        // The votes and recovered signatures of the quorum type that signed before the switch to
-        // BLS24-509 still bind: an input voted or locked there for another transaction is not
-        // voted for again by the type that signs now.
+        // An input that the quorums of BLS12-381 voted or locked for another transaction is not voted for again
+        // by those of BLS24-509: one lock per input, across the switch
         if (const Consensus::LLMQType before{params.llmqTypeDIP0024InstantSend}; before != llmqType) {
             if ((m_sigman.GetVoteForId(before, id, otherTxHash) && otherTxHash != tx.GetHash()) ||
                 m_sigman.IsConflicting(before, id, tx.GetHash())) {
@@ -473,12 +469,9 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
     return true;
 }
 
-void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx, bool resign)
+void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx, Consensus::LLMQType llmqType)
 {
     if (IsProviderTx(tx)) return;
-
-    const Consensus::LLMQType llmqType{
-        llmq::GetInstantSendType(m_chainman, WITH_LOCK(::cs_main, return m_chainman.ActiveTip()))};
 
     InstantSendLock islock;
     islock.nVersion = InstantSendLock::VersionFor(llmqType);
@@ -514,15 +507,16 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx, bool resi
 
     {
         LOCK(cs_creating);
-        auto e = creatingInstantSendLocks.emplace(id, std::move(islock));
-        if (e.second) {
-            txToCreatingInstantSendLocks.emplace(tx.GetHash(), &e.first->second);
-        } else if (!resign) {
-            return;
+        auto [it, inserted] = creatingInstantSendLocks.try_emplace(id, islock);
+        if (!inserted) {
+            if (it->second.nVersion == islock.nVersion) return;
+            // Begun on the curve that signed before the switch, whose quorums sign no more
+            txToCreatingInstantSendLocks.erase(it->second.txid);
+            it->second = std::move(islock);
         }
+        txToCreatingInstantSendLocks.insert_or_assign(tx.GetHash(), &it->second);
     }
 
-    m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum->m_quorum_base_block_index->GetBlockHash(),
-                                 /*allowReSign=*/resign);
+    m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum->m_quorum_base_block_index->GetBlockHash());
 }
 } // namespace instantsend
