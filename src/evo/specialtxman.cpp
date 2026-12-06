@@ -62,7 +62,6 @@ CSpecialTxProcessor::~CSpecialTxProcessor() = default;
 // EvoDB.
 static const std::string DB_BASE_COINBASE{"cb_S"};
 
-
 CoinbaseChainlock CSpecialTxProcessor::GetCoinbaseChainlock(const CBlockIndex* pindex) const
 {
     CoinbaseChainlock result;

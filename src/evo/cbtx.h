@@ -67,7 +67,7 @@ public:
      *  activate on it. Where it cannot, the version is unknown and a payload of it is read as one
      *  of the last known version, as it always was. */
     [[nodiscard]] static bool BlockSizeFieldsExist();
-    [[nodiscard]] bool HasBlockSizeState() const { return nVersion >= Version::BLOCK_SIZE_STATE; }
+    [[nodiscard]] bool HasBlockSizeState() const { return nVersion >= Version::BLOCK_SIZE_STATE && BlockSizeFieldsExist(); }
 
     SERIALIZE_METHODS(CCbTx, obj)
     {

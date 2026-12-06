@@ -281,7 +281,7 @@ BOOST_AUTO_TEST_CASE(message_limit_before_and_after_the_handshake)
 
 //! The rules come with DEPLOYMENT_PQAI. Where it cannot activate (mainnet and testnet), every
 //! bound is the constant it was; where it can (devnets and regtest), the bounds are the ceiling's.
-BOOST_AUTO_TEST_CASE(dormant_chains)
+BOOST_AUTO_TEST_CASE(bounds_follow_whether_pqai_can_activate)
 {
     for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST, ChainType::DEVNET}) {
         const auto chain_params{CreateChainParams(*m_node.args, chain)};
