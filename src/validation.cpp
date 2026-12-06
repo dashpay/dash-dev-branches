@@ -3073,15 +3073,20 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // DASH : CHECK TRANSACTIONS FOR INSTANTSEND
 
-    std::function<bool(const COutPoint&)> lock_override;
+    // An InstantSend lock with an input that is a masternode collateral whose withdrawal address
+    // binds this block decides nothing about the block, and the block overrides it where they
+    // conflict, as a ChainLock does, once the block is connected (also in the initial download, so
+    // that a node that catches up drops what the others dropped)
+    const auto lock_exempt{special_tx_rules.pqmn ? LockedCollateralFilterFor(mnlist_updates.old_list)
+                                                 : std::function<bool(const COutPoint&)>{}};
     std::vector<CTransactionRef> lock_overriding;
+    if (m_isman != nullptr && lock_exempt) {
+        std::ranges::copy_if(block.vtx, std::back_inserter(lock_overriding),
+                             [](const auto& tx) { return instantsend::HasLockInputs(*tx); });
+    }
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
-        // An InstantSend lock decides nothing about an input that is a masternode collateral
-        // whose withdrawal address binds this block
-        const auto lock_exempt{special_tx_rules.pqmn ? LockedCollateralFilterFor(mnlist_updates.old_list)
-                                                     : std::function<bool(const COutPoint&)>{}};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
             if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, lock_exempt)) {
@@ -3096,16 +3101,6 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                     return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "conflict-tx-lock");
                 }
             }
-        }
-        // ... and a spend of such a collateral overrides those locks, as a ChainLock does, once
-        // the block is connected
-        if (lock_exempt) {
-            for (const auto& tx : block.vtx) {
-                if (instantsend::HasLockInputs(*tx) && std::ranges::any_of(instantsend::GetLockInputs(*tx), lock_exempt)) {
-                    lock_overriding.push_back(tx);
-                }
-            }
-            lock_override = lock_exempt;
         }
     }
 
@@ -3168,7 +3163,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         return true;
 
     for (const auto& tx : lock_overriding) {
-        m_isman->RemoveConflictingISLocksByTx(*tx, lock_override);
+        m_isman->RemoveConflictingISLocksByTx(*tx, lock_exempt);
     }
 
     const auto time_6{SteadyClock::now()};
