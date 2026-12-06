@@ -388,7 +388,12 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         for mn in self.mninfo:
             self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")
             others = {other.proTxHash for other in self.mninfo if other is not mn}
-            self.wait_until(lambda: others <= {peer.get("verified_proregtx_hash") for peer in mn.get_node(self).getpeerinfo()})
+
+            # The masternodes open their quorum connections on a timer of mocktime: it has to move
+            def connected():
+                self.bump_mocktime(1)
+                return others <= {peer.get("verified_proregtx_hash") for peer in mn.get_node(self).getpeerinfo()}
+            self.wait_until(connected)
         assert_equal(self.signals_in_mempool(mn_node, TESTDUMMY_BIT), [])
         self.bump_mocktime(600)
         while node.getblockheader(node.getbestblockhash())["mediantime"] < start_time:
