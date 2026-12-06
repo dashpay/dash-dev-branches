@@ -292,6 +292,9 @@ bool VerifyOperatorBlsSig(const CDeterministicMNState& mn_state, const uint256& 
 /** The proofs of possession of the key entries of a ProRegTx or a ProUpPqTx, which depend on the
  *  transaction alone. The mempool checks them last, once the inputs' scripts verify. */
 bool CheckPqProofs(const CTransaction& tx, const Consensus::Params& consensus_params, TxValidationState& state);
+/** What the checks of lattice and BLS24-509 keys a transaction asks for cost a block's budget
+ *  (pqmn::MAX_BLOCK_KEY_CHECK_COST), from its payload alone */
+[[nodiscard]] int64_t PqKeyCheckCost(const CTransaction& tx);
 bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs);

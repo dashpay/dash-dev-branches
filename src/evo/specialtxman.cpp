@@ -1236,6 +1236,19 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
             }
         }
 
+        // The checks of lattice and BLS24-509 keys the block asks for, against their budget,
+        // before any of them is made
+        if (rules.pqmn) {
+            int64_t key_check_cost{0};
+            for (const auto& tx : block.vtx) {
+                key_check_cost += PqKeyCheckCost(*tx);
+            }
+            if (key_check_cost > pqmn::MAX_BLOCK_KEY_CHECK_COST) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-blk-pq-key-checks",
+                                     strprintf("cost %d > %d", key_check_cost, pqmn::MAX_BLOCK_KEY_CHECK_COST));
+            }
+        }
+
         const auto nTime2{SteadyClock::now()};
         nTimePayload += nTime2 - nTime1;
         LogPrint(BCLog::BENCHMARK, "      - GetTxPayload: %.2fms [%.2fs]\n", Ticks<MillisecondsDouble>(nTime2 - nTime1),
@@ -1669,6 +1682,45 @@ static bool CheckPops(const std::vector<pqmn::CKeyEntry>& keys, pqmn::Anchor anc
         }
     }
     return true;
+}
+
+/** A lattice signature, by the size of its key; one of no known size at the highest cost */
+static int64_t AuthCheckCost(const pqmn::CAuth& auth)
+{
+    if (auth.IsNull()) return 0;
+    const auto role{pqmn::LatticeRoleOfPubKeySize(auth.pubKey.size())};
+    return *pqmn::KeyCheckCost(role.value_or(pqmn::Role::OWNER));
+}
+
+static int64_t EntriesCheckCost(const std::vector<pqmn::CKeyEntry>& keys)
+{
+    int64_t cost{0};
+    for (const auto& key : keys) {
+        cost += pqmn::KeyCheckCost(key.GetRole()).value_or(pqmn::KEY_CHECK_COST_BLS24_POP);
+    }
+    return cost;
+}
+
+int64_t PqKeyCheckCost(const CTransaction& tx)
+{
+    switch (tx.nType) {
+    case TRANSACTION_PROVIDER_REGISTER:
+        if (const auto ptx{GetTxPayload<CProRegTx>(tx)}) return EntriesCheckCost(ptx->pqKeys) + AuthCheckCost(ptx->pqMoveAuth);
+        break;
+    case TRANSACTION_PROVIDER_UPDATE_SERVICE:
+        if (const auto ptx{GetTxPayload<CProUpServTx>(tx)}) return AuthCheckCost(ptx->pqAuth);
+        break;
+    case TRANSACTION_PROVIDER_UPDATE_REGISTRAR:
+        if (const auto ptx{GetTxPayload<CProUpRegTx>(tx)}) return AuthCheckCost(ptx->pqAuth);
+        break;
+    case TRANSACTION_PROVIDER_UPDATE_REVOKE:
+        if (const auto ptx{GetTxPayload<CProUpRevTx>(tx)}) return AuthCheckCost(ptx->pqAuth);
+        break;
+    case TRANSACTION_PROVIDER_UPDATE_PQ:
+        if (const auto ptx{GetTxPayload<CProUpPqTx>(tx)}) return EntriesCheckCost(ptx->keys) + AuthCheckCost(ptx->pqAuth);
+        break;
+    }
+    return 0;
 }
 
 bool CheckPqProofs(const CTransaction& tx, const Consensus::Params& consensus_params, TxValidationState& state)

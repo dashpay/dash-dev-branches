@@ -5,9 +5,13 @@
 """The operator's key on BLS24-509, role 4 of a key entry: who sets it, that it is one masternode's,
 and that the owner's decisions remove what the operator's BLS12-381 key set."""
 
-from test_framework.address import address_to_scriptpubkey
-from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
+import base64
+
+from test_framework.address import address_to_scriptpubkey, key_to_p2pkh
+from test_framework.key import ECKey
+from test_framework.messages import COIN, CProRegTx, CTxOut, ser_string, tx_from_hex
 from test_framework.script import hash160
+from test_framework.wallet_util import bytes_to_wif
 from test_framework.pqmn import (
     pqai_args,
     ANCHOR_PROTX,
@@ -32,6 +36,10 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 
 V24_ACTIVATION_THRESHOLD = 200
 PQMN_HEIGHT = 300
+# The block's budget for key checks, in proofs of possession of BLS24-509 keys
+BLOCK_ROLE4_PROOFS = 100
+# A registration's section with one key entry, of role 4: count, entry (role, key, proof), no move
+SECTION_ROLE4_ONLY = 1 + (1 + 3 + 256 + 1 + 64) + 2
 
 
 class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
@@ -59,6 +67,8 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
         self.activate_by_name("v24")
         if node.getblockcount() < PQMN_HEIGHT:
             self.generate(node, PQMN_HEIGHT - node.getblockcount())
+        # (first, while no masternode is paid from the block's fees)
+        self.block_budget_of_key_checks(bank, wallet)
         fees = fund_fee_addresses(self, bank, wallet, 8)
         mn = PqMasternode(self, bank, wallet, 25001)
         other = PqMasternode(self, bank, wallet, 25002)
@@ -181,6 +191,52 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
             (self.registration_with_proof(bank, coin, free_operator, 26003, broken_proof=True), "bad-protx-pq-pop"),
         ):
             assert node.testmempoolaccept([raw])[0]["reject-reason"].startswith(reason)
+
+    def role4_registrations(self, wallet, collateral, collateral_wif, fee_addresses):
+        """Registrations of one external collateral, each with a key on BLS24-509 alone, as a miner
+        may put them in one block: each replaces the one before it"""
+        node = self.nodes[0]
+        raws = []
+        for fee in fee_addresses:
+            prepared = wallet.protx("register_prepare", collateral[0], collateral[1], [], wallet.getnewaddress(),
+                                    wallet.bls("generate")["public"], wallet.getnewaddress(), 0, wallet.getnewaddress(),
+                                    fee, {"operatorBls24": PqKey(node, ROLE_BLS24_OPERATOR).seed})
+            sig = base64.b64decode(wallet.signmessagewithprivkey(collateral_wif, prepared["signMessage"]))
+            tx = tx_from_hex(prepared["tx"])
+            payload = tx.vExtraPayload
+            split = len(payload) - SECTION_ROLE4_ONLY
+            assert_equal(payload[split - 1], 0)  # (the empty payload signature)
+            tx.vExtraPayload = payload[:split - 1] + ser_string(sig) + payload[split:]
+            for txin in tx.vin:
+                txin.scriptSig = b""
+            signed = wallet.signrawtransactionwithwallet(tx.serialize().hex())
+            assert signed["complete"]
+            raws.append(signed["hex"])
+        return raws
+
+    def block_budget_of_key_checks(self, bank, wallet):
+        self.log.info("A block asks for key checks up to its budget, as many as 100 proofs of BLS24-509 keys; one more "
+                      "makes it invalid")
+        node = self.nodes[0]
+        key = ECKey()
+        key.generate()
+        fees = [wallet.getnewaddress() for _ in range(BLOCK_ROLE4_PROOFS + 1)]
+        outputs = {address: 1 for address in fees}
+        outputs[key_to_p2pkh(key.get_pubkey().get_bytes())] = 1000
+        funding = bank.sendmany("", outputs)
+        self.bury(funding)
+        collateral = (funding, next(o["n"] for o in node.getrawtransaction(funding, 1)["vout"] if o["value"] == 1000))
+        raws = self.role4_registrations(wallet, collateral, bytes_to_wif(key.get_bytes()), fees)
+        # (the template then has the list the block of them all ends with, the last one's)
+        node.sendrawtransaction(raws[-1])
+        self.bump_mocktime(10 * 60 + 1)
+        tip = node.getbestblockhash()
+        assert_equal(node.submitblock(block_with(node, *raws)), "bad-blk-pq-key-checks")
+        assert_equal(node.getbestblockhash(), tip)
+        assert_equal(node.submitblock(block_with(node, *raws[1:])), None)
+        assert node.getbestblockhash() != tip
+        listed = [mn for mn in node.protx("list", "registered", True) if mn["collateralHash"] == collateral[0]]
+        assert_equal([mn["proTxHash"] for mn in listed], [tx_from_hex(raws[-1]).rehash()])
 
     @staticmethod
     def key_id(wallet, address):
