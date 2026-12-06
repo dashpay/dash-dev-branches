@@ -169,7 +169,14 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
     else if (msg_type == NetMsgType::MNGOVERNANCEOBJECT) {
         // MAKE SURE WE HAVE A VALID REFERENCE TO THE TIP BEFORE CONTINUING
         CGovernanceObject govobj;
-        vRecv >> GOVERNANCE_NETWORK(govobj);
+        // A signature of both operator keys is read on a chain that can have lattice keys, and is
+        // the malformed object it always was on one that cannot
+        vRecv >> (m_gov_manager.CanHaveLatticeSignatures() ? GOVERNANCE_NETWORK_LATTICE : GOVERNANCE_NETWORK)(govobj);
+        if (govobj.GetSignatureSize() > Governance::Object::MAX_SIGNATURE_SIZE && !m_gov_manager.AcceptsLatticeSignatures()) {
+            // Ahead of its time: nodes do not agree to the block about when the deployment is
+            // active, and the peer may be one block further
+            return;
+        }
 
         uint256 nHash = govobj.GetHash();
 
@@ -190,7 +197,10 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
 
         // An object that a masternode signed with a key on BLS24-509 (a trigger) costs a verification of that
         // curve to refuse, fifteen times one of BLS12-381, and the score lets a peer send five
-        const bool bls24_object{bls24::Enabled() && govobj.Object().vchSig.size() == CGovernanceVote::BLS24_SIG_SIZE &&
+        const size_t object_sig_size{govobj.Object().vchSig.size()};
+        const bool bls24_object{bls24::Enabled() &&
+                                (object_sig_size == CGovernanceVote::BLS24_SIG_SIZE ||
+                                 object_sig_size == CGovernanceVote::LATTICE_BLS24_OPERATOR_SIG_SIZE) &&
                                 m_gov_manager.IsBls24Active()};
         if (bls24_object && m_peer_manager->PeerDiscreditedBls24(peer.GetId())) {
             // One such object of this peer was refused; the others are learnt from another
@@ -216,15 +226,22 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
         // in CGovernanceVote scores the peer instead of falling through to
         // the outer log-only handler.
         try {
-            vRecv >> GOVERNANCE_NETWORK(vote);
+            vRecv >> (m_gov_manager.CanHaveLatticeSignatures() ? GOVERNANCE_NETWORK_LATTICE : GOVERNANCE_NETWORK)(vote);
         } catch (const std::ios_base::failure&) {
             m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
             return;
         }
-        if (vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE && !m_gov_manager.IsBls24Active()) {
+        if ((vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE ||
+             vote.GetSignatureSize() == CGovernanceVote::LATTICE_BLS24_OPERATOR_SIG_SIZE) &&
+            !m_gov_manager.IsBls24Active()) {
             // A signature of this size is one of an operator key on BLS24-509. Until the deployment is
             // active it is the malformed vote it is without the curve.
             m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
+            return;
+        }
+        if (vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE && !m_gov_manager.AcceptsLatticeSignatures()) {
+            // Ahead of its time on a chain that will have lattice keys: nodes do not agree to
+            // the block about when that is, and the peer may be one block further
             return;
         }
 

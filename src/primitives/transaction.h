@@ -42,6 +42,7 @@ enum {
     TRANSACTION_PROVIDER_UPDATE_SHARE = 11,
     TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR = 12,
     TRANSACTION_PROVIDER_UPDATE_BLS24_KEY = 17, // type17
+    TRANSACTION_PROVIDER_UPDATE_PQ = 19,
 };
 
 /** Size of the trailing payload fields holding the quorum signing info (requestedHeight,

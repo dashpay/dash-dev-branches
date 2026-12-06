@@ -79,7 +79,8 @@ public:
     }
 
     std::set<uint256> RemoveInvalidVotes(const CDeterministicMNList& tip_mn_list, bool bls24_signing,
-                                          const COutPoint& outpointMasternode, bool fProposal);
+                                          const COutPoint& outpointMasternode, bool fProposal,
+                                          CDeterministicMNManager* pq_keys = nullptr);
 
     SERIALIZE_METHODS(CGovernanceObjectVoteFile, obj)
     {

@@ -436,6 +436,11 @@ std::vector<QuorumMembers> BuildNewQuorumQuarterMembers(const Consensus::LLMQPar
                 if (allMns.IsMNPoSeBanned(mn->proTxHash)) {
                     continue;
                 }
+                // (pqmn) A masternode that may no longer be selected counts as used no more than
+                // a banned one does: it takes no new seat, and the quarter is filled without it
+                if (const auto current{allMns.GetMN(mn->proTxHash)}; current && current->pdmnState->pq.quorumExcluded) {
+                    continue;
+                }
                 try {
                     MnsUsedAtH.AddMN(mn);
                 } catch (const std::runtime_error& e) {

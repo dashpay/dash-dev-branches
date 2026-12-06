@@ -221,6 +221,16 @@ std::optional<Consensus::LLMQParams> CChainParams::GetLLMQ(Consensus::LLMQType l
     return std::nullopt;
 }
 
+//! Once the chain's quorum types are known: the selection height must not lie below pqai's activation
+static void CheckPQMNDeadlineDelay(const Consensus::Params& consensus)
+{
+    if (consensus.pqmn.deadlineDelayBlocks < consensus.PqmnQuorumLifeBlocks()) {
+        throw std::runtime_error(strprintf("pqmn: the deadline must lie at least %d blocks (the life of this chain's "
+                                           "longest-lived quorum) after pqai's activation",
+                                           consensus.PqmnQuorumLifeBlocks()));
+    }
+}
+
 /**
  * Main network on which people trade goods and services.
  */
@@ -390,6 +400,7 @@ public:
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_100_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_400_85;
+        CheckPQMNDeadlineDelay(consensus);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -627,6 +638,7 @@ public:
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_25_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_50_60;
+        CheckPQMNDeadlineDelay(consensus);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -694,6 +706,9 @@ public:
         consensus.nMasternodePaymentsIncreasePeriod = 10;
         consensus.nInstantSendConfirmationsRequired = 2;
         consensus.nInstantSendKeepLock = 6;
+        consensus.pqmn.deadlineDelayBlocks = 4000;
+        consensus.pqmn.mnauthGraceBlocks = 48;
+        consensus.pqmn.lockDelayBlocks = 8;
         consensus.nBudgetPaymentsStartBlock = 4100;
         consensus.nBudgetPaymentsCycleBlocks = 50;
         consensus.nBudgetPaymentsWindowBlocks = 10;
@@ -868,6 +883,7 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
+        CheckPQMNDeadlineDelay(consensus);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1040,6 +1056,9 @@ public:
         consensus.nMasternodePaymentsIncreasePeriod = 10;
         consensus.nInstantSendConfirmationsRequired = 2;
         consensus.nInstantSendKeepLock = 6;
+        consensus.pqmn.deadlineDelayBlocks = 1000;
+        consensus.pqmn.mnauthGraceBlocks = 48;
+        consensus.pqmn.lockDelayBlocks = 8;
         consensus.nBudgetPaymentsStartBlock = 1000;
         consensus.nBudgetPaymentsCycleBlocks = 50;
         consensus.nBudgetPaymentsWindowBlocks = 10;
@@ -1255,6 +1274,7 @@ public:
         UpdateLLMQInstantSendDIP0024(opts);
         ApplyBls24Options(opts.bls24);
         if (opts.checkpoint) checkpointData.mapCheckpoints.emplace(opts.checkpoint->first, opts.checkpoint->second);
+        CheckPQMNDeadlineDelay(consensus);
         // V20 features for CbTx (credit pool, CL) have no meaning without masternodes
         assert(consensus.V20Height >= consensus.DIP0003Height);
         // MN_RR reallocate part of reward to CreditPool which exits since V20

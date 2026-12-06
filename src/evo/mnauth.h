@@ -7,6 +7,7 @@
 
 #include <bls/bls.h>
 #include <msg_result.h>
+#include <pqmn/keys.h>
 
 #include <protocol.h>
 #include <serialize.h>
@@ -19,6 +20,7 @@ class CBlockIndex;
 class CConnman;
 class DataStream;
 class CDeterministicMNList;
+class CDeterministicMNManager;
 class CDeterministicMNListDiff;
 class CMasternodeMetaMan;
 class CMasternodeSync;
@@ -59,7 +61,8 @@ public:
     {
         READWRITE(obj.proRegTxHash, obj.sig);
         bool has_bls24{obj.sigBls24.IsValid()};
-        SER_READ(obj, has_bls24 = BLSTailIsBls24(s));
+        // The lattice signature of the operator may follow (CMNAuth::ProcessMessage reads it)
+        SER_READ(obj, has_bls24 = BLSTailIsBls24(s, pqmn::SigSerSizes(pqmn::Role::OPERATOR)));
         if (has_bls24) {
             READWRITE(BLSEncoded(const_cast<CBLSSignature&>(obj.sigBls24), BLSScheme::Bls24));
         }
@@ -74,8 +77,17 @@ public:
     [[nodiscard]] static MessageProcessingResult ProcessMessage(CNode& peer, ServiceFlags node_services, CConnman& connman, CMasternodeMetaMan& mn_metaman,
                                                                 const CActiveMasternodeManager* const mn_activeman, const CMasternodeSync& mn_sync,
                                                                 const CDeterministicMNList& tip_mn_list, bool bls24_signing, std::string_view msg_type,
-                                                                DataStream& vRecv);
+                                                                DataStream& vRecv, CDeterministicMNManager* pq_keys = nullptr);
     static void NotifyMasternodeListChanged(bool undo, const CDeterministicMNList& oldMNList, const CDeterministicMNListDiff& diff, CConnman& connman);
+
+    /** A verified masternode peer that authenticated with its BLS key alone, while the entry of
+     *  its masternode names an operator lattice key (it authenticated before the key was mined,
+     *  or in the blocks after it in which the BLS key is still enough), is dropped at a time
+     *  chosen at random within those blocks' worth of seconds, so that the connections of a
+     *  network whose masternodes register their keys together do not all close at once. The
+     *  masternode connects anew and authenticates with both keys; whoever had its identity by
+     *  the BLS key alone does not get it back once the key is asked for. Called periodically. */
+    static void DropBlsOnlyPeers(CConnman& connman, const CDeterministicMNList& tip_mn_list);
 };
 
 

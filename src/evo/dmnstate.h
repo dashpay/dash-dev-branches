@@ -13,6 +13,7 @@
 #include <netaddress.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <util/check.h>
 #include <util/helpers.h>
 
 #include <array>
@@ -100,6 +101,15 @@ public:
     uint16_t platformP2PPort{0};
     uint16_t platformHTTPPort{0};
 
+    //! Identifiers of the masternode's lattice keys and the destination its collateral is
+    //! locked to (DEPLOYMENT_PQAI). keyIDOwner and keyIDVoting stay what they were: they name
+    //! the masternode's owner and voter, and authorise nothing once the lattice key is set.
+    pqmn::CMnState pq;
+
+    //! Set in the stored nVersion of a state whose `pq` is not null, which then follows the
+    //! other fields. A state without it is stored as it always was.
+    static constexpr int PQMN_STATE_FLAG{1 << 18};
+
 public:
     CDeterministicMNState() = default;
     explicit CDeterministicMNState(const CProRegTx& proTx) :
@@ -117,6 +127,15 @@ public:
         platformP2PPort(proTx.platformP2PPort),
         platformHTTPPort(proTx.platformHTTPPort)
     {
+        for (const auto& key : proTx.pqKeys) {
+            if (key.GetRole() == pqmn::Role::BLS24_OPERATOR) {
+                pq.bls24OperatorKey = key.pubKey;
+                continue;
+            }
+            // the block that registers it sets the height; the registration's check refused a key of any other role
+            const bool held{pq.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/-1)};
+            Assume(held);
+        }
     }
     template <typename Stream>
     CDeterministicMNState(deserialize_type, Stream& s) { s >> *this; }
@@ -127,10 +146,11 @@ public:
 
     SERIALIZE_METHODS(CDeterministicMNState, obj)
     {
-        int stored_version{obj.nVersion};
-        SER_WRITE(obj, stored_version |= (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0));
+        int stored_version{0};
+        SER_WRITE(obj, stored_version = obj.nVersion | (obj.pq.IsNull() ? 0 : PQMN_STATE_FLAG) |
+                                        (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0));
         READWRITE(stored_version);
-        SER_READ(obj, obj.nVersion = stored_version & ~BLS24_KEY_FLAG);
+        SER_READ(obj, obj.nVersion = stored_version & ~(PQMN_STATE_FLAG | BLS24_KEY_FLAG));
         READWRITE(
             obj.nRegisteredHeight,
             obj.nLastPaidHeight,
@@ -165,6 +185,12 @@ public:
         } else {
             SER_READ(obj, obj.pubKeyOperatorBls24 = CBLSLazyPublicKey());
         }
+        if (stored_version & PQMN_STATE_FLAG) {
+            READWRITE(obj.pq);
+            if (obj.pq.IsNull()) throw std::ios_base::failure("lattice key flag set without data");
+        } else {
+            SER_READ(obj, obj.pq = pqmn::CMnState{});
+        }
     }
 
     void ResetOperatorFields()
@@ -172,6 +198,7 @@ public:
         nVersion = ProTxVersion::LegacyBLS;
         pubKeyOperator = CBLSLazyPublicKey();
         pubKeyOperatorBls24 = CBLSLazyPublicKey();
+        pq.ClearOperatorKey();
         netInfo = NetInfoInterface::MakeNetInfo(nVersion);
         scriptOperatorPayout = CScript();
         nRevocationReason = CProUpRevTx::REASON_NOT_SPECIFIED;
@@ -194,7 +221,7 @@ public:
     //! Whether quorums may draw this masternode: what a simplified list entry says as isValid, what selection
     //! takes, and what the share of keys on BLS24-509 is counted over, so that a light client counts what a node
     //! counts. A rule that excludes more masternodes from quorums belongs here and nowhere else.
-    bool IsQuorumSelectable() const { return !IsBanned(); }
+    bool IsQuorumSelectable() const { return !IsBanned() && !pq.quorumExcluded; }
     void Revive(int nRevivedHeight)
     {
         nPoSePenalty = 0;
@@ -250,6 +277,7 @@ public:
         Field_nEarlyPeriodBlocks = 0x200000,
         Field_nEarlyPenalty = 0x400000,
         Field_pubKeyOperatorBls24 = 0x800000,
+        Field_pq = 0x4000000,
     };
 
 private:
@@ -286,7 +314,8 @@ private:
         DMN_STATE_MEMBER(platformNodeID),
         DMN_STATE_MEMBER(platformP2PPort),
         DMN_STATE_MEMBER(platformHTTPPort),
-        DMN_STATE_MEMBER(pubKeyOperatorBls24)
+        DMN_STATE_MEMBER(pubKeyOperatorBls24),
+        DMN_STATE_MEMBER(pq)
     );
 #undef DMN_STATE_MEMBER
 
