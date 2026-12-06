@@ -382,6 +382,11 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
         cost = PQ_VALIDATION_COST_SLHDSA;
         sig_size_ok = sig_size == pqsig::SLHDSA_SIG_SIZE;
         break;
+    case pqsig::KEY_TYPE_MLDSA44:
+        pubkey_size = 1 + pqsig::MLDSA44_PUBKEY_SIZE;
+        cost = PQ_VALIDATION_COST_MLDSA44;
+        sig_size_ok = sig_size == pqsig::MLDSA44_SIG_SIZE;
+        break;
     case 0x00:
     case 0x04:
     case 0x06:
@@ -389,15 +394,6 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
         // Never assigned: these begin an uncompressed or hybrid secp256k1 key, and a
         // script using one by mistake must not become spendable by anyone.
         return set_error(serror, SCRIPT_ERR_PUBKEYTYPE);
-    case pqsig::KEY_TYPE_MLDSA44:
-        if (flags & SCRIPT_VERIFY_PQ_MLDSA) {
-            pubkey_size = 1 + pqsig::MLDSA44_PUBKEY_SIZE;
-            cost = PQ_VALIDATION_COST_MLDSA44;
-            sig_size_ok = sig_size == pqsig::MLDSA44_SIG_SIZE;
-            break;
-        }
-        // Where the chain has not taken the scheme up, its type is one of those below
-        [[fallthrough]];
     default:
         // Reserved for schemes added later: any signature passes.
         if (flags & SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ) {

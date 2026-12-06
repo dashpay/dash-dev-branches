@@ -1439,14 +1439,6 @@ public:
     CCheckQueue<CScriptCheck>& GetCheckQueue() { return m_script_check_queue; }
 
     /**
-     * The height from which ML-DSA-44 keys are a key type decides which blocks are valid, and
-     * no peer is told it. A data directory keeps the one its blocks were judged by; false,
-     * with what to do, if this node is started with another. Called when the block index is
-     * loaded.
-     */
-    bool CheckPQMlDsaHeightRecord(bilingual_str& error) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-
-    /**
      * Drop the tripwire marks of every block if they were made under another tripwire key or
      * deployment schedule than the ones in force. Called when the block index is loaded, before
      * anything reads a mark.

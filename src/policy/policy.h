@@ -116,7 +116,6 @@ static constexpr unsigned int STANDARD_SCRIPT_VERIFY_FLAGS{MANDATORY_SCRIPT_VERI
  */
 static constexpr unsigned int STANDARD_PQ_SCRIPT_VERIFY_FLAGS{STANDARD_SCRIPT_VERIFY_FLAGS |
                                                                 SCRIPT_VERIFY_PQ |
-                                                                SCRIPT_VERIFY_PQ_MLDSA |
                                                                 SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_PQ};
 
 /** The maximum serialized size of a standard witness that spends a post-quantum output:

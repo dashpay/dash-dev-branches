@@ -177,12 +177,6 @@ struct Params {
      *  through a retirement that comes before that height, and are frozen by it. With it, the
      *  first such payout reaches a Dash Platform that may not be able to parse it. */
     bool fPQMasternodePayoutsWithRetirement{false};
-    /** Height from which the key type of ML-DSA-44 is assigned in the leaves of post-quantum
-     *  outputs, where those are active. Below it, and on a chain that leaves it at
-     *  std::numeric_limits<int>::max(), a key of that type is one of a type that is not assigned:
-     *  any signature passes for it, and relay refuses it. A release can so carry the scheme
-     *  without a network having it, and a network can take it up later as a narrowing of its rules. */
-    int PQMlDsaHeight{std::numeric_limits<int>::max()};
     /** A compressed secp256k1 key that replaces the tripwire key, so that a devnet or a regtest can
      *  rehearse a break of ECDSA with a key whose private key is known. Empty everywhere else: the
      *  tripwire key is then the one nobody has the private key of. */

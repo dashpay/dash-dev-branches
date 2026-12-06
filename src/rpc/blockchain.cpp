@@ -1730,7 +1730,6 @@ RPCHelpMan getdeploymentinfo()
                 }},
                 {RPCResult::Type::OBJ, "pq_retirement", /*optional=*/true, "state of the retirement of ECDSA-only spending for the next block, where post-quantum outputs are scheduled (see getpqinfo)", {
                     {RPCResult::Type::BOOL, "active", "whether post-quantum outputs are active"},
-                    {RPCResult::Type::BOOL, "mldsa44", "whether ML-DSA-44 keys are a key type of post-quantum outputs"},
                     {RPCResult::Type::NUM, "grace", "blocks between the start of the retirement and its effect"},
                     {RPCResult::Type::NUM, "tripwire_height", /*optional=*/true, "height of the first block holding a tripwire proof"},
                     {RPCResult::Type::NUM, "lockdown_height", /*optional=*/true, "height from which the miner lockdown counts"},

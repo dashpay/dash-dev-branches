@@ -983,9 +983,8 @@ std::vector<pqsig::LeafSpend> PQScriptPubKeyMan::SpendableLeaves(const KeyId& id
         // through it now may not confirm before then.
         return {it->second.leaves[1]};
     }
-    if (id.first == PQAddressType::MLDSA && (m_avoid_mldsa || !m_chain_state.mldsa_active)) {
-        // The hash-based leaf is why the address has two. Where the chain has not taken ML-DSA
-        // up, a spend through the other leaf would not be relayed.
+    if (id.first == PQAddressType::MLDSA && m_avoid_mldsa) {
+        // The hash-based leaf is why the address has two
         return {it->second.leaves[1]};
     }
     return it->second.leaves;
@@ -1576,10 +1575,6 @@ std::vector<std::string> PQScriptPubKeyMan::Warnings() const
     }
     if (const std::string waiting{StatefulWaitingReason()}; !waiting.empty()) {
         out.push_back(strprintf("SHRINCS keys sign on the stateless path until this wallet has caught up with the chain (%s): it may not have seen every signature made with its keys.", waiting));
-    }
-    if (const auto mldsa{m_next_index.find(PQAddressType::MLDSA)}; m_chain_state.active && !m_chain_state.mldsa_active && mldsa != m_next_index.end() && mldsa->second > 0) {
-        out.push_back(strprintf("This wallet has given out addresses of the type mldsa (%u), and ML-DSA-44 keys are not a key type of post-quantum outputs on this chain now: nobody checks a signature in the ML-DSA leaf of such an address. The wallet spends from them through their SLH-DSA leaf, which shows nothing of the other. Whoever knows the ML-DSA leaf of an address, from a spend through it where the scheme was a key type, can have a miner take what is left there: give out none of these addresses, and move what is at them to an address of another type.",
-                                mldsa->second));
     }
     return out;
 }

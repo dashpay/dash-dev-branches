@@ -1668,17 +1668,6 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     TestWallet w{m_node.chain.get(), 7, true};
     const CTxDestination dest{w.NewAddress(PQAddressType::MLDSA)};
     BOOST_CHECK(!w.Info(dest).state_next);
-    // On a chain that has not taken ML-DSA-44 up, a spend through that leaf would not be
-    // relayed: the wallet spends through the other
-    {
-        Spend without_the_scheme{w.man, dest};
-        BOOST_CHECK(without_the_scheme.Verifies());
-        BOOST_CHECK_EQUAL(without_the_scheme.SignatureSizes().at(0), pqsig::SLHDSA_SIG_SIZE + 1);
-    }
-    PQChainState with_the_scheme;
-    with_the_scheme.active = true;
-    with_the_scheme.mldsa_active = true;
-    w.man.SetChainState(with_the_scheme);
     const auto provider{w.man.GetSolvingProvider(GetScriptForDestination(dest))};
     BOOST_REQUIRE(provider);
     std::vector<pqsig::LeafSpend> leaves;

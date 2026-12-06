@@ -73,7 +73,6 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
 
     state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache);
     if (!state.pq_active) return state;
-    state.mldsa_active = pindexPrev->nHeight + 1 >= params.PQMlDsaHeight;
     const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ)};
 
     for (const CBlockIndex* marked : tripwire_blocks) {
@@ -117,7 +116,6 @@ uint256 TripwireMarkParamsHash(const Consensus::Params& params)
                << deployment.nFalloffCoeff << deployment.useEHF;
     }
     hasher << params.nPQRetirementGrace << params.PQMasternodePayoutHeight << params.fPQMasternodePayoutsWithRetirement;
-    hasher << params.PQMlDsaHeight;
     return hasher.GetSHA256();
 }
 
@@ -125,14 +123,13 @@ unsigned int ScriptFlagsFor(const RetirementState& state)
 {
     unsigned int flags{SCRIPT_VERIFY_NONE};
     if (state.pq_active) flags |= SCRIPT_VERIFY_PQ;
-    if (state.mldsa_active) flags |= SCRIPT_VERIFY_PQ_MLDSA;
     if (state.ecdsa_retired) flags |= SCRIPT_VERIFY_ECDSA_RETIRED;
     return flags;
 }
 
 unsigned int PQScriptFlagsMask()
 {
-    return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_PQ_MLDSA | SCRIPT_VERIFY_ECDSA_RETIRED;
+    return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_ECDSA_RETIRED;
 }
 
 bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header, int64_t now)

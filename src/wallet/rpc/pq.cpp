@@ -70,10 +70,6 @@ RPCHelpMan pqgetnewaddress()
     if (!pwallet->GetPQChainState().active) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum outputs are not active on this chain");
     }
-    if (type == PQAddressType::MLDSA && !pwallet->GetPQChainState().mldsa_active) {
-        // Until the chain takes the scheme up, anyone could spend through the ML-DSA leaf of such an address
-        throw JSONRPCError(RPC_WALLET_ERROR, "ML-DSA-44 is not a key type of post-quantum outputs on this chain");
-    }
     const auto dest = man.GetNewPQDestination(type);
     if (!dest) throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, util::ErrorString(dest).original);
     pwallet->SetAddressBook(*dest, label, AddressPurpose::RECEIVE);
