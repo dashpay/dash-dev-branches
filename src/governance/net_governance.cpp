@@ -200,12 +200,9 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
         if (WITH_LOCK(::cs_main, return m_gov_manager.ProcessObject(peer.GetLogString(), nHash, govobj))) {
             WITH_LOCK(::cs_main, m_peer_manager->PeerForgetObjectRequest(CInv{MSG_GOVERNANCE_OBJECT, nHash}));
         } else {
-            // apply node's ban score, except for an object of a masternode that has no key that signs for its operator:
-            // its sender may be a block behind
-            const auto signer{m_gov_manager.GetMNManager().GetListAtChainTip().GetMNByCollateral(govobj.GetMasternodeOutpoint())};
-            if (signer == nullptr || signer->pdmnState->OperatorSigningKey(m_gov_manager.IsBls24SigningAtTip()) != nullptr) {
-                m_peer_manager->PeerMisbehaving(peer.GetId(), 20);
-            }
+            // apply node's ban score, except where the object was refused only because its masternode has no key
+            // that signs for its operator: its sender may be a block behind
+            if (!govobj.HasNoOperatorKey()) m_peer_manager->PeerMisbehaving(peer.GetId(), 20);
             // Only where a verification on the curve was paid for: an object that is refused for anything else
             // (a masternode this node does not know yet, a rate, its data) says nothing that the next one would cost
             if (bls24_object && govobj.SignatureRefused()) m_peer_manager->PeerDiscreditBls24(peer.GetId());

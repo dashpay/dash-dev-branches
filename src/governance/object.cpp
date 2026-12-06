@@ -751,6 +751,7 @@ bool CGovernanceObject::IsValidLocally(const CDeterministicMNList& tip_mn_list, 
 
         // Check that we have a valid MN signature
         const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(chainman.Bls24SigningAtTip())};
+        m_no_operator_key = operator_key == nullptr;
         if (operator_key == nullptr || !CheckSignature(*operator_key)) {
             strError = "Invalid masternode signature for: " + strOutpoint +
                        ", pubkey = " + dmn->pdmnState->OperatorKey().ToString();

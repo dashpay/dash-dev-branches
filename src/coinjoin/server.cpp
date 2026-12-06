@@ -464,18 +464,22 @@ void CCoinJoinServer::CommitFinalTransaction(int session_id)
 
     LogPrint(BCLog::COINJOIN, "CCoinJoinServer::CommitFinalTransaction -- CREATING DSTX\n");
 
-    // create and sign masternode dstx transaction
-    if (!m_dstxman.GetDSTX(hashTx)) {
+    // create and sign masternode dstx transaction. A masternode that has no key that signs for its operator relays
+    // the transaction as any other: a dstx of it would be taken by nobody
+    if (!m_mn_activeman.SignsForOperator(m_chainman.Bls24SigningAtTip())) {
+        m_peer_manager->PeerRelayTransaction(hashTx);
+    } else if (!m_dstxman.GetDSTX(hashTx)) {
         CCoinJoinBroadcastTx dstxNew(finalTransaction, m_mn_activeman.GetOutPoint(), m_mn_activeman.GetProTxHash(),
                                      NodeClock::now());
         dstxNew.vchSig = m_mn_activeman.SignBasic(dstxNew.GetSignatureHash());
         m_dstxman.AddDSTX(dstxNew);
     }
 
-    LogPrint(BCLog::COINJOIN, "CCoinJoinServer::CommitFinalTransaction -- TRANSMITTING DSTX\n");
-
-    CInv inv(MSG_DSTX, hashTx);
-    m_peer_manager->PeerRelayInv(inv);
+    if (m_dstxman.GetDSTX(hashTx)) {
+        LogPrint(BCLog::COINJOIN, "CCoinJoinServer::CommitFinalTransaction -- TRANSMITTING DSTX\n");
+        CInv inv(MSG_DSTX, hashTx);
+        m_peer_manager->PeerRelayInv(inv);
+    }
 
     // Tell the clients it was successful
     RelayCompletedTransaction(session_id, participants, MSG_SUCCESS);
@@ -735,9 +739,18 @@ void CCoinJoinServer::CheckForCompleteQueue()
 
     int session_denom;
     size_t participants;
+    // Evaluated before taking cs_coinjoin, as the other checks of the chain in this file
+    const bool signs{m_mn_activeman.SignsForOperator(m_chainman.Bls24SigningAtTip())};
     {
         LOCK(cs_coinjoin);
         if (nState != POOL_STATE_QUEUE || !IsSessionReady()) return;
+        if (!signs) {
+            // Accepted before the quorums on BLS24-509 sign, by a masternode that has no key on that curve: its ready
+            // queue would be taken by nobody. Ended without charging anyone, who did nothing wrong
+            LogPrint(BCLog::COINJOIN, "CCoinJoinServer::CheckForCompleteQueue -- no key that signs for the operator, ending the session\n");
+            SetNull();
+            return;
+        }
 
         SetState(POOL_STATE_ACCEPTING_ENTRIES);
         session_denom = nSessionDenom;

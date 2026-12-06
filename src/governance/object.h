@@ -153,6 +153,8 @@ private:
 
     /// CheckSignature verified the signature and it is not the masternode's (not copied with the object)
     mutable std::atomic<bool> m_signature_refused{false};
+    /// IsValidLocally found that the masternode that signed has no key that signs for its operator
+    mutable std::atomic<bool> m_no_operator_key{false};
 
     /// is valid by blockchain
     bool fCachedLocalValidity{false};
@@ -235,6 +237,9 @@ public:
     //! Whether a call of CheckSignature on this instance found the signature wrong: what a caller that only
     //! learns "not valid" needs to tell a verification that was paid for from a check that needed none
     bool SignatureRefused() const { return m_signature_refused; }
+    //! Whether IsValidLocally refused it only because its masternode has no key that signs for its operator
+    //! (CDeterministicMNState::OperatorSigningKey): what such a masternode sends, and nothing its sender is scored for
+    bool HasNoOperatorKey() const { return m_no_operator_key; }
     uint256 GetSignatureHash() const;
 
     // CORE OBJECT FUNCTIONS
