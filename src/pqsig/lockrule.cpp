@@ -14,6 +14,7 @@
 #include <pqsig/retirement.h>
 #include <saltedhasher.h>
 #include <script/solver.h>
+#include <util/check.h>
 #include <validation.h>
 
 namespace pqsig {
@@ -39,8 +40,9 @@ std::optional<int> CycleInChain(const llmq::CQuorum& quorum, const CBlockIndex* 
 struct RetirementView final : instantsend::ForgetView {
     RetirementState state;
     std::optional<int> chainlocked_height;
-    //! The heights of the cycle blocks of the active chain, by hash
+    //! The heights of the cycle blocks of the active chain from `retirement_height - grace` on, by hash
     Uint256HashMap<int> cycles;
+    //! (LockBinds reads nPQRetirementGrace alone)
     Consensus::Params params;
     uint256 signing_state;
 
@@ -69,7 +71,7 @@ bool RetirementLockRule::Admits(uint32_t epoch) const { return epoch == instants
 bool RetirementLockRule::Binds(const instantsend::InstantSendLock& lock, const CBlockIndex* pindexPrev) const
 {
     AssertLockHeld(::cs_main);
-    return pindexPrev == nullptr || ISLockBindsBlockAfter(lock, pindexPrev, m_chainman);
+    return pindexPrev == nullptr || ISLockBindsBlockAfter(lock, pindexPrev, Chainman());
 }
 
 std::vector<instantsend::EpochCandidate> RetirementLockRule::SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const
@@ -78,7 +80,7 @@ std::vector<instantsend::EpochCandidate> RetirementLockRule::SignEpochs(const CT
     if (tip == nullptr) return {};
     RetirementState state;
     try {
-        state = GetPQRetirementState(tip, m_chainman);
+        state = GetPQRetirementState(tip, Chainman());
     } catch (const evo::LocalStateError&) {
         return {};
     } catch (const EvoDbMissingStateError&) {
@@ -104,7 +106,7 @@ bool RetirementLockRule::QuorumMaySign(uint32_t epoch, const llmq::CQuorum& quor
     if (tip == nullptr) return true;
     RetirementState state;
     try {
-        state = GetPQRetirementState(tip, m_chainman);
+        state = GetPQRetirementState(tip, Chainman());
     } catch (const evo::LocalStateError&) {
         return true;
     } catch (const EvoDbMissingStateError&) {
@@ -121,12 +123,13 @@ std::unique_ptr<const instantsend::ForgetView> RetirementLockRule::MakeView(cons
 {
     AssertLockHeld(::cs_main);
     auto view{std::make_unique<RetirementView>()};
-    view->params = m_chainman.GetConsensus();
+    view->params.nPQRetirementGrace = Chainman().GetConsensus().nPQRetirementGrace;
     if (tip == nullptr) return view;
     try {
-        view->state = GetPQRetirementState(tip, m_chainman);
+        view->state = GetPQRetirementState(tip, Chainman());
     } catch (const evo::LocalStateError&) {
-        // (a snapshot chain state below its base: nothing is forgotten, every lock binds)
+        // (a snapshot chain state below its base, which no active tip is: the view then says
+        // nothing is forgotten and every lock binds, and Binds, which would throw, is not asked)
         return view;
     } catch (const EvoDbMissingStateError&) {
         return view;
@@ -141,9 +144,9 @@ std::unique_ptr<const instantsend::ForgetView> RetirementLockRule::MakeView(cons
         view->cycles.emplace(tip->GetAncestor(h)->GetBlockHash(), h);
     }
     // What a masternode may sign changes with every block until the quorums of the newer cycles
-    // hold the rotation, two cycles past the retirement and its ChainLock; then it stays
+    // hold the rotation, two cycles past the retirement; then only with the ChainLock over it
     const bool chainlock_covers_retirement{LockForgotten(view->state, instantsend::EPOCH_DEVELOP, view->chainlocked_height)};
-    const bool settled{chainlock_covers_retirement && tip->nHeight >= *view->state.retirement_height + 2 * dkg_interval};
+    const bool settled{tip->nHeight >= *view->state.retirement_height + 2 * dkg_interval};
     HashWriter hw{};
     hw << view->state.ecdsa_retired << chainlock_covers_retirement << settled;
     if (!settled) hw << tip->GetBlockHash();
@@ -151,7 +154,9 @@ std::unique_ptr<const instantsend::ForgetView> RetirementLockRule::MakeView(cons
     return view;
 }
 
-void RegisterLockRule(llmq::CInstantSendManager& isman, const ChainstateManager& chainman)
+const ChainstateManager& RetirementLockRule::Chainman() const { return *Assert(m_chainman); }
+
+void RegisterLockRule(llmq::CInstantSendManager& isman, const std::unique_ptr<ChainstateManager>& chainman)
 {
     const auto rule{std::make_shared<RetirementLockRule>(chainman)};
     isman.Rules().Register(rule, rule);

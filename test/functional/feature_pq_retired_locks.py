@@ -128,6 +128,13 @@ class PQRetiredLocksTest(DashTestFramework):
 
     def at_most_one_locked(self, pair):
         """No node holds locks for both spends of a coin, and the nodes that hold one hold the same"""
+        # (first the time a lock takes: three of the four masternodes must vote for one spend, so
+        # votes split two and two lock neither)
+        try:
+            self.wait_until(lambda: any(self.has_lock(n, txid) for n in self.others() for txid in pair), timeout=15)
+        except AssertionError:
+            self.log.debug(f"neither of {pair} is locked")
+
         def settled():
             held = [tuple(self.has_lock(n, txid) for txid in pair) for n in self.others()]
             assert all(not (a and b) for a, b in held), held
@@ -325,6 +332,8 @@ class PQRetiredLocksTest(DashTestFramework):
         assert not self.has_lock(restarted, ecdsa_only)
         for pair in (early_pair, late_pair):
             self.at_most_one_locked(pair)
+        # (the races locked something: they would pass without signing at all otherwise)
+        assert any(self.has_lock(node, txid) for txid in early_pair + late_pair)
 
         self.log.info("A node that holds a payment's older lock takes its newer lock beside it as it comes, before any ChainLock over the retirement")
         for height in range(late.getblockcount() + 1, node.getblockcount() + 1):

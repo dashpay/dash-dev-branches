@@ -7,6 +7,8 @@
 
 #include <instantsend/epochs.h>
 
+#include <memory>
+
 class ChainstateManager;
 namespace llmq {
 class CInstantSendManager;
@@ -28,7 +30,8 @@ namespace pqsig {
 class RetirementLockRule final : public instantsend::LockEpochRule, public instantsend::ForgetRule
 {
 public:
-    explicit RetirementLockRule(const ChainstateManager& chainman) : m_chainman{chainman} {}
+    //! (the node's manager, whichever it is when asked: a test may make it anew)
+    explicit RetirementLockRule(const std::unique_ptr<ChainstateManager>& chainman) : m_chainman{chainman} {}
 
     bool CanGiveEpochs() const override;
     bool Admits(uint32_t epoch) const override;
@@ -42,11 +45,12 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 private:
-    const ChainstateManager& m_chainman;
+    const ChainstateManager& Chainman() const;
+    const std::unique_ptr<ChainstateManager>& m_chainman;
 };
 
 /** Registers the rule with the InstantSend manager, before it processes any lock */
-void RegisterLockRule(llmq::CInstantSendManager& isman, const ChainstateManager& chainman);
+void RegisterLockRule(llmq::CInstantSendManager& isman, const std::unique_ptr<ChainstateManager>& chainman);
 } // namespace pqsig
 
 #endif // BITCOIN_PQSIG_LOCKRULE_H

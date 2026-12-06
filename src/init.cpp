@@ -2086,7 +2086,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
         node.chainman = std::make_unique<ChainstateManager>(node.kernel->interrupt, chainman_opts, blockman_opts);
         ChainstateManager& chainman = *node.chainman;
-        if (node.isman) pqsig::RegisterLockRule(*node.isman, chainman);
+        if (node.isman) pqsig::RegisterLockRule(*node.isman, node.chainman);
 
         node::ChainstateLoadOptions options;
         options.chainlocks = Assert(node.chainlocks.get());
