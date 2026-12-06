@@ -972,6 +972,44 @@ class AddressIndexTest(BitcoinTestFramework):
         assert_equal([(d["txid"], d["satoshis"], d["height"]) for d in fresh.getaddressdeltas(waiting_address)],
                      [(waiting["txid"], 4 * COIN, activation), (waiting_spend, -4 * COIN, activation)])
 
+        self.log.info("Nor where the outputs activate by signals, which a node lacks for blocks lost in a kill")
+        # Regtest schedules them so by default. From v20 on, the activation at a block reads the signals kept for its
+        # parent, and a node keeps none for a block it connected after the chain state was last written
+        for _ in range(2):
+            initialize_datadir(self.options.tmpdir, len(self.nodes), self.chain)
+            self.add_nodes(1)
+        miner_index, signalled_index = len(self.nodes) - 2, len(self.nodes) - 1
+        miner, signalled = self.nodes[miner_index], self.nodes[signalled_index]
+        for i in (miner_index, signalled_index):
+            self.start_node(i, ["-addressindex"])
+        paid = miner.get_deterministic_priv_key().address
+        self.generatetoaddress(miner, 440, paid, sync_fun=self.no_op)
+        assert_equal(miner.getdeploymentinfo()["deployments"]["v20"]["active"], True)
+        self.connect_nodes(miner_index, signalled_index)
+        self.sync_blocks([miner, signalled])
+        self.disconnect_nodes(miner_index, signalled_index)
+        new_blocks = self.generatetoaddress(miner, 2, paid, sync_fun=self.no_op)
+        for block in new_blocks:
+            signalled.submitheader(miner.getblockheader(block, False))
+        signalled.gettxoutsetinfo()
+        for block in new_blocks:
+            signalled.submitblock(miner.getblock(block, 0))
+        self.wait_index_synced(signalled)
+        signalled.kill_process()
+        # Under another schedule by signals (regtest's own with another timeout) nothing can tell whether the outputs
+        # were active at the lost blocks
+        signalled.assert_start_raises_init_error(["-addressindex", "-vbparams=pqai2:0:9999999998:0:250:200:150:5:1"],
+                                                 PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(signalled_index, ["-addressindex"])
+        # (the precondition: the headers are known, the blocks and their signals were lost)
+        assert_equal(signalled.getblockcount(), 440)
+        assert_equal(signalled.getblockheader(new_blocks[-1])["height"], 442)
+        self.connect_nodes(miner_index, signalled_index)
+        self.sync_blocks([miner, signalled])
+        self.wait_index_synced(signalled)
+        assert_equal(signalled.getindexinfo()["addressindex"], {"synced": True, "best_block_height": 442})
+        assert_equal(self.answers(signalled, [paid], mempool=False), self.answers(miner, [paid], mempool=False))
+
 
 if __name__ == '__main__':
     AddressIndexTest().main()

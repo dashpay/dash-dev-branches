@@ -189,7 +189,11 @@ bool AddressIndex::CustomAppend(const interfaces::BlockInfo& block)
 
     std::vector<CAddressIndexEntry> addressIndex;
     std::vector<CAddressUnspentIndexEntry> addressUnspentIndex;
-    const PQIndexHeight pq_height{PQOutputsActiveSince(pindex->pprev, m_chainstate->m_chainman)};
+    PQIndexHeight pq_height;
+    if (!PQActiveSinceFor(pindex, pq_height)) {
+        LogError("%s: Post-quantum activation unknown for block %s\n", __func__, block.hash.ToString());
+        return false;
+    }
 
     // Process each non-coinbase transaction
     // blockundo.vtxundo[i] corresponds to block.vtx[i+1] (coinbase is skipped in undo data)
@@ -275,7 +279,7 @@ bool AddressIndex::CustomAppend(const interfaces::BlockInfo& block)
                                          CAddressUnspentValue(out.nValue, out.scriptPubKey, block.height));
     }
 
-    return m_db->WriteBatch(addressIndex, addressUnspentIndex, PQTipAt(pindex));
+    return m_db->WriteBatch(addressIndex, addressUnspentIndex, PQTipAt(pindex, pq_height));
 }
 
 bool AddressIndex::CustomRewind(const interfaces::BlockKey& current_tip, const interfaces::BlockKey& new_tip)
@@ -303,7 +307,12 @@ bool AddressIndex::CustomRewind(const interfaces::BlockKey& current_tip, const i
 
         std::vector<CAddressIndexEntry> addressIndex;
         std::vector<CAddressUnspentIndexEntry> addressUnspentIndex;
-        const PQIndexHeight pq_height{PQOutputsActiveSince(pindex->pprev, m_chainstate->m_chainman)};
+        PQIndexHeight pq_height;
+        if (!PQActiveSinceFor(pindex, pq_height)) {
+            LogError("%s: Post-quantum activation unknown for block %s during rewind\n", "CustomRewind",
+                     pindex->GetBlockHash().ToString());
+            return false;
+        }
 
         // Process transactions in reverse to undo them (matching DisconnectBlock order).
         // This is critical: for intra-block spends (tx1 creates output, tx2 spends it),

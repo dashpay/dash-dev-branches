@@ -80,7 +80,11 @@ bool SpentIndex::CustomAppend(const interfaces::BlockInfo& block)
     }
 
     std::vector<CSpentIndexEntry> entries;
-    const PQIndexHeight pq_height{PQOutputsActiveSince(pindex->pprev, m_chainstate->m_chainman)};
+    PQIndexHeight pq_height;
+    if (!PQActiveSinceFor(pindex, pq_height)) {
+        LogError("%s: Post-quantum activation unknown for block %s\n", __func__, block.hash.ToString());
+        return false;
+    }
 
     // Process each non-coinbase transaction
     // blockundo.vtxundo[i] corresponds to block.vtx[i+1] (coinbase is skipped in undo data)
@@ -118,7 +122,7 @@ bool SpentIndex::CustomAppend(const interfaces::BlockInfo& block)
         }
     }
 
-    return m_db->WriteBatch(entries, PQTipAt(pindex));
+    return m_db->WriteBatch(entries, PQTipAt(pindex, pq_height));
 }
 
 bool SpentIndex::CustomRewind(const interfaces::BlockKey& current_tip, const interfaces::BlockKey& new_tip)

@@ -186,9 +186,15 @@ protected:
     /// those blocks then lack the post-quantum address.)
     virtual bool TracksPQTip() const { return false; }
 
-    /// What a TracksPQTip() index records when its entries end at block. Nothing on a chain that does not schedule
-    /// post-quantum outputs.
-    std::optional<PQTip> PQTipAt(const CBlockIndex* block) const;
+    /// For a TracksPQTip() index that files block or takes it back: PQOutputsActiveSince() for it. Where the node lacks
+    /// the EHF signals that decide it (it keeps none for a block connected after the chain state was last written and
+    /// lost in a kill), the recorded end of the entries says, if block is on its chain: CheckPQTip() has made sure the
+    /// record holds for the schedule of this start. False if neither can tell.
+    [[nodiscard]] bool PQActiveSinceFor(const CBlockIndex* block, std::optional<int>& active_since) const;
+
+    /// What a TracksPQTip() index records when its entries end at block, whose outputs are active since active_since.
+    /// Nothing on a chain that does not schedule post-quantum outputs.
+    std::optional<PQTip> PQTipAt(const CBlockIndex* block, std::optional<int> active_since) const;
 
     virtual DB& GetDB() const = 0;
 
