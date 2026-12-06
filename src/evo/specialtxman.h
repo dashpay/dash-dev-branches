@@ -14,6 +14,7 @@
 #include <sync.h>
 #include <threadsafety.h>
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -65,8 +66,9 @@ struct SpecialTxRules {
     BLSScheme bls_scheme{BLSScheme::Basic};
     //! Masternode payout and collateral scripts may be post-quantum outputs
     bool pq_mn_payouts{false};
-    //! ECDSA is retired: a provider transaction authorised by an ECDSA signature alone is invalid
-    bool ecdsa_retired{false};
+    //! The ECDSA freeze is active: a provider transaction authorised by an ECDSA signature or a
+    //! BLS operator signature alone is invalid
+    bool ecdsa_frozen{false};
 };
 
 /** The ChainLock a block's coinbase certifies, as far as this node can tell. */
@@ -129,6 +131,8 @@ public:
     bool CheckSpecialTx(const CTransaction& tx, const CBlockIndex* pindexPrev, SpecialTxRules rules,
                         const CCoinsViewCache& view, bool check_sigs, TxValidationState& state)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** For the block after pindexPrev: which inputs the ECDSA freeze exempts, empty where none is (pqsig/rules.h) */
+    [[nodiscard]] std::function<bool(const COutPoint&)> EcdsaFreezeExemptFilter(gsl::not_null<const CBlockIndex*> pindexPrev) const;
     bool ProcessSpecialTxsInBlock(Chainstate& chainstate, const CChain& chain, const CBlock& block,
                                   const CBlockIndex* pindex, SpecialTxRules rules, const CCoinsViewCache& view,
                                   CAmount blockSubsidy, bool fJustCheck, bool fCheckCbTxMerkleRoots,

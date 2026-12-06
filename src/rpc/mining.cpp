@@ -33,7 +33,7 @@
 #include <node/context.h>
 #include <node/miner.h>
 #include <pow.h>
-#include <pqsig/retirement.h>
+#include <pqsig/rules.h>
 #include <rpc/blockchain.h>
 #include <rpc/mining.h>
 #include <rpc/server.h>

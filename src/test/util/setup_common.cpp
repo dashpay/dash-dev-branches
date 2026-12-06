@@ -48,7 +48,6 @@
 #include <policy/fees_args.h>
 #include <policy/settings.h>
 #include <pow.h>
-#include <pqsig/lockrule.h>
 #include <random.h>
 #include <rpc/blockchain.h>
 #include <rpc/register.h>
@@ -348,7 +347,6 @@ ChainTestingSetup::ChainTestingSetup(const ChainType chainType, const std::vecto
         .notifications = chainman_opts.notifications,
     };
     m_node.chainman = std::make_unique<ChainstateManager>(m_node.kernel->interrupt, chainman_opts, blockman_opts);
-    if (m_node.isman) pqsig::RegisterLockRule(*m_node.isman, m_node.chainman);
     m_node.chainman->m_blockman.m_block_tree_db = std::make_unique<BlockTreeDB>(DBParams{
         .path = m_args.GetDataDirNet() / "blocks" / "index",
         .cache_bytes = static_cast<size_t>(m_cache_sizes.block_tree_db),
@@ -446,7 +444,6 @@ void ChainTestingSetup::LoadVerifyActivateChainstate()
         m_node.llmq_ctx.reset();
         m_node.isman.reset();
         m_node.isman = std::make_unique<llmq::CInstantSendManager>(*m_node.sporkman, util::DbWrapperParams{.path = m_node.args->GetDataDirNet(), .memory = m_dash_dbs_in_memory, .wipe = true});
-        pqsig::RegisterLockRule(*m_node.isman, m_node.chainman);
         m_node.mempool = std::make_unique<CTxMemPool>(MemPoolOptionsForTest(m_node));
         m_node.clhandler = std::make_unique<chainlock::ChainlockHandler>(*m_node.chainlocks, chainman, *m_node.mempool, *m_node.mn_sync);
         MakeDashChainContexts(/*llmq_dbs_wipe=*/true);

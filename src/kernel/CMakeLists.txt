@@ -96,7 +96,7 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../pow.cpp
   ../pqsig/pqscript.cpp
   ../pqsig/pqsig.cpp
-  ../pqsig/retirement.cpp
+  ../pqsig/rules.cpp
   ../pqsig/shrincs.cpp
   ../primitives/block.cpp
   ../primitives/transaction.cpp

@@ -2,11 +2,11 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Masternodes with post-quantum scripts, before and after the retirement of ECDSA.
+"""Masternodes with post-quantum scripts, before and after the ECDSA freeze.
 
 Masternode payout and collateral scripts may be post-quantum outputs from a
-height of their own. After ECDSA is retired, the registered set changes only
-through transactions whose inputs authorise the change: a provider
+height of their own. Once the freeze is active, the registered set changes
+only through transactions whose inputs authorise the change: a provider
 transaction that an owner's ECDSA key or an operator's BLS key authorises
 is refused. The options that set these parameters are for regtest and
 devnet only.
@@ -14,16 +14,15 @@ devnet only.
 
 from decimal import Decimal
 
-from test_framework.key import ECKey
-from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
-from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
-from test_framework.script_util import key_to_p2pkh_script
+from test_framework.blocktools import TIME_GENESIS_BLOCK
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
 WINDOW = 10
-GRACE = 12
 MN_PAYOUT_HEIGHT = 460
+# The freeze starts once the clock is moved past its start time, and is active from its height
+FREEZE_START = TIME_GENESIS_BLOCK + 199 * 156 + 10_000_000
+FREEZE_HEIGHT = 600
 PQ_BIT = 1 << 17
 
 
@@ -33,13 +32,12 @@ class PQProviderTxsTest(BitcoinTestFramework):
 
     def set_test_params(self):
         self.num_nodes = 2
-        self.tripwire_key = ECKey()
-        self.tripwire_key.generate()
+        # (payouts open at their own height alone)
         self.pq_args = [
             f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
-            f"-pqretirementgrace={GRACE}",
+            f"-vbparams=ecdsa_freeze:{FREEZE_START}:9999999999:{FREEZE_HEIGHT}:{WINDOW}:8:8:5:0",
             f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}",
-            f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
+            "-pqmnpayoutswithfreeze=0",
         ]
         self.extra_args = [self.pq_args, self.pq_args]
 
@@ -60,28 +58,6 @@ class PQProviderTxsTest(BitcoinTestFramework):
         return node.protx("register_fund", collateral_address, [f"127.0.0.1:{port}"], owner, bls["public"],
                           owner, 0, payout, fund_address), bls
 
-    def fund_tripwire(self):
-        """A bounty at the tripwire key: whoever can forge an ECDSA signature for it proves so by spending it"""
-        node = self.nodes[0]
-        script = key_to_p2pkh_script(self.tripwire_key.get_pubkey().get_bytes())
-        funding = CTransaction()
-        funding.nVersion = 2
-        funding.vout = [CTxOut(5 * COIN, script)]
-        funded = node.signrawtransactionwithwallet(node.fundrawtransaction(funding.serialize().hex())["hex"])["hex"]
-        txid = node.sendrawtransaction(funded)
-        return txid, next(o["n"] for o in node.decoderawtransaction(funded)["vout"] if o["scriptPubKey"]["hex"] == script.hex())
-
-    def spend_tripwire(self, bounty):
-        script = key_to_p2pkh_script(self.tripwire_key.get_pubkey().get_bytes())
-        claim = CTransaction()
-        claim.nVersion = 2
-        claim.vin = [CTxIn(COutPoint(int(bounty[0], 16), bounty[1]))]
-        claim.vout = [CTxOut(5 * COIN - 10000, script)]
-        sighash, err = LegacySignatureHash(script, claim, 0, SIGHASH_ALL)
-        assert err is None
-        claim.vin[0].scriptSig = CScript([self.tripwire_key.sign_ecdsa(sighash) + bytes([SIGHASH_ALL]), self.tripwire_key.get_pubkey().get_bytes()])
-        return self.nodes[0].sendrawtransaction(claim.serialize().hex())
-
     def run_test(self):
         node, other_node = self.nodes
 
@@ -92,7 +68,6 @@ class PQProviderTxsTest(BitcoinTestFramework):
         self.generate(node, 430 - node.getblockcount())
         assert_equal(node.getpqinfo()["active"], True)
         assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["active"], True)
-        bounty = self.fund_tripwire()
 
         self.log.info("Before their own height, masternode scripts cannot be post-quantum outputs")
         self.generate(node, 10)
@@ -197,44 +172,43 @@ class PQProviderTxsTest(BitcoinTestFramework):
                    for masternode in block["masternodes"] for payee in masternode["payees"]]
         assert any("pqAddress" in payee and payee["address"] == "" for payee in winners), winners
 
-        self.log.info("A tripwire proof in a block starts the retirement")
+        self.log.info("The freeze is locked in: a masternode owner can still act with an ECDSA key")
         pq_funds = node.pqgetnewaddress()
         node.sendtoaddress(pq_funds, 5000)
+        # Collateral for a registration that will come too late: from the lock-in no wallet makes
+        # an output of more than 100 DASH whose spend rests on ECDSA alone
+        external_collateral = node.getnewaddress()
+        collateral_txid = node.sendtoaddress(external_collateral, 1000)
+        collateral_vout = next(o["n"] for o in node.gettransaction(collateral_txid, True, True)["decoded"]["vout"] if o["value"] == 1000)
+        node.lockunspent(False, [{"txid": collateral_txid, "vout": collateral_vout}])
         self.generate(node, 1)
-        assert "retirement_height" not in node.getpqinfo()
-        claim = self.spend_tripwire(bounty)
-        self.generate(node, 1)
-        retirement_start = node.getblockcount()
-        assert claim in node.getblock(node.getbestblockhash())["tx"]
+        self.bump_mocktime(FREEZE_START - self.mocktime, update_schedulers=False)
+        while not node.getpqinfo()["ecdsa_freeze"]["locked_in"]:
+            self.generate(node, 1)
+        assert_greater_than(FREEZE_HEIGHT - 10, node.getblockcount())
+        assert_raises_rpc_error(None, "The ECDSA freeze is locked in", node.sendtoaddress, node.getnewaddress(), 1000)
         info = node.getpqinfo()
-        assert_equal(info["tripwire_height"], retirement_start)
-        assert_equal(info["retirement_height"], retirement_start + GRACE)
-        assert_equal(info["ecdsa_retired"], False)
+        assert_equal(info["ecdsa_freeze"]["locked_in"], True)
+        assert_equal(info["ecdsa_freeze"]["active"], False)
         assert_equal(other_node.getpqinfo(), info)
-
-        self.log.info("During the grace period a masternode owner can still act with an ECDSA key")
         third_payout = node.pqgetnewaddress()
         node.protx("update_registrar", pq_mn, "", "", third_payout, self.funded_address(1))
         self.generate(node, 1)
         assert_equal(node.protx("info", pq_mn)["state"]["pqPayoutAddress"], third_payout)
-        # Collateral for a registration that will come too late
-        external_collateral = node.getnewaddress()
-        collateral_txid = node.sendtoaddress(external_collateral, 1000)
-        collateral_vout = next(o["n"] for o in node.gettransaction(collateral_txid, True, True)["decoded"]["vout"] if o["value"] == 1000)
         operator_fees = node.pqgetnewaddress()
         node.sendtoaddress(operator_fees, 10)
-        self.generate(node, retirement_start + GRACE - 2 - node.getblockcount())
+        self.generate(node, FREEZE_HEIGHT - 2 - node.getblockcount())
 
-        self.log.info("An operator's update that is waiting in the mempool when ECDSA is retired leaves it")
+        self.log.info("An operator's update that is waiting in the mempool when the freeze activates leaves it")
         waiting = node.protx("update_service", pq_mn, ["127.0.0.1:20005"], pq_mn_bls["secret"], "", operator_fees)
         self.sync_mempools()
-        assert_equal(node.getpqinfo()["ecdsa_retired"], False)
+        assert_equal(node.getpqinfo()["ecdsa_freeze"]["active"], False)
         self.generateblock(node, node.getnewaddress(), [])
         for n in self.nodes:
             assert waiting not in n.getrawmempool()
 
-        self.log.info("After the retirement, provider transactions that rest on an ECDSA key are refused")
-        assert_equal(node.getpqinfo()["ecdsa_retired"], True)
+        self.log.info("Once the freeze is active, provider transactions that rest on an ECDSA key are refused")
+        assert_equal(node.getpqinfo()["ecdsa_freeze"]["active"], True)
         fee_source = node.pqgetnewaddress()
         node.sendtoaddress(fee_source, 10)
         self.generate(node, 1)
@@ -266,13 +240,14 @@ class PQProviderTxsTest(BitcoinTestFramework):
         node.sendrawtransaction(node.signrawtransactionwithwallet(raw)["hex"])
         self.generate(node, 1)
         assert_equal(len(node.protx("list", "registered")), 3)
-        # A wallet that holds legacy coins alone has nothing left to spend
-        assert_raises_rpc_error(-6, "Insufficient funds", other_node.sendtoaddress, pq_payout, Decimal("0.1"))
+        # A wallet that holds legacy coins can spend those of 100 DASH or less, and no others
+        legacy_coins = other_node.listunspent()
+        assert any(coin["amount"] > 100 for coin in legacy_coins)
+        assert all(coin["spendable"] == (coin["amount"] <= 100) for coin in legacy_coins)
 
         self.log.info("A network that others use refuses the options that set post-quantum chain parameters")
         self.stop_node(1)
-        for arg in ("-pqretirementgrace=5", f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
-                    f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}", "-pqmnpayoutswithretirement=1"):
+        for arg in (f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}", "-pqmnpayoutswithfreeze=1"):
             name = arg.split("=")[0]
             other_node.assert_start_raises_init_error(["-regtest=0", "-testnet", arg], f"Error: {name} is for devnet and regtest only")
 

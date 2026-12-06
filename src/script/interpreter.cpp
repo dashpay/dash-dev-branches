@@ -2030,11 +2030,11 @@ static bool VerifyPQMerkleRootSpend(const CScript& scriptSig, Span<const unsigne
     return set_success(serror);
 }
 
-/** With ECDSA retired, an input must not rest on ECDSA signatures alone. */
-static bool CheckEcdsaRetirement(unsigned int flags, const ScriptExecutionData& execdata, ScriptError* serror)
+/** An input the ECDSA freeze applies to must not rest on ECDSA signatures alone. */
+static bool CheckEcdsaFreeze(unsigned int flags, const ScriptExecutionData& execdata, ScriptError* serror)
 {
-    if ((flags & SCRIPT_VERIFY_ECDSA_RETIRED) && execdata.m_ecdsa_sig_checks > 0 && execdata.m_pq_sig_checks == 0) {
-        return set_error(serror, SCRIPT_ERR_ECDSA_RETIRED);
+    if ((flags & SCRIPT_VERIFY_ECDSA_FROZEN) && execdata.m_ecdsa_sig_checks > 0 && execdata.m_pq_sig_checks == 0) {
+        return set_error(serror, SCRIPT_ERR_ECDSA_FROZEN);
     }
     return set_success(serror);
 }
@@ -2046,7 +2046,7 @@ static bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, 
     if ((flags & SCRIPT_VERIFY_PQ) && scriptPubKey.IsPayToMerkleRoot()) {
         const Span<const unsigned char> program{Span{scriptPubKey}.subspan(2)};
         if (!VerifyPQMerkleRootSpend(scriptSig, program, flags, checker, execdata, serror)) return false;
-        return CheckEcdsaRetirement(flags, execdata, serror);
+        return CheckEcdsaFreeze(flags, execdata, serror);
     }
 
     if ((flags & SCRIPT_VERIFY_SIGPUSHONLY) != 0 && !scriptSig.IsPushOnly()) {
@@ -2109,7 +2109,7 @@ static bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, 
         }
     }
 
-    return CheckEcdsaRetirement(flags, execdata, serror);
+    return CheckEcdsaFreeze(flags, execdata, serror);
 }
 
 bool VerifyScript(const CScript& scriptSig, const CScript& scriptPubKey, unsigned int flags, const BaseSignatureChecker& checker, ScriptError* serror, bool* rests_on_ecdsa_alone)

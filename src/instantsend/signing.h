@@ -125,13 +125,12 @@ public:
 
 private:
     /**
-     * Whether a retirement of ECDSA is foreseen and the transaction gets no lock for it: one in
-     * the mempool that leaves it at the retirement, by the mempool's record of it and of what it
-     * spends from there, and every one that is in a block.
+     * Whether the ECDSA freeze is locked in and the transaction gets no lock for it: one in the
+     * mempool that leaves it once the freeze applies, by the mempool's record of it and of what
+     * it spends from there. A transaction that is not in the mempool, such as one in a block, is
+     * not refused here.
      */
-    [[nodiscard]] bool IsLostToEcdsaRetirement(const CTransaction& tx) const;
-    /** Whether the lock of a parent still binds once the foreseen retirement of ECDSA comes. */
-    [[nodiscard]] bool ParentLockBindsOnceRetired(const uint256& parent) const;
+    [[nodiscard]] bool IsLostToEcdsaFreeze(const CTransaction& tx) const;
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;

@@ -9,7 +9,6 @@
 #include <chainparams.h>
 #include <evo/assetlocktx.h>
 #include <evo/creditpool.h>
-#include <evo/evodb.h>
 #include <evo/snapshot_types.h>
 #include <evo/specialtx.h>
 #include <evo/specialtxman.h>
@@ -20,7 +19,7 @@
 #include <llmq/signing_shares.h>
 #include <logging.h>
 #include <masternode/sync.h>
-#include <pqsig/retirement.h>
+#include <pqsig/rules.h>
 #include <spork.h>
 #include <txmempool.h>
 #include <util/check.h>
@@ -261,53 +260,26 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
     }
 }
 
-bool InstantSendSigner::IsLostToEcdsaRetirement(const CTransaction& tx) const
+bool InstantSendSigner::IsLostToEcdsaFreeze(const CTransaction& tx) const
 {
-    if (!pqsig::IsInstantSendCutoffAtTip()) return false;
-    {
-        LOCK(m_mempool.cs);
-        if (m_mempool.exists(tx.GetHash())) return m_mempool.LeavesAtEcdsaRetirement(tx.GetHash());
-    }
-    // A lock made now for a transaction in a block outlives the block if it leaves the chain,
-    // and could then bind against a block for which ECDSA is retired: none is made, until the
-    // best ChainLock covers the block before the retirement. Every block above it that is not
-    // ChainLocked has ECDSA retired, and so does every transaction in one.
-    const CBlockIndex* const chainlocked{m_chainlocks.GetBestChainlockWithPindex().second};
+    if (!pqsig::IsFreezeLockedInAtTip()) return false;
     LOCK(::cs_main);
     const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
-    if (chainlocked == nullptr || tip == nullptr || !m_chainman.ActiveChain().Contains(chainlocked)) return true;
-    try {
-        const auto state{GetPQRetirementState(tip, m_chainman)};
-        return !state.retirement_height || chainlocked->nHeight < *state.retirement_height - 1;
-    } catch (const evo::LocalStateError&) {
-        return true;
-    } catch (const EvoDbMissingStateError&) {
-        return true;
-    }
-}
-
-bool InstantSendSigner::ParentLockBindsOnceRetired(const uint256& parent) const
-{
-    if (!pqsig::IsInstantSendCutoffAtTip()) return true;
-    // With a retirement foreseen, a lock that binds nothing once ECDSA is retired lets a block
-    // from then on spend what it names otherwise, and the child with it
-    const auto locks{m_isman.GetInstantSendLocksByTxid(parent)};
-    LOCK(::cs_main);
-    const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
-    return std::ranges::any_of(locks, [&](const auto& lock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
-        return ISLockBindsOnceRetired(*lock, tip, m_chainman);
-    });
+    if (tip == nullptr) return false;
+    const auto exempt{m_chainman.ActiveChainstate().m_special_tx.EcdsaFreezeExemptFilter(gsl::not_null{tip})};
+    LOCK(m_mempool.cs);
+    return m_mempool.LeavesAtEcdsaFreeze(tx.GetHash(), exempt);
 }
 
 bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const
 {
-    // A lock tells the recipient that the payment is final. Once a retirement of ECDSA is
-    // foreseen that is not true of a transaction the retirement makes invalid, nor of one that
-    // spends from such a transaction in the mempool: if no block takes them before then, none
-    // ever can.
-    if (IsLostToEcdsaRetirement(tx)) {
+    // A lock tells the recipient that the payment is final. Once the ECDSA freeze is locked in
+    // that is not true of a transaction in the mempool that it makes invalid, nor of one that
+    // spends from such a transaction there: if no block takes them before the activation, none
+    // ever can. A transaction in a block is locked as before.
+    if (IsLostToEcdsaFreeze(tx)) {
         if (printDebug) {
-            LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked, a retirement of ECDSA-only spending is foreseen\n", __func__,
+            LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: not locked, the ECDSA freeze is locked in and makes it invalid\n", __func__,
                      tx.GetHash().ToString());
         }
         return false;
@@ -396,7 +368,7 @@ bool InstantSendSigner::CheckCanLock(const COutPoint& outpoint, bool printDebug,
 {
     int nInstantSendConfirmationsRequired = params.nInstantSendConfirmationsRequired;
 
-    if (m_isman.CountsAsLocked(outpoint.hash) && ParentLockBindsOnceRetired(outpoint.hash)) {
+    if (m_isman.CountsAsLocked(outpoint.hash)) {
         // if prevout was ix locked, allow locking of descendants (no matter if prevout is in mempool or already mined)
         return true;
     }
@@ -758,9 +730,9 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
         }
     }
 
-    // The signatures for the inputs may have been asked for before the block that made a
-    // retirement foreseeable. The lock is not signed after it.
-    if (IsLostToEcdsaRetirement(tx)) return;
+    // The signatures for the inputs may have been asked for before the freeze was locked in. The
+    // lock is not signed after that.
+    if (IsLostToEcdsaFreeze(tx)) return;
 
     LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: got all recovered sigs, creating InstantSendLock\n", __func__,
              tx.GetHash().ToString());

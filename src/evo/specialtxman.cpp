@@ -31,7 +31,6 @@
 #include <node/blockstorage.h>
 #include <primitives/block.h>
 #include <util/time.h>
-#include <validation.h>
 
 CSpecialTxProcessor::CSpecialTxProcessor(CEvoDB& evodb, CDeterministicMNManager& dmnman,
                                          llmq::CQuorumBlockProcessor& qblockman, llmq::CQuorumSnapshotManager& qsnapman,
@@ -309,12 +308,12 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             return CheckProRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SERVICE:
         case TRANSACTION_PROVIDER_UPDATE_REVOKE:
-            // The operator authorises both with a BLS signature and nothing else. With ECDSA
-            // retired that key is taken as broken too: whoever can forge it could redirect the
+            // The operator authorises both with a BLS signature and nothing else. Once ECDSA is
+            // frozen that key is taken as broken too: whoever can forge it could redirect the
             // operator's payout, or revoke a masternode that could then never be restored, as
             // the owner's update is refused as well. The registered set changes only through
             // transactions whose inputs authorise the change.
-            if (rules.ecdsa_retired) {
+            if (rules.ecdsa_frozen) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-bls-retired");
             }
             if (tx.nType == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
@@ -327,7 +326,7 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
         case TRANSACTION_PROVIDER_UPDATE_SHARE:
         case TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR:
             // The share owners authorise all three with ECDSA signatures and nothing else
-            if (rules.ecdsa_retired) {
+            if (rules.ecdsa_frozen) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
             }
             if (tx.nType == TRANSACTION_PROVIDER_DISSOLVE) {
@@ -355,23 +354,11 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             return llmq::CheckLLMQCommitment({m_dmnman, m_qsnapman, m_chainman, pindexPrev}, *opt_qc, state);
         }
         case TRANSACTION_MNHF_SIGNAL:
-            // A quorum authorises the signal with a BLS signature and nothing else. With ECDSA
-            // retired that is taken as forgeable, and every upgraded miner signals for a
-            // deployment once its signal is mined: whoever forges one would choose when each
-            // such deployment activates. A fork meant for after a retirement uses version bits.
-            if (rules.ecdsa_retired) {
-                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-mnhf-retired");
-            }
             return chain ? CheckMNHFTx(m_blockman, m_qman, *chain, tx, pindexPrev, state) :
                            CheckMNHFTx(m_blockman, m_qman, tx, pindexPrev, state);
         case TRANSACTION_ASSET_LOCK:
             return CheckAssetLockTx(tx, state, rules.v24);
         case TRANSACTION_ASSET_UNLOCK:
-            // A quorum authorises a withdrawal with a BLS signature and nothing else, which
-            // with ECDSA retired is taken as forgeable: the credit pool stays where it is.
-            if (rules.ecdsa_retired) {
-                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-assetunlocktx-retired");
-            }
             return chain ? CheckAssetUnlockTx(m_blockman, m_qman, *chain, tx, pindexPrev, indexes, rules.v24, state,
                                               check_sigs)
                          : CheckAssetUnlockTx(m_blockman, m_qman, tx, pindexPrev, indexes, rules.v24, state,
@@ -390,6 +377,11 @@ bool CSpecialTxProcessor::CheckSpecialTx(const CTransaction& tx, const CBlockInd
 {
     AssertLockHeld(::cs_main);
     return CheckSpecialTxInner(nullptr, tx, pindexPrev, rules, view, std::nullopt, check_sigs, state);
+}
+
+std::function<bool(const COutPoint&)> CSpecialTxProcessor::EcdsaFreezeExemptFilter(gsl::not_null<const CBlockIndex*> pindexPrev) const
+{
+    return {};
 }
 
 static void HandleQuorumCommitment(const llmq::CFinalCommitment& qc, const std::vector<CDeterministicMNCPtr>& members,
@@ -825,11 +817,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             const auto members = llmq::utils::GetAllQuorumMembers(opt_qc->commitment.llmqType,
                                                                   {m_dmnman, m_qsnapman, m_chainman,
                                                                    pQuorumBaseBlockIndex});
-            // With ECDSA retired a commitment no longer counts against a masternode: its
-            // signatures are BLS, and a forged one could ban every masternode but the forger's.
-            if (!WITH_LOCK(::cs_main, return GetPQRetirementState(pindexPrev, m_chainman).ecdsa_retired)) {
-                HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
-            }
+            HandleQuorumCommitment(opt_qc->commitment, members, debugLogs, newList);
         }
     }
 
@@ -1380,9 +1368,9 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-collateral-pkh");
         }
         // The proof of ownership is an ECDSA signature by the collateral key and nothing else.
-        // With ECDSA retired, a collateral must come in with the registration, which the
+        // Once ECDSA is frozen, a collateral must come in with the registration, which the
         // scripts of its inputs authorise.
-        if (rules.ecdsa_retired) {
+        if (rules.ecdsa_frozen) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
         }
 
@@ -1643,7 +1631,7 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-payee");
     }
     // The owner key is an ECDSA key, and its signature is all that authorises this transaction.
-    if (rules.ecdsa_retired) {
+    if (rules.ecdsa_frozen) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
     }
 

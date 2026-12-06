@@ -113,10 +113,10 @@ enum : uint32_t {
     // may carry stack elements over 520 bytes, which fail without it.
     SCRIPT_VERIFY_PQ = (1U << 17),
 
-    // ECDSA has been retired: an input whose script executed at least one
-    // successful ECDSA signature check and no successful post-quantum
-    // signature check fails.
-    SCRIPT_VERIFY_ECDSA_RETIRED = (1U << 18),
+    // The ECDSA freeze applies to this input: if its script executed at least
+    // one successful ECDSA signature check and no successful post-quantum
+    // signature check, it fails. Set per input, never for a whole block.
+    SCRIPT_VERIFY_ECDSA_FROZEN = (1U << 18),
 
     // Discourage post-quantum leaf versions and public key types reserved for
     // upgrades. Never a mandatory flag.

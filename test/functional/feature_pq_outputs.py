@@ -74,12 +74,10 @@ class PQOutputsTest(BitcoinTestFramework):
         self.log.info("Before activation nothing is different")
         info = node.getpqinfo()
         assert_equal(info["active"], False)
-        assert_equal(info["ecdsa_retired"], False)
-        assert_equal(info["tripwire"]["pubkey"], "02bc037283009246c426ddbaf5d310790b31e58da8e3af9a67f13c415249f9523d")
-        assert_equal(info["tripwire"]["test_key"], False)
+        assert_equal(info["ecdsa_freeze"], {"locked_in": False, "active": False, "threshold": Decimal("100.00000000")})
         assert "pqai2" in node.getdeploymentinfo()["deployments"]
-        # What getdeploymentinfo says of the retirement it says once the outputs are active
-        assert "pq_retirement" not in node.getdeploymentinfo()
+        # The freeze is a deployment that no masternode signs in this version
+        assert_equal(node.getdeploymentinfo()["deployments"]["ecdsa_freeze"]["active"], False)
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.pqgetnewaddress)
 
         root = bytes(range(32))
@@ -133,7 +131,7 @@ class PQOutputsTest(BitcoinTestFramework):
         activation_height = node.getblockcount() + 1
         self.log.info(f"Active from height {activation_height}")
         assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["active"], True)
-        assert_equal(node.getdeploymentinfo()["pq_retirement"]["ecdsa_retired"], False)
+        assert_equal(node.getpqinfo()["ecdsa_freeze"]["locked_in"], False)
         # The state can be asked for at any block
         before = node.getpqinfo(node.getblockhash(activation_height - 2))
         assert_equal(before["active"], False)
@@ -179,7 +177,7 @@ class PQOutputsTest(BitcoinTestFramework):
             "shrincs": (1, SHRINCS_STATELESS_SIG + 1),
             "slhdsa": (1, SLHDSA_SIG + 1),
             "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
-            "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
+            "fallback": (1, 73),  # the ECDSA leaf, while the ECDSA freeze is not locked in
             "shrincs-slhdsa": (1, SHRINCS_STATELESS_SIG + 1),  # the SHRINCS leaf
         }
         spends = {}
@@ -249,7 +247,7 @@ class PQOutputsTest(BitcoinTestFramework):
         assert_greater_than(size, 3 * (SHRINCS_STATELESS_SIG + 40) + SLHDSA_SIG)
         assert fee * COIN >= size, "at least the minimum relay fee rate"
         assert fee * COIN <= size * 3, "and no gross overpayment"
-        # Change went to an ECDSA address: ECDSA is not being retired and -pqchange is not set
+        # Change went to an ECDSA address: the ECDSA freeze is not locked in and -pqchange is not set
         change = next(o for o in tx["decoded"]["vout"] if o["scriptPubKey"]["address"] != pay_to)
         assert_equal(change["scriptPubKey"]["type"], "pubkeyhash")
         self.sync_mempools()
