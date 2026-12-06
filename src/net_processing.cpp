@@ -3871,11 +3871,13 @@ static DSTXValidationResult ValidateDSTX(CDeterministicMNManager& dmnman, CDSTXM
     }
 
     const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(chainman.Bls24SigningAtTip())};
-    if (operator_key == nullptr || !dstx.CheckSignature(*operator_key)) {
+    // A masternode that has no key that signs for its operator: not taken, and its sender not scored for it
+    if (operator_key == nullptr) return {DSTXValidationScore::NONE, true};
+    if (!dstx.CheckSignature(*operator_key)) {
         LogPrint(BCLog::COINJOIN, "DSTX -- CheckSignature() failed for %s\n", hashTx.ToString());
         // The higher score where a verification on BLS24-509 ran. A signature of BLS12-381 for a masternode
         // that has since registered a key on BLS24-509 was refused by its size, and its sender may be a block behind
-        const bool verified_on_bls24{operator_key != nullptr && operator_key->IsBls24() && dstx.vchSig.size() == BLS24_SIG_SIZE};
+        const bool verified_on_bls24{operator_key->IsBls24() && dstx.vchSig.size() == BLS24_SIG_SIZE};
         return {verified_on_bls24 ? DSTXValidationScore::INVALID_BLS24 : DSTXValidationScore::INVALID, true};
     }
 

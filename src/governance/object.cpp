@@ -462,7 +462,10 @@ bool CGovernanceObject::ProcessVote(CMasternodeMetaMan& mn_metaman, bool fRateCh
                                   "vote hash = %s",
             __func__, vote.GetMasternodeOutpoint().ToStringShort(), GetHash().ToString(), vote.GetHash().ToString())};
         LogPrint(BCLog::GOBJECT, "%s\n", msg);
-        exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, 20);
+        // A vote by the operator of a masternode that has no key that signs for its operator is not taken, and its
+        // sender, which may be a block behind, is not scored for it
+        const bool no_operator_key{!onlyVotingKeyAllowed && dmn->pdmnState->OperatorSigningKey(bls24_signing) == nullptr};
+        exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, no_operator_key ? 0 : 20);
         return false;
     }
 

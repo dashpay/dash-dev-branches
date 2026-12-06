@@ -879,7 +879,11 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
             std::string msg{strprintf("CGovernanceManager::%s -- Invalid vote for unknown parent object %s, MN outpoint = %s, vote hash = %s",
                 __func__, nHashGovobj.ToString(), vote.GetMasternodeOutpoint().ToStringShort(), nHashVote.ToString())};
             LogPrint(BCLog::GOBJECT, "%s\n", msg);
-            exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, 20);
+            // As in CGovernanceObject::ProcessVote: no score for a vote of a BLS key by a masternode without one
+            const auto voter{tip_mn_list.GetMNByCollateral(vote.GetMasternodeOutpoint())};
+            const bool no_operator_key{voter != nullptr && vote.GetSignatureSize() != CGovernanceVote::COMPACT_SIG_SIZE &&
+                                       voter->pdmnState->OperatorSigningKey(m_chainman.Bls24SigningAtTip()) == nullptr};
+            exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, no_operator_key ? 0 : 20);
             return false;
         }
         std::string msg{strprintf("CGovernanceManager::%s -- Unknown parent object %s, MN outpoint = %s", __func__,

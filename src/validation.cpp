@@ -6271,6 +6271,7 @@ void ChainstateManager::SetActiveChainstate(Chainstate* chainstate)
     m_active_chainstate = chainstate;
     m_active_evo = chainstate ? &chainstate->Evo() : nullptr;
     if (chainstate) RouteEHFSignals(m_ibd_chainstate.get(), m_snapshot_chainstate.get());
+    NoteBls24SigningAtTip(chainstate ? chainstate->m_chain.Tip() : nullptr);
 }
 
 void ChainstateManager::RouteEHFSignals(Chainstate* background, Chainstate* snapshot)

@@ -683,6 +683,16 @@ BOOST_AUTO_TEST_CASE(proposal_funding_votes_require_the_voting_key)
     CGovernanceVote valid_by_operator{MakeVote(parent_hash, VOTE_SIGNAL_VALID, VOTE_OUTCOME_YES)};
     SignWithOperatorKey(valid_by_operator, mn_operator_key);
 
+    // Where the quorums on BLS24-509 sign, the same vote by a masternode without a key on that curve is not
+    // taken, and its sender, which may be a block behind, is not scored for it
+    {
+        CGovernanceObject copy{proposal};
+        CGovernanceException no_key_exception;
+        BOOST_CHECK(!copy.ProcessVote(*m_node.mn_metaman, /*fRateChecksEnabled=*/false, tip_mn_list(),
+                                      /*bls24_signing=*/true, valid_by_operator, no_key_exception));
+        BOOST_CHECK_EQUAL(no_key_exception.GetNodePenalty(), 0);
+    }
+
     CGovernanceException valid_exception;
     BOOST_CHECK(govman.ProcessVote(valid_by_operator, valid_exception, hash_to_request));
     BOOST_CHECK(govman.HaveVoteForHash(valid_by_operator.GetHash()));

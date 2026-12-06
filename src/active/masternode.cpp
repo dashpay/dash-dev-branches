@@ -326,6 +326,15 @@ CBLSPublicKey CActiveMasternodeManager::GetPubKey(bool bls24) const
     return bls24 ? m_operator_pk_bls24 : m_operator_pk;
 }
 
+bool CActiveMasternodeManager::SignsForOperator(bool bls24_signing) const
+{
+    AssertLockNotHeld(cs);
+    if (!bls24_signing) return true;
+    if (!HasBls24OperatorKey()) return false;
+    const auto me{m_dmnman.GetListAtChainTip().GetMN(GetProTxHash())};
+    return me && me->pdmnState->HasBls24OperatorKey() && me->pdmnState->pubKeyOperatorBls24.Get() == GetPubKey(/*bls24=*/true);
+}
+
 [[nodiscard]] std::vector<uint8_t> CActiveMasternodeManager::SignBasic(const uint256& hash) const
 {
     AssertLockNotHeld(cs);

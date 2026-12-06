@@ -318,6 +318,8 @@ void GovernanceSigner::UpdatedBlockTip(const CBlockIndex* pindex)
     if (votedFundingYesTrigger.has_value() && pindex->nHeight >= votedFundingYesTrigger->superblock_height) {
         ResetVotedFundingTrigger();
     }
+    // A masternode without a key that signs for its operator makes no trigger and casts no vote: none would be taken
+    if (!m_mn_activeman.SignsForOperator(m_chainman.Bls24SigningAtTip())) return;
     const auto sb_opt = CreateSuperblockCandidate(pindex->nHeight);
     const auto trigger_opt = CreateGovernanceTrigger(sb_opt);
     VoteGovernanceTriggers(trigger_opt, sb_opt ? std::make_optional(sb_opt->GetBlockHeight()) : std::nullopt,

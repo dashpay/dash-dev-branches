@@ -85,7 +85,8 @@ void CCoinJoinServer::ProcessDSACCEPT(CNode& peer, DataStream& vRecv)
 
     auto mnList = m_dmnman.GetListAtChainTip();
     auto dmn = mnList.GetValidMNByCollateral(m_mn_activeman.GetOutPoint());
-    if (!dmn) {
+    // A masternode that has no key that signs for its operator could sign no queue that peers take
+    if (!dmn || !m_mn_activeman.SignsForOperator(m_chainman.Bls24SigningAtTip())) {
         PushStatus(peer, STATUS_REJECTED, ERR_MN_LIST);
         return;
     }

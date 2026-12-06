@@ -808,11 +808,14 @@ CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const
     }
 
     const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(bls24_signing)};
-    if (operator_key == nullptr || !dsq.CheckSignature(*operator_key)) {
+    // A masternode that has no key that signs for its operator: what it sends is not taken, and its sender may
+    // be a block behind
+    if (operator_key == nullptr) return {};
+    if (!dsq.CheckSignature(*operator_key)) {
         // A signature on BLS24-509 costs fifteen times one on BLS12-381 to refuse: one for a connection. One of
         // BLS12-381 for a masternode that has since registered a key on BLS24-509 was refused by its size,
         // and its sender may be a block behind
-        const bool verified_on_bls24{operator_key != nullptr && operator_key->IsBls24() && dsq.vchSig.size() == BLS24_SIG_SIZE};
+        const bool verified_on_bls24{operator_key->IsBls24() && dsq.vchSig.size() == BLS24_SIG_SIZE};
         return {.misbehavior = verified_on_bls24 ? 100 : 10};
     }
 

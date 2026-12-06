@@ -74,6 +74,10 @@ public:
     //! As the operator, where the signature travels as bytes: with the key on BLS24-509 if it is
     //! the one registered for this masternode, else with the key of BLS12-381 in the basic scheme
     [[nodiscard]] std::vector<uint8_t> SignBasic(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    //! Whether this masternode has a key that signs for its operator (CDeterministicMNState::OperatorSigningKey):
+    //! where the quorums on BLS24-509 sign (bls24_signing) only its registered key on that curve does. Without one
+    //! it signs nothing as its operator: no CoinJoin queue, no trigger, no vote
+    [[nodiscard]] bool SignsForOperator(bool bls24_signing) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     [[nodiscard]] COutPoint GetOutPoint() const { READ_LOCK(cs); return m_outpoint; }
     [[nodiscard]] uint256 GetProTxHash() const { READ_LOCK(cs); return m_protx_hash; }
