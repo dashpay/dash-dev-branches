@@ -404,8 +404,12 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         m_signer->ClearLockFromQueue(islock);
     }
     // A lock that binds nothing under the ChainLock binds nothing on any chain this node can
-    // take: every node that had it removed it (see instantsend::LockStanding)
-    if (instantsend::GetLockStanding(*islock, m_chainman, m_chainlocks) == instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) {
+    // take: every node that had it removed it (see instantsend::LockStanding). The lock of a
+    // transaction of the active chain is kept, as for any mined transaction: the ChainLock
+    // signers wait for it, and a lock of another spend of its other inputs keeps it from being
+    // made, as on develop.
+    if (instantsend::GetLockStanding(*islock, m_chainman, m_chainlocks) == instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK &&
+        !IsMinedInActiveChain(islock->txid)) {
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: binds nothing under the ChainLock, dropped, peer=%d\n",
                  __func__, islock->txid.ToString(), hash.ToString(), from);
         // (a masternode that voted for it and never stored it forgets its votes too)
@@ -824,6 +828,15 @@ void NetInstantSend::TruncateRecoveredSigsForInputs(const instantsend::InstantSe
     for (const auto& id : ids) {
         m_sigman.TruncateRecoveredSig(Params().GetConsensus().llmqTypeDIP0024InstantSend, id);
     }
+}
+
+bool NetInstantSend::IsMinedInActiveChain(const uint256& txid) const
+{
+    uint256 block_hash;
+    if (!GetTransaction(nullptr, nullptr, txid, block_hash, m_chainman.m_blockman) || block_hash.IsNull()) return false;
+    LOCK(::cs_main);
+    const CBlockIndex* const mined_in{m_chainman.m_blockman.LookupBlockIndex(block_hash)};
+    return mined_in != nullptr && m_chainman.ActiveChain().Contains(mined_in);
 }
 
 void NetInstantSend::ReleaseInputs(const std::vector<instantsend::InstantSendLockPtr>& forgotten)

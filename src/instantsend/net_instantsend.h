@@ -118,6 +118,8 @@ private:
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
     //! (one at a time: a vote it erases is checked to be for the forgotten transaction first)
     void ReleaseInputs(const std::vector<instantsend::InstantSendLockPtr>& forgotten) EXCLUSIVE_LOCKS_REQUIRED(m_held_mutex);
+    //! Whether the transaction is in a block of the active chain (with -txindex, as masternodes have)
+    [[nodiscard]] bool IsMinedInActiveChain(const uint256& txid) const;
     /** At a ChainLock, or with ChainLocks off at the block nInstantSendKeepLock deep: forgets the
      *  locks a block spent past that bind nothing under it, and tries again what such locks held
      *  back */

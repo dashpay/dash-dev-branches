@@ -265,6 +265,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.late_lock_after_a_restart_invalidates_nothing(22008)
         self.signer_waits_for_the_chainlock(22009)
         self.no_lock_builds_on_a_collateral_spend(22010)
+        self.withdrawal_is_locked_once_mined(22011)
 
     def locked_then_addressed(self, port, blocks_after_s):
         """A masternode whose collateral pays a payment locked by nodes 0, 1 and 3 while node 2 is
@@ -495,6 +496,28 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         assert not self.locked_on(mn_node, child_txid)
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
+
+    def withdrawal_is_locked_once_mined(self, port):
+        self.log.info("A spend of a collateral whose address is in force is locked once mined, its lock is kept though "
+                      "it binds nothing, and its block is ChainLocked at once")
+        node, keeper, lone, mn_node = self.nodes
+        withdrawal = self.wallet.getnewaddress()
+        mn = self.new_masternode(port, withdrawal)
+        s, s_k = self.address_heights(mn, node)
+        self.generate(node, s_k - 1 - node.getblockcount(), sync_fun=self.sync_blocks)
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
+        withdraw = spend_collaterals(self.bank, [mn], {withdrawal: 1000})
+        withdraw_txid = node.sendrawtransaction(withdraw)
+        self.sync_mempools()
+        assert not self.locked_on(mn_node, withdraw_txid)
+        with mn_node.assert_debug_log([f"ProcessInstantSendLock -- txid={withdraw_txid}"],
+                                      unexpected_msgs=["binds nothing under the ChainLock, dropped"]):
+            # (only the miner's clock lets it in: for the others the spend is new)
+            node.setmocktime(self.mocktime + 10 * 60 + 1)
+            spent_at = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
+            node.setmocktime(self.mocktime)
+            assert withdraw_txid in node.getblock(spent_at)["tx"]
+            self.wait_for_chainlocked_block_all_nodes(spent_at, timeout=15)
 
 
 if __name__ == '__main__':
