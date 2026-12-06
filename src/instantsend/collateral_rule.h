@@ -5,7 +5,7 @@
 #ifndef BITCOIN_INSTANTSEND_COLLATERAL_RULE_H
 #define BITCOIN_INSTANTSEND_COLLATERAL_RULE_H
 
-#include <instantsend/epochs.h>
+#include <instantsend/lockrules.h>
 
 #include <memory>
 
@@ -25,15 +25,12 @@ namespace instantsend {
  * that is a masternode collateral whose address is in force at a block, or whose address a block
  * of the same chain ended while in force, binds nothing in that block.
  *
- * A transaction that spends the collateral of a listed masternode is signed under the epoch of
- * that collateral (CollateralEpoch()), every other one in epoch 0: once the collateral's locks
- * bind nothing after the final block, its epoch is forgotten and the masternodes' votes in it no
- * longer keep another spend of those locks' other inputs from being signed.
+ * Masternodes lock a spend of a listed collateral only if it has no other input
+ * (InstantSendSigner::CheckCanLock), so a lock made while the collateral is listed that comes to
+ * bind nothing holds no other coin. A lock that binds nothing after the final block
+ * is forgotten; the kept lock of a mined withdrawal settles that transaction for the ChainLock of
+ * its block, and for nothing else.
  */
-//! The epoch a spend of this collateral is signed under: 0x80000000 | the first 31 bits of
-//! SHA256d(collateral), read as a little-endian 32-bit number
-[[nodiscard]] uint32_t CollateralEpoch(const COutPoint& collateral);
-
 //! Registers the rule where pqai can activate; elsewhere every lock stays develop's
 void RegisterCollateralLockRule(llmq::CInstantSendManager& isman, const ChainstateManager& chainman,
                                 const chainlock::Chainlocks& chainlocks);

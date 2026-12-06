@@ -557,9 +557,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     if (bls24::Enabled() && m_chain.Tip()) {
         RemoveStaleBls24Txs(*m_chain.Tip(), /*operator_txs=*/false);
     }
-    // A lock that bound nothing at the old tip may bind the next block again (instantsend/epochs.h):
+    // A lock that bound nothing at the old tip may bind the next block again (instantsend/lockrules.h):
     // what spends one of its inputs otherwise leaves, as on a lock's arrival
-    if (m_isman && m_isman->Rules().EpochsPossible()) {
+    if (m_isman && m_isman->Rules().CanApply()) {
         const auto binds_nothing{m_isman->Rules().BindsNothingAfter(m_chain.Tip())};
         std::vector<CTransactionRef> conflicting;
         for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
@@ -973,7 +973,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // A lock that binds nothing in the next block is passed over (instantsend/epochs.h)
+    // A lock that binds nothing in the next block is passed over (instantsend/lockrules.h)
     const auto disregard_lock{m_isman ? m_isman->Rules().BindsNothingAfter(m_active_chainstate.m_chain.Tip()) : nullptr};
     if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
@@ -3157,7 +3157,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
-        // A lock that binds nothing in this block is passed over (instantsend/epochs.h)
+        // A lock that binds nothing in this block is passed over (instantsend/lockrules.h)
         const auto disregard_lock{m_isman->Rules().BindsNothingAfter(pindex->pprev)};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;

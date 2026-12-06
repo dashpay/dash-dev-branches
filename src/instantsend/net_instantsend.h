@@ -12,7 +12,6 @@
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
-#include <atomic>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -75,6 +74,8 @@ protected:
     void SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,
                                     bool fInitialDownload) override;
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override;
+    /** Once blocks are imported at start: the rules' views at the tip the import ended at, and what they forget goes */
+    void InitializeCurrentBlockTip(const CBlockIndex* tip, bool ibd) override;
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
@@ -116,9 +117,9 @@ private:
     void ClearConflicting(const Uint256HashMap<CTransactionRef>& to_delete);
 
     /** The rules' views anew, at the tip and the best ChainLock in the active chain */
-    void RefreshEpochViews() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    /** Forgotten locks go; if a masternode may now sign what it could not, it tries every transaction that counts as unlocked again */
-    void AfterEpochViews();
+    void RefreshLockViews() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Forgotten locks go; if any did, a masternode tries every transaction that counts as unlocked again */
+    void AfterLockViews();
 
     llmq::CInstantSendManager& m_is_manager;
     instantsend::InstantSendSigner* m_signer; // non-null only for masternode
@@ -128,8 +129,6 @@ private:
     const ChainstateManager& m_chainman;
     CTxMemPool& m_mempool;
     const CMasternodeSync& m_mn_sync;
-
-    std::atomic<bool> m_retry_signing{false};
 
     std::thread workThread;
     CThreadInterrupt workInterrupt;

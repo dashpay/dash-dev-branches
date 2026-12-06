@@ -274,10 +274,10 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
         const bool stored{ProcessInstantSendLock(nodeId, hash, islock)};
 
         // Pass a reconstructed recovered sig to the signing manager to avoid double-verification of the sig.
-        // Where locks have epochs, only that of a lock this node took: a dropped one's would stand in
-        // the way of signing another transaction on its request id.
+        // Where a lock rule applies, only that of a lock this node took: a forgotten one's would stand
+        // in the way of signing another transaction on its request id.
         auto it = data.recSigs.find(hash);
-        if (it != data.recSigs.end() && (stored || !m_is_manager.Rules().EpochsPossible())) {
+        if (it != data.recSigs.end() && (stored || !m_is_manager.Rules().CanApply())) {
             auto recSig = std::make_shared<llmq::CRecoveredSig>(std::move(it->second));
             if (!m_sigman.HasRecoveredSigForId(llmq_params.type, recSig->getId())) {
                 LogPrint(BCLog::INSTANTSEND,
@@ -299,12 +299,12 @@ Uint256HashSet NetInstantSend::ApplyVerificationResults(
 }
 
 namespace {
-Uint256HashSet GetIdsFromLockable(const std::vector<COutPoint>& outpoints, uint32_t epoch)
+Uint256HashSet GetIdsFromLockable(const std::vector<COutPoint>& outpoints)
 {
     Uint256HashSet ret{};
     ret.reserve(outpoints.size());
     for (const auto& outpoint : outpoints) {
-        ret.emplace(instantsend::GenInputLockRequestId(outpoint, epoch));
+        ret.emplace(instantsend::GenInputLockRequestId(outpoint));
     }
     return ret;
 }
@@ -319,9 +319,7 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     if (!m_is_manager.IsInstantSendEnabled()) return;
 
     auto islock = std::make_shared<instantsend::InstantSendLock>();
-    // (read as develop reads it where no rule gives locks epochs; where one does, a version 2 lock
-    // that cannot be read is dropped, as a lock of an unknown version is: not scored)
-    if (!instantsend::UnserializeNetworkLock(vRecv, *islock, m_is_manager.Rules().EpochsPossible())) return;
+    vRecv >> *islock;
 
     const NodeId from = pfrom.GetId();
 
@@ -345,13 +343,9 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     // Until the deployment is active a lock of version 3 is the unknown version it is without the deployment
     const bool bls24_lock{islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && tip != nullptr &&
                           llmq::GetBls24State(m_chainman, tip).enabled};
-    // A lock of an epoch only where a rule can give that epoch (instantsend/epochs.h)
-    if (!islock->HasKnownVersion() || (islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && !bls24_lock) ||
-        !m_is_manager.Rules().Admits(islock->epoch)) {
-        if (m_is_manager.Rules().EpochsPossible() && islock->GetBLSScheme() == BLSScheme::Bls24 &&
-            vRecv.size() < BLS_CURVE_SIG_SIZE - (sizeof(islock->epoch) + BLS24_SIG_SIZE)) {
-            // Read with its epoch and the signature of BLS24-509 (UnserializeNetworkLock reads with the curve's
-            // encoding only where locks can have epochs) where a node without the curve reads a signature of
+    if (islock->nVersion != instantsend::InstantSendLock::CURRENT_VERSION && !bls24_lock) {
+        if (islock->GetBLSScheme() == BLSScheme::Bls24 && vRecv.size() < BLS_CURVE_SIG_SIZE - BLS24_SIG_SIZE) {
+            // Read with the signature of BLS24-509 where a node without the curve reads one of
             // BLS12-381 and finds the message too short: it ends here as it ends there
             throw std::ios_base::failure("DataStream::read(): end of data");
         }
@@ -427,9 +421,9 @@ void NetInstantSend::Start()
     }
 
     // What the rules forget is a function of the chain and the best ChainLock: decided anew at start
-    if (m_is_manager.Rules().EpochsPossible()) {
-        WITH_LOCK(::cs_main, RefreshEpochViews());
-        AfterEpochViews();
+    if (m_is_manager.TakeRulesChanged() || m_is_manager.Rules().CanApply()) {
+        WITH_LOCK(::cs_main, RefreshLockViews());
+        AfterLockViews();
     }
 
     workThread = std::thread(&util::TraceThread, "isman", [this] { WorkThreadMain(); });
@@ -562,10 +556,7 @@ bool NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     // we ignore failure here as we must be able to propagate the lock even if we don't have the TX locally
     const auto minedHeight = GetBlockHeight(m_is_manager, m_chainman.ActiveChainstate(), hashBlock);
     bool left_mempool{false};
-    // Where locks have epochs, a lock that does not bind the next block takes nothing out of the
-    // mempool, and one of a transaction that counted as locked already tells nobody
-    const bool epochs{m_is_manager.Rules().EpochsPossible()};
-    const bool counted_before{epochs && m_is_manager.CountsAsLocked(islock->txid)};
+    const bool rules{m_is_manager.Rules().CanApply()};
     if (found_transaction) {
         // Let's see if the TX that was locked by this islock is already mined in a ChainLocked block. If yes,
         // we can simply ignore the islock, as the ChainLock implies locking of all TXs in that chain
@@ -581,7 +572,9 @@ bool NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         m_is_manager.WriteNewISLock(hash, islock, minedHeight);
         left_mempool = hashBlock.IsNull() && !m_mempool.exists(islock->txid);
     } else {
-        m_is_manager.AddPendingISLock(hash, islock, from);
+        // (where a lock rule applies, a lock that could not be parked is not taken: its recovered
+        // signature would stand in the way of signing another transaction on its request id)
+        if (!m_is_manager.AddPendingISLock(hash, islock, from) && rules) return false;
         // The transaction may have arrived since it was looked up, too early to find this lock.
         // The lock then comes back through here, this time with its transaction.
         if (const auto arrived{m_mempool.get(islock->txid)}; arrived && m_is_manager.AttachISLockToTx(arrived)) return true;
@@ -593,11 +586,14 @@ bool NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     // We only need the ISLOCK from now on to detect conflicts
     TruncateRecoveredSigsForInputs(*islock);
     ResolveBlockConflicts(hash, *islock);
+    // (forgotten under views made since it was checked, it would otherwise stay until what is
+    // forgotten changes again)
+    if (rules && found_transaction && m_is_manager.RemoveIfForgotten(hash, *islock)) return false;
 
-    if (found_transaction && (!epochs || m_is_manager.Rules().BindsNext(*islock))) {
+    // Where a lock rule applies, a lock that does not bind the next block takes nothing out of the
+    // mempool and counts as no lock
+    if (found_transaction && (!rules || m_is_manager.Rules().BindsNext(*islock))) {
         RemoveMempoolConflictsForLock(hash, *islock);
-    }
-    if (found_transaction && (!epochs || (!counted_before && m_is_manager.CountsAsLocked(islock->txid)))) {
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- notify about lock %s for tx %s\n", __func__,
                  hash.ToString(), tx->GetHash().ToString());
         GetMainSignals().NotifyTransactionLock(tx, islock);
@@ -625,6 +621,10 @@ void NetInstantSend::WorkThreadMain()
             if (!locks.empty()) {
                 ProcessPendingISLocks(std::move(locks));
             }
+            if (m_is_manager.TakeRulesChanged()) {
+                WITH_LOCK(::cs_main, RefreshLockViews());
+                AfterLockViews();
+            }
             if (m_signer) {
                 m_signer->ProcessPendingRetryLockTxs(m_is_manager.PrepareTxToRetry());
             }
@@ -644,13 +644,13 @@ void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_
     }
 
     instantsend::InstantSendLockPtr islock = m_is_manager.AttachISLockToTx(tx);
-    if (islock == nullptr) {
+    if (islock == nullptr || (m_is_manager.Rules().CanApply() && !m_is_manager.Rules().BindsNext(*islock))) {
         if (m_signer) {
             m_signer->ProcessTx(*tx, false, Params().GetConsensus());
         }
         // TX is not locked, so make sure it is tracked
         m_is_manager.AddNonLockedTx(tx, nullptr);
-    } else if (!m_is_manager.Rules().EpochsPossible() || m_is_manager.Rules().BindsNext(*islock)) {
+    } else {
         RemoveMempoolConflictsForLock(::SerializeHash(*islock), *islock);
     }
 }
@@ -660,7 +660,7 @@ void NetInstantSend::ClearConflicting(const Uint256HashMap<CTransactionRef>& to_
     for (const auto& [_, tx] : to_delete) {
         m_is_manager.RemoveNonLockedTx(tx->GetHash(), false);
         if (m_signer) {
-            m_signer->ClearInputsOfTx(*tx);
+            m_signer->ClearInputsFromQueue(GetIdsFromLockable(instantsend::GetLockInputs(*tx)));
         }
     }
 }
@@ -702,21 +702,30 @@ void NetInstantSend::SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, co
 {
     m_is_manager.CacheTipHeight(pindexNew);
     // At every tip change and reorganisation (its callers hold cs_main already)
-    if (m_is_manager.Rules().EpochsPossible()) WITH_LOCK(::cs_main, RefreshEpochViews());
+    if (m_is_manager.Rules().CanApply()) WITH_LOCK(::cs_main, RefreshLockViews());
 }
 
-void NetInstantSend::RefreshEpochViews()
+void NetInstantSend::InitializeCurrentBlockTip(const CBlockIndex* tip, bool ibd)
+{
+    if (!m_is_manager.Rules().CanApply()) return;
+    // (an import connects its blocks before this; a view made while blocks were connected in
+    // initial block download may be empty, and a lock may come before the next block)
+    WITH_LOCK(::cs_main, RefreshLockViews());
+    AfterLockViews();
+}
+
+void NetInstantSend::RefreshLockViews()
 {
     AssertLockHeld(::cs_main);
     const CBlockIndex* best_chainlocked{m_chainlocks.GetBestChainlockWithPindex().second};
     const CChain& chain{m_chainman.ActiveChain()};
     if (best_chainlocked != nullptr && !chain.Contains(best_chainlocked)) best_chainlocked = nullptr;
-    if (m_is_manager.Rules().Refresh(chain.Tip(), best_chainlocked)) m_retry_signing = true;
+    m_is_manager.Rules().Refresh(chain.Tip(), best_chainlocked);
 }
 
-void NetInstantSend::AfterEpochViews()
+void NetInstantSend::AfterLockViews()
 {
-    if (!m_is_manager.Rules().EpochsPossible()) return;
+    if (!m_is_manager.Rules().CanApply()) return;
     bool forgot{false};
     for (const auto& islock : m_is_manager.RemoveForgottenLocks(m_is_manager.GetTipHeight())) {
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: forgotten\n", __func__,
@@ -724,10 +733,10 @@ void NetInstantSend::AfterEpochViews()
         TruncateRecoveredSigsForInputs(*islock);
         forgot = true;
     }
-    if (!m_signer || !(m_retry_signing.exchange(false) || forgot)) return;
-    // What a masternode may sign may have changed: every transaction in the mempool that has no
-    // lock that binds the next block is signed again, as is every one in a block that is not
-    // ChainLocked yet
+    if (!m_signer || !forgot) return;
+    // A transaction that conflicted with a forgotten lock may be signed now: every one in the
+    // mempool that has no lock that binds the next block is signed again, as is every one in a
+    // block that is not ChainLocked yet
     std::vector<CTransactionRef> in_mempool;
     {
         LOCK(m_mempool.cs);
@@ -745,11 +754,7 @@ void NetInstantSend::AfterEpochViews()
 
 void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload)
 {
-    AfterEpochViews();
-    // A masternode's own votes on inputs go when its votes do
-    if (m_signer && m_is_manager.Rules().EpochsPossible()) {
-        m_is_manager.CleanupOwnInputVotes(GetTime<std::chrono::seconds>().count() - m_sigman.MaxRecoveredSigsAge());
-    }
+    AfterLockViews();
 
     bool fDIP0008Active = pindexNew->pprev && pindexNew->pprev->nHeight >= Params().GetConsensus().DIP0008Height;
 
@@ -825,15 +830,15 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)
 {
     HandleFullyConfirmedBlock(pindex);
-    if (!m_is_manager.Rules().EpochsPossible()) return;
-    WITH_LOCK(::cs_main, RefreshEpochViews());
-    AfterEpochViews();
+    if (!m_is_manager.Rules().CanApply()) return;
+    WITH_LOCK(::cs_main, RefreshLockViews());
+    AfterLockViews();
 }
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
-    if (m_is_manager.Rules().EpochsPossible()) {
+    if (m_is_manager.Rules().CanApply()) {
         // A block the lock does not bind is no conflict of it, as ConnectBlock decides
         LOCK(::cs_main);
         std::erase_if(conflicts, [&](const auto& p) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return !m_is_manager.Rules().Binds(islock, p.first->pprev); });
@@ -898,7 +903,7 @@ void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const inst
 
 void NetInstantSend::TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock)
 {
-    auto ids = GetIdsFromLockable(islock.inputs, islock.epoch);
+    auto ids = GetIdsFromLockable(islock.inputs);
     if (m_signer) {
         m_signer->ClearInputsFromQueue(ids);
     }
