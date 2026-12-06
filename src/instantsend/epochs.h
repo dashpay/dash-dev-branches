@@ -10,6 +10,7 @@
 #include <sync.h>
 #include <threadsafety.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -66,8 +67,14 @@ public:
     virtual bool BindsNext(const InstantSendLock& lock) const = 0;
     /** Whether every lock of this epoch is forgotten */
     virtual bool EpochForgotten(uint32_t epoch) const = 0;
-    /** The epochs other than 0 a masternode may have voted in whose votes still count: its votes in each are checked before it votes in another */
+    /** The fixed epochs other than 0 whose votes still count (those a rule's view can list) */
     virtual std::vector<uint32_t> LiveEpochs() const = 0;
+    /** Whether a vote in this epoch other than 0 still counts: a masternode votes on no input in another epoch for another transaction while it does. Must be cheap. */
+    virtual bool EpochLive(uint32_t epoch) const
+    {
+        const auto live{LiveEpochs()};
+        return std::find(live.begin(), live.end(), epoch) != live.end();
+    }
     /** Changes when what a masternode may sign could have changed: it then tries every unlocked transaction again */
     virtual uint256 SigningState() const { return {}; }
 };
@@ -147,8 +154,10 @@ public:
     bool Forgotten(const InstantSendLock& lock) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     bool BindsNext(const InstantSendLock& lock) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     bool EpochForgotten(uint32_t epoch) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    /** The epochs whose votes count: 0 unless it is forgotten, and those of the views */
+    /** The epochs whose votes count that can be listed: 0 unless it is forgotten, and the fixed ones of the views */
     std::vector<uint32_t> LiveEpochs() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+    /** Whether a vote in the epoch still counts: 0 unless it is forgotten, any other where a view says so */
+    bool EpochLive(uint32_t epoch) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
 private:
     struct Registered {

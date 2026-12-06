@@ -6,6 +6,7 @@
 #define BITCOIN_INSTANTSEND_SIGNING_H
 
 #include <consensus/amount.h>
+#include <instantsend/db.h>
 #include <instantsend/epochs.h>
 #include <instantsend/lock.h>
 #include <llmq/signing.h>
@@ -40,6 +41,13 @@ namespace instantsend {
 
 /** Whether this node has seen an InstantSend quorum commit to the transaction: a lock for it, or a
  *  recovered signature locking one of its inputs to it */
+/**
+ * Whether this masternode's own vote on an input (CInstantSendDb::GetOwnInputVote) keeps it from
+ * voting on the input for txid under epoch: one for another transaction in another epoch whose
+ * votes still count. (One in the same epoch is the vote on the same request id.)
+ */
+bool OwnVoteBars(const std::optional<OwnInputVote>& own, const uint256& txid, uint32_t epoch, const LockRules& rules);
+
 bool HasInstantSendEvidence(const llmq::CInstantSendManager& isman, const llmq::CSigningManager& sigman,
                             const Consensus::Params& params, const CTransaction& tx);
 

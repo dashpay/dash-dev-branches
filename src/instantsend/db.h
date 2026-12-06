@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 
 class CBlock;
@@ -29,6 +30,14 @@ struct DbWrapperParams;
 } // namespace util
 
 namespace instantsend {
+/** This masternode's vote on an input of a lock, of whichever epoch (CInstantSendDb::WriteOwnInputVote) */
+struct OwnInputVote {
+    uint32_t epoch{EPOCH_DEVELOP};
+    uint256 txid;
+    int64_t time{0};
+    SERIALIZE_METHODS(OwnInputVote, obj) { READWRITE(obj.epoch, obj.txid, obj.time); }
+};
+
 class CInstantSendDb
 {
 private:
@@ -99,6 +108,16 @@ public:
 
     /** Whether locks of epochs other than 0 can exist on this chain (see instantsend/epochs.h) */
     void SetEpochs(bool epochs) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+
+    /**
+     * This masternode's last vote on an input, by the input alone, whatever its epoch: one read
+     * tells whether it voted on the input for another transaction in an epoch whose votes count.
+     * Kept as long as the votes are (CleanupOwnInputVotes).
+     */
+    void WriteOwnInputVote(const COutPoint& outpoint, const OwnInputVote& vote) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    std::optional<OwnInputVote> GetOwnInputVote(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** Removes the votes cast before `before` (seconds) */
+    void CleanupOwnInputVotes(int64_t before) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
 
     /**
      * This method is called when an InstantSend Lock is processed and adds the lock to the database

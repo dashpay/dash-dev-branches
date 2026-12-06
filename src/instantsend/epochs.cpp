@@ -108,6 +108,13 @@ bool LockRules::EpochForgotten(uint32_t epoch) const
     return std::ranges::any_of(GetViews(), [&](const auto& view) { return view->EpochForgotten(epoch); });
 }
 
+bool LockRules::EpochLive(uint32_t epoch) const
+{
+    const auto views{GetViews()};
+    if (std::ranges::any_of(views, [&](const auto& view) { return view->EpochForgotten(epoch); })) return false;
+    return epoch == EPOCH_DEVELOP || std::ranges::any_of(views, [&](const auto& view) { return view->EpochLive(epoch); });
+}
+
 std::vector<uint32_t> LockRules::LiveEpochs() const
 {
     const auto views{GetViews()};

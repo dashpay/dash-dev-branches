@@ -24,6 +24,7 @@
 #include <txmempool.h>
 #include <util/check.h>
 #include <util/helpers.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <algorithm>
@@ -39,6 +40,11 @@ CTransactionRef GetTransaction(const CBlockIndex* const block_index, const CTxMe
 using node::GetTransaction;
 
 namespace instantsend {
+bool OwnVoteBars(const std::optional<OwnInputVote>& own, const uint256& txid, uint32_t epoch, const LockRules& rules)
+{
+    return own && own->txid != txid && own->epoch != epoch && rules.EpochLive(own->epoch);
+}
+
 bool HasInstantSendEvidence(const llmq::CInstantSendManager& isman, const llmq::CSigningManager& sigman,
                             const Consensus::Params& params, const CTransaction& tx)
 {
@@ -94,11 +100,16 @@ void InstantSendSigner::ClearInputsFromQueue(const Uint256HashSet& ids)
 void InstantSendSigner::ClearInputsOfTx(const CTransaction& tx)
 {
     const auto epochs{m_isman.Rules().LiveEpochs()};
+    const auto inputs{GetLockInputs(tx)};
+    std::vector<std::optional<OwnInputVote>> own;
+    for (const auto& outpoint : inputs) own.push_back(m_isman.GetOwnInputVote(outpoint));
     LOCK(cs_input_requests);
-    for (const auto& outpoint : GetLockInputs(tx)) {
+    for (size_t i{0}; i < inputs.size(); ++i) {
         for (const uint32_t epoch : epochs) {
-            inputRequestIds.erase(GenInputLockRequestId(outpoint, epoch));
+            inputRequestIds.erase(GenInputLockRequestId(inputs[i], epoch));
         }
+        // (and the epoch this masternode voted on it in, which a rule may not list)
+        if (own[i]) inputRequestIds.erase(GenInputLockRequestId(inputs[i], own[i]->epoch));
     }
 }
 
@@ -609,8 +620,6 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
         return false;
     }
     const uint32_t epoch{choice->epoch};
-    std::vector<uint32_t> other_epochs;
-    if (epochs) std::ranges::copy_if(m_isman.Rules().LiveEpochs(), std::back_inserter(other_epochs), [&](uint32_t e) { return e != epoch; });
     std::vector<uint256> quorum_hashes(inputs.size());
     LOCK(cs_vote);
 
@@ -629,11 +638,10 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
             }
             alreadyVotedCount++;
         }
-        for (const uint32_t other : other_epochs) {
-            if (m_sigman.GetVoteForId(params.llmqTypeDIP0024InstantSend, GenInputLockRequestId(outpoint, other), otherTxHash) &&
-                otherTxHash != tx.GetHash()) {
+        if (epochs) {
+            if (const auto own{m_isman.GetOwnInputVote(outpoint)}; OwnVoteBars(own, tx.GetHash(), epoch, m_isman.Rules())) {
                 LogPrintf("%s -- txid=%s: input %s is conflicting with a vote of epoch %u for tx %s\n", __func__,
-                          tx.GetHash().ToString(), outpoint.ToStringShort(), other, otherTxHash.ToString());
+                          tx.GetHash().ToString(), outpoint.ToStringShort(), own->epoch, own->txid.ToString());
                 return false;
             }
         }
@@ -672,6 +680,7 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
         if (m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum_hashes[i], fRetroactive)) {
             LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: voted on input %s with id %s\n", __func__,
                      tx.GetHash().ToString(), outpoint.ToStringShort(), id.ToString());
+            if (epochs) m_isman.WriteOwnInputVote(outpoint, OwnInputVote{epoch, tx.GetHash(), GetTime<std::chrono::seconds>().count()});
         }
     }
 

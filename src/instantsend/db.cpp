@@ -16,6 +16,9 @@ static constexpr std::string_view DB_HASH_BY_TXID{"is_tx"};
 //! The indexes of the locks of epochs other than 0: (prefix, outpoint or txid, epoch) -> lock hash
 static constexpr std::string_view DB_HASH_BY_OUTPOINT_EPOCH{"is_ie"};
 static constexpr std::string_view DB_HASH_BY_TXID_EPOCH{"is_te"};
+//! This masternode's own votes on inputs, by input, and by the time they were cast
+static constexpr std::string_view DB_OWN_INPUT_VOTE{"is_ov"};
+static constexpr std::string_view DB_OWN_INPUT_VOTE_BY_TIME{"is_ot"};
 static constexpr std::string_view DB_ISLOCK_BY_HASH{"is_i"};
 static constexpr std::string_view DB_MINED_BY_HEIGHT_AND_HASH{"is_m"};
 static constexpr std::string_view DB_VERSION{"is_v"};
@@ -65,6 +68,43 @@ void CInstantSendDb::SetEpochs(bool epochs)
     it->Seek(std::make_tuple(std::string{DB_HASH_BY_TXID_EPOCH}, uint256(), uint32_t{0}));
     std::pair<std::string, uint256> key;
     m_has_epoch_locks = it->Valid() && it->GetKey(key) && key.first == DB_HASH_BY_TXID_EPOCH;
+}
+
+void CInstantSendDb::WriteOwnInputVote(const COutPoint& outpoint, const OwnInputVote& vote)
+{
+    LOCK(cs_db);
+    CDBBatch batch(*db);
+    batch.Write(std::make_tuple(DB_OWN_INPUT_VOTE, outpoint), vote);
+    batch.Write(std::make_tuple(DB_OWN_INPUT_VOTE_BY_TIME, htobe32_internal(static_cast<uint32_t>(vote.time)), outpoint), uint8_t{1});
+    db->WriteBatch(batch);
+}
+
+std::optional<OwnInputVote> CInstantSendDb::GetOwnInputVote(const COutPoint& outpoint) const
+{
+    LOCK(cs_db);
+    OwnInputVote vote;
+    if (!db->Read(std::make_tuple(DB_OWN_INPUT_VOTE, outpoint), vote)) return std::nullopt;
+    return vote;
+}
+
+void CInstantSendDb::CleanupOwnInputVotes(int64_t before)
+{
+    LOCK(cs_db);
+    auto it = std::unique_ptr<CDBIterator>(db->NewIterator());
+    CDBBatch batch(*db);
+    for (it->Seek(std::make_tuple(std::string{DB_OWN_INPUT_VOTE_BY_TIME}, uint32_t{0}, COutPoint{})); it->Valid(); it->Next()) {
+        // (the prefix and the time first: the keys that follow these are shorter)
+        std::pair<std::string, uint32_t> head;
+        if (!it->GetKey(head) || head.first != DB_OWN_INPUT_VOTE_BY_TIME || be32toh_internal(head.second) >= before) break;
+        std::tuple<std::string, uint32_t, COutPoint> key;
+        if (!it->GetKey(key)) break;
+        batch.Erase(key);
+        // (a later vote on the input keeps its entry)
+        OwnInputVote vote;
+        const auto entry{std::make_tuple(DB_OWN_INPUT_VOTE, std::get<2>(key))};
+        if (db->Read(entry, vote) && static_cast<uint32_t>(vote.time) == be32toh_internal(head.second)) batch.Erase(entry);
+    }
+    db->WriteBatch(batch);
 }
 
 void CInstantSendDb::Upgrade(const util::DbWrapperParams& db_params)
