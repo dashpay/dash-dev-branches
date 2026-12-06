@@ -46,7 +46,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <thread>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -549,21 +548,6 @@ private:
     // The keys of the post-quantum addresses. Kept apart from m_spk_managers, whose members
     // are all descriptors in a descriptor wallet, and reached through m_cached_spks like them.
     std::unique_ptr<PQScriptPubKeyMan> m_pq_spk_man GUARDED_BY(cs_wallet);
-    //! How far this wallet has read what the node recorded of signatures under named keys
-    uint64_t m_pq_ledger_sequence GUARDED_BY(cs_wallet){0};
-    //! The scan that MaybeStartPQStatefulScan started, and whether it still runs. The thread
-    //! is started, and waited for, under m_pq_scan_mutex; the scan itself does not take it.
-    Mutex m_pq_scan_mutex;
-    std::thread m_pq_scan_thread GUARDED_BY(m_pq_scan_mutex);
-    //! No scan is started any more: the wallet is being unloaded, or the node shuts down
-    bool m_pq_scan_stopped GUARDED_BY(m_pq_scan_mutex){false};
-    //! After a scan that did not complete, the calls that pass before the next one is tried
-    int m_pq_scan_failures GUARDED_BY(m_pq_scan_mutex){0};
-    int m_pq_scan_skip GUARDED_BY(m_pq_scan_mutex){0};
-    std::atomic<bool> m_pq_scan_running{false};
-    //! How the last scan ended, until MaybeStartPQStatefulScan has looked: nothing to tell, not completed, completed
-    enum class PQScanOutcome { NONE, FAILED, COMPLETED };
-    std::atomic<PQScanOutcome> m_pq_scan_outcome{PQScanOutcome::NONE};
     //! Transactions that AbandonLostToEcdsaRetirement put aside, as far as this session knows
     //! of them: all of them once the wallet is loaded.
     std::set<uint256> m_abandoned_for_ecdsa_retirement GUARDED_BY(cs_wallet);
@@ -576,10 +560,6 @@ private:
     std::set<uint256> m_pq_left_a_block GUARDED_BY(cs_wallet);
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
-    //! The seed this wallet generated in this session, if it did
-    std::optional<uint256> m_pq_seed_generated_here GUARDED_BY(cs_wallet);
-    //! Held while a backup copy is made, see BackupWallet().
-    mutable RecursiveMutex m_pq_backup_mutex;
 
     // Appends spk managers into the main 'm_spk_managers'.
     // Must be the only method adding data to it.
@@ -686,10 +666,6 @@ public:
     {
         // Should not have slots connected at this point.
         assert(NotifyUnload.empty());
-        // (nothing here takes cs_wallet: the last reference to a wallet may go where the node's
-        // signals erase a listener, under their own lock, which a wallet that registers takes
-        // while it holds cs_wallet)
-        StopPQStatefulScan();
     }
 
     /** Interface to assert chain access */
@@ -965,44 +941,8 @@ public:
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress);
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
-    void pqSignatureLedgerChanged() override;
-    /**
-     * Reads what the node has recorded, since this wallet read last, of signatures made with
-     * a state under the keys that wallets named to it, and compares it with what this wallet
-     * signed. When the node says that there is something new, when the wallet is loaded, and
-     * before it is unloaded.
-     */
-    void ReadPQSignatureLedger();
-    /** Reads it once more and takes back the names of this wallet's keys: the wallet is being unloaded. */
-    void LeavePQSignatureLedger();
-    /**
-     * The height a scan has to start at, or before, for the post-quantum keys that were made
-     * after the wallet was allowed to sign with a state to sign with one; nullopt if no key
-     * waits for a scan.
-     */
-    std::optional<int> PQStatefulScanStart() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** For a script of one of this wallet's post-quantum addresses that this version cannot sign for: why not. */
     std::optional<std::string> PQCannotSignReason(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /**
-     * Looks for the scripts of those keys, and for no other script of the wallet, in the
-     * filters of the blocks from where the last such scan ended (for a key that none has
-     * looked for, from the block after the permission) to the block at which the last of
-     * them was made, and reads the blocks that match. Keys that a pruned block may pay are
-     * left as they are and not tried again while the wallet is loaded
-     * (PQScriptPubKeyMan::ScanLacksBlocks). False if no key waits, another scan runs, or
-     * the scan ended early: what it has looked through is kept.
-     */
-    bool ScanForPQStatefulKeys();
-    /**
-     * Starts that scan in a thread of its own if keys wait for it, no scan runs, and the node
-     * has an index of block filters, with which the scan reads a filter for a block and only
-     * the blocks that match. Without the index it would read every block, which is left to
-     * the user (rescanblockchain). After a scan that did not complete, the next is tried
-     * later each time, up to once an hour.
-     */
-    void MaybeStartPQStatefulScan() EXCLUSIVE_LOCKS_REQUIRED(!m_pq_scan_mutex);
-    /** Stops such a scan, waits for its thread, and lets none start again: the wallet is being unloaded, or the node shuts down. */
-    void StopPQStatefulScan() EXCLUSIVE_LOCKS_REQUIRED(!m_pq_scan_mutex);
     /** Set the next time this wallet should resend transactions to 1-3hours from now, ~2 hours on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
     /** Return true if all conditions for periodically resending transactions are met. */
@@ -1525,9 +1465,6 @@ public:
  * their transactions. Actual rebroadcast schedule is managed by the wallets themselves.
  */
 void MaybeResendWalletTxs(WalletContext& context);
-
-/** Called periodically by the schedule thread: each wallet whose post-quantum keys wait for a scan starts it, if the node has an index of block filters. */
-void MaybeScanForPQStatefulKeys(WalletContext& context);
 
 /** RAII object to check and reserve a wallet rescan */
 class WalletRescanReserver

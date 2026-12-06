@@ -207,8 +207,6 @@ bool RemoveWallet(WalletContext& context, const std::shared_ptr<CWallet>& wallet
     interfaces::Chain& chain = wallet->chain();
     std::string name = wallet->GetName();
     WITH_LOCK(wallet->cs_wallet, wallet->WriteBestBlock());
-    wallet->StopPQStatefulScan();
-    wallet->LeavePQSignatureLedger();
 
     // Unregister with the validation interface which also drops shared pointers.
     wallet->m_chain_notifications_handler.reset();
@@ -1416,11 +1414,6 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
             }
             // loop though all outputs
             for (const CTxOut& txout: tx.vout) {
-                if (const auto* conf = std::get_if<TxStateConfirmed>(&state); conf && m_pq_spk_man) {
-                    m_pq_spk_man->NotePaymentInBlock(txout.scriptPubKey, conf->confirmed_block_height, [&](const uint256& key_made_at) {
-                        return key_made_at == conf->confirmed_block_hash || chain().findAncestorByHash(key_made_at, conf->confirmed_block_hash);
-                    });
-                }
                 for (const auto& spk_man : GetScriptPubKeyMans(txout.scriptPubKey)) {
                     for (auto &dest : spk_man->MarkUnusedAddresses(batch, txout.scriptPubKey, block_time)) {
                         // If internal flag is not defined try to infer it from the ScriptPubKeyMan
@@ -1438,16 +1431,6 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransactionRef& ptx, const SyncTxS
                             SetAddressBook(dest.dest, "", AddressPurpose::RECEIVE);
                         }
                     }
-                }
-            }
-
-            // A spend of a post-quantum output of ours shows which SHRINCS state it used up,
-            // whether this wallet file signed it or another copy of the wallet did.
-            if (m_pq_spk_man) {
-                for (const CTxIn& txin : tx.vin) {
-                    const auto prev_it = mapWallet.find(txin.prevout.hash);
-                    if (prev_it == mapWallet.end() || txin.prevout.n >= prev_it->second.tx->vout.size()) continue;
-                    m_pq_spk_man->ObserveSpend(batch, prev_it->second.tx->vout[txin.prevout.n].scriptPubKey, txin.scriptSig);
                 }
             }
 
@@ -1831,33 +1814,6 @@ void CWallet::transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcce
             });
         }
     }
-}
-
-void CWallet::pqSignatureLedgerChanged()
-{
-    ReadPQSignatureLedger();
-}
-
-void CWallet::ReadPQSignatureLedger()
-{
-    // The payment of a second signer with this wallet's keys looks like this when ours came
-    // first: it is refused, and is in no mempool and no block the wallet is shown. The node
-    // has verified its signatures, for every node alike, and recorded for which message each
-    // verified; the wallet compares that with what it signed with that key and state, and
-    // verifies nothing. However long the wallet was busy, what the node recorded is there.
-    LOCK(cs_wallet);
-    if (!m_pq_spk_man || !HaveChain() || !m_pq_spk_man->IsLoadCommitted()) return;
-    for (const auto& seen : chain().pqSignatureLedgerSince(m_pq_ledger_sequence)) {
-        m_pq_spk_man->ObserveVerifiedSignature(seen);
-        m_pq_ledger_sequence = seen.sequence;
-    }
-}
-
-void CWallet::LeavePQSignatureLedger()
-{
-    ReadPQSignatureLedger();
-    LOCK(cs_wallet);
-    if (m_pq_spk_man) m_pq_spk_man->UnnameKeys();
 }
 
 void CWallet::transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {
@@ -2301,10 +2257,6 @@ bool CWallet::DummySignTx(CMutableTransaction &txNew, const std::vector<CTxOut> 
     // Fill in dummy signatures for fee calculation.
     int nIn = 0;
     const bool can_grind_r = CanGrindR();
-    // The size of a stateful post-quantum signature depends on how many inputs before it the
-    // same key signs in this transaction.
-    LOCK(cs_wallet);
-    const PQSizeEstimate size_estimate{m_pq_spk_man.get()};
     for (const auto& txout : txouts)
     {
         CTxIn& txin = txNew.vin[nIn];
@@ -2465,17 +2417,6 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     WalletLogPrintf("Rescan started from block %s... (%s)\n", start_block.ToString(),
                     fast_rescan_filter ? "fast variant using block filters" : "slow variant inspecting all blocks");
 
-    // The post-quantum keys that sign on the stateless path until the chain since the wallet
-    // was allowed to sign with a state has been looked through for them
-    // (PQScriptPubKeyMan::KeysWaitingForScan): the ones there are now, whose scripts this scan
-    // looks for in every block, and whether it starts early enough for them.
-    std::set<PQScriptPubKeyMan::KeyId> pq_keys_waiting;
-    {
-        LOCK(cs_wallet);
-        const auto pq_scan_start{PQStatefulScanStart()};
-        if (pq_scan_start && start_height <= *pq_scan_start) pq_keys_waiting = m_pq_spk_man->KeysWaitingForScan();
-    }
-
     ShowProgress(strprintf("%s " + _("Rescanning…").translated, GetDisplayName()), 0); // show rescan progress in GUI as dialog or on splashscreen, if rescan required on startup (e.g. due to corruption)
     uint256 tip_hash = WITH_LOCK(cs_wallet, return GetLastBlockHash());
     uint256 end_hash = tip_hash;
@@ -2598,10 +2539,6 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));
-        if (result.status == ScanResult::SUCCESS && result.last_scanned_height && !pq_keys_waiting.empty()) {
-            LOCK(cs_wallet);
-            if (m_pq_spk_man) m_pq_spk_man->NoteScanned(pq_keys_waiting, start_height, *result.last_scanned_height);
-        }
     }
     return result;
 }
@@ -2611,204 +2548,6 @@ std::optional<std::string> CWallet::PQCannotSignReason(const CScript& script) co
     AssertLockHeld(cs_wallet);
     if (!m_pq_spk_man || m_pq_spk_man->IsMine(script) == ISMINE_NO) return std::nullopt;
     return m_pq_spk_man->CannotSignReason();
-}
-
-std::optional<int> CWallet::PQStatefulScanStart() const
-{
-    AssertLockHeld(cs_wallet);
-    if (!m_pq_spk_man || !HaveChain()) return std::nullopt;
-    const auto from{m_pq_spk_man->ScanFromHeight()};
-    if (!from) return std::nullopt;
-    // On a chain that no longer has the block at which the wallet was allowed to sign with a
-    // state, a block below it may be newer than the permission
-    const auto birth{m_pq_spk_man->StatefulBirth()};
-    uint256 at_birth_height;
-    if (!birth || birth->first < 0 || !chain().findAncestorByHeight(m_last_block_processed, birth->first, FoundBlock().hash(at_birth_height)) ||
-        at_birth_height != birth->second) {
-        return 0;
-    }
-    return from;
-}
-
-bool CWallet::ScanForPQStatefulKeys()
-{
-    using KeyId = PQScriptPubKeyMan::KeyId;
-    std::vector<PQScriptPubKeyMan::ScanNeed> needs;
-    uint256 tip_hash;
-    int tip_height;
-    {
-        LOCK(cs_wallet);
-        const auto lower{PQStatefulScanStart()};
-        if (!lower) return false;
-        tip_hash = m_last_block_processed;
-        tip_height = m_last_block_processed_height;
-        needs = m_pq_spk_man->ScanNeeds(*lower, [&](int height, const uint256& hash) {
-            uint256 there;
-            return chain().findAncestorByHeight(tip_hash, height, FoundBlock().hash(there)) && there == hash;
-        });
-    }
-    if (needs.empty()) return true;
-    WalletRescanReserver reserver(*this);
-    if (!reserver.reserve()) return false;
-
-    GCSFilter::ElementSet scripts;
-    std::map<KeyId, int> begun_at;
-    int first{std::numeric_limits<int>::max()};
-    int last{-1};
-    const auto look_for = [&] {
-        scripts.clear();
-        begun_at.clear();
-        for (const auto& need : needs) {
-            scripts.emplace(need.script.begin(), need.script.end());
-            begun_at.emplace(need.id, need.from);
-        }
-    };
-    look_for();
-    for (const auto& need : needs) {
-        first = std::min(first, need.from);
-        last = std::max(last, need.to);
-    }
-    last = std::min(last, tip_height);
-
-    // The block before the first, which a key whose first block is above its last has been looked for up to
-    int done_height{first - 1};
-    uint256 done_hash;
-    if (done_height >= 0) chain().findAncestorByHeight(tip_hash, done_height, FoundBlock().hash(done_hash));
-    const auto note = [&](const std::map<KeyId, int>& keys) {
-        LOCK(cs_wallet);
-        if (m_pq_spk_man) m_pq_spk_man->NoteScannedFor(keys, done_height, done_hash);
-    };
-    if (first > last) {
-        note(begun_at);
-        return true;
-    }
-    uint256 block_hash;
-    if (!chain().findAncestorByHeight(tip_hash, first, FoundBlock().hash(block_hash))) return false;
-    WalletLogPrintf("Looking through blocks %d to %d for %u post-quantum addresses made after stateful signing was turned on\n", first, last, needs.size());
-
-    unsigned int blocks_read{0};
-    bool completed{false};
-    WalletBatch batch(GetDatabase());
-    for (int height = first; !fAbortRescan && !chain().shutdownRequested(); ++height) {
-        bool still_active{false};
-        bool has_next{false};
-        uint256 next_hash;
-        if (!chain().findBlock(block_hash, FoundBlock().inActiveChain(still_active).nextBlock(FoundBlock().inActiveChain(has_next).hash(next_hash))) || !still_active) break;
-        const std::optional<bool> matches{chain().blockFilterMatchesAny(BlockFilterType::BASIC_FILTER, block_hash, scripts)};
-        if (!matches.has_value() || *matches) {
-            CBlock block;
-            chain().findBlock(block_hash, FoundBlock().data(block));
-            if (block.IsNull()) {
-                if (!chain().havePruned()) break;
-                // The block is gone for good. The keys whose scripts its filter matches, or all
-                // of them if it has no filter, can go no further on this node; the scan goes
-                // on for the others.
-                std::set<KeyId> stuck;
-                std::map<KeyId, int> stuck_begun_at;
-                std::vector<PQScriptPubKeyMan::ScanNeed> others;
-                for (auto& need : needs) {
-                    bool may_be_paid{need.from <= height && height <= need.to};
-                    if (may_be_paid && matches.has_value()) {
-                        GCSFilter::ElementSet its_script;
-                        its_script.emplace(need.script.begin(), need.script.end());
-                        may_be_paid = chain().blockFilterMatchesAny(BlockFilterType::BASIC_FILTER, block_hash, its_script).value_or(true);
-                    }
-                    if (may_be_paid) {
-                        stuck.insert(need.id);
-                        stuck_begun_at.emplace(need.id, need.from);
-                    } else {
-                        others.push_back(std::move(need));
-                    }
-                }
-                note(stuck_begun_at);
-                {
-                    LOCK(cs_wallet);
-                    if (m_pq_spk_man) m_pq_spk_man->NoteScanLacksBlock(stuck, height);
-                }
-                needs = std::move(others);
-                look_for();
-                if (needs.empty()) {
-                    completed = true;
-                    break;
-                }
-            } else {
-                LOCK(cs_wallet);
-                // (a block that left the chain while it was read is not taken for one of the chain)
-                bool active_now{false};
-                if (!chain().findBlock(block_hash, FoundBlock().inActiveChain(active_now)) || !active_now) break;
-                for (size_t pos = 0; pos < block.vtx.size(); ++pos) {
-                    SyncTransaction(block.vtx[pos], TxStateConfirmed{block_hash, height, static_cast<int>(pos)}, batch, /*update_tx=*/true, /*rescanning_old_block=*/true);
-                }
-                ++blocks_read;
-            }
-        }
-        done_height = height;
-        done_hash = block_hash;
-        if (height >= last) {
-            completed = true;
-            break;
-        }
-        if (!has_next) break;
-        block_hash = next_hash;
-    }
-    note(begun_at);
-    WalletLogPrintf("Looked through blocks %d to %d for those addresses and read %u of them%s\n", first, done_height, blocks_read, completed ? "" : ": not to the end, the next time goes on from there");
-    return completed;
-}
-
-void CWallet::MaybeStartPQStatefulScan()
-{
-    if (!HaveChain() || IsScanning() || !chain().hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) return;
-    {
-        // (the keys that a scan here can do nothing for, for want of a pruned block, do not start one)
-        LOCK(cs_wallet);
-        if (!m_pq_spk_man) return;
-        const auto lacking{m_pq_spk_man->ScanLacksBlocks()};
-        if (m_pq_spk_man->KeysWaitingForScan().size() <= (lacking ? lacking->first : 0)) return;
-    }
-    LOCK(m_pq_scan_mutex);
-    if (m_pq_scan_stopped || m_pq_scan_running) return;
-    // The one before has ended. If it did not complete (another scan held the wallet, a block
-    // could not be read), the next is tried after one call more than the time before.
-    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
-    switch (m_pq_scan_outcome.exchange(PQScanOutcome::NONE)) {
-    case PQScanOutcome::FAILED:
-        m_pq_scan_failures = std::min(m_pq_scan_failures + 1, 60);
-        m_pq_scan_skip = m_pq_scan_failures;
-        break;
-    case PQScanOutcome::COMPLETED:
-        m_pq_scan_failures = 0;
-        break;
-    case PQScanOutcome::NONE:
-        break;
-    }
-    if (m_pq_scan_skip > 0) {
-        --m_pq_scan_skip;
-        return;
-    }
-    m_pq_scan_running = true;
-    m_pq_scan_thread = std::thread{&util::TraceThread, "pqscan", [this] {
-        m_pq_scan_outcome = ScanForPQStatefulKeys() ? PQScanOutcome::COMPLETED : PQScanOutcome::FAILED;
-        m_pq_scan_running = false;
-    }};
-}
-
-void CWallet::StopPQStatefulScan()
-{
-    LOCK(m_pq_scan_mutex);
-    m_pq_scan_stopped = true;
-    // (a scan that starts takes back an abort that came before it started)
-    while (m_pq_scan_running) {
-        AbortRescan();
-        UninterruptibleSleep(10ms);
-    }
-    if (m_pq_scan_thread.joinable()) m_pq_scan_thread.join();
-}
-
-void MaybeScanForPQStatefulKeys(WalletContext& context)
-{
-    if (!context.args->GetBoolArg("-pqautoscan", true)) return;
-    for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) pwallet->MaybeStartPQStatefulScan();
 }
 
 bool CWallet::CanTxBeResent(const CWalletTx& wtx) const
@@ -4317,7 +4056,6 @@ std::shared_ptr<CWallet> CWallet::Create(WalletContext& context, const std::stri
     NotifyWalletLoading(context, walletInstance);
 
     if (chain && !AttachChain(walletInstance, *chain, rescan_required, error, warnings)) {
-        walletInstance->LeavePQSignatureLedger();
         walletInstance->m_chain_notifications_handler.reset(); // Reset this pointer so that the wallet will actually be unloaded
         return nullptr;
     }
@@ -4457,25 +4195,12 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
         walletInstance->GetDatabase().IncrementUpdateCounter();
     }
 
-    // Nothing can refuse this wallet any more, and it has seen the chain up to where it was
-    // left: only now is the permit to sign statefully compared with the one outside the file
-    // and replaced. A load that was refused above has changed neither.
+    // Nothing can refuse this wallet any more: a load that was refused above has written nothing
     if (walletInstance->m_pq_spk_man) {
-        if (!walletInstance->m_pq_spk_man->CommitLoad()) {
-            warnings.push_back(Untranslated("The wallet could not record the state of its post-quantum keys. Its SHRINCS keys sign on the stateless path in this session."));
-        }
+        walletInstance->m_pq_spk_man->CommitLoad();
         for (const std::string& warning : walletInstance->m_pq_spk_man->Warnings()) warnings.push_back(Untranslated(warning));
-        // Keys are made ready from here on, with the states the wallet may or may not use
+        // Keys are made ready from here on
         walletInstance->m_pq_spk_man->TopUp();
-        // A key made after the wallet was allowed to sign with a state signs on the stateless
-        // path until the chain since then has been looked through for it. With an index of
-        // block filters that takes little, and is done now; without one it means reading
-        // every block since, which is left to the user (rescanblockchain).
-        const bool keys_wait{!walletInstance->m_pq_spk_man->KeysWaitingForScan().empty()};
-        if (keys_wait && chain.hasBlockFilterIndex(BlockFilterType::BASIC_FILTER)) {
-            // (the lock of the wallet is taken again in there: it is a recursive one)
-            walletInstance->ScanForPQStatefulKeys();
-        }
     }
 
     return true;
@@ -4530,9 +4255,6 @@ void CWallet::postInitProcess()
     // Add wallet transactions that aren't already in a block to mempool
     // Do this here as mempool requires genesis block to be loaded
     ResubmitWalletTransactions(/*relay=*/false, /*force=*/true);
-
-    // What the node recorded of this wallet's keys before the wallet could compare it
-    ReadPQSignatureLedger();
 
     // Update wallet transactions with current mempool transactions.
     LOCK(cs_wallet);
@@ -4629,18 +4351,7 @@ bool CWallet::BackupWallet(const std::string& strDest) const
 {
     // TODO: bitcoin#30678 added a best block write here that bitcoin#30221 then replaced with this call; drop its hunk when backporting it
     WITH_LOCK(cs_wallet, WriteBestBlock());
-    // The copy of a wallet that signs statefully carries its SHRINCS states as they are now,
-    // while this wallet goes on signing. A marker tells whoever loads the copy that it is one.
-    // It is only in the file during the copy; if the wallet stops before removing it, it too
-    // falls back to stateless signing. One copy at a time, or the marker of one could be
-    // removed while another is still being made. A wallet that does not sign statefully
-    // writes nothing here.
-    LOCK(m_pq_backup_mutex);
-    const bool mark{WITH_LOCK(cs_wallet, return m_pq_spk_man && m_pq_spk_man->HasStatefulPermit())};
-    if (mark && !WalletBatch(GetDatabase()).WritePQBackupMarker()) return false;
-    const bool ok{GetDatabase().Backup(strDest)};
-    if (mark && !WalletBatch(GetDatabase()).ErasePQBackupMarker()) return false;
-    return ok;
+    return GetDatabase().Backup(strDest);
 }
 
 // This should be called carefully:
@@ -5602,7 +5313,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
     };
     m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, legacy_branch, static_cast<uint32_t>(Params().ExtCoinType()),
-                                                       static_cast<unsigned int>(keypool), gArgs.GetDataDirNet() / "pqpermits");
+                                                       static_cast<unsigned int>(keypool));
     // The keys a wallet has are of the seed its records name, which need not be the active one
     // any more: importdescriptors can make the descriptors of another seed the active ones, and
     // leaves the ones the wallet was made with, and their words, where they are. Every root key
@@ -5637,36 +5348,6 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
                 return take(candidate);
             });
         });
-    // The node records what it verifies of signatures under the keys a wallet has named to it
-    m_pq_spk_man->SetKeyNamer([this](const std::vector<pqsig::TypedPubKey>& keys, bool name) {
-        return !HaveChain() || chain().pqNameStatefulKeys(keys, name);
-    });
-    m_pq_spk_man->SetChainPosition([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::optional<std::pair<int, uint256>> {
-        if (!HaveChain() || m_last_block_processed_height < 0) return std::nullopt;
-        return std::pair{m_last_block_processed_height, m_last_block_processed};
-    });
-    // A stateful signature needs the wallet to have seen everything the chain holds: a wallet
-    // that is behind, as one restored from a snapshot of the machine is, has not yet seen the
-    // signatures its keys made after the snapshot.
-    m_pq_spk_man->SetCaughtUpCheck([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
-        if (!HaveChain()) return false;
-        const interfaces::Chain::PQState state{chain().pqState()};
-        return state.synced && m_last_block_processed_height >= state.height;
-    });
-    m_pq_spk_man->SetWaitingReason([this]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) -> std::string {
-        if (!HaveChain()) return "the wallet has no node to ask";
-        const interfaces::Chain::PQState state{chain().pqState()};
-        if (state.initial_download) return "the node is still downloading the chain";
-        if (!state.peers_reached_tip) {
-            return "since the node started, fewer than three peers that it chose itself, in different parts of the network, "
-                   "have shown the block at its tip or a later one (peers named with -connect or -addnode, block-relay-only "
-                   "peers, peers that connected to this node and peers in a private network do not count); a node that was "
-                   "put back from a copy cannot tell that it is behind until its peers say so";
-        }
-        if (state.blocks_ahead) return "the node has headers of blocks that it does not have yet";
-        if (m_last_block_processed_height < state.height) return "the wallet has not yet processed the block at the node's tip";
-        return {};
-    });
     return m_pq_spk_man.get();
 }
 
@@ -5677,9 +5358,8 @@ PQScriptPubKeyMan* CWallet::GetPQScriptPubKeyMan()
     // A wallet created in this session had no flags yet when its records were loaded.
     PQScriptPubKeyMan* man{SetupPQScriptPubKeyMan()};
     if (!man) return nullptr;
-    man->FinishLoad(/*is_copy=*/false);
+    man->FinishLoad();
     man->CommitLoad();
-    if (m_pq_seed_generated_here) man->SetSeedGeneratedHere(*m_pq_seed_generated_here);
     RefreshPQChainState();
     return man;
 }
@@ -5793,16 +5473,6 @@ void CWallet::SetupDescriptorScriptPubKeyMans(const SecureString& mnemonic_arg, 
             SetupOwnDescriptorScriptPubKeyMans(batch, mnemonic_arg, mnemonic_passphrase);
             return true;
         })) throw std::runtime_error("Error: cannot process db transaction for descriptors setup");
-        // A seed this wallet has just made exists nowhere else, which is the one thing that
-        // can let the SHRINCS keys derived from it keep state. It is known now and never
-        // again, so it is not written down: the user has this session to ask for it.
-        if (mnemonic_arg.empty()) {
-            const auto seed = [this](SecureVector& out) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
-                return GetMnemonicSeed(out) == PlatformKeyStatus::SUCCESS;
-            };
-            m_pq_seed_generated_here = PQScriptPubKeyMan::ComputeSeedId(seed, static_cast<uint32_t>(Params().ExtCoinType()));
-            if (m_pq_spk_man && m_pq_seed_generated_here) m_pq_spk_man->SetSeedGeneratedHere(*m_pq_seed_generated_here);
-        }
     } else {
         ExternalSigner signer = ExternalSignerScriptPubKeyMan::GetExternalSigner();
 

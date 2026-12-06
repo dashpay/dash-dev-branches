@@ -156,15 +156,11 @@ void StartWallets(WalletContext& context)
         context.scheduler->scheduleEvery([&context] { MaybeCompactWalletDB(context); }, 500ms);
     }
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
-    context.scheduler->scheduleEvery([&context] { MaybeSweepReusedPQCoins(context); }, 2s);
-    context.scheduler->scheduleEvery([&context] { MaybeScanForPQStatefulKeys(context); }, 1min);
 }
 
 void FlushWallets(WalletContext& context)
 {
     for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) {
-        // The node shuts down: a scan that a wallet runs by itself ends here, before what it reads goes
-        pwallet->StopPQStatefulScan();
         if (CCoinJoinClientOptions::IsEnabled()) {
             // Stop CoinJoin, release keys
             Assert(pwallet->chain().coinJoinLoader())->FlushWallet(pwallet->GetName());

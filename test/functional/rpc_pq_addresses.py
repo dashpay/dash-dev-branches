@@ -172,13 +172,9 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", active.sendtoaddress, PQ_ADDRESS, 1)
         assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generatetoaddress, 1, PQ_ADDRESS, invalid_call=False)
         assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generateblock, PQ_ADDRESS, [], invalid_call=False)
-        # The wallet makes no post-quantum key before that, by any call, and so names none to
-        # its node: the node has no file of what it verified under such keys
+        # The wallet makes no post-quantum key before that, by any call
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", active.pqgetnewaddress)
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", active.pqkeypoolrefill, "shrincs", 3)
-        assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", active.pqsetstateful, True, "this is the only copy and it will never be restored from a copy")
-        assert not (active.chain_path / "pq_signature_ledger.dat").exists()
-        assert not (dormant.chain_path / "pq_signature_ledger.dat").exists()
 
         self.log.info("With the outputs active, every RPC that takes an address takes this one or says why not")
         while not active.getpqinfo()["active"]:
@@ -273,8 +269,6 @@ class PQAddressRPCTest(BitcoinTestFramework):
 
         self.log.info("What the wallet knows of its post-quantum addresses does not depend on how far the node's chain has come")
         labelled = active.pqgetnewaddress("pqlabel")
-        # (the node has the names of the wallet's keys on its disk from the first key on)
-        assert (active.chain_path / "pq_signature_ledger.dat").exists()
         active.sendtoaddress(labelled, 1)
         self.generate(active, 1, sync_fun=self.no_op)
         height = active.getblockcount()

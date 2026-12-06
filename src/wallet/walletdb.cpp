@@ -63,15 +63,10 @@ const std::string NAME{"name"};
 const std::string OLD_KEY{"wkey"};
 const std::string ORDERPOSNEXT{"orderposnext"};
 const std::string PLATFORM_DATA{"platform_data"};
-const std::string PQ_BACKUP_MARKER{"pqbackup"};
 const std::string PQ_KEY{"pqkey"};
 const std::string PQ_META{"pqmeta"};
 const std::string PQ_NEXT_INDEX{"pqnext"};
 const std::string PQ_SPENT_FROM{"pqspentfrom"};
-const std::string PQ_STATE{"pqstate"};
-const std::string PQ_STATEFUL_ENDED{"pqstatefulended"};
-const std::string PQ_STATEFUL_PERMIT{"pqstatefulpermit"};
-const std::string PQ_USED_STATE{"pqusedstate"};
 const std::string POOL{"pool"};
 const std::string PURPOSE{"purpose"};
 const std::string PRIVATESEND_SALT{"ps_salt"};
@@ -279,11 +274,6 @@ bool WalletBatch::WritePQKey(uint8_t type, uint32_t index, const PQKeyRecord& re
     return WriteIC(std::make_pair(DBKeys::PQ_KEY, std::make_pair(type, index)), record, true);
 }
 
-bool WalletBatch::WritePQState(uint8_t type, uint32_t index, const PQKeyState& state)
-{
-    return WriteIC(std::make_pair(DBKeys::PQ_STATE, std::make_pair(type, index)), state, true);
-}
-
 bool WalletBatch::WritePQNextIndex(uint8_t type, uint32_t next)
 {
     return WriteIC(std::make_pair(DBKeys::PQ_NEXT_INDEX, type), next, true);
@@ -292,36 +282,6 @@ bool WalletBatch::WritePQNextIndex(uint8_t type, uint32_t next)
 bool WalletBatch::WritePQMeta(const PQMeta& meta)
 {
     return WriteIC(DBKeys::PQ_META, meta, true);
-}
-
-bool WalletBatch::WritePQStatefulPermit(const PQStatefulPermit& permit)
-{
-    return WriteIC(DBKeys::PQ_STATEFUL_PERMIT, permit, true);
-}
-
-bool WalletBatch::ErasePQStatefulPermit()
-{
-    return EraseIC(DBKeys::PQ_STATEFUL_PERMIT);
-}
-
-bool WalletBatch::WritePQStatefulEnded(const PQStatefulEnded& ended)
-{
-    return WriteIC(DBKeys::PQ_STATEFUL_ENDED, ended, true);
-}
-
-bool WalletBatch::WritePQUsedState(uint8_t type, uint32_t index, uint64_t state, const PQUsedState& used)
-{
-    return WriteIC(std::make_pair(DBKeys::PQ_USED_STATE, std::make_pair(std::make_pair(type, index), state)), used, true);
-}
-
-bool WalletBatch::WritePQBackupMarker()
-{
-    return WriteIC(DBKeys::PQ_BACKUP_MARKER, uint8_t{1}, true);
-}
-
-bool WalletBatch::ErasePQBackupMarker()
-{
-    return EraseIC(DBKeys::PQ_BACKUP_MARKER);
 }
 
 bool WalletBatch::WriteActiveScriptPubKeyMan(const uint256& id, bool internal)
@@ -1326,24 +1286,6 @@ static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_
     });
     result = std::max(result, key_res.m_result);
 
-    // A state record that cannot be read must not be mistaken for a key that never signed.
-    LoadResult state_res = LoadRecords(pwallet, batch, DBKeys::PQ_STATE,
-        [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
-        uint8_t type;
-        uint32_t index;
-        PQKeyState state;
-        try {
-            key >> type >> index;
-            value >> state;
-        } catch (const std::exception& e) {
-            err = e.what();
-            return DBErrors::CORRUPT;
-        }
-        man->LoadState(static_cast<PQAddressType>(type), index, state);
-        return DBErrors::LOAD_OK;
-    });
-    result = std::max(result, state_res.m_result);
-
     LoadResult next_res = LoadRecords(pwallet, batch, DBKeys::PQ_NEXT_INDEX,
         [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
         uint8_t type;
@@ -1360,36 +1302,10 @@ static DBErrors LoadPQRecords(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_
     });
     result = std::max(result, next_res.m_result);
 
-    // A record of a used state that cannot be read must not be mistaken for a state nobody used.
-    LoadResult used_res = LoadRecords(pwallet, batch, DBKeys::PQ_USED_STATE,
-        [man] (CWallet* pwallet, DataStream& key, DataStream& value, std::string& err) {
-        uint8_t type;
-        uint32_t index;
-        uint64_t state;
-        PQUsedState used;
-        try {
-            key >> type >> index >> state;
-            value >> used;
-        } catch (const std::exception& e) {
-            err = e.what();
-            return DBErrors::CORRUPT;
-        }
-        man->LoadUsedState(static_cast<PQAddressType>(type), index, state, used);
-        return DBErrors::LOAD_OK;
-    });
-    result = std::max(result, used_res.m_result);
-
     PQMeta meta;
     if (batch.Read(DBKeys::PQ_META, meta)) man->LoadMeta(meta);
-    PQStatefulEnded ended;
-    if (batch.Read(DBKeys::PQ_STATEFUL_ENDED, ended)) man->LoadStatefulEnded(ended);
-    PQStatefulPermit permit;
-    if (batch.Read(DBKeys::PQ_STATEFUL_PERMIT, permit)) man->LoadStatefulPermit(permit);
-
-    // Nothing is written here: this load may still be refused, and a refused load must leave
-    // the file and the permit outside it as they were. What follows from the mark of a
-    // backupwallet copy, or from the absence of a permit, is recorded by CommitLoad().
-    man->FinishLoad(/*is_copy=*/batch.Exists(DBKeys::PQ_BACKUP_MARKER));
+    // Nothing is written here: this load may still be refused
+    man->FinishLoad();
     return result;
 }
 

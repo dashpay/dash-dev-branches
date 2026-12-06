@@ -13,7 +13,6 @@
 #include <evo/dmn_types.h>
 #include <evo/specialtx.h>
 #include <interfaces/chain.h>
-#include <key_io.h>
 #include <numeric>
 #include <policy/policy.h>
 #include <primitives/transaction.h>
@@ -26,7 +25,6 @@
 #include <util/trace.h>
 #include <util/translation.h>
 #include <wallet/coincontrol.h>
-#include <wallet/context.h>
 #include <wallet/fees.h>
 #include <wallet/receive.h>
 #include <wallet/spend.h>
@@ -259,9 +257,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 
             bool found = false;
             switch (nCoinType) {
-                // CoinJoin mixes pay-to-pubkey-hash coins and nothing else. It also signs a
-                // collateral for every session and hardly ever sends it, which a coin whose
-                // key signs with one-time states must not be used for.
+                // CoinJoin mixes pay-to-pubkey-hash coins and nothing else
                 case CoinType::ONLY_FULLY_MIXED: {
                     found = CoinJoin::IsDenominatedAmount(output.nValue) &&
                             wallet.IsFullyMixed(outpoint) && !output.scriptPubKey.IsPayToMerkleRoot();
@@ -883,17 +879,10 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         const std::vector<CRecipient>& vecSend_in,
         int change_pos,
         const CCoinControl& coin_control,
-        bool will_be_signed,
+        bool sign,
         int nExtraPayloadSize) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
-
-    // The transaction is built unsigned. A caller that wants it signed signs the one it is
-    // going to use: a candidate that is thrown away must not cost a one-time signature.
-
-    // Every coin that is looked at from here on is allowed a signature of its own size: of
-    // the coins of one SHRINCS key, each later one signs with a later state.
-    const PQSizeEstimate size_estimate{wallet.PeekPQScriptPubKeyMan()};
 
     // Before activation such an output can be spent by anyone, or is not relayed at all
     if (!wallet.GetPQChainState().active &&
@@ -1254,11 +1243,16 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         SetTxPayload(txNew, *opt_assetLockPayload);
     }
 
+    if (sign && !wallet.SignTransaction(txNew)) {
+        return util::Error{_("Signing transaction failed")};
+    }
+
     // Return the constructed transaction data.
     CTransactionRef tx = MakeTransactionRef(std::move(txNew));
 
-    // Limit size. A transaction that the caller signs is measured when it is signed.
-    if (!will_be_signed && static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE) {
+    // Limit size
+    if ((sign && ::GetSerializeSize(*tx) > MAX_STANDARD_TX_SIZE) ||
+        (!sign && static_cast<size_t>(nBytes) > MAX_STANDARD_TX_SIZE)) {
         return util::Error{_("Transaction too large")};
     }
 
@@ -1305,38 +1299,7 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
               feeCalc.est.fail.start, feeCalc.est.fail.end,
               (feeCalc.est.fail.totalConfirmed + feeCalc.est.fail.inMempool + feeCalc.est.fail.leftMempool) > 0.0 ? 100 * feeCalc.est.fail.withinTarget / (feeCalc.est.fail.totalConfirmed + feeCalc.est.fail.inMempool + feeCalc.est.fail.leftMempool) : 0.0,
               feeCalc.est.fail.withinTarget, feeCalc.est.fail.totalConfirmed, feeCalc.est.fail.inMempool, feeCalc.est.fail.leftMempool);
-    return CreatedTransactionResult(tx, current_fee, nChangePosInOut, feeCalc, static_cast<size_t>(nBytes));
-}
-
-/** Sign a transaction that CreateTransactionInternal() built and that is going to be used. */
-static util::Result<CreatedTransactionResult> SignCreatedTransaction(CWallet& wallet, CreatedTransactionResult created)
-    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
-{
-    AssertLockHeld(wallet.cs_wallet);
-    // A one-time signature is not spent on a transaction that is known to be too large
-    if (wallet.GetPQChainState().active && created.estimated_size > MAX_STANDARD_TX_SIZE) {
-        return util::Error{_("Transaction too large")};
-    }
-    CMutableTransaction signed_tx{*created.tx};
-    if (!wallet.SignTransaction(signed_tx)) {
-        return util::Error{_("Signing transaction failed")};
-    }
-    created.tx = MakeTransactionRef(std::move(signed_tx));
-    const size_t size{::GetSerializeSize(*created.tx)};
-    // A SHRINCS signature can come out larger than it was estimated: the wallet learns while
-    // signing that it may no longer sign statefully. The fee was worked out for the estimate.
-    if (wallet.GetPQChainState().active && size > created.estimated_size) {
-        return util::Error{_("The signed transaction is larger than the size its fee was worked out for. Nothing was sent; try again.")};
-    }
-    if (size > MAX_STANDARD_TX_SIZE) {
-        return util::Error{_("Transaction too large")};
-    }
-    if (gArgs.GetBoolArg("-walletrejectlongchains", DEFAULT_WALLET_REJECT_LONG_CHAINS)) {
-        if (auto result{wallet.chain().checkChainLimits(created.tx)}; !result) {
-            return util::Error{util::ErrorString(result)};
-        }
-    }
-    return created;
+    return CreatedTransactionResult(tx, current_fee, nChangePosInOut, feeCalc);
 }
 
 util::Result<CreatedTransactionResult> CreateTransaction(
@@ -1356,11 +1319,6 @@ util::Result<CreatedTransactionResult> CreateTransaction(
     }
 
     LOCK(wallet.cs_wallet);
-
-    // A transaction that is signed here is signed before the wallet's lock is released, so the
-    // state each of its stateful SHRINCS signatures will use is known while its fee is worked
-    // out. One that is only funded is signed later, after who knows what else.
-    const PQSizeEstimate size_estimate{wallet.PeekPQScriptPubKeyMan(), /*exact=*/sign};
 
     auto res = CreateTransactionInternal(wallet, vecSend, change_pos, coin_control, sign, nExtraPayloadSize);
     TRACE4(coin_selection, normal_create_tx_internal,
@@ -1394,20 +1352,10 @@ util::Result<CreatedTransactionResult> CreateTransaction(
         if (txr_grouped) {
             wallet.WalletLogPrintf("Fee non-grouped = %lld, grouped = %lld, using %s\n",
                 txr_ungrouped.fee, txr_grouped->fee, use_aps ? "grouped" : "non-grouped");
-            if (use_aps) {
-                if (!sign) return txr_grouped;
-                // Only the transaction that is used is signed. If this one cannot be, the other
-                // is, unless signing takes one-time states: the first attempt may have taken
-                // some, and the sizes of the other were worked out before it did.
-                const PQScriptPubKeyMan* const pq_man{wallet.PeekPQScriptPubKeyMan()};
-                const bool takes_states{pq_man != nullptr && pq_man->IsStatefulAllowed()};
-                auto signed_grouped{SignCreatedTransaction(wallet, *txr_grouped)};
-                if (signed_grouped || takes_states) return signed_grouped;
-            }
+            if (use_aps) return txr_grouped;
         }
     }
-    if (!sign) return res;
-    return SignCreatedTransaction(wallet, *res);
+    return res;
 }
 
 bool FundTransaction(CWallet& wallet, CMutableTransaction& tx, CAmount& nFeeRet, int& nChangePosInOut, bilingual_str& error, bool lockUnspents, const std::set<int>& setSubtractFeeFromOutputs, CCoinControl coinControl)
@@ -1509,84 +1457,4 @@ bool GenBudgetSystemCollateralTx(CWallet& wallet, CTransactionRef& tx, uint256 h
     tx = res->tx;
     return true;
 }
-util::Result<std::vector<uint256>> SweepReusedPQCoins(CWallet& wallet)
-{
-    LOCK(wallet.cs_wallet);
-    std::vector<uint256> txids;
-    PQScriptPubKeyMan* const man{wallet.PeekPQScriptPubKeyMan()};
-    if (!man) return txids;
-    const std::vector<CScript> reused{man->ReusedScripts()};
-    if (reused.empty()) return txids;
-    if (wallet.IsLocked()) return util::Error{_("The wallet is locked: unlock it to move the coins of a reused SHRINCS key")};
-
-    const std::vector<COutput> available{AvailableCoinsListUnspent(wallet).All()};
-    const CFeeRate fee_rate{GetMinimumFeeRate(wallet, CCoinControl{}, /*feeCalc=*/nullptr)};
-    // One address that cannot be emptied must not keep the others waiting
-    std::optional<bilingual_str> first_error;
-    for (const CScript& script : reused) {
-        std::vector<COutput> coins;
-        for (const COutput& coin : available) {
-            if (coin.txout.scriptPubKey != script || !coin.spendable) continue;
-            // A coin worth less than the fee for its own input stays: moving it costs more than it holds
-            if (coin.input_bytes > 0 && coin.txout.nValue <= fee_rate.GetFee(coin.input_bytes)) continue;
-            coins.push_back(coin);
-        }
-        const auto type{man->TypeOfScript(script)};
-        while (type && !coins.empty()) {
-            CCoinControl coin_control;
-            coin_control.m_allow_other_inputs = false;
-            CAmount total{0};
-            for (size_t n = 0; n < PQ_SWEEP_MAX_INPUTS && !coins.empty(); ++n) {
-                coin_control.Select(coins.back().outpoint);
-                total += coins.back().txout.nValue;
-                coins.pop_back();
-            }
-            const auto dest{man->GetNewPQDestination(*type)};
-            if (!dest) return util::Error{util::ErrorString(dest)};
-            const std::vector<CRecipient> recipients{{*dest, total, /*fSubtractFeeFromAmount=*/true}};
-            auto created{CreateTransaction(wallet, recipients, RANDOM_CHANGE_POSITION, coin_control, /*sign=*/true)};
-            util::Result<void> committed{created ? wallet.CommitTransaction(created->tx, {}, {}) : util::Error{util::ErrorString(created)}};
-            if (!committed) {
-                if (!first_error) first_error = util::ErrorString(committed);
-                continue;
-            }
-            wallet.WalletLogPrintf("Moved %s from an address whose SHRINCS key was reused to %s in %s\n", FormatMoney(total),
-                                   EncodeDestination(*dest), created->tx->GetHash().ToString());
-            txids.push_back(created->tx->GetHash());
-        }
-    }
-    if (txids.empty() && first_error) return util::Error{*first_error};
-    return txids;
-}
-
-void MaybeSweepReusedPQCoins(WalletContext& context)
-{
-    for (const std::shared_ptr<CWallet>& pwallet : GetWallets(context)) {
-        std::vector<std::string> alerts;
-        bool reused{false};
-        {
-            LOCK(pwallet->cs_wallet);
-            PQScriptPubKeyMan* const man{pwallet->PeekPQScriptPubKeyMan()};
-            if (!man) continue;
-            alerts = man->TakeAlerts();
-            reused = !man->ReusedScripts().empty() && !man->SweepIsWaiting();
-        }
-        if (!pwallet->HaveChain()) continue;
-        for (const std::string& alert : alerts) {
-            pwallet->chain().initWarning(Untranslated(strprintf("Wallet \"%s\": %s", pwallet->GetName(), alert)));
-        }
-        if (!reused || !gArgs.GetBoolArg("-pqsweepreused", true)) continue;
-        if (pwallet->IsLocked() || pwallet->IsScanning() || pwallet->chain().isInitialBlockDownload()) continue;
-        if (const auto swept{SweepReusedPQCoins(*pwallet)}; !swept) {
-            // Once for each reason, not every two seconds
-            const std::string reason{util::ErrorString(swept).original};
-            LOCK(pwallet->cs_wallet);
-            PQScriptPubKeyMan* const man{pwallet->PeekPQScriptPubKeyMan()};
-            if (man && man->NoteSweepFailure(reason)) {
-                pwallet->WalletLogPrintf("Could not move the coins of a reused SHRINCS key: %s\n", reason);
-            }
-        }
-    }
-}
-
 } // namespace wallet

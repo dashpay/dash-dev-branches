@@ -8,8 +8,7 @@ Before activation an OP_2 <32 bytes> output is what it has always been: not
 relayed, and spendable by anyone in a block. After activation it is a
 post-quantum output that the wallet funds and spends with SHRINCS, with
 SLH-DSA, with a hybrid of ECDSA and SHRINCS, and with a two-leaf script.
-A wallet signs SHRINCS on the stateless path unless it is told otherwise;
-wallet_pq_stateful.py covers the stateful path.
+A wallet signs SHRINCS on its stateless path.
 """
 
 from decimal import Decimal
@@ -163,8 +162,6 @@ class PQOutputsTest(BitcoinTestFramework):
         wallet_info = node.pqgetwalletinfo()
         assert_equal(wallet_info["supported"], True)
         assert_equal(wallet_info["active"], True)
-        # No wallet signs statefully unless its user asked for it
-        assert_equal(wallet_info["stateful_allowed"], False)
         assert_equal(wallet_info["warnings"], [])
         assert_equal(wallet_info["types"]["shrincs"]["handed_out"], 1)
         assert_equal(wallet_info["types"]["shrincs"]["ready"], 5)
@@ -223,15 +220,10 @@ class PQOutputsTest(BitcoinTestFramework):
         node.sendrawtransaction(good)
         self.generate(node, 1)
 
-        self.log.info("None of it used a state, and a restart changes nothing")
-        state = {a["address"]: a for a in node.pqgetwalletinfo(True)["addresses"]}
-        for t in ("shrincs", "hybrid", "fallback"):
-            assert_equal(state[addresses[t]]["shrincs_stateful_left"], 0)
-        assert "shrincs_stateful_left" not in state[addresses["slhdsa"]]
+        self.log.info("A restart changes nothing")
         self.restart_node(0, self.extra_args[0])
         self.connect_nodes(0, 1)
         self.connect_nodes(0, 2)
-        assert_equal(node.pqgetwalletinfo()["stateful_allowed"], False)
         assert_equal(node.getaddressinfo(addresses["shrincs"])["ismine"], True)
 
         self.log.info("A wallet with only post-quantum coins pays through the usual RPCs")
@@ -277,23 +269,18 @@ class PQOutputsTest(BitcoinTestFramework):
         self.sync_mempools()
         self.generate(node, 1)
 
-        self.log.info("A wallet that never asked for stateful signing is copied like any other")
+        self.log.info("A wallet is copied like any other, and the copy signs")
         txid, vout = self.fund(node, addresses["shrincs"], 5)
         self.generate(node, 1)
         backup_path = node.datadir_path / "pq-backup.dat"
         node.backupwallet(str(backup_path))
         node.restorewallet("restored", str(backup_path))
         restored = node.get_wallet_rpc("restored")
-        assert_equal(restored.pqgetwalletinfo()["stateful_allowed"], False)
-        assert "stateful_ended" not in restored.pqgetwalletinfo()
         raw = restored.createrawtransaction([{"txid": txid, "vout": vout}], {dest: Decimal("4.99")})
         stateless = restored.signrawtransactionwithwallet(raw)
         assert_equal(stateless["complete"], True)
         assert_equal(max(len(e) for e in pushed_elements(node.decoderawtransaction(stateless["hex"])["vin"][0]["scriptSig"]["hex"])), SHRINCS_STATELESS_SIG + 1)
         node.sendrawtransaction(stateless["hex"])
-        # A wallet that was loaded from a file cannot be told to sign statefully
-        assert_raises_rpc_error(-4, "only be turned on for a wallet in the session that created it", restored.pqsetstateful, True,
-                                "this is the only copy and it will never be restored from a copy")
         restored.unloadwallet()
         self.generate(node, 1)
 
