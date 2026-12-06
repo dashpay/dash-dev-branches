@@ -37,10 +37,11 @@ def txid_of(raw_tx):
     return tx_from_hex(raw_tx).rehash()
 
 
-def collateral_epoch(mn):
-    """The epoch of a spend of the masternode's collateral: 0x80000000 | the first 31 bits of SHA256d(outpoint)"""
+def collateral_epoch(mn, era=0):
+    """The epoch of a spend of the masternode's collateral: an event epoch (bit 31) of rule 1 (bits 30-29)
+    in an era (bit 28) whose low 28 bits are those of SHA256d(outpoint)"""
     outpoint = COutPoint(int(mn.collateral_txid, 16), mn.collateral_vout).serialize()
-    return 0x80000000 | (int.from_bytes(hash256(outpoint)[:4], "little") & 0x7fffffff)
+    return 0x80000000 | (1 << 29) | (era << 28) | (int.from_bytes(hash256(outpoint)[:4], "little") & 0x0fffffff)
 
 
 class LockGiver(P2PInterface):
@@ -332,8 +333,8 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
             self.bank.createrawtransaction([coin_input], {to or self.bank.getnewaddress(): value - Decimal("0.001")}))["hex"]
 
     def lock_beside_a_lock_that_will_bind_nothing(self, port):
-        self.log.info("A node behind the network keeps a lock on an input of a stored lock that will bind nothing, "
-                      "and has it alone once a ChainLock makes the stored lock forgotten")
+        self.log.info("A node behind the network stores a lock on an input of a stored lock that will bind nothing "
+                      "beside it, without its transaction, and has it alone once a ChainLock makes the stored lock forgotten")
         node, keeper, lone, mn_node = self.nodes
         mn, withdrawal, pay, pay_txid, _ = self.locked_then_addressed(port, blocks_after_s=6)  # tip S + K - 2
         self.isolate_node(1)
@@ -354,8 +355,10 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         with keeper.assert_debug_log([f"ProcessInstantSendLock -- txid={spend_txid}"], unexpected_msgs=["dropped"]):
             giver.announce()
             giver.sync_with_ping()
-        # (it waits for its transaction, which conflicts with the payment's lock that still binds there)
-        assert not self.locked_on(keeper, spend_txid) and self.locked_on(keeper, pay_txid)
+        # (stored beside the payment's lock, which still binds there, though its transaction is not here; the
+        # transaction conflicts with that lock)
+        self.wait_until(lambda: self.locked_on(keeper, spend_txid))
+        assert self.locked_on(keeper, pay_txid)
         assert_raises_rpc_error(-26, "tx-txlock-conflict", keeper.sendrawtransaction, spend)
         giver.peer_disconnect()
         self.reconnect_isolated_node(1, 0)
