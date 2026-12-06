@@ -323,10 +323,8 @@ FUZZ_TARGET(pq_signature_channel, .init = initialize_pq_ledger)
     drain();
     UnregisterSharedValidationInterface(reader);
     SyncWithValidationInterfaceQueue();
-    // (the ledger is the node's, and a name is for good: the next run gets a node that has none)
-    GetMainSignals().FlushBackgroundCallbacks();
-    GetMainSignals().UnregisterBackgroundSignalScheduler();
-    GetMainSignals().RegisterBackgroundSignalScheduler(*g_setup->m_node.scheduler);
+    // (the ledger is the node's, and a name is for good: the next run gets a ledger that has none)
+    GetMainSignals().ForgetPQSignatureLedgerForTesting();
     assert(GetMainSignals().PQSignatureLedgerSince(0).empty());
 }
 

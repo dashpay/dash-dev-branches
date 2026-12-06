@@ -98,6 +98,9 @@ public:
     /** The changes after this sequence number, in their order. */
     std::vector<LedgerEntry> Since(uint64_t sequence) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
+    /** Tests only: forgets every name and change, of a ledger that keeps nothing in a file. */
+    void ForgetEverythingForTesting() EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+
     size_t NamedKeys() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     size_t Entries() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
     size_t TagSlots() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
@@ -163,6 +166,7 @@ private:
     //! Written to the file before it returns, and the thread is told to commit it. Nothing
     //! to do without a file.
     bool Keep(Span<const uint8_t> records) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
+    void Forget() EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
     //! Takes up the records of a file; returns how many of the bytes were whole records
     size_t TakeUp(Span<const uint8_t> records) EXCLUSIVE_LOCKS_REQUIRED(m_mutex);
 };

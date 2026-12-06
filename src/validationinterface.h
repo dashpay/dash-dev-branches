@@ -290,6 +290,8 @@ public:
     std::optional<std::string> KeepPQSignatureLedgerIn(const fs::path& path, std::function<void()> failed_to_commit = {});
     /** What was recorded after this sequence number, in its order. */
     std::vector<pqsig::LedgerEntry> PQSignatureLedgerSince(uint64_t sequence);
+    /** Tests only: the node's ledger as at its start, for a node that keeps it in no file. */
+    void ForgetPQSignatureLedgerForTesting();
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &, const CBlockIndex* pindex);
     void NotifyTransactionLock(const CTransactionRef &tx, const std::shared_ptr<const instantsend::InstantSendLock>& islock);

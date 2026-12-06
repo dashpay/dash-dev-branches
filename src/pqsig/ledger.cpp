@@ -291,6 +291,22 @@ bool SignatureLedger::Keep(Span<const uint8_t> records)
     return true;
 }
 
+void SignatureLedger::Forget()
+{
+    m_changes.clear();
+    m_keys.clear();
+    m_tags.assign(MIN_BUCKETS, Bucket{});
+    m_tag_count = 0;
+    m_sequence = 0;
+}
+
+void SignatureLedger::ForgetEverythingForTesting()
+{
+    LOCK(m_mutex);
+    if (!Assume(m_file == nullptr && m_path.empty())) return;
+    Forget();
+}
+
 bool SignatureLedger::FailedToKeep() const
 {
     LOCK(m_mutex);
@@ -353,11 +369,7 @@ std::optional<std::string> SignatureLedger::KeepIn(const fs::path& path, std::fu
     }
     if (damaged) {
         fclose(file);
-        m_changes.clear();
-        m_keys.clear();
-        m_tags.assign(MIN_BUCKETS, Bucket{});
-        m_tag_count = 0;
-        m_sequence = 0;
+        Forget();
         return strprintf("%s is damaged %u bytes from its beginning. It holds what this node verified under the keys of its wallets while they were not "
                          "loaded; if it is moved away, the wallets that are loaded name their keys again and what was recorded is lost", name, whole);
     }

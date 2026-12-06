@@ -268,6 +268,10 @@ std::optional<std::string> CMainSignals::KeepPQSignatureLedgerIn(const fs::path&
     return Assert(m_internals)->m_pq_ledger.KeepIn(path, std::move(failed_to_commit));
 }
 
+void CMainSignals::ForgetPQSignatureLedgerForTesting() {
+    Assert(m_internals)->m_pq_ledger.ForgetEverythingForTesting();
+}
+
 std::vector<pqsig::LedgerEntry> CMainSignals::PQSignatureLedgerSince(uint64_t sequence) {
     if (!m_internals) return {};
     return m_internals->m_pq_ledger.Since(sequence);
