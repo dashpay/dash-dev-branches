@@ -727,12 +727,18 @@ BOOST_AUTO_TEST_CASE(weight_and_the_cost_of_a_block)
     BOOST_CHECK(HasAllWitnesses(block));
 
     // The limits follow the block size limit: the weight of a block that is all base bytes
-    // at that size, and twice the size for the witnesses
+    // at that size, and twice the size for the witnesses, up to 4,000,000 bytes
     const BlockCostLimits limits{BlockCostLimitsForSize(MaxBlockSize())};
     BOOST_CHECK_EQUAL(limits.max_weight, 8'000'000U);
     BOOST_CHECK_EQUAL(limits.max_witness_size, 4'000'000U);
     BOOST_CHECK_EQUAL(MaxBlockTotalSize(MaxBlockSize()), 5'000'000U);
     BOOST_CHECK_EQUAL(BlockCostLimitsForSize(MAX_LEGACY_BLOCK_SIZE).max_weight, 4'000'000U);
+    BOOST_CHECK_EQUAL(BlockCostLimitsForSize(MAX_LEGACY_BLOCK_SIZE).max_witness_size, 2'000'000U);
+    // With a block size limit of 8 MB the witnesses still add up to 4,000,000 bytes at most
+    const BlockCostLimits large{BlockCostLimitsForSize(8'000'000)};
+    BOOST_CHECK_EQUAL(large.max_weight, 32'000'000U);
+    BOOST_CHECK_EQUAL(large.max_witness_size, 4'000'000U);
+    BOOST_CHECK_EQUAL(MaxBlockTotalSize(8'000'000), 11'000'000U);
     BOOST_CHECK_EQUAL(MAX_TX_WEIGHT, 400'000U);
     BOOST_CHECK_EQUAL(MAX_STANDARD_TX_WEIGHT, 400'000);
 }
