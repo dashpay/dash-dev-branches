@@ -25,9 +25,10 @@ from decimal import Decimal
 from test_framework.address import byte_to_base58
 from test_framework.authproxy import JSONRPCException
 from test_framework.descriptors import descsum_create
-from test_framework.messages import COIN, CTransaction, CTxOut
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
+from test_framework.wallet_util import generate_keypair
 
 WINDOW = 10
 PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0"]
@@ -154,6 +155,19 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(results["getaddressbalance"].error, {"code": -5, "message": "Invalid address"})
         assert_equal(results["sendtoaddress"].error["code"], -5)
         assert_equal(results["generatetoaddress"].error, {"code": -5, "message": "Error: Invalid address"})
+        # Such a script's dust threshold is that of any other script: 1000 duffs are paid
+        small = CTransaction()
+        small.nVersion = 2
+        small.vout = [CTxOut(1000, bytes.fromhex(PQ_SCRIPT))]
+        assert "hex" in dormant.fundrawtransaction(small.serialize().hex())
+        # A signature for a coin at such a script is checked as develop checks it
+        privkey, _ = generate_keypair(wif=True)
+        spend = CTransaction()
+        spend.nVersion = 2
+        spend.vin = [CTxIn(COutPoint(int("11" * 32, 16), 0))]
+        spend.vout = [CTxOut(COIN // 2, bytes.fromhex("51"))]
+        signed = dormant.signrawtransactionwithkey(spend.serialize().hex(), [privkey], [{"txid": "11" * 32, "vout": 0, "scriptPubKey": PQ_SCRIPT, "amount": 1}])
+        assert_equal(signed["errors"][0]["error"], "Stack size must be exactly one after execution")
         # A legacy address gets the errors it always got from the address index RPCs
         assert_raises_rpc_error(-1, "Address index is not enabled", dormant.getaddressbalance, dormant.getnewaddress())
         assert_equal(dormant.getblockcount(), 200)
@@ -284,6 +298,13 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(active.getaddressinfo(labelled)["labels"], ["pqlabel"])
         assert_equal(active.getreceivedbyaddress(labelled), 1)
         assert labelled in [entry["address"] for entry in active.listreceivedbyaddress(0, True, True)]
+        # A finished PSBT that spends it is final here; a node without a schedule checks its input as develop does
+        coin = active.listunspent(1, 9999999, [labelled])[0]
+        psbt = active.walletcreatefundedpsbt([coin], {active.getnewaddress(): Decimal("0.5")}, 0, {"add_inputs": False})["psbt"]
+        signed = active.walletprocesspsbt(psbt)
+        assert_equal(signed["complete"], True)
+        assert_equal(active.analyzepsbt(signed["psbt"])["inputs"][0]["is_final"], True)
+        assert_equal(dormant.analyzepsbt(signed["psbt"])["inputs"][0]["is_final"], False)
 
         self.log.info("A wallet that avoids reuse marks a post-quantum address as spent from, and leaves what arrives there later")
         active.createwallet(wallet_name="avoids", avoid_reuse=True)
