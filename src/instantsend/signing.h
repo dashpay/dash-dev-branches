@@ -116,6 +116,8 @@ private:
      * spends from there, and every one that is in a block.
      */
     [[nodiscard]] bool IsLostToEcdsaRetirement(const CTransaction& tx) const;
+    /** Whether the lock of a parent still binds once the foreseen retirement of ECDSA comes. */
+    [[nodiscard]] bool ParentLockBindsOnceRetired(const uint256& parent) const;
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;

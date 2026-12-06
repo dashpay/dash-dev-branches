@@ -1413,6 +1413,9 @@ pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const
 /** Whether an InstantSend lock binds the block built on pindexPrev (pqsig::LockBinds), by the block that begins the cycle of its quorum. */
 bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/** Whether, with a retirement foreseen after pindexPrev, the lock will bind once ECDSA is retired; true while none is foreseen. */
+bool ISLockBindsOnceRetired(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 template<typename DEP>
 bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)

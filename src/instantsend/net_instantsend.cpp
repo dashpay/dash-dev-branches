@@ -598,9 +598,13 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
             if (!instantsend::HasLockInputs(*tx)) {
                 continue;
             }
-            // A lock that conflicts with a transaction of a block for which ECDSA is retired
-            // binds nothing, or the block would not be in the chain
-            if (ecdsa_retired) m_is_manager.RemoveConflictingISLocksByTx(*tx);
+            // A lock that conflicts with a transaction of a block for which ECDSA is retired, and
+            // binds nothing in that block, is of no further use
+            if (ecdsa_retired) {
+                m_is_manager.RemoveConflictingISLocksByTx(*tx, [&](const instantsend::InstantSendLock& islock) {
+                    return WITH_LOCK(::cs_main, return !ISLockBindsBlockAfter(islock.cycleHash, pindex->pprev, m_chainman));
+                });
+            }
 
             if (!m_is_manager.IsLocked(tx->GetHash()) && !has_chainlock) {
                 // A mined asset unlock is not locked retroactively: its lock exists to make

@@ -42,7 +42,7 @@ public:
      * key. The signature has no hash type byte.
      */
     virtual bool SignPQ(Span<const unsigned char> typed_pubkey, const uint256& sighash, std::vector<unsigned char>& sig) const { return false; }
-    /** Size of the signature SignPQ() would produce next for this key, or 0 if the key is unknown. */
+    /** Size of the signature SignPQ() produces for this key, or 0 if the key is unknown. */
     virtual size_t GetPQSignatureSize(Span<const unsigned char> typed_pubkey) const { return 0; }
 };
 

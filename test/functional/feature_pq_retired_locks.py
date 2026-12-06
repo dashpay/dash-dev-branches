@@ -162,6 +162,14 @@ class PQRetiredLocksTest(DashTestFramework):
         for txid in (kept_out, swept, late_paid):
             assert self.cycle_height(txid) < retirement - GRACE
 
+        self.log.info("With the retirement foreseen, masternodes lock nothing on top of such a lock: it will bind nothing")
+        spent = node.getrawtransaction(swept, True)["vout"][0]
+        child_raw = node.createrawtransaction([{"txid": swept, "vout": 0}], {node.pqgetnewaddress(): spent["value"] - Decimal("0.0001")})
+        child = node.sendrawtransaction(node.signrawtransactionwithwallet(child_raw)["hex"])
+        masternodes = [mn.get_node(self) for mn in self.mninfo]
+        self.wait_until(lambda: any(self.logged(n, child, f"parent mempool TX {swept} is not locked") for n in masternodes), timeout=30)
+        assert not any(self.has_lock(n, child) for n in self.nodes[:LATE])
+
         self.log.info("Below the retirement height such a lock binds: a block that spends its coin otherwise is refused")
         self.mine(retirement - 2 - node.getblockcount())
         self.refused_for_a_lock(other_of_kept_out)

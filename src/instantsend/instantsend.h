@@ -133,7 +133,7 @@ public:
      * block, with the locks that build on it, and every such lock that waits for its transaction.
      */
     size_t RemoveUnminedLocks(const DisregardLock& binds_nothing) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_pendingLocks);
-    void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    void RemoveConflictingISLocksByTx(const CTransaction& tx, const DisregardLock& only = {}) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
     // This helper returns up to 32 pending locks and remove them from queue of pending

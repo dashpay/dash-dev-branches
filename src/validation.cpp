@@ -1758,14 +1758,28 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 
 } // anon namespace
 
-bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+static bool ISLockBindsUnder(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman,
+                             const pqsig::RetirementState& state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
-    AssertLockHeld(::cs_main);
-    const auto state{GetPQRetirementState(pindexPrev, chainman)};
     if (!state.ecdsa_retired) return true;
     const CBlockIndex* const cycle{chainman.m_blockman.LookupBlockIndex(cycle_hash)};
     const bool in_chain{cycle != nullptr && pindexPrev->GetAncestor(cycle->nHeight) == cycle};
     return pqsig::LockBinds(state, in_chain ? std::optional{cycle->nHeight} : std::nullopt, chainman.GetConsensus());
+}
+
+bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    return ISLockBindsUnder(cycle_hash, pindexPrev, chainman, GetPQRetirementState(pindexPrev, chainman));
+}
+
+bool ISLockBindsOnceRetired(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    pqsig::RetirementState state{GetPQRetirementState(pindexPrev, chainman)};
+    if (!state.retirement_height) return true;
+    state.ecdsa_retired = true;
+    return ISLockBindsUnder(cycle_hash, pindexPrev, chainman, state);
 }
 
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,

@@ -13,7 +13,6 @@
 #include <wallet/wallet.h>
 
 #include <optional>
-#include <vector>
 
 namespace wallet {
 //! Special value for setting a random position for change output

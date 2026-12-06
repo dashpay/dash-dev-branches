@@ -4998,7 +4998,8 @@ bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
     }
     if (wtx.fIsChainlocked) {
         wtx.fIsInstantSendLocked = false;
-    } else if (!wtx.fIsInstantSendLocked) {
+    } else if (!wtx.fIsInstantSendLocked || m_pq_chain_state.ecdsa_retired) {
+        // (asked again once ECDSA is retired: a lock may bind nothing from then on)
         wtx.fIsInstantSendLocked = chain().isInstantSendLockedTx(wtx.GetHash());
     }
     return wtx.fIsInstantSendLocked;
