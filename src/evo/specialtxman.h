@@ -159,30 +159,12 @@ public:
      *  transaction that would be in the block after it. */
     bool CheckCollateralLockSpends(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                                    TxValidationState& state) const;
-    /** Whether an input of `tx` is a collateral that the masternode list of pindexPrev has as locked. */
+    /** Whether an input of `tx` is a collateral whose address binds the block after pindexPrev. */
     bool SpendsLockedCollateral(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev) const;
-    /** For the block after pindexPrev: which outpoints are locked collaterals. An InstantSend
-     *  lock decides nothing about such an input: where it may go is its masternode's lock, and
-     *  a quorum's signature must not be able to hold it back. Empty (no outpoint is) where
+    /** For the block after pindexPrev: which outpoints are collaterals whose address binds it. An
+     *  InstantSend lock decides nothing about such an input. Empty (no outpoint is) where
      *  DEPLOYMENT_PQMN is not active. */
     [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
-    //! ::RestrictedCollateral() against the list of pindexPrev; nullopt where the rules are not active
-    [[nodiscard]] std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CBlockIndex* pindexPrev) const;
-    //! The masternodes of the list of pindexPrev whose collateral is one of these outpoints
-    [[nodiscard]] std::vector<uint256> MasternodesOnCollaterals(const std::vector<COutPoint>& outpoints,
-                                                                const CBlockIndex* pindexPrev) const;
-    //! The block that first gave the collateral a withdrawal address, on the chain of `from`
-    //! and above `floor_height`. There is one such block on a chain: an address is replaced
-    //! and never removed, and a block that replaces one is not it. `from` is the last block at
-    //! which the collateral can have had the address: the tip while it is unspent, the block
-    //! before the one that spent it otherwise. With `search_down` that block is not known and
-    //! is looked for from `from` down to the floor (the collateral is spent and nothing
-    //! recorded where). nullptr with `set_below_floor` false: the collateral had no address
-    //! there. nullptr with it true: it has one in the list of the floor block already, which
-    //! stands. No list below the floor is read.
-    [[nodiscard]] const CBlockIndex* FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* from,
-                                                                   bool search_down, int floor_height,
-                                                                   bool& set_below_floor) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
     bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
 

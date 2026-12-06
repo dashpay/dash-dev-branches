@@ -74,6 +74,10 @@ struct PQMNParams {
     //! after an operator lattice key is mined for which a masternode still authenticates to
     //! its peers with its BLS key alone. Not a consensus rule.
     int mnauthGraceBlocks{576};
+    //! The number of blocks after the block that first gave a collateral its withdrawal address
+    //! from which every spend of the collateral must pay it. An InstantSend lock on a spend of
+    //! it binds below that height and nothing from it on.
+    int lockDelayBlocks{576};
 };
 
 /**

@@ -24,10 +24,12 @@ Once active:
   The owner's first lattice key clears both unless it names them again, and appointing another
   operator (`ProUpRegTx`, `ProUpSharedRegTx`) or `ProUpRevTx` clears both.
 - An owner can give the masternode a **predefined withdrawal address**: the one address its
-  collateral may ever be sent to. A spend of the collateral that does not pay that address its
-  full value is invalid, and a registration on the collateral no longer replaces the
-  masternode. An address can be replaced by another. It cannot be removed: a collateral that
-  has an address has one until it is spent.
+  collateral may ever be sent to. From the block that sets it, a registration on the collateral
+  no longer replaces the masternode. From 576 blocks after that block (8 on devnet and
+  regtest; `withdrawalAddressEffectiveHeight`), a spend of the collateral that does not pay
+  that address its full value is invalid, and only the lattice owner key moves the collateral
+  into a new registration. An address can be replaced by another, which keeps the first one's
+  heights. It cannot be removed: a collateral that has an address has one until it is spent.
 - Every transaction that sets an address carries the consent of the key that controls the
   coins **to that address**: a message signature of the collateral's key over the text
 
@@ -195,10 +197,11 @@ in which a `ProUpPqTx`, a registration with lattice keys or a move of a collater
 next to another provider transaction (`package-protx-pq-not-alone`). Send such a transaction
 alone.
 
-InstantSend: a transaction that gives a collateral a withdrawal address conflicts with an
-InstantSend lock on a spend of that collateral as a second spend would, in the mempool and in
-a block. A spend of a collateral that has an address is never locked, also not after it is
-mined: it is confirmed by a block.
+InstantSend: no lock overrides the block that sets a withdrawal address. A lock made before
+that block on a spend of the collateral binds as any lock does until the address is in force;
+from then on a lock that has the collateral among its inputs decides nothing, about any of its
+inputs. Masternodes make no lock for a spend of a collateral that has an address: such a spend
+is confirmed by a block.
 
 New RPCs: `protx pq_keygen`, `pq_sign`, `pq_pop`, `pq_pop_registration`, `pq_key`,
 `pq_status`, `pq_register`, `pq_register_operator`, `pq_withdrawal_consent`,
@@ -210,6 +213,7 @@ fields and returns it. `protx register*` accepts `pqKeys`, `protx update_service
 Updated RPCs: `protx info`, `protx list` and `protx diff` show `state.pq` for a masternode
 with lattice data (`ownerKeyId`, `votingKeyId`, `operatorKeyId`, `operatorKeyHeight`,
 `pubKeyOperatorBls24`, `classicalAuthHeight`, `quorumExcluded`, `withdrawalAddressSet`,
-`withdrawalScript`, `withdrawalAddress`); `getdeploymentinfo` shows the entry `pqmn`, with `selection_height`, on a
+`withdrawalScript`, `withdrawalAddress`, `withdrawalAddressSetHeight`,
+`withdrawalAddressEffectiveHeight`); `getdeploymentinfo` shows the entry `pqmn`, with `selection_height`, on a
 chain where it is scheduled; `getpeerinfo` has `verified_pq_operator_key` for a masternode peer
 that authenticated with its lattice key.

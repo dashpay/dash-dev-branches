@@ -13,8 +13,7 @@ from hashlib import sha256
 
 from .address import address_to_scriptpubkey
 from .blocktools import create_block, create_coinbase
-from .messages import CInv, CTxOut, hash256, msg_inv, msg_tx, ser_string, tx_from_hex, uint256_from_str
-from .p2p import P2PInterface
+from .messages import CTxOut, hash256, ser_string, tx_from_hex
 from .script import CScript
 
 ROLE_OWNER = 1
@@ -304,6 +303,7 @@ class PqMasternode:
         from .address import key_to_p2pkh
         from .key import ECKey
         from .wallet_util import bytes_to_wif
+        self.test = test
         self.wallet = wallet
         key = ECKey()
         key.generate()
@@ -366,34 +366,11 @@ class PqMasternode:
     def listed(self, node):
         return any(mn["proTxHash"] == self.pro_tx_hash for mn in node.protx("list", "registered", True))
 
-
-MSG_TX = 1
-MSG_ISDLOCK = 31
-
-
-class LockHolder(P2PInterface):
-    """A peer that has a transaction and its InstantSend lock, and gives them to whoever asks"""
-
-    def __init__(self, tx, lock):
-        super().__init__()
-        self.tx = tx
-        self.lock = lock
-        self.lock_hash = uint256_from_str(hash256(lock.serialize()))
-        self.tx_requests = 0
-
-    def on_getdata(self, message):
-        for inv in message.inv:
-            if inv.hash == self.tx.sha256:
-                self.tx_requests += 1
-                self.send_message(msg_tx(self.tx))
-            elif inv.hash == self.lock_hash:
-                self.send_message(self.lock)
-
-    def announce_tx(self):
-        self.send_message(msg_inv([CInv(MSG_TX, self.tx.sha256)]))
-
-    def announce_lock(self):
-        self.send_message(msg_inv([CInv(MSG_ISDLOCK, self.lock_hash)]))
+    def until_address_binds(self, node):
+        """Mine until the withdrawal address binds the next block"""
+        effective = self.state(node)["pq"]["withdrawalAddressEffectiveHeight"]
+        if node.getblockcount() < effective - 1:
+            self.test.generate(node, effective - 1 - node.getblockcount())
 
 
 def height_of(node, txid):
@@ -401,7 +378,8 @@ def height_of(node, txid):
 
 
 def without_heights(pq_state):
-    return {name: value for name, value in pq_state.items() if name not in ("classicalAuthHeight", "operatorKeyHeight")}
+    return {name: value for name, value in pq_state.items() if name not in ("classicalAuthHeight", "operatorKeyHeight", "withdrawalAddressSetHeight",
+                                                                    "withdrawalAddressEffectiveHeight")}
 
 
 def register_external(wallet, collateral_txid, collateral_vout, collateral_wif, service, owner_address, operator_pubkey,

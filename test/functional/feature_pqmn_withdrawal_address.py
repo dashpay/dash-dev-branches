@@ -93,6 +93,11 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(node.protx("pq_status")["withWithdrawalAddress"], 1)
         self.bury(mn.pq_set_withdrawal_address(mn.owner_key.seed, d2, mn.sign_consent(d2)))
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], d2)
+        self.log.info("... and binds a spend from K blocks after the block that set the first")
+        effective = mn.state(node)["pq"]["withdrawalAddressEffectiveHeight"]
+        assert_equal(effective - mn.state(node)["pq"]["withdrawalAddressSetHeight"], 8)
+        mn.until_address_binds(node)
+        assert_equal(node.getblockcount(), effective - 1)
         assert_rejected(node, spend_collaterals(bank, [mn], {d1: 1000}), "bad-collateral-withdrawal-address")
         self.log.info("... and is not removed: a collateral that has an address has one until it is spent")
         assert_raises_rpc_error(-1, None, wallet.protx, "pq_clear_withdrawal_address", mn.pro_tx_hash, mn.owner_key.seed)
@@ -116,6 +121,7 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("... and each collateral with a withdrawal address among the inputs is owed for")
         same = self.new_masternode(21002, d1)
         other = self.new_masternode(21003, d2)
+        other.until_address_binds(node)
         for masternodes, outputs, allowed in (
             ([mn, same], {d1: 1000, anywhere: 1000}, False),
             ([mn, same], {d1: 2000}, True),
@@ -171,6 +177,7 @@ class PqmnWithdrawalAddressTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("The collateral moves into a new registration at the withdrawal address: its own key signs its input, no more")
         moved = self.new_masternode(21004, d3)
+        moved.until_address_binds(node)
         new_keys = {"owner": PqKey(node, ROLE_OWNER), "voting": PqKey(node, ROLE_VOTING), "operator": PqKey(node, ROLE_OPERATOR)}
         move_args = [[moved.service], moved.owner_address, moved.bls["public"], moved.voting_address, 0, moved.payout_address,
                      {role: key.seed for role, key in new_keys.items()}, fees[1], False]

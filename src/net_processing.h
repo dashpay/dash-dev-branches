@@ -125,10 +125,6 @@ public:
     virtual void PeerRelayDSQ(const CCoinJoinQueue& queue) = 0;
     virtual void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) = 0;
     virtual void PeerAskPeersForTransaction(const uint256& txid) = 0;
-    //! Asks one peer for a transaction, whether it announced it or not
-    virtual void PeerAskPeerForTransaction(NodeId node_id, const uint256& txid) = 0;
-    //! Tries a transaction again that waits here as an orphan. Returns whether the mempool has it.
-    virtual bool PeerRetryOrphanTransaction(const uint256& txid) = 0;
     virtual size_t PeerGetRequestedObjectCount(NodeId nodeid) const = 0;
     virtual void PeerPostProcessMessage(MessageProcessingResult&& ret) = 0;
 };

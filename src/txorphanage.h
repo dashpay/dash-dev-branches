@@ -35,9 +35,6 @@ public:
 
     /** Determine orphan transactions that can be candidates for reconsideration into the mempool based on block */
     void SetCandidatesByBlock(const CBlock& block) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
-    /** Make one orphan a candidate for reconsideration that no peer answers for (NodeId -1).
-     *  Returns whether there is such an orphan. */
-    bool SetCandidate(const Txid& txid) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
 
     /** Erase an orphan by txid */
     int EraseTx(const Txid& txid) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);

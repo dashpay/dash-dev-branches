@@ -172,8 +172,7 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
     }
 }
 
-bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params,
-                                     const CBlockIndex* mined_in) const
+bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const
 {
     if (tx.IsPlatformTransfer()) {
         return CheckCanLockAssetUnlock(tx, printDebug);
@@ -190,37 +189,22 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
         return false;
     }
     if (params.PqmnCanActivate()) {
-        // No lock for a spend of a masternode collateral that has a withdrawal address: where it
-        // goes is the address's to say. The spend's own block takes the masternode out of the
-        // list, so a transaction that is in a block is judged by the list before that block; a
-        // node behind that block still has the address and would hold the lock against it.
-        if (mined_in == nullptr) mined_in = m_isman.GetNonLockedTxMinedBlock(tx.GetHash());
+        // No lock for a spend of a masternode collateral that has a withdrawal address in the
+        // tip's list: a lock made before the address is set binds only until the address takes
+        // effect, and none is made from then on. (A spend that is mined has taken its masternode
+        // out of the list: a lock on it is one on a mined transaction.)
         LOCK(::cs_main);
         Chainstate& chainstate{m_chainman.ActiveChainstate()};
         const CBlockIndex* const tip{chainstate.m_chain.Tip()};
         if (tip != nullptr && IsPqmnActiveAfter(tip, m_chainman)) {
-            const CCoinsViewCache& coins{chainstate.CoinsTip()};
-            const auto spends_addressed_collateral = [&](const CBlockIndex* index) {
-                const auto locked{chainstate.m_special_tx.LockedCollateralFilter(index)};
-                return locked && std::ranges::any_of(tx.vin, [&](const auto& in) { return locked(in.prevout); });
-            };
-            const char* refusal{nullptr};
-            if (spends_addressed_collateral(tip)) {
-                refusal = "spends a masternode collateral that has a predefined withdrawal address";
-            } else if (mined_in != nullptr && chainstate.m_chain.Contains(mined_in)) {
-                if (mined_in->pprev != nullptr && spends_addressed_collateral(mined_in->pprev)) {
-                    refusal = "spent a masternode collateral that had a predefined withdrawal address";
-                }
-            } else if (std::ranges::any_of(tx.vin, [&](const auto& in) {
-                           return !m_mempool.exists(in.prevout.hash) && !coins.HaveCoin(in.prevout);
-                       })) {
-                // The chain has spent an input, in a block that nobody has named yet: the block's
-                // own notification asks again and says which
-                refusal = "an input is spent in a block that is not known here yet";
-            }
-            if (refusal != nullptr) {
+            const auto list{chainstate.m_special_tx.DeterministicMNManager().GetListForBlock(tip)};
+            if (std::ranges::any_of(tx.vin, [&](const auto& in) {
+                    const auto dmn{list.GetMNByCollateral(in.prevout)};
+                    return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
+                })) {
                 if (printDebug) {
-                    LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: %s\n", __func__, tx.GetHash().ToString(), refusal);
+                    LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: spends a masternode collateral that has a predefined "
+                             "withdrawal address\n", __func__, tx.GetHash().ToString());
                 }
                 return false;
             }
@@ -394,8 +378,7 @@ void InstantSendSigner::HandleNewInstantSendLockRecoveredSig(const llmq::CRecove
     m_isman.TryEmplacePendingLock(/*hash=*/::SerializeHash(*islock), /*id=*/-1, islock);
 }
 
-void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params,
-                                  const CBlockIndex* mined_in)
+void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
 {
     if (!m_isman.IsInstantSendEnabled() || !m_mn_sync.IsBlockchainSynced()) {
         return;
@@ -405,7 +388,7 @@ void InstantSendSigner::ProcessTx(const CTransaction& tx, bool fRetroactive, con
         return;
     }
 
-    if (!CheckCanLock(tx, true, params, mined_in)) {
+    if (!CheckCanLock(tx, true, params)) {
         LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: CheckCanLock returned false\n", __func__, tx.GetHash().ToString());
         return;
     }

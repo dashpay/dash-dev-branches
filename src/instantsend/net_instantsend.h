@@ -97,16 +97,14 @@ private:
     void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
     void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
-    //! Which outpoints are locked masternode collaterals at the tip; empty if none can be
+    //! Which outpoints are collaterals whose address binds the block after the tip; empty if none can be
     [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter() const;
 
     Uint256HashSet ProcessPendingInstantSendLocks(
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
         const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    //! `tx_block_hash`: the block the locked transaction was found in, if any
-    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock,
-                               const uint256& tx_block_hash);
+    void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 

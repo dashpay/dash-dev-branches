@@ -128,6 +128,7 @@ class PqmnAttackerTest(NoClockJumpInFlight, DashTestFramework):
             assert_equal(node.protx("info", taken)["collateralHash"], mn.collateral_txid)
 
         self.log.info("Spend: the collateral goes to the withdrawal address its owner predefined, or nowhere")
+        locked.until_address_binds(node)
         attacker_address = bank.getnewaddress()
         for outputs, fee_input in (
             ({attacker_address: Decimal("999.999")}, False),

@@ -134,6 +134,7 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         assert_rejected(node, set_raw(consented, taker_key, taker_address, holder_consent), NO_CONSENT)
         self.bury(consented.pq_set_withdrawal_address(taker_key.seed, holder_address, holder_consent))
         assert_equal(consented.state(node)["pq"]["withdrawalAddress"], holder_address)
+        consented.until_address_binds(node)
         assert_rejected(node, spend_collaterals(bank, [consented], {taker_address: 1000}), "bad-collateral-withdrawal-address")
         txid = node.sendrawtransaction(spend_collaterals(bank, [consented], {holder_address: 1000}))
         self.bury(txid)
@@ -206,8 +207,10 @@ class PqmnConsentTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(mn.state(node)["pq"]["withdrawalAddress"], a1)
         assert_equal(self.nodes[1].protx("info", mn.pro_tx_hash)["state"], mn.state(node))
 
-        self.log.info("From then on the collateral's key alone decides nothing: replacement and spends elsewhere are refused")
+        self.log.info("From then on the collateral's key alone decides nothing: replacement at once, and spends elsewhere "
+                      "from K blocks after the address was set")
         assert_raises_rpc_error(None, "bad-protx-pq-owned", register_external, *self.replacement(mn))
+        mn.until_address_binds(node)
         assert_rejected(node, spend_collaterals(bank, [mn], {holder_address: 1000}), "bad-collateral-withdrawal-address")
 
         self.log.info("... and neither does the lattice owner key: another address needs the collateral key's consent to it")

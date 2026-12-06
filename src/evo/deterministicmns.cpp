@@ -1798,14 +1798,22 @@ std::shared_ptr<const std::vector<uint8_t>> CDeterministicMNManager::GetPqKey(co
     return ptr;
 }
 
+//! Whether the list after which a block comes has this outpoint as a collateral whose address
+//! binds the block's spends
+static bool LockInForceAfter(const CDeterministicMNList& list, const COutPoint& outpoint)
+{
+    const auto dmn{list.GetMNByCollateral(outpoint)};
+    return dmn != nullptr && dmn->pdmnState->pq.IsLockInForceAt(list.GetHeight() + 1, Params().GetConsensus().pqmn.lockDelayBlocks);
+}
+
 bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNList& prev_list, TxValidationState& state)
 {
     if (tx.IsCoinBase()) return true;
     // Per destination, what the locked collaterals among the inputs are worth
     std::map<CScript, CAmount> owed;
     for (const auto& in : tx.vin) {
+        if (!LockInForceAfter(prev_list, in.prevout)) continue;
         const auto dmn{prev_list.GetMNByCollateral(in.prevout)};
-        if (!dmn || !dmn->pdmnState->pq.IsLocked()) continue;
         owed[dmn->pdmnState->pq.scriptLock] += GetMnType(dmn->nType).collat_amount;
     }
     for (const auto& [script, amount] : owed) {
@@ -1822,26 +1830,10 @@ bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNLis
 
 bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list)
 {
-    for (const auto& in : tx.vin) {
-        const auto dmn{mn_list.GetMNByCollateral(in.prevout)};
-        if (dmn && dmn->pdmnState->pq.IsLocked()) return true;
-    }
-    return false;
-}
-
-std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list)
-{
-    if (!tx.IsSpecialTxVersion() || tx.nType != TRANSACTION_PROVIDER_UPDATE_PQ) return std::nullopt;
-    const auto payload{GetTxPayload<CProUpPqTx>(tx)};
-    if (!payload || payload->lockOp != static_cast<uint8_t>(pqmn::LockOp::SET)) return std::nullopt;
-    const auto dmn{mn_list.GetMN(payload->proTxHash)};
-    return dmn ? std::make_optional(dmn->collateralOutpoint) : std::nullopt;
+    return std::ranges::any_of(tx.vin, [&](const CTxIn& in) { return LockInForceAfter(mn_list, in.prevout); });
 }
 
 std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list)
 {
-    return [mn_list](const COutPoint& outpoint) {
-        const auto dmn{mn_list.GetMNByCollateral(outpoint)};
-        return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
-    };
+    return [mn_list](const COutPoint& outpoint) { return LockInForceAfter(mn_list, outpoint); };
 }

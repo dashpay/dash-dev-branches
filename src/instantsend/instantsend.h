@@ -107,9 +107,6 @@ public:
 
     void AddNonLockedTx(const CTransactionRef& tx, const CBlockIndex* pindexMined)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingLocks, !cs_timingsTxSeen);
-    //! The block a tracked transaction without a lock was mined in, as its block's notification
-    //! recorded it; nullptr if it is not tracked or not known to be mined
-    [[nodiscard]] const CBlockIndex* GetNonLockedTxMinedBlock(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
     void RemoveNonLockedTx(const uint256& txid, bool retryChildren, bool keepMined = false)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
     /** Queue every tracked unmined asset unlock for another locking attempt. Whether an unlock
@@ -126,9 +123,8 @@ public:
 
     bool IsLocked(const uint256& txHash) const;
     bool IsWaitingForTx(const uint256& txHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
-    //! The lock, if any, on a transaction that spends this outpoint
-    instantsend::InstantSendLockPtr GetLockSpending(const COutPoint& outpoint) const;
-    //! `exempt`: inputs for which a lock decides nothing (locked masternode collaterals)
+    //! `exempt`: inputs for which a lock decides nothing (collaterals whose withdrawal address is
+    //! in force): a lock that has one decides nothing about any of its inputs
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx,
                                                        const std::function<bool(const COutPoint&)>& exempt = {}) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(

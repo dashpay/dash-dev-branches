@@ -6,6 +6,7 @@
 #include <test/util/evo_snapshot.h>
 #include <test/util/setup_common.h>
 
+#include <addresstype.h>
 #include <chainlock/chainlock.h>
 #include <chainlock/clsig.h>
 #include <chainparams.h>
@@ -3539,6 +3540,11 @@ BOOST_FIXTURE_TEST_CASE(lattice_keys_of_the_base_list_travel_with_the_section, B
         auto state{std::make_shared<CDeterministicMNState>(*dmn->pdmnState)};
         BOOST_REQUIRE(state->pq.SetKeyId(pqmn::Role::OWNER, owner_key->GetKeyId(), 400));
         if (dmn == mns[0]) BOOST_REQUIRE(state->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 400));
+        if (dmn == mns[1]) {
+            // with a withdrawal address, and the height that set it
+            state->pq.scriptLock = GetScriptForDestination(PKHash{uint160{std::vector<uint8_t>(20, 5)}});
+            state->pq.lockSetHeight = 397;
+        }
         snapshot.mn_list.UpdateMN(*dmn, state);
     }
     {
@@ -3577,6 +3583,7 @@ BOOST_FIXTURE_TEST_CASE(lattice_keys_of_the_base_list_travel_with_the_section, B
     input >> decoded;
     BOOST_CHECK(input.empty());
     BOOST_CHECK_EQUAL(decoded.lattice_keys.size(), 2U);
+    BOOST_CHECK_EQUAL(decoded.mn_list.GetMN(mns[1]->proTxHash)->pdmnState->pq.lockSetHeight, 397);
     const auto decoded_bytes{SerializeSnapshot(decoded)};
     BOOST_CHECK_EQUAL_COLLECTIONS(bytes.begin(), bytes.end(), decoded_bytes.begin(), decoded_bytes.end());
     BOOST_CHECK(GetEvoSnapshotHash(decoded) == GetEvoSnapshotHash(snapshot));

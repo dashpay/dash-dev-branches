@@ -981,18 +981,15 @@ private:
 class TxValidationState;
 
 /** Consensus rule (DEPLOYMENT_PQMN): a transaction that spends the collateral of a masternode
- *  whose entry in `prev_list` (the list of the block before the transaction's) commits a
- *  destination pays at least the collateral's value to that script. Applies to every
- *  transaction; callers gate on the deployment. */
+ *  whose entry in `prev_list` (the list of the block before the transaction's) has an address
+ *  in force at the transaction's height (lockSetHeight + the lock delay) pays at least the
+ *  collateral's value to that script. Applies to every transaction; callers gate on the
+ *  deployment. */
 bool CheckCollateralLockSpends(const CTransaction& tx, const CDeterministicMNList& prev_list, TxValidationState& state);
-/** Whether an input of `tx` is the collateral of a masternode that `mn_list` has as locked. */
+/** Whether an input of `tx` is a collateral whose address binds a block after `mn_list`. */
 bool SpendsLockedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list);
-/** Which outpoints `mn_list` has as locked collaterals. */
+/** Which outpoints are collaterals whose address binds a block after `mn_list`: an InstantSend
+ *  lock decides nothing about them there. */
 [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilterFor(const CDeterministicMNList& mn_list);
-/** The masternode collateral whose spending tx restricts without spending it: that of the
- *  masternode a ProUpPqTx sets a withdrawal address for, be it the first or another one. No
- *  other transaction makes a spend of an outpoint invalid that was valid before it. An
- *  InstantSend lock on a spend of that collateral conflicts with tx. */
-[[nodiscard]] std::optional<COutPoint> RestrictedCollateral(const CTransaction& tx, const CDeterministicMNList& mn_list);
 
 #endif // BITCOIN_EVO_DETERMINISTICMNS_H

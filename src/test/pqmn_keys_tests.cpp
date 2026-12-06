@@ -85,6 +85,8 @@ std::string TrivialReason(const CProUpPqTx& ptx)
 
 CScript P2PKH(uint8_t byte) { return GetScriptForDestination(PKHash{uint160{std::vector<uint8_t>(20, byte)}}); }
 
+constexpr int LOCK_SET_HEIGHT{100};
+
 CDeterministicMNCPtr MakeMasternode(uint64_t id, MnType type, const CScript& lock)
 {
     auto dmn{std::make_shared<CDeterministicMN>(id, type)};
@@ -95,6 +97,7 @@ CDeterministicMNCPtr MakeMasternode(uint64_t id, MnType type, const CScript& loc
     state->keyIDOwner = CKeyID{uint160{std::vector<uint8_t>(20, static_cast<uint8_t>(id))}};
     state->pq.ownerKeyId = uint256{1};
     state->pq.scriptLock = lock;
+    state->pq.lockSetHeight = lock.empty() ? -1 : LOCK_SET_HEIGHT;
     dmn->pdmnState = state;
     return dmn;
 }
@@ -293,10 +296,13 @@ BOOST_AUTO_TEST_CASE(the_operators_key_on_bls24_509_is_role_4_of_a_key_entry)
     // (a state with a key of another size cannot be written; its bytes are put together here)
     state.bls24OperatorKey.clear();
     std::vector<uint8_t> malformed{Bytes(state)};
-    BOOST_REQUIRE_EQUAL(malformed.back(), 0);
+    // (the key's length is followed by lockSetHeight, -1)
+    BOOST_REQUIRE(malformed.size() > 5 && std::equal(malformed.end() - 5, malformed.end(), std::vector<uint8_t>{0, 0xff, 0xff, 0xff, 0xff}.begin()));
+    malformed.resize(malformed.size() - 4);
     malformed.back() = 0xfd;
     malformed.insert(malformed.end(), {0xff, 0x00});
     malformed.insert(malformed.end(), 255, 7);
+    malformed.insert(malformed.end(), 4, 0xff);
     BOOST_CHECK(!Decodes(malformed, decoded));
 }
 
@@ -385,7 +391,7 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     const std::vector<uint8_t> state_with_keys{Bytes(state)};
     BOOST_CHECK_EQUAL(ReadLE32(plain_state.data()) & CDeterministicMNState::PQMN_STATE_FLAG, 0U);
     BOOST_CHECK_EQUAL(ReadLE32(state_with_keys.data()), static_cast<uint32_t>(ProTxVersion::BasicBLS) | CDeterministicMNState::PQMN_STATE_FLAG);
-    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 107);
+    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 111);
     BOOST_CHECK(std::equal(plain_state.begin() + 4, plain_state.end(), state_with_keys.begin() + 4));
     CDeterministicMNState decoded_state;
     BOOST_CHECK(Decodes(state_with_keys, decoded_state));
@@ -756,7 +762,8 @@ BOOST_AUTO_TEST_CASE(a_spend_of_collaterals_pays_each_predefined_withdrawal_addr
     const auto also_d1{MakeMasternode(3, MnType::Regular, d1)};
     const auto to_d2{MakeMasternode(4, MnType::Regular, d2)};
     const auto evo_d1{MakeMasternode(5, MnType::Evo, d1)};
-    CDeterministicMNList list;
+    const int in_force_from{LOCK_SET_HEIGHT + Params().GetConsensus().pqmn.lockDelayBlocks};
+    CDeterministicMNList list{uint256{}, in_force_from - 1, 0};
     for (const auto& dmn : {unlocked, to_d1, also_d1, to_d2, evo_d1}) list.AddMN(dmn);
 
     using Outputs = std::vector<std::pair<CScript, CAmount>>;
@@ -790,6 +797,15 @@ BOOST_AUTO_TEST_CASE(a_spend_of_collaterals_pays_each_predefined_withdrawal_addr
     BOOST_CHECK(LockedCollateralFilterFor(list)(to_d1->collateralOutpoint));
     BOOST_CHECK(!LockedCollateralFilterFor(list)(unlocked->collateralOutpoint));
     BOOST_CHECK(!LockedCollateralFilterFor(list)(COutPoint{uint256{0xee}, 3}));
+
+    // One block before the address is in force nothing binds a spend of the collateral, and an
+    // InstantSend lock on one decides as on any other coin
+    list.SetHeight(in_force_from - 2);
+    TxValidationState state;
+    const CTransaction early{Spend({to_d1, evo_d1}, {{elsewhere, regular + evo}})};
+    BOOST_CHECK(CheckCollateralLockSpends(early, list, state));
+    BOOST_CHECK(!SpendsLockedCollateral(early, list));
+    BOOST_CHECK(!LockedCollateralFilterFor(list)(to_d1->collateralOutpoint));
 }
 
 BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
@@ -822,9 +838,26 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
     BOOST_CHECK(pq.HasPqOperatorKey() && !pq.HasFullSet(true));
     pq.ClearOperatorKey();
     BOOST_CHECK(!pq.HasBls24OperatorKey() && !pq.HasPqOperatorKey());
-    BOOST_CHECK(!pq.IsLocked());
+    BOOST_CHECK(!pq.IsLocked() && !pq.IsLockInForceAt(1000000, 0));
     pq.scriptLock = P2PKH(1);
+    pq.lockSetHeight = 100;
     BOOST_CHECK(pq.IsLocked() && !pq.IsNull());
+    BOOST_CHECK(!pq.IsLockInForceAt(107, 8) && pq.IsLockInForceAt(108, 8) && pq.IsLockInForceAt(1000, 8));
+    BOOST_CHECK(pq.IsLockInForceAt(100, 0));
+    {
+        // the stored state has the address and the height that set it together, or neither
+        pqmn::CMnState decoded;
+        DataStream stream{};
+        stream << pq;
+        stream >> decoded;
+        BOOST_CHECK_EQUAL(decoded.lockSetHeight, 100);
+        for (const bool address : {true, false}) {
+            pqmn::CMnState half{pq};
+            if (address) half.lockSetHeight = -1; else half.scriptLock.clear();
+            DataStream bad{};
+            BOOST_CHECK_THROW(bad << half, std::ios_base::failure);
+        }
+    }
 
     Consensus::PQMNParams params;
     BOOST_CHECK(!params.ActiveByHeight(1000000) && !params.KeysRequiredAt(1000000) && !params.DeadlinePassedAt(1000000));

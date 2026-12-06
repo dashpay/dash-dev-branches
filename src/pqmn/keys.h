@@ -273,11 +273,17 @@ public:
     bool quorumExcluded{false};
     //! The operator's key on BLS24-509 (role 4): empty, or the 256 bytes as registered
     std::vector<uint8_t> bls24OperatorKey;
+    //! The height of the block that first gave the collateral its withdrawal address, or -1.
+    //! A replacement keeps it. The address binds spends from lockSetHeight + the lock delay on.
+    int32_t lockSetHeight{-1};
 
     SERIALIZE_METHODS(CMnState, obj)
     {
         READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight,
-                  obj.operatorKeyHeight, obj.quorumExcluded, obj.bls24OperatorKey);
+                  obj.operatorKeyHeight, obj.quorumExcluded, obj.bls24OperatorKey, obj.lockSetHeight);
+        if (obj.scriptLock.empty() != (obj.lockSetHeight == -1)) {
+            throw std::ios_base::failure("withdrawal address without the height that set it, or the other way round");
+        }
         if (!obj.bls24OperatorKey.empty() && obj.bls24OperatorKey.size() != BLS24_PUBKEY_SIZE) {
             throw std::ios_base::failure("malformed BLS24-509 operator key");
         }
@@ -286,7 +292,8 @@ public:
     [[nodiscard]] bool IsNull() const
     {
         return ownerKeyId.IsNull() && votingKeyId.IsNull() && operatorKeyId.IsNull() && scriptLock.empty() &&
-               classicalAuthHeight == -1 && operatorKeyHeight == -1 && !quorumExcluded && bls24OperatorKey.empty();
+               classicalAuthHeight == -1 && operatorKeyHeight == -1 && !quorumExcluded && bls24OperatorKey.empty() &&
+               lockSetHeight == -1;
     }
     [[nodiscard]] bool HasOwnerKey() const { return !ownerKeyId.IsNull(); }
     [[nodiscard]] bool HasVotingKey() const { return !votingKeyId.IsNull(); }
@@ -315,6 +322,11 @@ public:
         return HasOperatorKey() && (shared || (HasOwnerKey() && HasVotingKey()));
     }
     [[nodiscard]] bool IsLocked() const { return !scriptLock.empty(); }
+    //! Whether a spend of the collateral in a block at `height` must pay the address
+    [[nodiscard]] bool IsLockInForceAt(int height, int delay_blocks) const
+    {
+        return IsLocked() && int64_t{height} >= int64_t{lockSetHeight} + delay_blocks;
+    }
 
     [[nodiscard]] std::string ToString() const;
     [[nodiscard]] UniValue ToJson() const;

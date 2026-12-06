@@ -10,6 +10,8 @@
 #include <spork.h>
 #include <stats/client.h>
 
+#include <algorithm>
+
 using node::fImporting;
 using node::fReindex;
 
@@ -212,13 +214,6 @@ void CInstantSendManager::AddNonLockedTx(const CTransactionRef& tx, const CBlock
 
     LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, pindexMined=%s\n", __func__,
              tx->GetHash().ToString(), pindexMined ? pindexMined->GetBlockHash().ToString() : "");
-}
-
-const CBlockIndex* CInstantSendManager::GetNonLockedTxMinedBlock(const uint256& txid) const
-{
-    LOCK(cs_nonLocked);
-    const auto it{nonLockedTxs.find(txid)};
-    return it == nonLockedTxs.end() ? nullptr : it->second.pindexMined;
 }
 
 void CInstantSendManager::RemoveNonLockedTx(const uint256& txid, bool retryChildren, bool keepMined)
@@ -449,23 +444,16 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(
     }
 
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
-        if (exempt && exempt(outpoint)) continue;
         auto otherIsLock = db.GetInstantSendLockByInput(outpoint);
         if (!otherIsLock) {
             continue;
         }
 
-        if (otherIsLock->txid != tx.GetHash()) {
+        if (otherIsLock->txid != tx.GetHash() && !(exempt && std::ranges::any_of(otherIsLock->inputs, exempt))) {
             return otherIsLock;
         }
     }
     return nullptr;
-}
-
-instantsend::InstantSendLockPtr CInstantSendManager::GetLockSpending(const COutPoint& outpoint) const
-{
-    if (!IsInstantSendEnabled()) return nullptr;
-    return db.GetInstantSendLockByInput(outpoint);
 }
 
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(

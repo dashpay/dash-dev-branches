@@ -6,6 +6,7 @@
 
 #include <addresstype.h>
 #include <arith_uint256.h>
+#include <chainparams.h>
 #include <common/args.h>
 #include <consensus/params.h>
 #include <hash.h>
@@ -319,6 +320,8 @@ UniValue CMnState::ToJson() const
         if (CTxDestination dest; ExtractDestination(scriptLock, dest)) {
             obj.pushKV("withdrawalAddress", EncodeDestination(dest));
         }
+        obj.pushKV("withdrawalAddressSetHeight", lockSetHeight);
+        obj.pushKV("withdrawalAddressEffectiveHeight", lockSetHeight + Params().GetConsensus().pqmn.lockDelayBlocks);
     }
     return obj;
 }

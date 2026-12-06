@@ -901,7 +901,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // An InstantSend lock decides nothing about an input that is a locked masternode collateral
+    // An InstantSend lock decides nothing about an input that is a masternode collateral whose
+    // withdrawal address binds the next block
     const auto locked_collateral{m_special_tx.LockedCollateralFilter(m_active_chainstate.m_chain.Tip())};
     const bool spends_locked_collateral{
         locked_collateral && std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) { return locked_collateral(in.prevout); })};
@@ -911,20 +912,6 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
         LogPrintf("ERROR: AcceptToMemoryPool : Transaction %s conflicts with locked TX %s\n", hash.ToString(), conflict_txid.ToString());
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
-    }
-
-    // A transaction that gives a collateral a withdrawal address spends nothing of a transaction
-    // that spends the collateral, and makes it invalid all the same: it conflicts with the lock
-    // that such a spend has, as a second spend of the coins would
-    if (m_isman != nullptr) {
-        if (const auto restricted{m_special_tx.RestrictedCollateral(tx, m_active_chainstate.m_chain.Tip())}) {
-            if (const auto islock{m_isman->GetLockSpending(*restricted)}) {
-                LogPrintf("ERROR: AcceptToMemoryPool : Transaction %s sets a withdrawal address for collateral %s, "
-                          "which locked TX %s spends\n",
-                          hash.ToString(), restricted->ToStringShort(), islock->txid.ToString());
-                return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
-            }
-        }
     }
 
     // ... and a lock that waits for this transaction takes nothing out of the mempool for it
@@ -1048,8 +1035,8 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         }
     }
 
-    // So does the collateral lock: a locked collateral goes to the destination its masternode
-    // committed in the list of the tip, whatever kind of transaction spends it
+    // So does the collateral lock: a collateral whose withdrawal address is in force at the next
+    // block goes to that address, whatever kind of transaction spends it
     if (pqmn_active) {
         TxValidationState lock_state;
         if (!m_special_tx.CheckCollateralLockSpends(tx, gsl::not_null{m_active_chainstate.m_chain.Tip()}, lock_state)) {
@@ -3065,8 +3052,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
-        // An InstantSend lock decides nothing about an input that the list of the previous
-        // block has as a locked masternode collateral
+        // An InstantSend lock decides nothing about an input that is a masternode collateral
+        // whose withdrawal address binds this block
         const auto lock_exempt{special_tx_rules.pqmn ? LockedCollateralFilterFor(mnlist_updates.old_list)
                                                      : std::function<bool(const COutPoint&)>{}};
         for (const auto& tx : block.vtx) {
@@ -3084,27 +3071,12 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                 }
             }
         }
-        // A withdrawal address that this block sets makes every spend of the collateral that
-        // does not pay it invalid from the next block on. A lock on such a spend holds against
-        // the address as it holds against a second spend, unless the spend is in this block.
-        if (special_tx_rules.pqmn) {
+        // ... and a spend of such a collateral overrides the locks it conflicts with, as a
+        // ChainLock does
+        if (lock_exempt && !fJustCheck) {
             for (const auto& tx : block.vtx) {
-                const auto restricted{RestrictedCollateral(*tx, mnlist_updates.old_list)};
-                if (!restricted) continue;
-                const auto islock{m_isman->GetLockSpending(*restricted)};
-                if (!islock ||
-                    std::ranges::any_of(block.vtx, [&](const auto& other) { return other->GetHash() == islock->txid; })) {
-                    continue;
-                }
-                if (has_chainlock) {
-                    LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock on %s\n",
-                             tx->GetHash().ToString(), islock->txid.ToString());
-                    m_isman->RemoveConflictingLock(::SerializeHash(*islock), *islock);
-                } else {
-                    LogPrintf("ERROR: ConnectBlock(DASH): transaction %s sets a withdrawal address for a collateral "
-                              "that locked transaction %s spends\n",
-                              tx->GetHash().ToString(), islock->txid.ToString());
-                    return state.Invalid(BlockValidationResult::BLOCK_CHAINLOCK, "conflict-tx-lock");
+                if (instantsend::HasLockInputs(*tx) && std::ranges::any_of(instantsend::GetLockInputs(*tx), lock_exempt)) {
+                    m_isman->RemoveConflictingISLocksByTx(*tx);
                 }
             }
         }
@@ -3739,8 +3711,8 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     if (m_mempool) {
         m_mempool->removeForBlock(blockConnecting.vtx, pindexNew->nHeight, pindexNew->pprev);
         m_mempool->removeExpiredAssetUnlock(pindexNew->nHeight);
-        // A block that locks a collateral, or commits another destination for it, leaves a
-        // pending spend of that collateral that no block can include any more
+        // A block at which a withdrawal address comes into force (or is replaced once in force)
+        // leaves a pending spend of that collateral that no block can include any more
         if (IsPqmnActiveAfter(pindexNew, m_chainman)) {
             m_mempool->removeLockedCollateralSpends(m_special_tx.DeterministicMNManager().GetListForBlock(pindexNew));
         }

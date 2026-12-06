@@ -1449,7 +1449,7 @@ void CTxMemPool::removeLockedCollateralSpends(const CDeterministicMNList& tip_li
                 valid = opt_proTx->pqMoveAuth.pubKey.size() == pqmn::RolePubKeySize(pqmn::Role::OWNER) &&
                         pqmn::KeyId(pqmn::Role::OWNER, opt_proTx->pqMoveAuth.pubKey) == pq.ownerKeyId;
             } else {
-                valid = !pq.IsLocked();
+                valid = !SpendsLockedCollateral(spender, tip_list);
             }
         }
         if (!valid) stale.push_back(get(spender.GetHash()));
@@ -1935,27 +1935,6 @@ CTxMemPool::PqmnConflicts CTxMemPool::GetPqmnConflicts(const CTransaction& tx) c
             result.fees += it->GetModifiedFee();
     }
     return result;
-}
-
-void CTxMemPool::removeWithdrawalAddressSetters(const std::vector<uint256>& pro_tx_hashes)
-{
-    AssertLockHeld(cs);
-    std::vector<CTransactionRef> setters;
-    for (const uint256& pro_tx_hash : pro_tx_hashes) {
-        for (auto its = mapProTxRefs.equal_range(pro_tx_hash); its.first != its.second; ++its.first) {
-            const auto txit{mapTx.find(its.first->second)};
-            if (txit == mapTx.end() || txit->GetTx().nType != TRANSACTION_PROVIDER_UPDATE_PQ) continue;
-            if (const auto payload{GetTxPayload<CProUpPqTx>(txit->GetTx())};
-                payload && payload->lockOp == static_cast<uint8_t>(pqmn::LockOp::SET)) {
-                setters.push_back(txit->GetSharedTx());
-            }
-        }
-    }
-    for (const auto& tx : setters) {
-        LogPrint(BCLog::MEMPOOL, "%s: removing %s: an InstantSend lock holds its masternode's collateral\n", __func__,
-                 tx->GetHash().ToString());
-        removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
-    }
 }
 
 bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {

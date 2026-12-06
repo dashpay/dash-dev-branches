@@ -669,10 +669,6 @@ public:
     void PeerRelayRecoveredSig(const llmq::CRecoveredSig& sig, bool proactive_relay) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void PeerAskPeersForTransaction(const uint256& txid) override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
-    void PeerAskPeerForTransaction(NodeId node_id, const uint256& txid) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
-    bool PeerRetryOrphanTransaction(const uint256& txid) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
     size_t PeerGetRequestedObjectCount(NodeId nodeid) const override
         EXCLUSIVE_LOCKS_REQUIRED(!m_object_request_mutex, !m_peer_mutex);
     void PeerPostProcessMessage(MessageProcessingResult&& ret) override
@@ -7085,23 +7081,6 @@ void PeerManagerImpl::PeerRelayTransaction(const uint256& txid)
 void PeerManagerImpl::PeerAskPeersForTransaction(const uint256& txid)
 {
     AskPeersForTransaction(txid);
-}
-
-void PeerManagerImpl::PeerAskPeerForTransaction(NodeId node_id, const uint256& txid)
-{
-    LOCK(cs_main);
-    if (State(node_id) == nullptr) return;
-    WITH_LOCK(m_object_request_mutex, m_object_request.ReceivedInv(node_id, CInv(MSG_TX, txid), /*preferred=*/true,
-                                                                   GetTime<std::chrono::microseconds>()));
-}
-
-bool PeerManagerImpl::PeerRetryOrphanTransaction(const uint256& txid)
-{
-    LOCK(cs_main);
-    if (m_orphanage.SetCandidate(Txid::FromUint256(txid))) {
-        while (ProcessOrphanTx(/*node_id=*/-1)) {}
-    }
-    return m_mempool.exists(txid);
 }
 
 size_t PeerManagerImpl::PeerGetRequestedObjectCount(NodeId nodeid) const

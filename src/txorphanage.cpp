@@ -180,14 +180,6 @@ bool TxOrphanage::HaveTx(const uint256& txid) const
     return m_orphans.count(Txid::FromUint256(txid));
 }
 
-bool TxOrphanage::SetCandidate(const Txid& txid)
-{
-    LOCK(m_mutex);
-    if (!m_orphans.contains(txid)) return false;
-    m_peer_work_set[NodeId{-1}].insert(txid);
-    return true;
-}
-
 CTransactionRef TxOrphanage::GetTxToReconsider(NodeId peer)
 {
     LOCK(m_mutex);

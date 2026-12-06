@@ -954,6 +954,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-withdrawal");
             }
             // (CheckProUpPqTx verified the consent of the collateral's key to this address)
+            if (!newState->pq.IsLocked()) newState->pq.lockSetHeight = nHeight;
             newState->pq.scriptLock = proTx.scriptLock;
             break;
         }
@@ -1155,60 +1156,6 @@ bool CSpecialTxProcessor::CheckCollateralLockSpends(const CTransaction& tx, gsl:
                                                     TxValidationState& state) const
 {
     return ::CheckCollateralLockSpends(tx, m_dmnman.GetListForBlock(pindexPrev), state);
-}
-
-std::optional<COutPoint> CSpecialTxProcessor::RestrictedCollateral(const CTransaction& tx, const CBlockIndex* pindexPrev) const
-{
-    if (pindexPrev == nullptr || !tx.IsSpecialTxVersion() || tx.nType != TRANSACTION_PROVIDER_UPDATE_PQ ||
-        !IsPqmnActiveAfter(pindexPrev, m_chainman)) {
-        return std::nullopt;
-    }
-    return ::RestrictedCollateral(tx, m_dmnman.GetListForBlock(pindexPrev));
-}
-
-std::vector<uint256> CSpecialTxProcessor::MasternodesOnCollaterals(const std::vector<COutPoint>& outpoints,
-                                                                   const CBlockIndex* pindexPrev) const
-{
-    std::vector<uint256> result;
-    if (pindexPrev == nullptr || !IsPqmnActiveAfter(pindexPrev, m_chainman)) return result;
-    const auto list{m_dmnman.GetListForBlock(pindexPrev)};
-    for (const COutPoint& outpoint : outpoints) {
-        if (const auto dmn{list.GetMNByCollateral(outpoint)}) result.push_back(dmn->proTxHash);
-    }
-    return result;
-}
-
-const CBlockIndex* CSpecialTxProcessor::FindWithdrawalAddressSetBlock(const COutPoint& collateral, const CBlockIndex* from,
-                                                                      bool search_down, int floor_height,
-                                                                      bool& set_below_floor) const
-{
-    set_below_floor = false;
-    if (from == nullptr || from->nHeight < floor_height || !IsPqmnActiveAfter(from, m_chainman)) return nullptr;
-    const auto has_address = [&](const CBlockIndex* index) {
-        const auto dmn{m_dmnman.GetListForBlock(index).GetMNByCollateral(collateral)};
-        return dmn != nullptr && dmn->pdmnState->pq.IsLocked();
-    };
-    const CBlockIndex* last{from};
-    while (!has_address(last)) {
-        if (!search_down || last->pprev == nullptr || last->nHeight <= floor_height ||
-            !IsPqmnActiveAfter(last->pprev, m_chainman)) {
-            return nullptr;
-        }
-        last = last->pprev;
-    }
-    if (last->nHeight <= floor_height) {
-        set_below_floor = true;
-        return nullptr;
-    }
-    const CBlockIndex* set_block{last};
-    while (set_block->pprev != nullptr && has_address(set_block->pprev)) {
-        if (set_block->nHeight - 1 <= floor_height) {
-            set_below_floor = true;
-            return nullptr;
-        }
-        set_block = set_block->pprev;
-    }
-    return set_block;
 }
 
 std::function<bool(const COutPoint&)> CSpecialTxProcessor::LockedCollateralFilter(const CBlockIndex* pindexPrev) const
