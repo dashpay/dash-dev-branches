@@ -159,7 +159,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.assert_block_rejected(loose, anyone.serialize().hex())
 
         self.log.info("Fund and spend an output of each address type")
-        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "mldsa")}
+        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "shrincs-slhdsa", "mldsa")}
         for address in addresses.values():
             assert address.startswith("Tq")
             assert_equal(len(address), 52)
@@ -186,6 +186,7 @@ class PQOutputsTest(BitcoinTestFramework):
             "slhdsa": (1, SLHDSA_SIG + 1),
             "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
             "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
+            "shrincs-slhdsa": (1, SHRINCS_STATELESS_SIG + 1),  # the SHRINCS leaf
             "mldsa": (1, MLDSA44_SIG + 1),  # the ML-DSA-44 leaf, unless the owner says otherwise
         }
         spends = {}
@@ -201,8 +202,8 @@ class PQOutputsTest(BitcoinTestFramework):
                 assert max(len(e) for e in elements[:count]) <= largest
             else:
                 assert_equal(max(len(e) for e in elements[:count]), largest)
-            # The control block of an address with two leaves has one sibling
-            assert_equal(len(elements[-1]), 33 if t in ("fallback", "mldsa") else 1)
+            # two leaves: a control block with one sibling
+            assert_equal(len(elements[-1]), 33 if t in ("fallback", "shrincs-slhdsa", "mldsa") else 1)
             if t == "mldsa":
                 # The leaf holds the key, which is larger than any element of a script was
                 assert_equal(len(elements[-2]), 3 + 1 + MLDSA44_PUBKEY + 1)

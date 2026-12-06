@@ -5320,11 +5320,7 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         return GetMnemonicSeed(out) == PlatformKeyStatus::SUCCESS;
     };
     const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
-    const auto legacy_branch = [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
-        LOCK(cs_wallet);
-        return DerivePlatformKey(path, out) == PlatformKeyStatus::SUCCESS;
-    };
-    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, legacy_branch, static_cast<uint32_t>(Params().ExtCoinType()),
+    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool));
     m_pq_spk_man->SetAvoidMlDsa(gArgs.GetBoolArg("-pqavoidmldsa", false));
     // The keys a wallet has are of the seed its records name, which need not be the active one
@@ -5344,23 +5340,14 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         }
         return false;
     };
-    m_pq_spk_man->SetSeedSearch(
-        [this, each_root](const std::function<bool(const SecureVector&)>& take) {
-            LOCK(cs_wallet);
-            return each_root([&](const ScriptPubKeyMan& spk_man) -> std::optional<bool> {
-                SecureVector candidate;
-                if (spk_man.MnemonicSeed(candidate) != PlatformKeyStatus::SUCCESS) return std::nullopt;
-                return take(candidate);
-            });
-        },
-        [this, each_root](const platformkeys::Path& path, const std::function<bool(const platformkeys::ExtKey256&)>& take) {
-            LOCK(cs_wallet);
-            return each_root([&](const ScriptPubKeyMan& spk_man) -> std::optional<bool> {
-                platformkeys::ExtKey256 candidate;
-                if (spk_man.DerivePlatformKey(path, candidate) != PlatformKeyStatus::SUCCESS) return std::nullopt;
-                return take(candidate);
-            });
+    m_pq_spk_man->SetSeedSearch([this, each_root](const std::function<bool(const SecureVector&)>& take) {
+        LOCK(cs_wallet);
+        return each_root([&](const ScriptPubKeyMan& spk_man) -> std::optional<bool> {
+            SecureVector candidate;
+            if (spk_man.MnemonicSeed(candidate) != PlatformKeyStatus::SUCCESS) return std::nullopt;
+            return take(candidate);
         });
+    });
     return m_pq_spk_man.get();
 }
 

@@ -133,3 +133,5 @@ src/test/fuzz/process_message_witness.cpp
 src/test/fuzz/witness.cpp
 src/wallet/test/fuzz/pqscriptpubkeyman.cpp
 src/wallet/test/pqscriptpubkeyman_tests.cpp
+src/wallet/hardenedtree.*
+src/wallet/test/hardenedtree_tests.cpp

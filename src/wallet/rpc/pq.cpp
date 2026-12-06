@@ -39,7 +39,8 @@ PQAddressType ParseTypeParam(const UniValue& value)
 const std::string TYPE_HELP{
     "\"shrincs\": a SHRINCS key. \"slhdsa\": an SLH-DSA-SHA2-128s key. \"hybrid\": a secp256k1 key and a SHRINCS key, "
     "which both sign every spend. \"fallback\": a secp256k1 key that signs alone until the retirement of ECDSA is "
-    "scheduled, and a SHRINCS key that signs alone from then on. \"mldsa\": an ML-DSA-44 key that signs alone, "
+    "scheduled, and a SHRINCS key that signs alone from then on. \"shrincs-slhdsa\": a SHRINCS key that signs alone, or an "
+    "SLH-DSA-SHA2-128s key that signs alone. \"mldsa\": an ML-DSA-44 key that signs alone, "
     "and an SLH-DSA-SHA2-128s key that signs alone if the wallet is told to avoid the first (-pqavoidmldsa)"};
 } // namespace
 
@@ -105,7 +106,7 @@ RPCHelpMan pqkeypoolrefill()
     if (!pwallet->GetPQChainState().active) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum outputs are not active on this chain");
     }
-    // A wallet whose keys are of an earlier derivation is told so also when none is missing
+    // A wallet whose keys this version does not derive, or whose seed it does not hold, is told so also when none is missing
     if (!man.TopUpType(type, static_cast<unsigned int>(count), error) || !man.MayMakeAddresses(error)) {
         throw JSONRPCError(RPC_WALLET_ERROR, error.empty() ? "Failed to generate post-quantum keys" : error.original);
     }
@@ -128,9 +129,9 @@ RPCHelpMan pqgetwalletinfo()
                 {RPCResult::Type::BOOL, "active", /*optional=*/true, "Whether post-quantum outputs are active on the chain"},
                 {RPCResult::Type::BOOL, "retirement_scheduled", /*optional=*/true, "Whether the retirement of ECDSA has been started"},
                 {RPCResult::Type::BOOL, "ecdsa_retired", /*optional=*/true, "Whether spends that rest on ECDSA alone are invalid"},
-                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed, also one that this version does not know (see warnings). Absent while a wallet whose records an earlier version wrote has not been unlocked, and for such records of a seed that the wallet does not hold"},
+                {RPCResult::Type::NUM, "key_scheme", /*optional=*/true, "The version of the derivation of this wallet's post-quantum keys from its seed, also one that this version does not derive by (see warnings)"},
                 {RPCResult::Type::STR, "cannot_sign", /*optional=*/true, "If this version cannot sign for the coins at this wallet's post-quantum addresses: why. They are not spendable and are not chosen for a payment"},
-                {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes and hands out addresses in this wallet. Not for an earlier derivation, where it signs for the addresses there are so that the coins can be moved to another wallet, and not when the wallet's seed was replaced since its post-quantum addresses were made"},
+                {RPCResult::Type::BOOL, "key_scheme_makes_addresses", /*optional=*/true, "Whether this version makes and hands out addresses in this wallet. Not for a derivation it does not derive by, and not when the wallet's seed was replaced since its post-quantum addresses were made"},
                 {RPCResult::Type::ARR, "warnings", /*optional=*/true, "What needs attention", {{RPCResult::Type::STR, "", ""}}},
                 {RPCResult::Type::BOOL, "change_is_post_quantum", /*optional=*/true, "Whether change goes to a post-quantum address"},
                 {RPCResult::Type::OBJ_DYN, "types", /*optional=*/true, "Per address type",
@@ -170,18 +171,9 @@ RPCHelpMan pqgetwalletinfo()
     result.pushKV("retirement_scheduled", chain_state.retirement_scheduled);
     result.pushKV("ecdsa_retired", chain_state.ecdsa_retired);
     const auto cannot_sign{man->CannotSignReason()};
-    if (const auto scheme{man->KeyScheme()}; scheme && *scheme != PQKeyScheme::UNKNOWN) {
-        // Records without a number, of a seed that the wallet does not hold, are of a scheme
-        // that cannot be told: none is named
-        const bool told{!cannot_sign || man->RecordedSchemeNumber() != static_cast<uint8_t>(PQKeyScheme::UNKNOWN)};
-        if (told) result.pushKV("key_scheme", static_cast<int>(*scheme));
-        bilingual_str why_not;
-        result.pushKV("key_scheme_makes_addresses", man->MayMakeAddresses(why_not));
-    } else if (scheme) {
-        // A number this version does not know: it is said, with what follows from it
-        result.pushKV("key_scheme", static_cast<int>(*CHECK_NONFATAL(man->RecordedSchemeNumber())));
-        result.pushKV("key_scheme_makes_addresses", false);
-    }
+    result.pushKV("key_scheme", static_cast<int>(man->RecordedSchemeNumber().value_or(static_cast<uint8_t>(PQ_KEY_SCHEME_CURRENT))));
+    bilingual_str why_not;
+    result.pushKV("key_scheme_makes_addresses", man->MayMakeAddresses(why_not));
     if (cannot_sign) result.pushKV("cannot_sign", *cannot_sign);
     UniValue warnings(UniValue::VARR);
     for (const std::string& warning : man->Warnings()) warnings.push_back(warning);
