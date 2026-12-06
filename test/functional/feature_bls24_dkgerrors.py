@@ -305,7 +305,8 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         # Each shows the parameter it was started with once pqai2 is active at its tip
         assert_equal(other.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], -1)
         assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], 0)
-        assert any(tip["status"] == "invalid" for tip in other.getchaintips())
+        # The block that bans is known and refused, whatever headers after it the node has seen
+        assert_equal(other.submitblock(node.getblock(node.getblockhash(ban_height), 0)), "duplicate-invalid")
         # It took the block of the first penalty and every one up to the ban, with another score for the member
         penalising = node.getblockhash(first)
         assert_equal(other.getblockhash(first), penalising)
