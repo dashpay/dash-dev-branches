@@ -458,8 +458,8 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     // If false, the tx is still valid and its lockpoints are updated.
     // If true, the tx would be invalid in the next block; remove this entry and all of its descendants.
     // Which inputs the ECDSA freeze exempts depends on the tip: a reorganisation can take an
-    // exemption away
-    const std::optional<EcdsaFreeze> freeze{EcdsaFreezeAfter(m_chain.Tip(), m_chainman, m_special_tx)};
+    // exemption away. (Where the rules changed, UpdateMempoolForPQRules() takes what they refuse.)
+    const std::optional<EcdsaFreeze> freeze{m_pq_rules_changed ? std::nullopt : EcdsaFreezeAfter(m_chain.Tip(), m_chainman, m_special_tx)};
     const auto filter_final_and_mature = [this, &freeze](CTxMemPool::txiter it)
         EXCLUSIVE_LOCKS_REQUIRED(m_mempool->cs, ::cs_main) {
         AssertLockHeld(m_mempool->cs);
@@ -2368,6 +2368,8 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
         } else if (!check()) {
             const bool hasNonMandatoryFlags = (flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) != 0;
 
+            // (the error of the mandatory flags alone, where the non-mandatory ones failed first)
+            ScriptError mandatory_error{check.GetScriptError()};
             if (hasNonMandatoryFlags) {
                 // Check whether the failure was caused by a
                 // non-mandatory script verification check, such as
@@ -2381,6 +2383,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
                         (input_flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS), cacheSigStore, &txdata);
                 if (check2())
                     return state.Invalid(TxValidationResult::TX_NOT_STANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
+                mandatory_error = check2.GetScriptError();
             }
             // MANDATORY flag failures correspond to
             // TxValidationResult::TX_CONSENSUS. Because CONSENSUS
@@ -2393,7 +2396,7 @@ bool CheckInputScripts(const CTransaction& tx, TxValidationState& state,
             // such errors).
             // A frozen spend was valid one block ago for a peer that is one block behind at the
             // activation of the freeze, so it is not a reason to punish the peer.
-            const TxValidationResult result{check.GetScriptError() == SCRIPT_ERR_ECDSA_FROZEN ? TxValidationResult::TX_RECENT_CONSENSUS_CHANGE
+            const TxValidationResult result{mandatory_error == SCRIPT_ERR_ECDSA_FROZEN ? TxValidationResult::TX_RECENT_CONSENSUS_CHANGE
                                                                                                 : TxValidationResult::TX_CONSENSUS};
             return state.Invalid(result, strprintf("mandatory-script-verify-flag-failed (%s)", ScriptErrorString(check.GetScriptError())));
         } else if (ecdsa_only_large_inputs && check.RestsOnEcdsaAlone() && pqsig::IsFreezeAmount(coin.out.nValue)) {

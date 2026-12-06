@@ -395,7 +395,7 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
             return set_error(serror, SCRIPT_ERR_DISCOURAGE_UPGRADABLE_PQ_KEY_TYPE);
         }
         // It counts as a post-quantum check and costs what the cheapest check costs, so that
-        // defining the type later only narrows what is valid, also after ECDSA is retired.
+        // defining the type later only narrows what is valid, also under the ECDSA freeze.
         fSuccess = !vchSig.empty();
         if (fSuccess) {
             execdata.m_validation_budget -= PQ_VALIDATION_COST_UNKNOWN;

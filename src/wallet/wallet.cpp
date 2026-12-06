@@ -1608,7 +1608,7 @@ void CWallet::FollowEcdsaFreeze()
     if (!std::exchange(m_pq_freeze_seen, frozen) && frozen) m_pq_asks_about_unconfirmed = true;
     if (!frozen) m_pq_asks_about_unconfirmed = false;
     if (!m_pq_asks_about_unconfirmed) return;
-    // the ECDSA freeze applies where it was not when the wallet last looked. A payment that was in
+    // The ECDSA freeze applies where it was not when the wallet last looked. A payment that was in
     // the mempool has left it for that, and the wallet was told. One that was in no mempool
     // (taken out of a block of a chain that was left) nobody tells the wallet of: the node is
     // asked about every payment that is in no block, and what it refuses for the freeze

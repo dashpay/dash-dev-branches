@@ -21,9 +21,10 @@ masternode signs it in this version.
   before the activation brings them back, and the chain coming back takes them
   away again.
 - Provider transactions that an ECDSA owner key alone authorises are refused.
-- With the masternode collateral rules, a collateral whose withdrawal address
-  is in force is exempt: it can go to that address only. A reorganisation to
-  before the address binds takes the exemption away.
+- With the masternode collateral rules (where the build has them), a
+  collateral whose withdrawal address is in force is exempt: it can go to that
+  address only. A reorganisation to before the address binds takes the
+  exemption away, and the withdrawal, once mined, is locked.
 """
 
 import importlib.util
@@ -39,6 +40,9 @@ from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
 WINDOW = 10
+HAVE_PQMN = importlib.util.find_spec("test_framework.pqmn") is not None
+# The masternode collateral rules, where this build has them, are active before the freeze is locked in
+PQMN_HEIGHT = 400
 # The freeze starts once the clock is moved past its start time
 FREEZE_START = TIME_GENESIS_BLOCK + 2_000_000
 FROZEN = "mandatory-script-verify-flag-failed (Spend of more than 100 DASH relies on ECDSA alone after the ECDSA freeze)"
@@ -50,10 +54,14 @@ FEE = 10000
 
 class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
     def set_test_params(self):
-        self.set_asset_locks_test_params([
+        extra_args = [
             f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
             f"-vbparams=ecdsa_freeze:{FREEZE_START}:9999999999:0:{WINDOW}:8:8:5:0",
-        ])
+        ]
+        if HAVE_PQMN:
+            from test_framework.pqmn import pqai_args
+            extra_args.append(pqai_args(PQMN_HEIGHT))
+        self.set_asset_locks_test_params(extra_args)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -163,6 +171,9 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
         self.mine_quorum_2_nodes()
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
         self.wait_for_sporks_same()
+        if HAVE_PQMN:
+            # (before the lock-in: from then on the wallet makes no collateral that rests on ECDSA)
+            self.collateral_mn = self.collateral_masternode()
 
         self.log.info("Before the lock-in a large payment that rests on ECDSA is locked")
         before = self.spend([coins["p2pkh"].pop()], [(self.sink(), LARGE - FEE)])
@@ -271,13 +282,64 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
         assert_raises_rpc_error(-1, "bad-protx-ecdsa-retired", node.protx, "update_registrar", mn.proTxHash, "", "",
                                 node.pqgetnewaddress(), fee_source)
 
-        if importlib.util.find_spec("test_framework.pqmn") is None:
+        if not HAVE_PQMN:
             self.log.info("The collateral exemption needs the masternode collateral rules, which this build does not have")
             return
         self.collateral_exemption()
 
+    def collateral_masternode(self):
+        """A masternode with a lattice owner key, on a collateral of 1000 DASH whose key signs with ECDSA"""
+        from test_framework.pqmn import PqKey, PqMasternode, ROLE_OWNER
+        node = self.nodes[0]
+        while not node.getdeploymentinfo()["deployments"]["pqai"]["active"]:
+            self.generate(node, 1)
+        mn = PqMasternode(self, node, node, 21001)
+        mn.owner_key = PqKey(node, ROLE_OWNER)
+        self.bury_tx(node, mn.pq_register({"owner": mn.owner_key.seed}))
+        return mn
+
     def collateral_exemption(self):
-        raise AssertionError("the collateral exemption is checked where the masternode collateral rules are")
+        from test_framework.pqmn import spend_collaterals
+        node = self.nodes[0]
+        mn = self.collateral_mn
+        withdrawal, elsewhere = node.getnewaddress(), node.getnewaddress()
+
+        def pay(address):
+            # (the fee comes from the collateral: no other coin that the freeze could apply to)
+            return spend_collaterals(node, [mn], {address: Decimal("999.999")}, fee_input=False)
+
+        def verdict(raw_tx):
+            result = node.testmempoolaccept([raw_tx])[0]
+            return "allowed" if result["allowed"] else result["reject-reason"]
+
+        self.log.info("A collateral is frozen as any coin until its withdrawal address binds")
+        assert_equal(verdict(pay(withdrawal)), FROZEN)
+        # (the lattice owner key sets the address: no ECDSA owner signature, which the freeze refuses)
+        self.bury_tx(node, mn.pq_set_withdrawal_address(mn.owner_key.seed, withdrawal, mn.sign_consent(withdrawal)))
+        assert_greater_than(mn.state(node)["pq"]["withdrawalAddressEffectiveHeight"] - 1, node.getblockcount())
+        assert_equal(verdict(pay(withdrawal)), FROZEN)
+        mn.until_address_binds(node)
+
+        self.log.info("From then on it goes to that address, and only there, on its ECDSA signature")
+        assert_equal(verdict(pay(elsewhere)), "bad-collateral-withdrawal-address")
+        withdrawal_tx = pay(withdrawal)
+        assert_equal(verdict(withdrawal_tx), "allowed")
+        withdrawal_txid = node.sendrawtransaction(withdrawal_tx)
+
+        self.log.info("A reorganisation to below the height the address binds from takes the exemption away, also in the mempool")
+        tip = node.getbestblockhash()
+        node.invalidateblock(tip)
+        assert withdrawal_txid not in node.getrawmempool()
+        assert_equal(verdict(withdrawal_tx), FROZEN)
+        node.reconsiderblock(tip)
+        assert_equal(node.getbestblockhash(), tip)
+        node.sendrawtransaction(withdrawal_tx)
+        self.sync_mempools()
+
+        self.log.info("Mined, the withdrawal is locked as any mined transaction is")
+        self.bump_mocktime(10 * 60 + 1)
+        assert withdrawal_txid in node.getblock(self.generate(node, 1)[0])["tx"]
+        self.wait_until(lambda: all(self.has_lock(n, withdrawal_txid) for n in self.nodes))
 
 
 if __name__ == '__main__':

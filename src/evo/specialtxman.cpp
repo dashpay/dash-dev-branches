@@ -379,6 +379,7 @@ bool CSpecialTxProcessor::CheckSpecialTx(const CTransaction& tx, const CBlockInd
     return CheckSpecialTxInner(nullptr, tx, pindexPrev, rules, view, std::nullopt, check_sigs, state);
 }
 
+// cppcheck-suppress functionStatic
 std::function<bool(const COutPoint&)> CSpecialTxProcessor::EcdsaFreezeExemptFilter(gsl::not_null<const CBlockIndex*> pindexPrev) const
 {
     return {};

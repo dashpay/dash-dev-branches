@@ -553,7 +553,7 @@ private:
     std::set<uint256> m_abandoned_for_ecdsa_freeze GUARDED_BY(cs_wallet);
     //! Whether the ECDSA freeze applied when the wallet last followed the chain (FollowEcdsaFreeze)
     bool m_pq_freeze_seen GUARDED_BY(cs_wallet){false};
-    //! the ECDSA freeze applied when the wallet looked, and the wallet has not yet heard of every block up to the node's tip (FollowEcdsaFreeze)
+    //! The ECDSA freeze applied when the wallet looked, and the wallet has not yet heard of every block up to the node's tip (FollowEcdsaFreeze)
     bool m_pq_asks_about_unconfirmed GUARDED_BY(cs_wallet){false};
     //! The wallet's transactions that a block held which was disconnected since the wallet
     //! last was where the node is
@@ -730,9 +730,9 @@ public:
     /**
      * Whether the transaction has an InstantSend lock that says what a lock is relied on for:
      * that the transaction will be mined. The lock of a transaction that the freeze of
-     * ECDSA takes with it does not say that. Until the freeze it still binds the inputs,
-     * which is what IsTxLockedByInstantSend() is asked for; from the freeze it binds
-     * nothing, and IsTxLockedByInstantSend() says so.
+     * ECDSA takes with it does not say that. It still binds the inputs, which is what
+     * IsTxLockedByInstantSend() is asked for, until the freeze applies; from then on the
+     * wallet does not report it (IsTxLockedByInstantSend()).
      */
     bool IsTxFinalByInstantSend(const CWalletTx& wtx) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /**
@@ -1345,7 +1345,7 @@ public:
     void RefreshPQChainState() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     PQChainState GetPQChainState() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) { return m_pq_chain_state; }
     //! Whether change should go to a post-quantum address: always once the ECDSA freeze
-    //! is scheduled, as change to an ECDSA address could be frozen by the time it confirms.
+    //! is locked in, as change to an ECDSA address could be frozen by the time it confirms.
     bool WantsPQChange() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     //! Whether the mnemonic seed of the wallet's root key has words to give once the wallet is unlocked
     bool HoldsMnemonicSeed() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

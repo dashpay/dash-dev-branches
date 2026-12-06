@@ -21,6 +21,8 @@ PQState GetPQState(const CBlockIndex* pindexPrev, const Consensus::Params& param
     PQState state;
     if (pindexPrev == nullptr) return state;
     state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQAI2, versionbitscache);
+    // (without post-quantum outputs a frozen coin would have nowhere to go)
+    if (!state.pq_active) return state;
     const ThresholdState freeze{versionbitscache.State(pindexPrev, params, Consensus::DEPLOYMENT_ECDSA_FREEZE)};
     state.freeze_active = freeze == ThresholdState::ACTIVE;
     state.freeze_locked_in = state.freeze_active || freeze == ThresholdState::LOCKED_IN;

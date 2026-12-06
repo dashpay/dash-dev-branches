@@ -264,6 +264,10 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
 
     pblock->nTime = TicksSinceEpoch<std::chrono::seconds>(NodeClock::now());
     m_lock_time_cutoff = pindexPrev->GetMedianTimePast();
+    // Which inputs the ECDSA freeze exempts depends on the block it is in
+    m_ecdsa_frozen = [freeze = EcdsaFreezeAfter(pindexPrev, m_chainstate.m_chainman, m_chainstate.m_special_tx)](const CTxMemPoolEntry& entry) {
+        return freeze.has_value() && entry.GetPQFacts().FrozenUnless(freeze->exempt);
+    };
 
     // The masternode list as built by the transactions selected so far. Provider transactions are
     // applied to it as they are selected, so the ones that do not fit the list are left out.
@@ -449,8 +453,6 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
     // ConnectBlock would refuse it (instantsend/lockrules.h)
     const auto* const locks{m_chainstate.m_isman};
     const auto disregard_lock{locks != nullptr ? locks->Rules().BindsNothingAfter(m_chainstate.m_chain.Tip()) : nullptr};
-    // Which inputs the ECDSA freeze exempts depends on the block it is in
-    const std::optional<EcdsaFreeze> freeze{EcdsaFreezeAfter(m_chainstate.m_chain.Tip(), m_chainstate.m_chainman, m_chainstate.m_special_tx)};
     for (CTxMemPool::txiter it : package) {
         if (!IsFinalTx(it->GetTx(), nHeight, m_lock_time_cutoff)) {
             return false;
@@ -458,7 +460,7 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         if (disregard_lock && locks->ConflictingISLockIfAny(it->GetTx(), disregard_lock)) {
             return false;
         }
-        if (freeze && it->GetPQFacts().FrozenUnless(freeze->exempt)) {
+        if (m_ecdsa_frozen(*it)) {
             return false;
         }
 

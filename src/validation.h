@@ -324,14 +324,15 @@ std::optional<LockPoints> CalculateLockPointsAtTip(
 bool CheckSequenceLocksAtTip(CBlockIndex* tip,
                              const LockPoints& lock_points);
 
-/**
- * Closure representing one script verification
- * Note that this stores references to the spending transaction
- */
 /** The ECDSA freeze where it applies to a block (pqsig/rules.h): which inputs worth more than 100 DASH it exempts (empty: none) */
 struct EcdsaFreeze {
     std::function<bool(const COutPoint&)> exempt;
 };
+
+/**
+ * Closure representing one script verification
+ * Note that this stores references to the spending transaction
+ */
 
 class CScriptCheck
 {

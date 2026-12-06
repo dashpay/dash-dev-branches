@@ -1168,7 +1168,7 @@ BOOST_AUTO_TEST_CASE(validation_budget)
     BOOST_CHECK_LT(PQ_VALIDATION_COST_SLHDSA, int64_t{pqsig::SLHDSA_SIG_SIZE});
 }
 
-/** Spends of every kind of output that the retirement of ECDSA tells apart, each valid before it. */
+/** Spends of every kind of output that the ECDSA freeze tells apart, each valid before it. */
 struct SpendsOfEveryKind {
     const CKey ecdsa_key = MakeEcdsaKey(3);
     const CPubKey pubkey{ecdsa_key.GetPubKey()};
@@ -1298,6 +1298,7 @@ BOOST_FIXTURE_TEST_CASE(the_freeze_applies_per_input_above_100_dash, TestingSetu
     const auto check = [&](const CTransaction& tx, const EcdsaFreeze* freeze, bool cache_store = false) {
         TxValidationState state;
         PrecomputedTransactionData txdata;
+        LOCK(cs_main);
         const bool ok{CheckInputScripts(tx, state, view, flags, /*cacheSigStore=*/true, cache_store, txdata, /*pvChecks=*/nullptr, freeze)};
         BOOST_CHECK_EQUAL(!ok, state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE);
         return ok;
@@ -1321,13 +1322,24 @@ BOOST_FIXTURE_TEST_CASE(the_freeze_applies_per_input_above_100_dash, TestingSetu
     BOOST_CHECK(!check(both, &freeze));
     BOOST_CHECK(check(both, &exempt_above, /*cache_store=*/true));
     BOOST_CHECK(!check(both, &freeze));
+    // Checked in parallel, the frozen input carries the flag in its own check
+    {
+        std::vector<CScriptCheck> checks;
+        TxValidationState state;
+        PrecomputedTransactionData txdata;
+        BOOST_REQUIRE(WITH_LOCK(cs_main, return CheckInputScripts(both, state, view, flags, true, false, txdata, &checks, &freeze)));
+        BOOST_REQUIRE_EQUAL(checks.size(), 2U);
+        BOOST_CHECK(checks[0]());
+        BOOST_CHECK(!checks[1]());
+        BOOST_CHECK_EQUAL(checks[1].GetScriptError(), SCRIPT_ERR_ECDSA_FROZEN);
+    }
 
     // What is recorded of a transaction for the mempool: its inputs worth more than 100 DASH
     // that rest on ECDSA alone, exempt or not
     std::vector<COutPoint> recorded;
     TxValidationState state;
     PrecomputedTransactionData txdata;
-    BOOST_REQUIRE(CheckInputScripts(both, state, view, flags, true, false, txdata, nullptr, &exempt_above, &recorded));
+    BOOST_REQUIRE(WITH_LOCK(cs_main, return CheckInputScripts(both, state, view, flags, true, false, txdata, nullptr, &exempt_above, &recorded)));
     BOOST_CHECK(recorded == std::vector<COutPoint>{above});
 }
 
@@ -1346,7 +1358,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {7, "b1bc46e23287150d29e0dd01f8ebd012540b9cf2290bd97d27ebfd03b74eda5d"},
     {8, "7da2b7272ae8d5317d48bee08911176132748c84a97ddeb2dbe896a9530e745b"},
     {9, "41024f9c8c7656c1b50fdb5cc790dcb65d556864c4f49e143ad7f3fb5df506cc"},
-    {10, "cbe170cba0597fb3155c47500cc76286c7d8860e493d3f4bab83a9385f57b9cc"},
+    {10, "a746e55cd079dedd709da5ab4f9056f54547b0bc2c242a27b15533f65cf5ba98"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1356,7 +1368,7 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
 
     // The state of each block of a chain: with nothing scheduled, with post-quantum outputs
     // active, with the freeze going from started through locked in to active, and with the
-    // freeze active without the outputs
+    // freeze active without the outputs, where it does not apply
     const Consensus::Params regtest{CreateChainParams(*m_node.args, ChainType::REGTEST)->GetConsensus()};
     Consensus::Params active{regtest};
     active.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
@@ -1404,13 +1416,14 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     walk(freezing);
     walk(frozen_alone);
     // Among them: nothing active, the outputs alone, the freeze locked in and active with them,
-    // and the freeze active without them
+    // and never the freeze without them
     const auto have{[&](bool pq_active, bool locked_in, bool frozen) {
         return std::any_of(states.begin(), states.end(), [&](const pqsig::PQState& state) {
             return state.pq_active == pq_active && state.freeze_locked_in == locked_in && state.freeze_active == frozen;
         });
     }};
-    BOOST_REQUIRE(have(false, false, false) && have(true, false, false) && have(true, true, false) && have(true, true, true) && have(false, true, true));
+    BOOST_REQUIRE(have(false, false, false) && have(true, false, false) && have(true, true, false) && have(true, true, true));
+    BOOST_REQUIRE(!have(false, true, false) && !have(false, true, true));
 
     // What leaves the mempool, and can be in no block, by what was recorded of a transaction,
     // where the freeze exempts nothing and where it exempts every input

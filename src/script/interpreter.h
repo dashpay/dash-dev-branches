@@ -171,7 +171,7 @@ struct ScriptExecutionData
     bool m_validation_budget_init = false;
     int64_t m_validation_budget = 0;
 
-    //! Successful signature checks so far, for the ECDSA retirement rule.
+    //! Successful signature checks so far, for the ECDSA freeze.
     unsigned int m_ecdsa_sig_checks = 0;
     unsigned int m_pq_sig_checks = 0;
 };

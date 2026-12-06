@@ -18,7 +18,8 @@ struct Params;
 
 /**
  * The post-quantum rules of a block: whether post-quantum outputs are active (DEPLOYMENT_PQAI2),
- * and the ECDSA freeze (DEPLOYMENT_ECDSA_FREEZE). Once the freeze is active, an input that spends
+ * and the ECDSA freeze (DEPLOYMENT_ECDSA_FREEZE), which applies only where the outputs are active.
+ * Once the freeze is active, an input that spends
  * an output worth more than ECDSA_FREEZE_MIN_EXCLUSIVE, and whose scripts check an ECDSA signature
  * and no post-quantum one, is invalid (SCRIPT_VERIFY_ECDSA_FROZEN, set per input by
  * CheckInputScripts). An input that a rule exempts, such as a masternode collateral that can go
