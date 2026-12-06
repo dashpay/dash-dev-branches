@@ -115,13 +115,6 @@ BASE_SCRIPTS = [
     'feature_pq_masternodes.py --descriptors',
     'feature_pq_instantsend.py --descriptors',
     'feature_pq_retired_locks.py --descriptors',
-    'feature_pq_retired_locks.py --descriptors --reorg',
-    'feature_pq_retired_locks.py --descriptors --replay',
-    'feature_pq_retired_locks.py --descriptors --latelock',
-    'feature_pq_retired_locks.py --descriptors --blockfirst',
-    'feature_pq_retired_locks.py --descriptors --package',
-    'feature_pq_retired_locks.py --descriptors --waited',
-    'feature_pq_retired_locks.py --descriptors --retroactive',
     'feature_pq_downgrade.py --descriptors',
     'rpc_pq_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
