@@ -30,6 +30,7 @@
 #include <evo/mnhftx.h>
 #include <evo/specialtxman.h>
 #include <gsl/pointers.h>
+#include <pqmn/deployment.h>
 
 #include <atomic>
 #include <cassert>
@@ -250,6 +251,12 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
         // Check if nVersion-first migration is needed and perform it
         if (evo.dmnman->IsMigrationRequired() && !evo.dmnman->MigrateLegacyDiffs(chainstate->m_chain.Tip())) {
             return {ChainstateLoadStatus::FAILURE, _("Failed to upgrade Evo database")};
+        }
+        if (chainman.GetConsensus().PqmnCanActivate()) {
+            const CBlockIndex* const tip{chainstate->m_chain.Tip()};
+            if (!evo.dmnman->CheckPqmnDataDirMark(tip != nullptr && tip->pprev != nullptr && IsPqmnActiveAfter(tip->pprev, chainman))) {
+                return {ChainstateLoadStatus::FAILURE, _("The Evo database was made by an earlier build of the post-quantum branch: restart with -reindex")};
+            }
         }
     }
 

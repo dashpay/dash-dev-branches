@@ -36,6 +36,8 @@ static const std::string DB_LIST_DIFF = "dmn_D4";        // Bumped for nVersion-
 static const std::string DB_LIST_DIFF_LEGACY = "dmn_D3"; // Legacy format key
 static const std::string DB_PQ_KEY = "dmn_PQ";        // lattice masternode key by identifier
 static const std::string DB_PQ_LOCK_END = "dmn_PQe";  // the blocks that ended a collateral's address in force
+static const std::string DB_PQ_RECORDS = "dmn_PQr";   // this build connected blocks: it kept the records above
+static const std::string DB_PQ_EARLIER = "dmn_PQm";   // written by earlier builds of the post-quantum branch
 static const std::string DB_LIST_REPAIRED = "dmn_R1";
 
 uint64_t CDeterministicMN::GetInternalId() const
@@ -971,6 +973,7 @@ void CDeterministicMNManager::RecordLocksEndedInForce(gsl::not_null<const CBlock
                                                       const CDeterministicMNList& oldList,
                                                       const CDeterministicMNListDiff& diff)
 {
+    if (!m_evoDb.Exists(DB_PQ_RECORDS)) m_evoDb.Write(DB_PQ_RECORDS, uint8_t{1});
     const int delay{Params().GetConsensus().pqmn.lockDelayBlocks};
     const auto record = [&](uint64_t internal_id) {
         const auto dmn{oldList.GetMNByInternalId(internal_id)};
@@ -984,6 +987,11 @@ void CDeterministicMNManager::RecordLocksEndedInForce(gsl::not_null<const CBlock
         m_evoDb.Write(key, ends);
     };
     for (const uint64_t internal_id : diff.removedMns) record(internal_id);
+}
+
+bool CDeterministicMNManager::CheckPqmnDataDirMark(bool pqai_active_at_tip)
+{
+    return !m_evoDb.Exists(DB_PQ_EARLIER) && (!pqai_active_at_tip || m_evoDb.Exists(DB_PQ_RECORDS));
 }
 
 bool CDeterministicMNManager::LockEndedInForce(const COutPoint& collateral, gsl::not_null<const CBlockIndex*> pindex)
