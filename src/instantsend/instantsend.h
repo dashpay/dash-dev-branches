@@ -112,6 +112,9 @@ public:
     instantsend::LockRules& Rules() { return m_rules; }
     const instantsend::LockRules& Rules() const { return m_rules; }
     void EpochRulesChanged();
+    void WriteOwnInputVote(const COutPoint& outpoint, const instantsend::OwnInputVote& vote) { db.WriteOwnInputVote(outpoint, vote); }
+    std::optional<instantsend::OwnInputVote> GetOwnInputVote(const COutPoint& outpoint) const { return db.GetOwnInputVote(outpoint); }
+    void CleanupOwnInputVotes(int64_t before) { db.CleanupOwnInputVotes(before); }
     /** Every stored lock, and every lock that waits for its transaction, that the rules forget, goes (tipHeight: for its archive entry) */
     std::vector<instantsend::InstantSendLockPtr> RemoveForgottenLocks(int tipHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 

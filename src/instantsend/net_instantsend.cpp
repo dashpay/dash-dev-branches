@@ -624,6 +624,10 @@ void NetInstantSend::AfterEpochViews()
 void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload)
 {
     AfterEpochViews();
+    // A masternode's own votes on inputs go when its votes do
+    if (m_signer && m_is_manager.Rules().EpochsPossible()) {
+        m_is_manager.CleanupOwnInputVotes(GetTime<std::chrono::seconds>().count() - m_sigman.MaxRecoveredSigsAge());
+    }
 
     bool fDIP0008Active = pindexNew->pprev && pindexNew->pprev->nHeight >= Params().GetConsensus().DIP0008Height;
 
