@@ -48,7 +48,7 @@ class MempoolAcceptanceTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.extra_args = [[
-            '-txindex','-permitbaremultisig=0', '-testactivationheight=dip0001@2000',
+            '-txindex','-permitbaremultisig=0', '-testactivationheight=dip0001@2000', '-allowcreatepubkeyoutputs=1',
         ]] * self.num_nodes
         self.supports_cli = False
 
@@ -410,7 +410,7 @@ class MempoolAcceptanceTest(BitcoinTestFramework):
             maxfeerate=0,
         )
 
-        self.log.info('A node with -allowcreatepubkeyoutputs=0 refuses to submit P2PK and bare multisig outputs')
+        self.log.info('With the default -allowcreatepubkeyoutputs=0 a node refuses to submit P2PK and bare multisig outputs')
         _, pubkey = generate_keypair()
         p2pk_tx = self.wallet.create_self_transfer()['tx']
         p2pk_tx.vout[0].scriptPubKey = key_to_p2pk_script(pubkey)
@@ -424,7 +424,8 @@ class MempoolAcceptanceTest(BitcoinTestFramework):
         node.sendrawtransaction(known_tx.serialize().hex())
         self.mempool_size = 1
         # Without -permitbaremultisig=0, which would refuse bare multisig in the mempool with the same reason
-        self.restart_node(0, extra_args=['-txindex', '-testactivationheight=dip0001@2000', '-allowcreatepubkeyoutputs=0'])
+        refusing_args = ['-txindex', '-testactivationheight=dip0001@2000']
+        self.restart_node(0, extra_args=refusing_args)
         for tx, reason in [(p2pk_tx, 'p2pk'), (multisig_tx, 'bare-multisig'), (orphan_tx, 'p2pk')]:
             self.check_mempool_result(
                 result_expected=[{'txid': tx.rehash(), 'allowed': False, 'reject-reason': reason}],

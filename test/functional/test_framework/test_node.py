@@ -145,9 +145,6 @@ class TestNode():
             self.args.append("-loglevel=trace")
         if self.version_is_at_least(23000000):
             self.args.append("-parbls=2")
-        if self.version is None:
-            # Tests build P2PK and bare multisig outputs through the wallet and sendrawtransaction
-            self.args.append("-allowcreatepubkeyoutputs=1")
 
         # Default behavior from global -v2transport flag is added to args to persist it over restarts.
         # May be overwritten in individual tests, using extra_args.

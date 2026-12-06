@@ -150,7 +150,7 @@ class RawTransactionsTest(BitcoinTestFramework):
         self.test_pubkey_outputs()
 
     def test_pubkey_outputs(self):
-        self.log.info("Test fundrawtransaction refuses P2PK and bare multisig outputs with -allowcreatepubkeyoutputs=0")
+        self.log.info("Test fundrawtransaction refuses P2PK and bare multisig outputs by default")
         node = self.nodes[0]
         pubkey = bytes.fromhex(node.getaddressinfo(node.getnewaddress())['pubkey'])
         cases = [(key_to_p2pk_script(pubkey), "p2pk"), (keys_to_multisig_script([pubkey], k=1), "bare-multisig")]
@@ -159,11 +159,11 @@ class RawTransactionsTest(BitcoinTestFramework):
             tx = CTransaction()
             tx.vout = [CTxOut(COIN, script)]
             raw[kind] = tx.serialize().hex()
-            node.fundrawtransaction(raw[kind])
-        self.restart_node(0, extra_args=["-allowcreatepubkeyoutputs=0"])
-        for _, kind in cases:
             assert_raises_rpc_error(-4, f"Transaction would create a {kind} output", node.fundrawtransaction, raw[kind])
         node.fundrawtransaction(node.createrawtransaction([], {node.getnewaddress(): 1}))
+        self.restart_node(0, extra_args=["-allowcreatepubkeyoutputs=1"])
+        for _, kind in cases:
+            node.fundrawtransaction(raw[kind])
 
     def test_duplicate_outputs(self):
         self.log.info("Test deserializing and funding a transaction with duplicate outputs")
