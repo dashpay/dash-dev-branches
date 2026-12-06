@@ -496,11 +496,11 @@ size_t CInstantSendManager::RemoveUnminedLocks(const DisregardLock& binds_nothin
     return removed;
 }
 
-void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx, const DisregardLock& only)
+void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx)
 {
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
         const auto islock = db.GetInstantSendLockByInput(outpoint);
-        if (islock && islock->txid != tx.GetHash() && (!only || only(*islock))) {
+        if (islock && islock->txid != tx.GetHash()) {
             RemoveConflictingLock(::SerializeHash(*islock), *islock);
         }
     }

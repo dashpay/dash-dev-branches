@@ -122,9 +122,11 @@ public:
     bool HasTxForLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool IsLocked(const uint256& txHash) const;
-    /** Whether a lock binds nothing where it is asked about (see ISLockBindsBlockAfter): it is passed over. */
-    //! A lock to pass over. It may run while cs_pendingLocks is held, so it takes cs_main only
-    //! where its caller does not hold it already.
+    /**
+     * A lock to pass over: one that binds nothing where it is asked about (see
+     * ISLockBindsBlockAfter). It may run while cs_pendingLocks is held, so it takes cs_main only
+     * where its caller does not hold it already.
+     */
     using DisregardLock = std::function<bool(const instantsend::InstantSendLock& islock)>;
     bool IsWaitingForTx(const uint256& txHash, const DisregardLock& disregard = {}) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {}) const;
@@ -135,7 +137,7 @@ public:
      * block, with the locks that build on it, and every such lock that waits for its transaction.
      */
     size_t RemoveUnminedLocks(const DisregardLock& binds_nothing) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_pendingLocks);
-    void RemoveConflictingISLocksByTx(const CTransaction& tx, const DisregardLock& only = {}) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
     // This helper returns up to 32 pending locks and remove them from queue of pending

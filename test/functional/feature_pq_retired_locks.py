@@ -47,6 +47,10 @@ class PQRetiredLocksTest(DashTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
+    def set_chainlocks_spork(self, value):
+        self.nodes[0].sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", value)
+        self.wait_until(lambda: all(n.spork("show")["SPORK_19_CHAINLOCKS_ENABLED"] == value for n in self.nodes[:LATE]))
+
     def has_lock(self, n, txid):
         return n.getislocks([txid])[0] != "None"
 
@@ -70,8 +74,10 @@ class PQRetiredLocksTest(DashTestFramework):
         coinbase that generateblock makes pays the masternode as if the block had none."""
         node = self.nodes[0]
         raw = node.createrawtransaction([coin], {node.pqgetnewaddress(): Decimal(3) - fee})
-        signed = node.signrawtransactionwithwallet(raw)
-        assert signed["complete"]
+        # (the coin is named: a spend of it in the mempool would hide it)
+        out = node.gettransaction(coin["txid"], True, True)["decoded"]["vout"][coin["vout"]]
+        signed = node.signrawtransactionwithwallet(raw, [{"txid": coin["txid"], "vout": coin["vout"], "scriptPubKey": out["scriptPubKey"]["hex"], "amount": out["value"]}])
+        assert signed["complete"], signed.get("errors")
         return signed["hex"]
 
     def locked_payment(self, coin, holders):
@@ -182,14 +188,24 @@ class PQRetiredLocksTest(DashTestFramework):
         for n in self.nodes[:LATE]:
             assert_equal(n.getbestblockhash(), block)
             assert_equal([t for t in n.getchaintips() if t["status"] == "invalid"], [])
-            assert not self.has_lock(n, kept_out)
+            assert self.has_lock(n, kept_out)
+
+        self.log.info("Until a ChainLock covers the retirement every node keeps the lock: below the retirement it binds a chain that leaves this block")
+        # (ChainLocks are off meanwhile: one over the block below would bring this one straight back)
+        self.set_chainlocks_spork(4070908800)
+        below = node.getblockhash(retirement - 1)
+        node.invalidateblock(below)
+        self.refused_for_a_lock(self.spend_again(coins[0], fee=0))
+        node.reconsiderblock(below)
+        assert_equal(node.getbestblockhash(), block)
+        self.set_chainlocks_spork(0)
 
         self.log.info("Once a ChainLock covers the retirement, the older locks of payments in no block are forgotten; the payments stay")
         self.bump_mocktime(10 * 60 + 1)
         for n in self.nodes[:LATE]:
             self.wait_for_chainlocked_block(n, block, timeout=60)
         for n in self.nodes[:LATE]:
-            self.wait_until(lambda: not self.has_lock(n, swept) and not self.has_lock(n, late_paid))
+            self.wait_until(lambda: not self.has_lock(n, swept) and not self.has_lock(n, late_paid) and not self.has_lock(n, kept_out))
             assert swept in n.getrawmempool()
         assert node.getrawtransaction(swept, True)["instantlock"] is False
 

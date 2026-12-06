@@ -593,17 +593,9 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
 
     if (m_mn_sync.IsBlockchainSynced()) {
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
-        const bool ecdsa_retired{WITH_LOCK(::cs_main, return GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired)};
         for (const auto& tx : pblock->vtx) {
             if (!instantsend::HasLockInputs(*tx)) {
                 continue;
-            }
-            // A lock that conflicts with a transaction of a block for which ECDSA is retired, and
-            // binds nothing in that block, is of no further use
-            if (ecdsa_retired) {
-                m_is_manager.RemoveConflictingISLocksByTx(*tx, [&](const instantsend::InstantSendLock& islock) {
-                    return WITH_LOCK(::cs_main, return !ISLockBindsBlockAfter(islock.cycleHash, pindex->pprev, m_chainman));
-                });
             }
 
             if (!m_is_manager.IsLocked(tx->GetHash()) && !has_chainlock) {
