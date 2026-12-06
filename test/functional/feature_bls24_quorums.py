@@ -780,7 +780,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.wait_until(lambda: all(n.getislocks([txid]) != ["None"] for n in connected for txid in waited), timeout=120)
         bls24_locks = [node.getislocks([txid])[0] for txid in waited]
         for lock in bls24_locks:
-            assert_equal(lock["hex"][:2], "02")
+            assert_equal(lock["hex"][:2], "03")
             assert_equal(len(lock["signature"]), 2 * SIG_SIZE_BLS24_509)
         assert_equal(self.recipient.getbalances()["mine"]["trusted"], self.trusted_before + self.received + 2)
         # The locks of BLS12-381 stay what they were
@@ -1238,7 +1238,7 @@ class Bls24QuorumsTest(DashTestFramework):
             locks = n.getislocks([txid])
             assert_equal(len(locks), 1)
             assert_equal(len(locks[0]["signature"]), 2 * SIG_SIZE_BLS24_509)
-            assert_equal(locks[0]["hex"][:2], "02")
+            assert_equal(locks[0]["hex"][:2], "03")
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
         assert_equal(node.getrawtransaction(txid, True)["confirmations"], 1)
@@ -1336,7 +1336,7 @@ class Bls24QuorumsTest(DashTestFramework):
         for n in self.nodes[1:]:
             n.sendrawtransaction(signed)
         self.wait_for_instantlock(txid)
-        assert_equal(node.getislocks([txid])[0]["hex"][:2], "02")
+        assert_equal(node.getislocks([txid])[0]["hex"][:2], "03")
         self.generate(node, 1, sync_fun=self.sync_blocks)
 
     def test_lock_sources(self):
@@ -1351,7 +1351,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.wait_for_instantlock(*txids, nodes=others)
         locks = [node.getislocks([txid])[0] for txid in txids]
         for lock in locks:
-            assert_equal(lock["hex"][:2], "02")
+            assert_equal(lock["hex"][:2], "03")
             victim.sendrawtransaction(node.getrawtransaction(lock["txid"]))
             assert_equal(victim.getislocks([lock["txid"]]), ["None"])
         capped, from_masternode, undecodable = locks
