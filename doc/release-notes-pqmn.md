@@ -1,10 +1,10 @@
 Post-quantum masternode keys and the predefined withdrawal address
 ------------------------------------------------------------------
 
-This release contains the code for lattice (ML-DSA, FIPS 204) keys of masternodes. It is not
-active on mainnet or testnet and has no activation parameters there: nothing changes for those
-networks. On a devnet or on regtest it is switched on with `-pqmnactivationheight=<height>`
-(and optionally `-pqmnregheight` and `-pqmndeadlineheight`) on every node.
+This release contains the code for lattice (ML-DSA, FIPS 204) keys of masternodes. Its rules
+activate with the `pqai` deployment (EHF, bit 16), which cannot activate on mainnet or testnet
+until its dates are set: nothing changes for those networks. On devnets and regtest `pqai`
+activates by the masternodes' EHF signal; regtest tests schedule it with `-vbparams`.
 
 Once active:
 
@@ -100,30 +100,15 @@ collateral only if it is set before the collateral's key can be forged: afterwar
 forges that key spends the coins first, and nothing in these rules can prevent it. Once an
 address is set, a forger of the collateral's key can sign consents but cannot use them without
 the lattice owner key, and can send the coins only to the address. (3) Give the operator the
-seed's file, restart the masternode with `-masternodepqkey`, and check `masternode status`.
+seed, restart the masternode with `-masternodepqkey`, and check `masternode status`.
 
 Seeds:
 
-- A seed is given to an RPC as 64 hex characters or as `file:<name>`, the name of a file in
-  the node's seed directory (`pqseeds` in the data directory of the network, or `-pqseeddir`).
-  The name is a file name and nothing else: no path, no `..`. On Linux and macOS the file
-  must be a regular file with one name (no link of either kind), must belong to the user the
-  node runs as and be accessible to nobody else (`chmod 600`), and the directory must not be
-  writable by its group or by others (`chmod 700` or `755`): a seed that others can read, or a directory in
-  which others can put a file, is refused with the reason. The directory's owner is not
-  checked: a directory that belongs to another user is accepted, and that user can rename,
-  remove or exchange the node's seed files in it. Keep the seed directory owned by the
-  user the node runs as. On Windows none of these checks is made: the name is checked, and
-  that what it names, after any link is followed, is a regular file; links of either kind
-  are not detected. Keep the seed directory where only the node's account can write and
-  read. `-masternodepqkey` in the node's
-  own configuration also takes `file:<absolute path>`, and a file it names in either form
-  may be a link and have other permissions (a mounted secret is a link that belongs to
-  root): there the operator answers for who can read it. With hex a seed is in the shell history and in the process list;
-  `dash-cli -stdin` and the seed directory avoid both. `protx` and `gobject` commands are kept
-  out of the GUI console history.
+- A seed is given as 64 hex characters, to an RPC and to `-masternodepqkey`. A seed in hex is
+  in the shell history and the process list; `dash-cli -stdin` avoids both. `protx` and
+  `gobject` commands are kept out of the GUI console history.
 - `protx pq_keygen` returns the seed of a key it makes. Given a seed it returns the public key
-  and the identifier and not the seed, and it reads no file.
+  and the identifier and not the seed.
 - **`rpcwhitelist` is per method, and `protx` is the wallet.** A user who may call `protx`
   (a dashboard that calls `protx list`) may call every `protx` command. With an unlocked
   wallet that is everything the wallet's keys can do to a masternode, as it always was
@@ -131,14 +116,9 @@ Seeds:
   these rules it includes this: **for a masternode that has no lattice owner key yet, a
   wallet that holds its ECDSA owner key and its collateral's key lets such a user register a
   lattice owner key of the user's own and set a withdrawal address of the user's own**, in
-  one `protx pq_register`; the wallet signs both, and no seed in the seed directory is
-  needed for it. The user can also make the node sign provider transactions, proofs and
-  `pq_sign` messages with every seed in the seed directory, and so act as the owner, voter or
-  operator of those masternodes. It cannot read a seed, and it cannot make the node read any
-  other file. Give `protx` to nobody you would not give the unlocked wallet to; a dashboard
-  gets a node without a wallet. Keep in a node's seed directory only the seeds
-  that node needs (a masternode needs its operator seed, and that only as `-masternodepqkey`),
-  and keep owner and voting seeds on the machine that signs for the owner.
+  one `protx pq_register`; the wallet signs both. Give `protx` to nobody you would not give
+  the unlocked wallet to; a dashboard gets a node without a wallet. Keep owner and voting
+  seeds on the machine that signs for the owner.
 
 For operators:
 
@@ -146,33 +126,27 @@ For operators:
   key: the registered key, the configured one, the height from which peers require it, and
   `MISSING` or `MISMATCH` if the node cannot sign with it. The same is logged as a warning at
   start and at every block.
-- After a key is registered, peers still accept the BLS key alone for 576 to 720 blocks (24
-  to 30 hours; `-pqmnmnauthgrace` blocks and up to a quarter of that more): each masternode
-  has a height of its own in that last quarter, a function of its registration, shown as
-  `requiredFromHeight`. Until that height whoever has the BLS key alone can still be taken
-  for the masternode by peers it is not connected to.
+- After a key is registered, peers still accept the BLS key alone for 576 blocks (one day; 48
+  on devnets and regtest), shown as `requiredFromHeight`. Until that height whoever has the
+  BLS key alone can still be taken for the masternode by peers it is not connected to.
   During the grace, connections that came with the BLS key alone are closed one by one at
-  random times, and all that are left are closed at that height. A masternode whose node does
-  not have the key by then is not a verified peer, its DKG messages are not accepted, and it
-  will be banned.
-- **Registering operator keys in bulk.** An owner or a hosting service that registers the
-  operator keys of many masternodes in one block starts the same day for all of them. The
-  heights at which their peers require the key are spread over six hours, so they do not all
-  drop out of their quorums in one block; but masternodes that are still without their key
-  then are lost to their quorums within those six hours. Register in batches, or make sure
-  that each operator has restarted with the key before the next batch.
-- The deadline is two heights. From the selection height, one life of the chain's
-  longest-lived quorum before the deadline (3,456 blocks, six days, on mainnet and testnet), a
-  masternode without every lattice key is still paid and still valid but is no longer
-  selected for new quorums (`state.pq.quorumExcluded`, and not valid in the simplified
-  masternode list that light clients select quorum members from). A quorum's members are
-  selected from the masternode list eight blocks before its first block, so the first quorums
-  without such masternodes are those that begin eight blocks after the selection height. At
-  the deadline the masternode is banned. Register before the selection height.
-- A node refuses to start on a data directory that was written with these rules active if it
-  is started without them or with another activation height, and the reverse. A devnet data
-  directory written by an earlier build of this code with lattice keys in it needs `-reindex`
-  (the stored masternode state has grown).
+  random times in its first half, so that the masternodes of one block do not all reconnect
+  at once, and all that are left are closed at that height. A masternode whose node does not
+  have the key by then is not a verified peer, its DKG messages are not accepted, and it will
+  be banned. Restart the masternode with the key within the grace.
+- The deadline follows from `pqai`'s activation: it is `D` blocks after it (a placeholder of
+  24,192 blocks on mainnet and testnet until `pqai`'s dates are set; 4,000 on devnets, 1,000
+  on regtest; `protx pq_status` shows the heights). From the selection height, one life of the
+  chain's longest-lived quorum before the deadline (3,456 blocks, six days, on mainnet and
+  testnet), a registration must carry every lattice key, and a masternode without them is
+  still paid and still valid but is no longer selected for new quorums
+  (`state.pq.quorumExcluded`, and not valid in the simplified masternode list that light
+  clients select quorum members from). A quorum's members are selected from the masternode
+  list eight blocks before its first block, so the first quorums without such masternodes are
+  those that begin eight blocks after the selection height. At the deadline the masternode is
+  banned. Register before the selection height.
+- A devnet data directory written by an earlier build of this code with lattice keys in it
+  needs `-reindex` (the stored masternode state has grown).
   A devnet on which an earlier build set a withdrawal address, removed one, or let two
   masternodes share an operator lattice key has blocks that these rules refuse: it is started
   anew.
@@ -198,11 +172,11 @@ alone.
 
 InstantSend: no lock overrides the block that sets a withdrawal address. A lock made before
 that block on a spend of the collateral binds as any lock does until the address is in force;
-from then on a lock that has the collateral among its inputs decides nothing, about any of its
-inputs, and a block's spend of the collateral removes it. Masternodes make no lock for a spend
-of a collateral that has an address: such a spend is confirmed by a block. Without ChainLocks, a
-node that learns such a lock only after the collateral was spent treats it as any lock it learns
-late; with ChainLocks the blocks are locked and the lock decides nothing.
+from then on a lock that has the collateral among its inputs decides nothing about a block, for
+any of its inputs, and a block that conflicts with it removes it, as a ChainLock does. A node
+that learns such a lock after such a block drops it the same way. Masternodes make no lock for
+a spend of a collateral that has an address: such a spend is confirmed by a block. A removed
+lock is not restored when a reorganisation disconnects the block that removed it.
 
 New RPCs: `protx pq_keygen`, `pq_sign`, `pq_pop`, `pq_pop_registration`, `pq_key`,
 `pq_status`, `pq_register`, `pq_register_operator`, `pq_withdrawal_consent`,
@@ -215,6 +189,6 @@ Updated RPCs: `protx info`, `protx list` and `protx diff` show `state.pq` for a 
 with lattice data (`ownerKeyId`, `votingKeyId`, `operatorKeyId`, `operatorKeyHeight`,
 `pubKeyOperatorBls24`, `classicalAuthHeight`, `quorumExcluded`, `withdrawalAddressSet`,
 `withdrawalScript`, `withdrawalAddress`, `withdrawalAddressSetHeight`,
-`withdrawalAddressEffectiveHeight`); `getdeploymentinfo` shows the entry `pqmn`, with `selection_height`, on a
-chain where it is scheduled; `getpeerinfo` has `verified_pq_operator_key` for a masternode peer
-that authenticated with its lattice key.
+`withdrawalAddressEffectiveHeight`); `protx pq_status` shows the activation, selection and
+deadline heights once `pqai` is active; `getpeerinfo` has `verified_pq_operator_key` for a
+masternode peer that authenticated with its lattice key.
