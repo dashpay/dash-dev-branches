@@ -1009,8 +1009,13 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         bool authorised{false};
         switch (proTx.nAuth) {
         case CProUpPqTx::AUTH_ECDSA_OWNER:
-            authorised = !pq.HasOwnerKey() && !dmn->pdmnState->IsShared() && sets_owner_key &&
-                         KeepsBls24OperatorKey(proTx, *dmn->pdmnState, llmq::GetBls24State(m_chainman, pindexPrev).enabled);
+            authorised = !pq.HasOwnerKey() && !dmn->pdmnState->IsShared() && sets_owner_key;
+            // As in CheckProUpPqTx, and after the same conditions, by the key on BLS24-509 the masternode has by
+            // now: an operator's ProUpPqTx earlier in the block may have set it
+            if (authorised &&
+                !KeepsBls24OperatorKey(proTx, *dmn->pdmnState, llmq::GetBls24State(m_chainman, pindexPrev).enabled)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-bls24-auth-key-set");
+            }
             break;
         case CProUpPqTx::AUTH_PQ_OWNER:
             authorised = pq.HasOwnerKey() && PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OWNER, pq.ownerKeyId);

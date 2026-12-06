@@ -158,7 +158,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         assert self.key_of(node, outsider) is None
         self.restart_with_keys()
 
-        self.test_registered_before_switch(node_wallet, node, evo_a, evo_b, held, fees)
+        self.test_registered_before_switch(node_wallet, node, evo_a, evo_b, outsider, held, fees)
         self.mine_quorums_for_switch(node)
         new_platform_quorum = node.quorum("list")["llmq_test_platform_bls24"][0]
         self.switch_height = self.decide_bls24_switch(node)
@@ -234,7 +234,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         for mn in self.mninfo:
             self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")
 
-    def test_registered_before_switch(self, node_wallet, node, evo_a, evo_b, held, fees):
+    def test_registered_before_switch(self, node_wallet, node, evo_a, evo_b, outsider, held, fees):
         self.log.info("Before the switch: the key of BLS12-381 signs the operator's provider transactions, one on BLS24-509 none")
         assert "signing_height" not in node.getdeploymentinfo()["deployments"]["pqai2"]
         assert node.testmempoolaccept([held["revoke_a"].serialize().hex()])[0]["allowed"]
@@ -261,6 +261,14 @@ class Bls24AuthorityTest(Bls24RolesTest):
         for keys in ({"owner": owner_seed}, {"owner": owner_seed, "operatorBls24": node_wallet.bls24("generate")["seed"]}):
             assert_raises_rpc_error(-1, "bad-protx-bls24-auth-key-set", node_wallet.protx, "pq_register", evo_b.proTxHash,
                                     keys, "", "", fees[21])
+        # Nor in the block in which the operator's key of BLS12-381 gave the masternode its key on BLS24-509, by the
+        # list as the block builds it
+        operator_tx = self.register_bls24_key(node_wallet, outsider, fees[22], submit=False)[1]
+        bootstrap = node_wallet.protx("pq_register", outsider.proTxHash, {"owner": owner_seed}, "", "", fees[23], False)
+        bootstrap = bootstrap if isinstance(bootstrap, str) else bootstrap["hex"]
+        assert_raises_rpc_error(-25, "bad-protx-bls24-auth-key-set", self.generateblock, node, node_wallet.getnewaddress(),
+                                [operator_tx, bootstrap])
+        assert self.key_of(node, outsider) is None
 
     def test_operator_keys_after_switch(self, node_wallet, node, evo_a, outsider, held, fees):
         self.log.info("From the switch: an operator key of BLS12-381 authorises nothing")
