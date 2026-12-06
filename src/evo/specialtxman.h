@@ -320,9 +320,10 @@ bool CheckProDisTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
                    const Consensus::Params& consensus_params, bool is_v24_active, TxValidationState& state,
                    bool check_sigs);
 class CDeterministicMNState;
-class CProUpBls24Tx;
-/** Whether the signature of a ProUpBls24Tx is that of who it names, for a masternode in the given
+class CProUpBls24Tx; // type17
+/** Whether the signature of a ProUpBls24Tx is that of who it names, for a masternode in the given // type17
  *  state. Sets the reason in state when it is not. */
+// type17
 bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState& mn_state, const SpecialTxRules& rules,
                            TxValidationState& state, bool check_sigs = true);
 bool CheckProUpShareTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,

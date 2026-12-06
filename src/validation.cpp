@@ -326,7 +326,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
                 // A type like any other that is not known until its deployment is active
-                !(tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY && bls24_active)) {
+                !(tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY && bls24_active)) { // type17
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -392,7 +392,7 @@ void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
                                         TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
                                         TRANSACTION_PROVIDER_UPDATE_REVOKE,
                                         TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR,
-                                        TRANSACTION_PROVIDER_UPDATE_BLS24_KEY};
+                                        TRANSACTION_PROVIDER_UPDATE_BLS24_KEY}; // type17
     const auto& consensus{m_chainman.GetConsensus()};
     const SpecialTxRules rules{GetSpecialTxRules(&tip, m_chainman)};
     const auto& func{__func__};
@@ -3694,7 +3694,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
             switch_height == pindexNew->nHeight + 1 ||
             (switch_height != 0 && switch_height <= pindexNew->nHeight &&
              std::ranges::any_of(blockConnecting.vtx, [](const CTransactionRef& tx) {
-                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY; // type17
              }))) {
             RemoveStaleBls24Txs(*pindexNew, /*operator_txs=*/true);
         }
@@ -4811,6 +4811,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // to read it is dealt with, in ConnectBlock)
     const bool bls24_active{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
                             std::ranges::any_of(block.vtx, [](const CTransactionRef& tx) {
+                                // type17
                                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
                             }) &&
                             DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI2)};

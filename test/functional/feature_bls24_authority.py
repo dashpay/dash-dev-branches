@@ -129,6 +129,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         # By the operator key of BLS12-381 of a masternode that is about to register a key on BLS24-509
         held["revoke_a"] = self.hold(node_wallet, node_wallet.protx("revoke", evo_a.proTxHash, evo_a.keyOperator, 1, fees[0], False))
         held["key_a_by_bls12"] = self.hold(node_wallet, node_wallet.protx(
+            # type17
             "update_bls24_key", evo_a.proTxHash, node_wallet.bls24("generate")["secret"], evo_a.keyOperator, fees[1], False))
         # By the operator key of BLS12-381 of a masternode that never registers one
         held["service_outsider"] = self.hold(node_wallet, node_wallet.protx(
@@ -136,6 +137,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         held["revoke_outsider"] = self.hold(node_wallet, node_wallet.protx(
             "revoke", outsider.proTxHash, outsider.keyOperator, 1, fees[3], False))
         held["key_outsider_by_bls12"] = self.hold(node_wallet, node_wallet.protx(
+            # type17
             "update_bls24_key", outsider.proTxHash, node_wallet.bls24("generate")["secret"], outsider.keyOperator, fees[4], False))
         for tx in held.values():
             assert_equal(len(node_wallet.testmempoolaccept([tx.serialize().hex()])), 1)
@@ -177,7 +179,9 @@ class Bls24AuthorityTest(Bls24RolesTest):
     def test_one_masternode_per_key(self, node_wallet, node, evo_a, evo_b, outsider, fees):
         self.log.info("Two masternodes ask for the same key: one of them in a mempool, one of them in the chain")
         key = node_wallet.bls24("generate")
+        # type17
         for_a = node_wallet.protx("update_bls24_key", evo_a.proTxHash, key["secret"], evo_a.keyOperator, fees[5], False)
+        # type17
         for_b = node_wallet.protx("update_bls24_key", evo_b.proTxHash, key["secret"], evo_b.keyOperator, fees[18], False)
         # A key enters the masternode list with a proof that its holder has the secret, made for the masternode
         # and the chain: the members' signature of a commitment is sound for that reason alone. The proof that
@@ -229,6 +233,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
 
         other = node_wallet.bls24("generate")
         self.bls24_keys[evo_b.proTxHash] = other
+        # type17
         apart.sendrawtransaction(node_wallet.protx("update_bls24_key", evo_b.proTxHash, other["secret"], evo_b.keyOperator, fees[6], False))
         self.mine(node, [evo_b])
 
@@ -238,6 +243,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         By the owner: another key for a masternode that has one, and another operator for a
         masternode with a key."""
         waiting = [held["service_outsider"].serialize().hex(), held["key_outsider_by_bls12"].serialize().hex(),
+                   # type17
                    node_wallet.protx("update_bls24_key", evo_a.proTxHash, node_wallet.bls24("generate")["secret"], "", fees[19], False),
                    node_wallet.protx("update_registrar", evo_b.proTxHash, node_wallet.bls("generate")["public"], "", "", fees[20], False)]
         txids = [node_wallet.sendrawtransaction(raw) for raw in waiting]
@@ -296,11 +302,12 @@ class Bls24AuthorityTest(Bls24RolesTest):
         assert_raises_rpc_error(-8, "the masternode has an operator key on BLS24-509", node_wallet.protx, "revoke",
                                 evo_a.proTxHash, evo_a.keyOperator, 1, fees[7])
         # A masternode cannot take the key of another
+        # type17
         assert_raises_rpc_error(-1, "bad-protx-dup-bls24-key", node_wallet.protx, "update_bls24_key", evo_b.proTxHash,
                                 self.bls24_keys[evo_a.proTxHash]["secret"], self.bls24_keys[evo_b.proTxHash]["secret"], fees[7])
         # Until the switch the owner still replaces a key: the operator is the owner's to appoint
         replacement = node_wallet.bls24("generate")
-        node_wallet.protx("update_bls24_key", evo_b.proTxHash, replacement["secret"], "", fees[7])
+        node_wallet.protx("update_bls24_key", evo_b.proTxHash, replacement["secret"], "", fees[7])  # type17
         self.bls24_keys[evo_b.proTxHash] = replacement
         self.mine(node, [evo_b])
         assert_equal(self.state(node, evo_b)["pubKeyOperatorBls24"], replacement["public"])
@@ -325,6 +332,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
     def test_owner_keys_after_switch(self, node_wallet, node, evo_a, outsider, fees):
         self.log.info("From the switch: the owner registers a first key and neither replaces one nor takes the masternode from its operator")
         other = node_wallet.bls24("generate")
+        # type17
         assert_raises_rpc_error(-1, "bad-protx-bls24-auth-key-set", node_wallet.protx, "update_bls24_key", evo_a.proTxHash,
                                 other["secret"], "", fees[8])
         new_operator = node_wallet.bls("generate")
@@ -349,7 +357,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         change = apart.sendrawtransaction(node_wallet.protx("update_registrar", outsider.proTxHash, new_operator["public"],
                                                             "", "", fees[21], False))
         first = node_wallet.bls24("generate")
-        node_wallet.protx("update_bls24_key", outsider.proTxHash, first["secret"], "", fees[9])
+        node_wallet.protx("update_bls24_key", outsider.proTxHash, first["secret"], "", fees[9])  # type17
         self.mine(node, [outsider], nodes=connected)
         assert_equal(self.state(node, outsider)["pubKeyOperatorBls24"], first["public"])
         assert_equal(apart.getrawmempool(), [change])
@@ -362,6 +370,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.mine(node)
         assert_equal(self.state(node, outsider)["addresses"]["core_p2p"][0], f"127.0.0.3:{outsider.nodePort}")
         # And from then on not a second one
+        # type17
         assert_raises_rpc_error(-1, "bad-protx-bls24-auth-key-set", node_wallet.protx, "update_bls24_key", outsider.proTxHash,
                                 other["secret"], "", fees[11])
         self.sync_blocks()
@@ -444,6 +453,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
             "%040x" % (port + 1), [f"127.0.0.4:{port + 3000}"], [f"127.0.0.4:{port + 4000}"], "", fees[17], False))
         self.sync_mempools()
         node.prioritisetransaction(stale, -COIN)
+        # type17
         node_wallet.protx("update_bls24_key", evo_a.proTxHash, handed_over["secret"], self.bls24_keys[evo_a.proTxHash]["secret"], fees[13])
         self.mine(node, [evo_a])
         assert_equal(self.state(node, evo_a)["pubKeyOperatorBls24"], handed_over["public"])
@@ -468,7 +478,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
         self.mine(node)
         assert_equal(self.state(node, evo_a)["pubKeyOperator"], new_operator["public"])
         first = node_wallet.bls24("generate")
-        node_wallet.protx("update_bls24_key", evo_a.proTxHash, first["secret"], "", fees[16])
+        node_wallet.protx("update_bls24_key", evo_a.proTxHash, first["secret"], "", fees[16])  # type17
         self.mine(node)
         assert_equal(self.state(node, evo_a)["pubKeyOperatorBls24"], first["public"])
 

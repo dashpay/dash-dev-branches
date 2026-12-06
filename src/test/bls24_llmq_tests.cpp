@@ -15,7 +15,7 @@
 #include <dbwrapper.h>
 #include <deploymentstatus.h>
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/dmnstate.h>
 #include <evo/evochainstate.h>
@@ -1251,17 +1251,17 @@ BOOST_AUTO_TEST_CASE(masternode_list_diff_version_2)
 BOOST_AUTO_TEST_CASE(operator_key_transaction)
 {
     const CBLSSecretKey key{NewKey()};
-    CProUpBls24Tx ptx;
+    CProUpBls24Tx ptx; // type17
     ptx.proTxHash = InsecureRand256();
     ptx.pubKeyOperatorBls24 = key.GetPublicKey();
-    ptx.possession = key.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash));
+    ptx.possession = key.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash)); // type17
     ptx.inputsHash = InsecureRand256();
     const size_t without_sig{2 + 32 + 1 + PK + SIG + 32};
 
-    const std::pair<CProUpBls24Tx::Auth, size_t> auths[]{
-        {CProUpBls24Tx::Auth::OPERATOR_BLS12_381, SIG_381},
-        {CProUpBls24Tx::Auth::OPERATOR_BLS24, SIG},
-        {CProUpBls24Tx::Auth::OWNER, 65},
+    const std::pair<CProUpBls24Tx::Auth, size_t> auths[]{ // type17
+        {CProUpBls24Tx::Auth::OPERATOR_BLS12_381, SIG_381}, // type17
+        {CProUpBls24Tx::Auth::OPERATOR_BLS24, SIG}, // type17
+        {CProUpBls24Tx::Auth::OWNER, 65}, // type17
     };
     for (const auto& [auth, sig_size] : auths) {
         ptx.auth = auth;
@@ -1270,7 +1270,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         TxValidationState state;
         BOOST_CHECK(ptx.IsTriviallyValid(state, /*check_sigs=*/true));
         // The signature is not part of what is signed
-        CProUpBls24Tx other{ptx};
+        CProUpBls24Tx other{ptx}; // type17
         other.vchSig.assign(sig_size, 2);
         BOOST_CHECK(::SerializeSigHash(other) == ::SerializeSigHash(ptx));
         other.inputsHash = InsecureRand256();
@@ -1278,7 +1278,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         // A signature of the size of another way to authorise
         for (const auto& [other_auth, other_size] : auths) {
             if (other_size == sig_size) continue;
-            CProUpBls24Tx wrong{ptx};
+            CProUpBls24Tx wrong{ptx}; // type17
             wrong.vchSig.assign(other_size, 1);
             TxValidationState wrong_state;
             BOOST_CHECK(!wrong.IsTriviallyValid(wrong_state, /*check_sigs=*/true));
@@ -1287,21 +1287,21 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         // A way to authorise that is not known is read and then refused
         std::vector<uint8_t> unknown_auth{bytes};
         unknown_auth[34] = 3;
-        BOOST_REQUIRE(Reads<CProUpBls24Tx>(unknown_auth));
+        BOOST_REQUIRE(Reads<CProUpBls24Tx>(unknown_auth)); // type17
         TxValidationState unknown_state;
-        BOOST_CHECK(!Read<CProUpBls24Tx>(unknown_auth).IsTriviallyValid(unknown_state, /*check_sigs=*/true));
+        BOOST_CHECK(!Read<CProUpBls24Tx>(unknown_auth).IsTriviallyValid(unknown_state, /*check_sigs=*/true)); // type17
         BOOST_CHECK_EQUAL(unknown_state.GetRejectReason(), "bad-protx-bls24-auth");
     }
 
     TxValidationState state;
-    CProUpBls24Tx bad{ptx};
+    CProUpBls24Tx bad{ptx}; // type17
     bad.nVersion = 2;
     BOOST_CHECK(!bad.IsTriviallyValid(state, true));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-version");
 
     // The proof of possession of another key, and a signature that is none
     bad = ptx;
-    bad.possession = NewKey().ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash));
+    bad.possession = NewKey().ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash)); // type17
     state = TxValidationState{};
     BOOST_CHECK(!bad.IsTriviallyValid(state, true));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
@@ -1329,7 +1329,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         bad = ptx;
         bad.pubKeyOperatorBls24 = rogue;
         for (const CBLSSecretKey& prover : {own, other, key}) {
-            bad.possession = prover.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash));
+            bad.possession = prover.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash)); // type17
             state = TxValidationState{};
             BOOST_CHECK(!bad.IsTriviallyValid(state, true));
             BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
@@ -1337,9 +1337,9 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         bad = ptx;
     }
     // The proof this key made for another masternode, for another chain, and for nothing in particular
-    for (const auto& context : {CProUpBls24Tx::PossessionContext(InsecureRand256()),
+    for (const auto& context : {CProUpBls24Tx::PossessionContext(InsecureRand256()), // type17
                                 [&] {
-                                    auto other_chain{CProUpBls24Tx::PossessionContext(ptx.proTxHash)};
+                                    auto other_chain{CProUpBls24Tx::PossessionContext(ptx.proTxHash)}; // type17
                                     other_chain.back() ^= 1;
                                     return other_chain;
                                 }(),
@@ -1350,7 +1350,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
     }
     // It is the hash of the masternode and then the genesis block of the chain
-    const auto context{CProUpBls24Tx::PossessionContext(ptx.proTxHash)};
+    const auto context{CProUpBls24Tx::PossessionContext(ptx.proTxHash)}; // type17
     BOOST_REQUIRE_EQUAL(context.size(), 64U);
     BOOST_CHECK(std::equal(ptx.proTxHash.begin(), ptx.proTxHash.end(), context.begin()));
     const uint256 genesis{Params().GenesisBlock().GetHash()};
@@ -1381,9 +1381,9 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-key");
 
     // A signature longer than any way to authorise has is not read
-    ptx.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381;
-    ptx.vchSig.assign(CProUpBls24Tx::MAX_SIG_SIZE + 1, 1);
-    BOOST_CHECK(!Reads<CProUpBls24Tx>(Bytes(ptx)));
+    ptx.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381; // type17
+    ptx.vchSig.assign(CProUpBls24Tx::MAX_SIG_SIZE + 1, 1); // type17
+    BOOST_CHECK(!Reads<CProUpBls24Tx>(Bytes(ptx))); // type17
 }
 
 BOOST_AUTO_TEST_CASE(switch_waits_for_every_condition)

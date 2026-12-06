@@ -132,7 +132,7 @@ uint256 GetWorkBlockModifier(const Consensus::LLMQParams& llmq_params, const CBl
  *  Of a quorum on BLS24-509 it is the sum of the signers' signatures, verified against the sum of their
  *  operator keys with one check whatever their number (CBLSSignature::VerifyAggregatedOfPossessedKeys). That
  *  is sound because every operator key of the curve entered the masternode list with a proof of possession
- *  that names the masternode and the chain (CProUpBls24Tx, the only transaction that sets one). */
+ *  that names the masternode and the chain (CProUpBls24Tx, the only transaction that sets one). */ // type17
 [[nodiscard]] CBLSSignature AggregateMembersSig(Span<CBLSSignature> sigs, Span<CBLSPublicKey> pks,
                                                 const uint256& commitment_hash, BLSScheme scheme);
 [[nodiscard]] bool VerifyMembersSig(const CBLSSignature& sig, Span<CBLSPublicKey> pks, const uint256& commitment_hash,

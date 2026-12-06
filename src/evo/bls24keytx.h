@@ -2,6 +2,8 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+// type17: this file goes with type 17 (lane 10 removes it at the merge of type 19, role 4)
+
 #ifndef BITCOIN_EVO_BLS24KEYTX_H
 #define BITCOIN_EVO_BLS24KEYTX_H
 

@@ -22,7 +22,7 @@
 #include <index/spentindex_types.h>
 
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/mnhftx.h>
 #include <evo/providertx.h>
@@ -305,8 +305,8 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
         if (const auto opt_proTx = GetTxPayload<CProUpRevTx>(tx)) {
             entry.pushKV("proUpRevTx", opt_proTx->ToJson());
         }
-    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) {
-        if (const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx)) {
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) { // type17
+        if (const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx)) { // type17
             entry.pushKV("proUpBls24Tx", opt_proTx->ToJson());
         }
     } else if (tx.nType == TRANSACTION_COINBASE) {

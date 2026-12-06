@@ -7,7 +7,7 @@
 #include <chainlock/chainlock.h>
 #include <chainlock/clsig.h>
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/creditpool.h>
 #include <evo/deterministicmns.h>
@@ -397,8 +397,8 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
             return CheckProUpRegTx(tx, pindexPrev, m_dmnman, view, m_consensus_params, rules, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_REVOKE:
             return CheckProUpRevTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules, state, check_sigs);
-        case TRANSACTION_PROVIDER_UPDATE_BLS24_KEY:
-            return CheckProUpBls24Tx(tx, pindexPrev, m_dmnman, rules, state, check_sigs);
+        case TRANSACTION_PROVIDER_UPDATE_BLS24_KEY: // type17
+            return CheckProUpBls24Tx(tx, pindexPrev, m_dmnman, rules, state, check_sigs); // type17
         case TRANSACTION_PROVIDER_DISSOLVE:
             return CheckProDisTx(tx, pindexPrev, m_dmnman, m_consensus_params, rules.v24, state, check_sigs);
         case TRANSACTION_PROVIDER_UPDATE_SHARE:
@@ -784,8 +784,8 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             LogPrintf("%s -- MN %s revoked operator key at height %d: %s\n", __func__,
                       opt_proTx->proTxHash.ToString(), nHeight, opt_proTx->ToString());
         }
-    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) {
-        const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx);
+    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) { // type17
+        const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx); // type17
         if (!opt_proTx) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-payload");
         }
@@ -802,7 +802,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
                                    .bls24 = bls24.enabled,
                                    .bls24_signing = bls24.signing};
         TxValidationState auth_state;
-        if (!bls24.enabled || !CheckProUpBls24TxAuth(*opt_proTx, *dmn->pdmnState, rules, auth_state)) {
+        if (!bls24.enabled || !CheckProUpBls24TxAuth(*opt_proTx, *dmn->pdmnState, rules, auth_state)) { // type17
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-bls24-stale");
         }
         // Nor is another masternode's registration earlier in the block visible to it
@@ -1769,6 +1769,7 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
     // can forge too. Once the quorums on that curve sign, they no longer take a masternode with a
     // key on it from its operator: each such change would strip the key and ban the masternode,
     // and a forger could repeat it for every masternode. The operator hands over or steps down
+    // type17
     // with its own key (ProUpBls24Tx, ProUpRevTx).
     if (rules.bls24_signing && dmn->pdmnState->HasBls24OperatorKey() &&
         dmn->pdmnState->pubKeyOperator != opt_ptx->pubKeyOperator) {
@@ -1883,12 +1884,13 @@ bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
     return true;
 }
 
+// type17
 bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState& mn_state, const SpecialTxRules& rules,
                            TxValidationState& state, bool check_sigs)
 {
     const uint256 hash{::SerializeSigHash(ptx)};
     switch (ptx.auth) {
-    case CProUpBls24Tx::Auth::OPERATOR_BLS12_381: {
+    case CProUpBls24Tx::Auth::OPERATOR_BLS12_381: { // type17
         // Once the quorums on BLS24-509 sign, a key of BLS12-381 authorises nothing
         if (rules.bls24_signing) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-auth-retired");
@@ -1905,7 +1907,7 @@ bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState
         }
         return true;
     }
-    case CProUpBls24Tx::Auth::OPERATOR_BLS24: {
+    case CProUpBls24Tx::Auth::OPERATOR_BLS24: { // type17
         if (!mn_state.HasBls24OperatorKey()) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-sig");
         }
@@ -1917,7 +1919,7 @@ bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState
         }
         return true;
     }
-    case CProUpBls24Tx::Auth::OWNER: {
+    case CProUpBls24Tx::Auth::OWNER: { // type17
         // A shared masternode has no single owner key
         if (mn_state.IsShared() || mn_state.keyIDOwner.IsNull()) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-shared-mn");
@@ -1938,16 +1940,17 @@ bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState
     return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-auth");
 }
 
+// type17
 bool CheckProUpBls24Tx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                        const SpecialTxRules& rules, TxValidationState& state, bool check_sigs)
 {
     if (!rules.bls24) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-inactive");
     }
-    if (tx.nType != CProUpBls24Tx::SPECIALTX_TYPE) {
+    if (tx.nType != CProUpBls24Tx::SPECIALTX_TYPE) { // type17
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-type");
     }
-    const auto opt_ptx = GetTxPayload<CProUpBls24Tx>(tx);
+    const auto opt_ptx = GetTxPayload<CProUpBls24Tx>(tx); // type17
     if (!opt_ptx) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payload");
     }
@@ -1965,7 +1968,7 @@ bool CheckProUpBls24Tx(const CTransaction& tx, gsl::not_null<const CBlockIndex*>
         // pass the state returned by the function above
         return false;
     }
-    if (!CheckProUpBls24TxAuth(*opt_ptx, *dmn->pdmnState, rules, state, check_sigs)) {
+    if (!CheckProUpBls24TxAuth(*opt_ptx, *dmn->pdmnState, rules, state, check_sigs)) { // type17
         // pass the state returned by the function above
         return false;
     }

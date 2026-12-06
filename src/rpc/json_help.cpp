@@ -5,7 +5,7 @@
 #include <rpc/json_help.h>
 
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/deterministicmns.h>
 #include <evo/dmnstate.h>
@@ -293,7 +293,7 @@ RPCResult CProUpRevTx::GetJsonHelp(const std::string& key, bool optional)
     }};
 }
 
-RPCResult CProUpBls24Tx::GetJsonHelp(const std::string& key, bool optional)
+RPCResult CProUpBls24Tx::GetJsonHelp(const std::string& key, bool optional) // type17
 {
     return {RPCResult::Type::OBJ, key, optional, key.empty() ? "" : "The special transaction that sets a masternode's operator key on BLS24-509",
     {

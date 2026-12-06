@@ -235,7 +235,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         for mn, address in zip(self.mninfo, addresses):
             key = node_wallet.bls24("generate")
             self.bls24_keys[mn.proTxHash] = key
-            node_wallet.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)
+            node_wallet.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)  # type17
         self.sync_mempools()
         self.bump_mocktime(10 * 60 + 1)
         # A node drops a masternode whose key was set, for it to authenticate with that key: the

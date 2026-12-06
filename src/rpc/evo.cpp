@@ -1328,10 +1328,11 @@ static RPCHelpMan protx_revoke()
     };
 }
 
-static RPCHelpMan protx_update_bls24_key()
+static RPCHelpMan protx_update_bls24_key() // type17
 {
     return RPCHelpMan{
-        "protx update_bls24_key",
+        "protx update_bls24_key", // type17
+        // type17
         "\nCreates and sends a ProUpBls24Tx to the network. This sets the masternode's operator key on BLS24-509,\n"
         "which it needs to be a member of the quorums on that curve. The masternode itself is given the same key\n"
         "with -masternodebls24privkey. Valid once pqai2 is active.\n" +
@@ -1353,6 +1354,7 @@ static RPCHelpMan protx_update_bls24_key()
                       "The serialized signed ProTx in hex format"},
         },
         RPCExamples{HelpExampleCli("protx",
+                                   // type17
                                    "update_bls24_key \"0123456701234567012345670123456701234567012345670123456701234567\" "
                                    "\"<bls24 secret>\" \"072f36a77261cdd5d64c32d97bac417540eddca1d5612f416feb07ff75a8e240\"")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
@@ -2527,7 +2529,7 @@ static RPCHelpMan protx_help()
         "  update_registrar         - Create and send ProUpRegTx to network\n"
         "  update_registrar_legacy  - (DEPRECATED) Create ProUpRegTx by parsing BLS using the legacy scheme, then send it to network\n"
         "  revoke                   - Create and send ProUpRevTx to network\n"
-        "  update_bls24_key         - Create and send ProUpBls24Tx to network (operator key on BLS24-509)\n"
+        "  update_bls24_key         - Create and send ProUpBls24Tx to network (operator key on BLS24-509)\n" // type17
         "  shared_register_prepare         - Create an unsigned shared masternode ProTx\n"
         "  shared_register_prepare_evo     - Create an unsigned shared masternode ProTx for an EvoNode\n"
         "  shared_sign                     - Sign a shared masternode transaction with this wallet's share owner keys\n"
@@ -2805,7 +2807,7 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_register_submit},
         {"evo", &protx_update_registrar},
         {"evo", &protx_revoke},
-        {"evo", &protx_update_bls24_key},
+        {"evo", &protx_update_bls24_key}, // type17
         {"evo", &protx_shared_register_prepare},
         {"evo", &protx_shared_register_prepare_evo},
         {"evo", &protx_shared_sign},

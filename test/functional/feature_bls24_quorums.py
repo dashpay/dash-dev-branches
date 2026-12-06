@@ -381,7 +381,7 @@ class Bls24QuorumsTest(DashTestFramework):
 
         mn = self.mninfo[0]
         fee_source = self.fee_sources(1)[0]
-        assert_raises_rpc_error(-1, "bad-protx-bls24-inactive", node.protx, "update_bls24_key", mn.proTxHash,
+        assert_raises_rpc_error(-1, "bad-protx-bls24-inactive", node.protx, "update_bls24_key", mn.proTxHash,  # type17
                                 key["secret"], mn.keyOperator, fee_source)
 
         self.mine_quorum()
@@ -445,8 +445,10 @@ class Bls24QuorumsTest(DashTestFramework):
         self.log.info("A key is refused without the secret of an operator key or the owner key")
         wrong_operator = node.bls("generate")["secret"]
         assert_raises_rpc_error(-8, "the operator key does not belong to the registered public key", node.protx,
+                                # type17
                                 "update_bls24_key", mn.proTxHash, other["secret"], wrong_operator, fee_sources[0])
         assert_raises_rpc_error(-8, "the operator key does not belong to the registered public key on BLS24-509",
+                                # type17
                                 node.protx, "update_bls24_key", mn.proTxHash, other["secret"], other["secret"], fee_sources[0])
 
         for index, mn in enumerate(self.mninfo):
@@ -455,6 +457,7 @@ class Bls24QuorumsTest(DashTestFramework):
             # The first is authorised by the owner key, which is in the wallet of the controller,
             # the others by the operator key on BLS12-381
             operator_key = "" if index == 0 else mn.keyOperator
+            # type17
             txid = node.protx("update_bls24_key", mn.proTxHash, key["secret"], operator_key, fee_sources[index])
             decoded = node.getrawtransaction(txid, True)
             assert_equal(decoded["type"], 17)
@@ -470,6 +473,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.log.info("A registered key is replaced with a signature of the key it replaces")
         mn = self.mninfo[1]
         replacement = node.bls24("generate")
+        # type17
         node.protx("update_bls24_key", mn.proTxHash, replacement["secret"], self.bls24_keys[mn.proTxHash]["secret"],
                    fee_sources[-1])
         self.bls24_keys[mn.proTxHash] = replacement

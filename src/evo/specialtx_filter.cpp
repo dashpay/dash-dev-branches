@@ -5,7 +5,7 @@
 #include <evo/specialtx_filter.h>
 
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
 #include <primitives/transaction.h>
@@ -119,8 +119,8 @@ void ExtractSpecialTxFilterElements(const CTransaction& tx, const std::function<
         }
         break;
     }
-    case TRANSACTION_PROVIDER_UPDATE_BLS24_KEY: {
-        if (const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx)) {
+    case TRANSACTION_PROVIDER_UPDATE_BLS24_KEY: { // type17
+        if (const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx)) { // type17
             // Add ProTx hash
             AddHashElement(opt_proTx->proTxHash, addElement);
         }

@@ -82,7 +82,7 @@ class Bls24SwitchTest(DashTestFramework):
         for mn, address in zip(masternodes, addresses):
             key = node.bls24("generate")
             self.bls24_keys[mn.proTxHash] = key
-            node.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)
+            node.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)  # type17
         self.mine_bls24_key_changes(masternodes)
         for mn in masternodes:
             append_config(mn.get_node(self).datadir_path, [f"masternodebls24privkey={self.bls24_keys[mn.proTxHash]['secret']}"])

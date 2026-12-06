@@ -9,7 +9,7 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/deterministicmns.h>
 #include <evo/evochainstate.h>
 #include <evo/netinfo.h>
@@ -1162,24 +1162,25 @@ ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, W
                      strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
     }
 
-    CProUpBls24Tx payload;
+    CProUpBls24Tx payload; // type17
     payload.proTxHash = request.pro_tx_hash;
     payload.pubKeyOperatorBls24 = request.bls24_key.GetPublicKey();
+    // type17
     payload.possession = request.bls24_key.ProvePossession(CProUpBls24Tx::PossessionContext(payload.proTxHash));
     if (!request.operator_key.IsValid()) {
-        payload.auth = CProUpBls24Tx::Auth::OWNER;
+        payload.auth = CProUpBls24Tx::Auth::OWNER; // type17
         if (dmn->pdmnState->IsShared()) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                          "a shared masternode has no owner key: authorise with an operator key");
         }
     } else if (request.operator_key.IsBls24()) {
-        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS24;
+        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS24; // type17
         if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperatorBls24.Get()) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                          "the operator key does not belong to the registered public key on BLS24-509");
         }
     } else {
-        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381;
+        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381; // type17
         if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperator.Get()) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                          "the operator key does not belong to the registered public key");
@@ -1193,7 +1194,7 @@ ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, W
         return *error;
     }
 
-    if (payload.auth == CProUpBls24Tx::Auth::OWNER &&
+    if (payload.auth == CProUpBls24Tx::Auth::OWNER && // type17
         !wallet.isSpendable(GetScriptForDestination(PKHash{dmn->pdmnState->keyIDOwner}))) {
         return Error(ProviderTxErrorCode::CONSENSUS_REJECTED,
                      strprintf("Private key for owner address %s not found in your wallet",
@@ -1202,15 +1203,15 @@ ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, W
 
     CMutableTransaction tx;
     tx.nVersion = 3;
-    tx.nType = TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+    tx.nType = TRANSACTION_PROVIDER_UPDATE_BLS24_KEY; // type17
     // The fee is for the transaction with its signature
-    payload.vchSig.resize(payload.auth == CProUpBls24Tx::Auth::OWNER
+    payload.vchSig.resize(payload.auth == CProUpBls24Tx::Auth::OWNER // type17
                               ? size_t{CPubKey::COMPACT_SIGNATURE_SIZE}
                               : CBLSSignature::SizeFor(BLSSchemeOf(request.operator_key.GetCurve())));
     auto funded_result{Fund(wallet, std::move(tx), payload, fund_destination)};
     if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
     tx = std::get<CMutableTransaction>(std::move(funded_result));
-    if (payload.auth == CProUpBls24Tx::Auth::OWNER) {
+    if (payload.auth == CProUpBls24Tx::Auth::OWNER) { // type17
         if (auto error{SignPayload(tx, payload, dmn->pdmnState->keyIDOwner, wallet)}) return *error;
     } else {
         UpdateInputsHash(tx, payload);

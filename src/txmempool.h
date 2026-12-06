@@ -407,6 +407,7 @@ private:
     std::map<NetInfoEntry, uint256> mapProTxAddresses;
     std::map<CKeyID, uint256> mapProTxPubKeyIDs;
     std::map<uint256, uint256> mapProTxBlsPubKeyHashes;
+    // type17
     //! The key on BLS24-509 a ProUpBls24Tx gives its masternode (CProUpBls24Tx::KeyHash()) -> that
     //! transaction: no two masternodes have the same key, in the list or on the way to it
     std::map<uint256, uint256> mapProTxBls24PubKeyHashes;

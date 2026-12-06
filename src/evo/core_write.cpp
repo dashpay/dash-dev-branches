@@ -3,7 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h>
+#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/dmn_types.h>
 #include <evo/dmnstate.h>
@@ -396,7 +396,7 @@ UniValue CProUpRegTx::ToJson() const
     return ret;
 }
 
-UniValue CProUpBls24Tx::ToJson() const
+UniValue CProUpBls24Tx::ToJson() const // type17
 {
     UniValue ret(UniValue::VOBJ);
     ret.pushKV("version", nVersion);
