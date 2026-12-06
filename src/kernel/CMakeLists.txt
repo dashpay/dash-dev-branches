@@ -12,6 +12,7 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../bech32.cpp
   ../blockfilter.cpp
   ../bls/bls.cpp
+  ../bls/bls24_enabled.cpp
   ../bls/bls_worker.cpp
   ../bls/legacy.cpp
   ../chain.cpp
