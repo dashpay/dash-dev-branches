@@ -383,7 +383,7 @@ UniValue CProRegTx::ToJson() const
         ret.pushKV("pqKeys", PqKeyEntriesToJson(pqKeys));
     }
     if (!pqMoveAuth.IsNull()) {
-        ret.pushKV("pqMoveAuthKeyId", pqmn::KeyId(pqmn::Role::OWNER, pqMoveAuth.pubKey).ToString());
+        ret.pushKV("pqMoveAuthKeyId", pqmn::KeyId(pqmn::Role::OWNER, pqMoveAuth.pubKey)->ToString());
     }
     return ret;
 }

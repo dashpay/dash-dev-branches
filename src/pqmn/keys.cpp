@@ -148,16 +148,19 @@ int32_t MnAuthRequiredHeight(const uint256& pro_tx_hash, int32_t operator_key_he
 
 bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<const uint8_t> sig)
 {
-    return MlDsaVerify(RoleAlgorithm(role), pubkey, message, RoleContext(role), sig);
+    const auto algorithm{RoleAlgorithm(role)};
+    return algorithm && MlDsaVerify(*algorithm, pubkey, message, RoleContext(role), sig);
 }
 
 std::optional<CSecretKey> CSecretKey::FromSeed(Role role, Span<const uint8_t> seed)
 {
+    const auto algorithm{RoleAlgorithm(role)};
+    if (!algorithm) return std::nullopt;
     CSecretKey key;
     key.m_role = role;
-    if (!MlDsaKeyGen(RoleAlgorithm(role), seed, key.m_pubkey, key.m_seckey)) return std::nullopt;
+    if (!MlDsaKeyGen(*algorithm, seed, key.m_pubkey, key.m_seckey)) return std::nullopt;
     key.m_seed.assign(seed.begin(), seed.end());
-    key.m_key_id = KeyId(role, key.m_pubkey);
+    key.m_key_id = KeyId(*algorithm, key.m_pubkey);
     return key;
 }
 
@@ -170,8 +173,9 @@ CSecretKey CSecretKey::Generate(Role role)
 
 bool CSecretKey::Sign(const uint256& message, std::vector<uint8_t>& sig) const
 {
-    if (!IsValid()) return false;
-    return MlDsaSignHedged(RoleAlgorithm(m_role), m_seckey, message, RoleContext(m_role), sig);
+    const auto algorithm{RoleAlgorithm(m_role)};
+    if (!IsValid() || !algorithm) return false;
+    return MlDsaSignHedged(*algorithm, m_seckey, message, RoleContext(m_role), sig);
 }
 
 bool CKeyEntry::IsWellFormed() const
@@ -232,6 +236,7 @@ CAuth MakeAuth(const CSecretKey& key, const uint256& message)
 
 const uint256& CMnState::KeyIdOf(Role role) const
 {
+    static const uint256 none{};
     switch (role) {
     case Role::OWNER:
         return ownerKeyId;
@@ -240,23 +245,24 @@ const uint256& CMnState::KeyIdOf(Role role) const
     case Role::OPERATOR:
         return operatorKeyId;
     }
-    return ownerKeyId;
+    return none;
 }
 
-void CMnState::SetKeyId(Role role, const uint256& key_id, int32_t height)
+bool CMnState::SetKeyId(Role role, const uint256& key_id, int32_t height)
 {
     switch (role) {
     case Role::OWNER:
         ownerKeyId = key_id;
-        return;
+        return true;
     case Role::VOTING:
         votingKeyId = key_id;
-        return;
+        return true;
     case Role::OPERATOR:
         operatorKeyId = key_id;
         operatorKeyHeight = height;
-        return;
+        return true;
     }
+    return false;
 }
 
 std::string CMnState::ToString() const

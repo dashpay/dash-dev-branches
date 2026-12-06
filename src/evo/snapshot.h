@@ -574,7 +574,7 @@ struct LatticeKey {
         return pqmn::IsValidRole(role) && pubkey.size() == pqmn::RolePubKeySize(static_cast<pqmn::Role>(role));
     }
     //! Only for a well-formed key
-    [[nodiscard]] uint256 GetKeyId() const { return pqmn::KeyId(static_cast<pqmn::Role>(role), pubkey); }
+    [[nodiscard]] uint256 GetKeyId() const { return pqmn::KeyId(static_cast<pqmn::Role>(role), pubkey).value_or(uint256{}); }
 
     template <typename Stream>
     void Serialize(Stream& s) const
@@ -587,7 +587,7 @@ struct LatticeKey {
     {
         s >> role;
         if (!pqmn::IsValidRole(role)) throw std::ios_base::failure("unknown evo snapshot lattice key role");
-        pubkey.resize(pqmn::RolePubKeySize(static_cast<pqmn::Role>(role)));
+        pubkey.resize(*pqmn::RolePubKeySize(static_cast<pqmn::Role>(role)));
         s.read(MakeWritableByteSpan(pubkey));
     }
 };

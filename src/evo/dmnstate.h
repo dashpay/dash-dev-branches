@@ -13,6 +13,7 @@
 #include <netaddress.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <util/check.h>
 #include <util/helpers.h>
 
 #include <array>
@@ -105,7 +106,9 @@ public:
         platformHTTPPort(proTx.platformHTTPPort)
     {
         for (const auto& key : proTx.pqKeys) {
-            pq.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/-1); // the block that registers it sets the height
+            // the block that registers it sets the height; the registration's check refused a key of any other role
+            const bool held{pq.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/-1)};
+            Assume(held);
         }
     }
     template <typename Stream>

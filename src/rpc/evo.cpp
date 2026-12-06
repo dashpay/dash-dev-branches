@@ -2428,7 +2428,7 @@ static UniValue PqKeyToJson(const pqmn::CSecretKey& key, bool with_seed)
 {
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("role", std::string{pqmn::RoleName(key.GetRole())});
-    obj.pushKV("algorithm", std::string{pqmn::MlDsaName(pqmn::RoleAlgorithm(key.GetRole()))});
+    obj.pushKV("algorithm", std::string{pqmn::MlDsaName(*pqmn::RoleAlgorithm(key.GetRole()))});
     if (with_seed) obj.pushKV("seed", HexStr(key.Seed()));
     obj.pushKV("publicKey", HexStr(key.PubKey()));
     obj.pushKV("keyId", key.GetKeyId().ToString());

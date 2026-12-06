@@ -43,7 +43,9 @@ enum class Role : uint8_t {
 // Role 4 is reserved for the operator's BLS24-509 key, which is not registered by this code.
 
 [[nodiscard]] constexpr bool IsValidRole(uint8_t value) { return value >= 1 && value <= 3; }
-[[nodiscard]] constexpr MlDsa RoleAlgorithm(Role role)
+//! The algorithm of a role's keys; nothing for a role this code does not know, so that every
+//! size compared with it and every key checked against it is refused
+[[nodiscard]] constexpr std::optional<MlDsa> RoleAlgorithm(Role role)
 {
     switch (role) {
     case Role::OWNER:
@@ -53,10 +55,18 @@ enum class Role : uint8_t {
     case Role::OPERATOR:
         return MlDsa::LEVEL_65;
     }
-    return MlDsa::LEVEL_65;
+    return std::nullopt;
 }
-[[nodiscard]] constexpr size_t RolePubKeySize(Role role) { return GetMlDsaSizes(RoleAlgorithm(role)).pubkey; }
-[[nodiscard]] constexpr size_t RoleSigSize(Role role) { return GetMlDsaSizes(RoleAlgorithm(role)).sig; }
+[[nodiscard]] constexpr std::optional<size_t> RolePubKeySize(Role role)
+{
+    if (const auto algorithm{RoleAlgorithm(role)}) return GetMlDsaSizes(*algorithm).pubkey;
+    return std::nullopt;
+}
+[[nodiscard]] constexpr std::optional<size_t> RoleSigSize(Role role)
+{
+    if (const auto algorithm{RoleAlgorithm(role)}) return GetMlDsaSizes(*algorithm).sig;
+    return std::nullopt;
+}
 [[nodiscard]] std::string_view RoleName(Role role);
 [[nodiscard]] std::optional<Role> RoleFromName(std::string_view name);
 /** The FIPS 204 context string of every signature a key of this role makes. */
@@ -64,7 +74,11 @@ enum class Role : uint8_t {
 
 /** SHA256d(algorithm id || CompactSize(len) || public key). */
 [[nodiscard]] uint256 KeyId(MlDsa algorithm, Span<const uint8_t> pubkey);
-[[nodiscard]] inline uint256 KeyId(Role role, Span<const uint8_t> pubkey) { return KeyId(RoleAlgorithm(role), pubkey); }
+[[nodiscard]] inline std::optional<uint256> KeyId(Role role, Span<const uint8_t> pubkey)
+{
+    if (const auto algorithm{RoleAlgorithm(role)}) return KeyId(*algorithm, pubkey);
+    return std::nullopt;
+}
 
 /** The network a signature is for: the devnet genesis block of a devnet, else the genesis block. */
 [[nodiscard]] uint256 ChainId(const Consensus::Params& params);
@@ -157,8 +171,8 @@ public:
     //! A known role, and a key and a proof of the sizes of its algorithm
     [[nodiscard]] bool IsWellFormed() const;
     [[nodiscard]] Role GetRole() const { return static_cast<Role>(role); }
-    //! Only for a well-formed entry
-    [[nodiscard]] uint256 GetKeyId() const { return KeyId(GetRole(), pubKey); }
+    //! Only for a well-formed entry (null for a role this code does not know)
+    [[nodiscard]] uint256 GetKeyId() const { return KeyId(GetRole(), pubKey).value_or(uint256{}); }
     [[nodiscard]] bool VerifyPop(const uint256& chain_id, Anchor anchor_type, const uint256& anchor) const;
 
     friend bool operator==(const CKeyEntry& a, const CKeyEntry& b) = default;
@@ -266,9 +280,11 @@ public:
     [[nodiscard]] bool HasOwnerKey() const { return !ownerKeyId.IsNull(); }
     [[nodiscard]] bool HasVotingKey() const { return !votingKeyId.IsNull(); }
     [[nodiscard]] bool HasOperatorKey() const { return !operatorKeyId.IsNull(); }
+    //! Null for a role this state has no key of
     [[nodiscard]] const uint256& KeyIdOf(Role role) const;
-    //! `height`: of the block that sets the key (kept for the operator's key)
-    void SetKeyId(Role role, const uint256& key_id, int32_t height);
+    //! `height`: of the block that sets the key (kept for the operator's key). False, and
+    //! nothing set, for a role this state has no key of.
+    [[nodiscard]] bool SetKeyId(Role role, const uint256& key_id, int32_t height);
     void ClearOperatorKey()
     {
         operatorKeyId.SetNull();

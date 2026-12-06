@@ -3537,8 +3537,8 @@ BOOST_FIXTURE_TEST_CASE(lattice_keys_of_the_base_list_travel_with_the_section, B
     for (const auto& dmn : {mns[0], mns[1]}) {
         // two masternodes with one owner key: the key travels once
         auto state{std::make_shared<CDeterministicMNState>(*dmn->pdmnState)};
-        state->pq.SetKeyId(pqmn::Role::OWNER, owner_key->GetKeyId(), 400);
-        if (dmn == mns[0]) state->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 400);
+        BOOST_REQUIRE(state->pq.SetKeyId(pqmn::Role::OWNER, owner_key->GetKeyId(), 400));
+        if (dmn == mns[0]) BOOST_REQUIRE(state->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 400));
         snapshot.mn_list.UpdateMN(*dmn, state);
     }
     {
@@ -3546,7 +3546,7 @@ BOOST_FIXTURE_TEST_CASE(lattice_keys_of_the_base_list_travel_with_the_section, B
         // the key is free again when its holder gives it up
         const auto second{snapshot.mn_list.GetMN(mns[1]->proTxHash)};
         auto with_same_key{std::make_shared<CDeterministicMNState>(*second->pdmnState)};
-        with_same_key->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 401);
+        BOOST_REQUIRE(with_same_key->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 401));
         auto list{snapshot.mn_list};
         BOOST_CHECK_THROW(list.UpdateMN(*second, with_same_key), std::runtime_error);
         const auto first{list.GetMN(mns[0]->proTxHash)};
@@ -3556,7 +3556,7 @@ BOOST_FIXTURE_TEST_CASE(lattice_keys_of_the_base_list_travel_with_the_section, B
         BOOST_CHECK_NO_THROW(list.UpdateMN(*second, with_same_key));
         list.RemoveMN(second->proTxHash);
         auto again{std::make_shared<CDeterministicMNState>(*without_key)};
-        again->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 402);
+        BOOST_REQUIRE(again->pq.SetKeyId(pqmn::Role::OPERATOR, operator_key->GetKeyId(), 402));
         BOOST_CHECK_NO_THROW(list.UpdateMN(*list.GetMN(first->proTxHash), again));
     }
     // A list that names keys which the section does not bring leaves a node unable to judge

@@ -926,7 +926,9 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             newState->pq.ClearOperatorKey();
         }
         for (const auto& key : proTx.keys) {
-            newState->pq.SetKeyId(key.GetRole(), key.GetKeyId(), nHeight);
+            if (!newState->pq.SetKeyId(key.GetRole(), key.GetKeyId(), nHeight)) {
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-key");
+            }
         }
         if (pq.HasOperatorKey() && newState->pq.operatorKeyId == pq.operatorKeyId) {
             // the key the operator had is named again: it is as old as it was
@@ -1766,7 +1768,13 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         if (tx.vExtraPayload.size() - section_size > MAX_TX_EXTRA_PAYLOAD) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
         }
-        if (!pqmn::AreKeyEntriesWellFormed(opt_ptx->pqKeys)) {
+        // (and of roles a masternode's state has a key of)
+        pqmn::CMnState keys;
+        bool held{pqmn::AreKeyEntriesWellFormed(opt_ptx->pqKeys)};
+        for (const auto& key : opt_ptx->pqKeys) {
+            held = held && keys.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/0);
+        }
+        if (!held) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-key");
         }
         // A shared masternode has no owner key of any kind, and its voting key is set by its
@@ -1776,10 +1784,6 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-shared");
         }
         if (rules.pqmn_keys_required) {
-            pqmn::CMnState keys;
-            for (const auto& key : opt_ptx->pqKeys) {
-                keys.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/0);
-            }
             if (!keys.HasFullSet(opt_ptx->IsShared())) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-keys-required");
             }

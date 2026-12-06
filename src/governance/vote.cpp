@@ -249,7 +249,8 @@ bool CGovernanceVote::CheckLatticeSignature(const CDeterministicMN& dmn, pqmn::R
 {
     const bool with_bls{role == pqmn::Role::OPERATOR};
     const size_t bls_size{with_bls ? BLS_SIG_SIZE : 0};
-    if (vchSig.size() != bls_size + pqmn::RoleSigSize(role)) return false;
+    const auto lattice_size{pqmn::RoleSigSize(role)};
+    if (!lattice_size || vchSig.size() != bls_size + *lattice_size) return false;
 
     const uint256& key_id{dmn.pdmnState->pq.KeyIdOf(role)};
     const uint256 sigHash{GetSignatureHash()};

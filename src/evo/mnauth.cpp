@@ -132,7 +132,7 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
                                                        Params().GetConsensus().pqmn.mnauthGraceBlocks)};
         std::vector<uint8_t> pq_sig;
         try {
-            vRecv >> LIMITED_VECTOR(pq_sig, pqmn::RoleSigSize(pqmn::Role::OPERATOR));
+            vRecv >> LIMITED_VECTOR(pq_sig, *pqmn::RoleSigSize(pqmn::Role::OPERATOR));
         } catch (const std::ios_base::failure&) {
             pq_sig.clear();
         }

@@ -69,7 +69,7 @@ FUZZ_TARGET(pqmn_key_entry_and_auth)
     }
     if (const auto auth{Decode<pqmn::CAuth>(bytes)}) {
         for (const pqmn::Role role : {pqmn::Role::OWNER, pqmn::Role::VOTING, pqmn::Role::OPERATOR}) {
-            (void)auth->Verify(role, pqmn::KeyId(role, auth->pubKey), anchor);
+            (void)auth->Verify(role, *pqmn::KeyId(role, auth->pubKey), anchor);
             (void)pqmn::Verify(role, auth->pubKey, anchor, auth->sig);
         }
     }
@@ -86,10 +86,10 @@ FUZZ_TARGET(pqmn_verify)
     if (provider.ConsumeBool()) {
         // A key and a signature of the right sizes that nobody made: the verifier reads them and
         // refuses at its first check
-        std::vector<uint8_t> pubkey{provider.ConsumeBytes<uint8_t>(pqmn::RolePubKeySize(role))};
-        pubkey.resize(pqmn::RolePubKeySize(role));
+        std::vector<uint8_t> pubkey{provider.ConsumeBytes<uint8_t>(*pqmn::RolePubKeySize(role))};
+        pubkey.resize(*pqmn::RolePubKeySize(role));
         std::vector<uint8_t> sig{provider.ConsumeRemainingBytes<uint8_t>()};
-        sig.resize(pqmn::RoleSigSize(role));
+        sig.resize(*pqmn::RoleSigSize(role));
         (void)pqmn::Verify(role, pubkey, message, sig);
         return;
     }

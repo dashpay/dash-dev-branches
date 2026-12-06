@@ -1758,8 +1758,9 @@ std::optional<int> CDeterministicMNManager::PqmnMark() const
 
 bool CDeterministicMNManager::SeedPqKey(pqmn::Role role, const std::vector<uint8_t>& pubkey)
 {
-    if (!Assume(m_evoDb.HasActiveTransaction())) return false;
-    m_evoDb.Write(std::make_pair(DB_PQ_KEY, pqmn::KeyId(role, pubkey)), pubkey);
+    const auto key_id{pqmn::KeyId(role, pubkey)};
+    if (!key_id || !Assume(m_evoDb.HasActiveTransaction())) return false;
+    m_evoDb.Write(std::make_pair(DB_PQ_KEY, *key_id), pubkey);
     return true;
 }
 

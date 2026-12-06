@@ -121,7 +121,7 @@ BOOST_AUTO_TEST_CASE(key_identifiers_and_messages_are_the_specified_hashes)
         const pqmn::Role role{ROLES[i]};
         const auto role_byte{static_cast<uint8_t>(role)};
         const pqmn::CSecretKey key{KeyFromByte(role, 7)};
-        BOOST_CHECK_EQUAL(key.PubKey().size(), pqmn::RolePubKeySize(role));
+        BOOST_CHECK_EQUAL(key.PubKey().size(), *pqmn::RolePubKeySize(role));
         BOOST_CHECK(key.GetKeyId() == (HashWriter{} << algorithm_ids[i] << key.PubKey()).GetHash());
         BOOST_CHECK(pqmn::KeyId(role, key.PubKey()) == key.GetKeyId());
 
@@ -154,7 +154,7 @@ BOOST_AUTO_TEST_CASE(a_signature_verifies_for_its_role_its_message_and_its_key_o
         const pqmn::CSecretKey key{KeyFromByte(role, 1)};
         std::vector<uint8_t> sig;
         BOOST_REQUIRE(key.Sign(message, sig));
-        BOOST_CHECK_EQUAL(sig.size(), pqmn::RoleSigSize(role));
+        BOOST_CHECK_EQUAL(sig.size(), *pqmn::RoleSigSize(role));
         BOOST_CHECK(pqmn::Verify(role, key.PubKey(), message, sig));
         BOOST_CHECK(!pqmn::Verify(role, key.PubKey(), uint256S("12"), sig));
         BOOST_CHECK(!pqmn::Verify(role, KeyFromByte(role, 2).PubKey(), message, sig));
@@ -172,6 +172,45 @@ BOOST_AUTO_TEST_CASE(a_signature_verifies_for_its_role_its_message_and_its_key_o
     BOOST_CHECK(KeyFromByte(pqmn::Role::OWNER, 1).GetKeyId() != KeyFromByte(pqmn::Role::VOTING, 1).GetKeyId());
     BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::OWNER, std::vector<uint8_t>(31, 1)));
     BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::OWNER, std::vector<uint8_t>(33, 1)));
+}
+
+BOOST_AUTO_TEST_CASE(a_role_this_code_does_not_know_has_no_algorithm_no_key_and_no_place_in_the_state)
+{
+    const uint256 chain_id{uint256S("0a")};
+    const uint256 message{uint256S("11")};
+    const pqmn::CSecretKey operator_key{KeyFromByte(pqmn::Role::OPERATOR, 3)};
+    std::vector<uint8_t> sig;
+    BOOST_REQUIRE(operator_key.Sign(message, sig));
+    const pqmn::CAuth auth{pqmn::MakeAuth(operator_key, message)};
+    pqmn::CKeyEntry operator_entry{pqmn::MakeKeyEntry(operator_key, chain_id, pqmn::Anchor::PROTX, message)};
+    BOOST_REQUIRE(operator_entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, message));
+    for (const uint8_t value : {uint8_t{0}, uint8_t{4}, uint8_t{5}, uint8_t{255}}) {
+        const auto role{static_cast<pqmn::Role>(value)};
+        BOOST_CHECK(!pqmn::IsValidRole(value));
+        BOOST_CHECK(!pqmn::RoleAlgorithm(role));
+        BOOST_CHECK(!pqmn::RolePubKeySize(role));
+        BOOST_CHECK(!pqmn::RoleSigSize(role));
+        BOOST_CHECK(!pqmn::KeyId(role, operator_key.PubKey()));
+        BOOST_CHECK(!pqmn::CSecretKey::FromSeed(role, std::vector<uint8_t>(32, 3)));
+        // an ML-DSA-65 key with its valid signature or proof is nothing under the role
+        BOOST_CHECK(!pqmn::Verify(role, operator_key.PubKey(), message, sig));
+        BOOST_CHECK(!auth.Verify(role, operator_key.GetKeyId(), message));
+        BOOST_CHECK(!pqmn::CAuth{}.Verify(role, uint256{}, message));
+        pqmn::CKeyEntry entry{operator_entry};
+        entry.role = value;
+        BOOST_CHECK(!entry.IsWellFormed());
+        BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, message));
+        BOOST_CHECK(!pqmn::AreKeyEntriesWellFormed({entry}));
+        BOOST_CHECK(entry.GetKeyId().IsNull());
+        // a state has no key of it, and setting one changes nothing
+        pqmn::CMnState state;
+        BOOST_REQUIRE(state.SetKeyId(pqmn::Role::OWNER, uint256S("01"), 5));
+        BOOST_CHECK(state.KeyIdOf(role).IsNull());
+        BOOST_CHECK(!state.SetKeyId(role, operator_key.GetKeyId(), 9));
+        BOOST_CHECK(state.ownerKeyId == uint256S("01"));
+        BOOST_CHECK(state.votingKeyId.IsNull() && state.operatorKeyId.IsNull());
+        BOOST_CHECK_EQUAL(state.operatorKeyHeight, -1);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(a_key_entry_is_well_formed_and_proves_possession_for_one_anchor)
@@ -277,7 +316,7 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     BOOST_CHECK(decoded_state.pq.IsNull());
     // the height of the operator's key, and the exclusion from new quorums, are state as well
     pqmn::CMnState with_operator;
-    with_operator.SetKeyId(pqmn::Role::OPERATOR, uint256S("05"), 77);
+    BOOST_REQUIRE(with_operator.SetKeyId(pqmn::Role::OPERATOR, uint256S("05"), 77));
     BOOST_CHECK_EQUAL(with_operator.operatorKeyHeight, 77);
     with_operator.ClearOperatorKey();
     BOOST_CHECK(with_operator.IsNull());
