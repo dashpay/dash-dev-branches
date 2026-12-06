@@ -517,7 +517,16 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry& entry, const CCoinsViewC
         AddressType address_type{AddressType::UNKNOWN};
         uint256 address_bytes;
 
-        if (!AddressBytesFromScript(prevout.scriptPubKey, address_type, address_bytes, IsPQIndexed(pq_height, coin.nHeight))) {
+        // A coin of the mempool is a post-quantum address's where its output was filed as one: whether it was
+        // depends on the tip at the time its transaction entered
+        const bool from_mempool{coin.nHeight == MEMPOOL_HEIGHT};
+        if (!AddressBytesFromScript(prevout.scriptPubKey, address_type, address_bytes,
+                                    from_mempool || IsPQIndexed(pq_height, coin.nHeight))) {
+            continue;
+        }
+        if (from_mempool && address_type == AddressType::PQ_MERKLE_ROOT &&
+            !mapAddress.count(CMempoolAddressDeltaKey(address_type, address_bytes, input.prevout.hash, input.prevout.n,
+                                                      /*tx_spent=*/false))) {
             continue;
         }
 

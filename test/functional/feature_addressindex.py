@@ -939,6 +939,37 @@ class AddressIndexTest(BitcoinTestFramework):
         self.restart_node(fresh_index, index_args[1] + ["-checklevel=2"])
         assert_equal(fresh.getindexinfo()["addressindex"], {"synced": True, "best_block_height": 0})
 
+        self.log.info("The mempool lists no spend of a payment that it does not list")
+        activation = 12 * PQ_WINDOW
+        self.restart_node(fresh_index, ["-addressindex", "-acceptnonstdtxn=1", "-disablewallet=0",
+                                        f"-pqvbparams=pq:0:9999999999:{activation}:{PQ_WINDOW}:8"])
+        fresh.createwallet(wallet_name="fresh", descriptors=True)
+        keys = fresh.get_wallet_rpc("fresh")
+        coins = MiniWallet(fresh)
+        self.generatetoaddress(fresh, activation - 1 - fresh.getblockcount(), coins.get_address(), sync_fun=self.no_op)
+        assert_equal(fresh.getpqinfo()["active"], True)
+        waiting_address = keys.pqgetnewaddress("", "hybrid")
+        waiting_script = fresh.validateaddress(waiting_address)["scriptPubKey"]
+        # A payment enters while the outputs are not active for the next block, and waits there while they become so
+        fresh.invalidateblock(fresh.getbestblockhash())
+        assert_equal(fresh.getpqinfo()["active"], False)
+        coins.rescan_utxos()
+        waiting = coins.send_to(from_node=fresh, scriptPubKey=bytes.fromhex(waiting_script), amount=4 * COIN)
+        # (another block than the one taken back)
+        self.generateblock(fresh, keys.getnewaddress(), [], sync_fun=self.no_op)
+        assert_equal(fresh.getpqinfo()["active"], True)
+        prevout = [{"txid": waiting["txid"], "vout": waiting["sent_vout"], "scriptPubKey": waiting_script, "amount": 4}]
+        signed = keys.signrawtransactionwithwallet(keys.createrawtransaction(prevout, {keys.getnewaddress(): Decimal("3.999")}), prevout)
+        assert signed["complete"], signed
+        waiting_spend = fresh.sendrawtransaction(signed["hex"])
+        assert {waiting["txid"], waiting_spend} <= set(fresh.getrawmempool())
+        assert_equal(fresh.getaddressmempool(waiting_address), [])
+        self.generate(fresh, 1, sync_fun=self.no_op)
+        self.wait_index_synced(fresh)
+        assert_equal(fresh.getaddressbalance(waiting_address), {"balance": 0, "balance_immature": 0, "balance_spendable": 0, "received": 4 * COIN})
+        assert_equal([(d["txid"], d["satoshis"], d["height"]) for d in fresh.getaddressdeltas(waiting_address)],
+                     [(waiting["txid"], 4 * COIN, activation), (waiting_spend, -4 * COIN, activation)])
+
 
 if __name__ == '__main__':
     AddressIndexTest().main()
