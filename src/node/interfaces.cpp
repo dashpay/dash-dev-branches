@@ -1378,10 +1378,6 @@ public:
     {
         m_notifications->transactionRemovedFromMempool(tx, reason);
     }
-    void PQSignatureLedgerChanged() override
-    {
-        m_notifications->pqSignatureLedgerChanged();
-    }
     void BlockConnected(const std::shared_ptr<const CBlock>& block, const CBlockIndex* index) override
     {
         m_notifications->blockConnected(kernel::MakeBlockInfo(index, block.get()));
@@ -1643,19 +1639,6 @@ public:
         LOCK(m_node.mempool->cs);
         return m_node.mempool->LeavesAtEcdsaRetirement(txid);
     }
-    bool pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) override
-    {
-        // A name is for good (pqsig::SignatureLedger): a wallet that takes its names back is
-        // still told, when it is loaded again, what was verified under its keys meanwhile
-        if (!name || GetMainSignals().NamePQStatefulKeys(typed_pubkeys)) return true;
-        // The wallet does not use the keys (it is told so), and the node stops
-        chainman().GetNotifications().fatalError("Failed to write the ledger of post-quantum signatures", _("Failed to write the ledger of post-quantum signatures."));
-        return false;
-    }
-    std::vector<pqsig::LedgerEntry> pqSignatureLedgerSince(uint64_t sequence) override
-    {
-        return GetMainSignals().PQSignatureLedgerSince(sequence);
-    }
     bool refusedForEcdsaRetirement(const CTransactionRef& tx) override
     {
         if (!m_node.mempool) return false;
@@ -1755,18 +1738,10 @@ public:
         LOCK(::cs_main);
         const CBlockIndex* const tip{chainman().ActiveChain().Tip()};
         const pqsig::RetirementState state{GetPQRetirementState(tip, chainman())};
-        const CBlockIndex* const best_header{chainman().m_best_header};
-        const bool initial_download{tip == nullptr || chainman().IsInitialBlockDownload()};
-        const bool peers_reached_tip{chainman().m_pq_peers_reached_tip};
-        const bool blocks_ahead{pqsig::HeadersShowBlocksAhead(tip, best_header, GetTime())};
         return {.active = state.pq_active,
                 .retirement_scheduled = state.retirement_height.has_value(),
                 .ecdsa_retired = state.ecdsa_retired,
                 .height = tip ? tip->nHeight : -1,
-                .initial_download = initial_download,
-                .peers_reached_tip = peers_reached_tip,
-                .blocks_ahead = blocks_ahead,
-                .synced = !initial_download && peers_reached_tip && !blocks_ahead,
                 .instantsend_cutoff = pqsig::IsInstantSendCutoffAtTip()};
     }
     bool shutdownRequested() override { return ShutdownRequested(); }

@@ -42,9 +42,6 @@ struct InstantSendLock;
 namespace node {
 struct NodeContext;
 } // namespace node
-namespace pqsig {
-struct LedgerEntry;
-} // namespace pqsig
 
 typedef std::shared_ptr<const CTransaction> CTransactionRef;
 
@@ -252,15 +249,6 @@ public:
     //! mempool transaction it spends from, is one that the retirement makes invalid.
     virtual bool leavesMempoolAtEcdsaRetirement(const uint256& txid) = 0;
 
-    //! Names these typed SHRINCS public keys to the node, or takes names back that this
-    //! wallet gave. The node records what it verifies of signatures made with a state under
-    //! named keys (pqsig::SignatureLedger), and of no others.
-    virtual bool pqNameStatefulKeys(const std::vector<std::vector<unsigned char>>& typed_pubkeys, bool name) = 0;
-
-    //! What the node has recorded so after this sequence number, in its order
-    //! (Notifications::pqSignatureLedgerChanged).
-    virtual std::vector<pqsig::LedgerEntry> pqSignatureLedgerSince(uint64_t sequence) = 0;
-
     //! Whether the node refuses the transaction now because ECDSA is retired and an input of
     //! it rests on ECDSA alone: no block can hold it any more. Nothing is added to the mempool.
     virtual bool refusedForEcdsaRetirement(const CTransactionRef& tx) = 0;
@@ -334,15 +322,6 @@ public:
         bool ecdsa_retired{false};
         //! Height of the tip, -1 without one.
         int height{-1};
-        //! The node is in initial block download.
-        bool initial_download{false};
-        //! Since the node started, three peers that it chose itself, in different parts of
-        //! the network, have each shown a block with at least the work of the tip.
-        bool peers_reached_tip{false};
-        //! The node has headers of blocks beyond its tip (pqsig::HeadersShowBlocksAhead).
-        bool blocks_ahead{false};
-        //! None of the three stands in the way: as far as the node can tell, its tip is the chain's.
-        bool synced{false};
         //! The retirement is so close that masternodes no longer lock transactions it makes invalid.
         bool instantsend_cutoff{false};
     };
@@ -370,12 +349,6 @@ public:
         virtual ~Notifications() {}
         virtual void transactionAddedToMempool(const CTransactionRef& tx, int64_t nAcceptTime) {}
         virtual void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) {}
-        //! The node has recorded something new of the signatures made with a state under keys
-        //! that a wallet named (Chain::pqSignatureLedgerSince). It verified them in a
-        //! transaction that it refused for something other than its scripts, which it does for
-        //! every such transaction, whatever wallets are loaded and whatever they hold. Called
-        //! on a background thread and not in order with the other notifications.
-        virtual void pqSignatureLedgerChanged() {}
         virtual void blockConnected(const BlockInfo& block) {}
         virtual void blockDisconnected(const BlockInfo& block) {}
         virtual void updatedBlockTip() {}

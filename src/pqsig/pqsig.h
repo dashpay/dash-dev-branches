@@ -64,44 +64,6 @@ bool ShrincsVerify(Span<const uint8_t> message, Span<const uint8_t> signature, S
 bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint64_t> shrincs_state,
                Span<const uint8_t> random, Span<const uint8_t> message, std::vector<uint8_t>& signature);
 
-/** Names a signature by its bytes. A SHRINCS signature made with a state is a function of key, state and message. */
-uint256 SignatureId(Span<const uint8_t> signature);
-
-/**
- * A SHRINCS signature made with a state that a node has verified under the key it names, in
- * the script of an input of a transaction that the node then refused for another reason.
- * Only a holder of the key can have made it, whatever the transaction is. A wallet that signs
- * with a state compares it with what it signed itself; it verifies nothing.
- */
-struct VerifiedStatefulSignature {
-    //! The typed public key
-    std::vector<uint8_t> pubkey;
-    //! The signature, without the hash type that follows it in the script
-    std::vector<uint8_t> signature;
-    //! SignatureId(signature)
-    uint256 id;
-    //! What the signature verified for: the signature hash of the input
-    uint256 message;
-};
-
-/**
- * One line of what a node has recorded of the signatures made with a state under the keys that
- * wallets named to it (SignatureLedger): the first message that a signature verified for under
- * a key and a state, or a second, different one.
- */
-struct LedgerEntry {
-    //! The typed public key
-    std::vector<uint8_t> pubkey;
-    uint64_t state;
-    uint256 message;
-    //! The name of the signature that was verified for it
-    uint256 signature_id;
-    //! Whether another message was recorded under this key and state before
-    bool second;
-    //! Its place among the changes of the ledger
-    uint64_t sequence;
-};
-
 } // namespace pqsig
 
 #endif // BITCOIN_PQSIG_PQSIG_H

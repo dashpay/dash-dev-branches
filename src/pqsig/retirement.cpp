@@ -132,20 +132,6 @@ unsigned int PQScriptFlagsMask()
     return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_ECDSA_RETIRED;
 }
 
-bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header, int64_t now)
-{
-    if (!tip || !best_header) return false;
-    // No node accepts a header dated more than two hours ahead, and one that follows the
-    // median of the eleven before it gains a second in six: no more headers than this can be
-    // dated ahead of the clock
-    static constexpr int MAX_HEADERS_AHEAD_OF_CLOCK{50'000};
-    const CBlockIndex* header{best_header};
-    for (int walked{0}; header != nullptr && header->GetBlockTime() > now + HEADER_CLOCK_TOLERANCE; header = header->pprev) {
-        if (++walked > MAX_HEADERS_AHEAD_OF_CLOCK) return true;
-    }
-    return header != nullptr && header->nChainWork > tip->nChainWork;
-}
-
 static std::atomic<bool> g_outputs_active_at_tip{false};
 
 static std::atomic<bool> g_instantsend_cutoff_at_tip{false};

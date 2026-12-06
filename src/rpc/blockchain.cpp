@@ -443,7 +443,7 @@ static RPCHelpMan waitforblockheight()
 static RPCHelpMan syncwithvalidationinterfacequeue()
 {
     return RPCHelpMan{"syncwithvalidationinterfacequeue",
-                "\nWaits for the validation interface queues to catch up on everything that was there when we entered this function.\n",
+                "\nWaits for the validation interface queue to catch up on everything that was there when we entered this function.\n",
                 {},
                 RPCResult{RPCResult::Type::NONE, "", ""},
                 RPCExamples{
@@ -453,7 +453,6 @@ static RPCHelpMan syncwithvalidationinterfacequeue()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     SyncWithValidationInterfaceQueue();
-    SyncWithPQSignaturesQueue();
     return UniValue::VNULL;
 },
     };

@@ -9,13 +9,9 @@
 #include <kernel/cs_main.h>
 #include <primitives/transaction.h> // CTransaction(Ref)
 #include <sync.h>
-#include <util/fs.h>
 
 #include <functional>
 #include <memory>
-#include <optional>
-#include <string>
-#include <vector>
 
 class BlockValidationState;
 class CBlock;
@@ -36,10 +32,6 @@ class Object;
 namespace instantsend {
 struct InstantSendLock;
 } // namespace instantsend
-namespace pqsig {
-struct LedgerEntry;
-struct VerifiedStatefulSignature;
-} // namespace pqsig
 namespace llmq {
 class CRecoveredSig;
 } // namespace llmq
@@ -80,12 +72,6 @@ void CallFunctionInValidationInterfaceQueue(std::function<void ()> func);
  *     promise.get_future().wait();
  */
 void SyncWithValidationInterfaceQueue() LOCKS_EXCLUDED(cs_main);
-/**
- * Blocks until a CValidationInterface::PQSignatureLedgerChanged callback that was queued
- * when it was called has run. That has a queue of its own, which
- * SyncWithValidationInterfaceQueue() does not wait for.
- */
-void SyncWithPQSignaturesQueue() LOCKS_EXCLUDED(cs_main);
 
 /**
  * Implement this to subscribe to events generated in validation
@@ -177,22 +163,6 @@ protected:
      */
     virtual void TransactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason, uint64_t mempool_sequence) {}
     /**
-     * Notifies listeners that the ledger of signatures made with a state has changed
-     * (CMainSignals::PQSignatureLedgerSince): the node has verified, under a key that a wallet
-     * named, a signature for a message that is new for its key and state. It found the
-     * signature in the script of an input of a transaction that the mempool refused for
-     * something other than its scripts: another spend of one of its inputs is known (in the
-     * mempool, by an InstantSend lock, or in one of the last blocks), or it breaks a rule of
-     * the mempool. Such a transaction is in no mempool and no block that anyone is shown, and
-     * a signature in it tells a wallet that signs with a state that someone else holds its
-     * key. The node verifies these for every such transaction, whatever is registered here.
-     * The notice carries nothing, and one stands for any number of changes.
-     *
-     * Called on a background thread, from a queue of its own: not in order with the other
-     * notifications, and nothing that waits for those waits for these.
-     */
-    virtual void PQSignatureLedgerChanged() {}
-    /**
      * Notifies listeners of a block being connected.
      * Provides a vector of transactions evicted from the mempool as a result.
      *
@@ -254,7 +224,6 @@ private:
     friend void ::UnregisterValidationInterface(CValidationInterface*);
     friend void ::UnregisterAllValidationInterfaces();
     friend void ::CallFunctionInValidationInterfaceQueue(std::function<void ()> func);
-    friend void ::SyncWithPQSignaturesQueue();
 
 public:
     /** Register a CScheduler to give callbacks which should run in the background (may only be called once) */
@@ -274,24 +243,6 @@ public:
     void SynchronousUpdatedBlockTip(const CBlockIndex *, const CBlockIndex *, bool fInitialDownload);
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence);
     void TransactionRemovedFromMempool(const CTransactionRef&, MemPoolRemovalReason, uint64_t mempool_sequence);
-    /**
-     * SHRINCS signatures made with a state that the node has verified, each under its key for
-     * its message. What is new under a named key is recorded, and is on the disk when this
-     * returns. Returns false if it could not be written there.
-     */
-    [[nodiscard]] bool PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified);
-    /**
-     * A wallet names typed SHRINCS public keys. Only of signatures under named keys is
-     * anything recorded (pqsig::SignatureLedger). A name stays when the wallet is unloaded and
-     * when the node is stopped. Returns false if a new name could not be written to the disk.
-     */
-    [[nodiscard]] bool NamePQStatefulKeys(const std::vector<std::vector<unsigned char>>& pubkeys);
-    /** Where the names and the record are kept from now on, and taken up from (pqsig::SignatureLedger::KeepIn). */
-    std::optional<std::string> KeepPQSignatureLedgerIn(const fs::path& path, std::function<void()> failed_to_commit = {});
-    /** What was recorded after this sequence number, in its order. */
-    std::vector<pqsig::LedgerEntry> PQSignatureLedgerSince(uint64_t sequence);
-    /** Tests only: the node's ledger as at its start, for a node that keeps it in no file. */
-    void ForgetPQSignatureLedgerForTesting();
     void BlockConnected(const std::shared_ptr<const CBlock> &, const CBlockIndex *pindex);
     void BlockDisconnected(const std::shared_ptr<const CBlock> &, const CBlockIndex* pindex);
     void NotifyTransactionLock(const CTransactionRef &tx, const std::shared_ptr<const instantsend::InstantSendLock>& islock);
