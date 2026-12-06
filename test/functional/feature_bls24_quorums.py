@@ -372,10 +372,19 @@ class Bls24QuorumsTest(DashTestFramework):
         assert "signing_height" not in info
 
         key = node.bls24("generate")
+        assert_equal(len(key["seed"]), 2 * 32)
         assert_equal(len(key["secret"]), 2 * SECRET_SIZE_BLS24_509)
         assert_equal(len(key["public"]), 2 * PUBKEY_SIZE_BLS24_509)
         assert_equal(key["scheme"], "bls24-509")
+        assert_equal(node.bls24("fromseed", key["seed"]), key)
+        seed = key.pop("seed")
         assert_equal(node.bls24("fromsecret", key["secret"]), key)
+        assert node.bls24("generate")["seed"] != seed
+        # The first KeyGen vector of the wire-format freeze (3.2)
+        assert_equal(node.bls24("fromseed", bytes(range(32)).hex())["secret"],
+                     "002d7d77db334a02d88c92a56ba732e5fbe17f8e1ba76170857f01bb0726bfb7afe6613ff26f0a68006e822e62fef5b30be64bdb")
+        assert_equal(len(node.bls24("fromseed", bytes(range(48)).hex())["secret"]), 2 * SECRET_SIZE_BLS24_509)
+        assert_raises_rpc_error(-8, "seed must be at least 32 bytes", node.bls24, "fromseed", "00" * 31)
         assert_raises_rpc_error(-8, "must be a valid secret key of BLS24-509", node.bls24, "fromsecret", "00" * SECRET_SIZE_BLS24_509)
         assert_raises_rpc_error(-8, "must be a valid secret key of BLS24-509", node.bls24, "fromsecret", "11" * 32)
 

@@ -3,6 +3,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <bls/bls.h>
+#include <bls24/bls24.h>
 #include <chainparams.h>
 #include <common/args.h>
 #include <consensus/validation.h>
@@ -22,9 +23,11 @@
 #include <masternode/meta.h>
 #include <node/context.h>
 #include <node/transaction.h>
+#include <random.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
+#include <support/cleanse.h>
 #include <util/check.h>
 #include <util/strencodings.h>
 #include <util/translation.h>
@@ -33,6 +36,7 @@
 #include <walletinitinterface.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
 #include <set>
@@ -357,18 +361,68 @@ static std::vector<RPCResult> Bls24KeyHelp()
             {RPCResult::Type::STR, "scheme", "Always \"bls24-509\""}};
 }
 
+static CBLSSecretKey Bls24KeyOfSeed(Span<const uint8_t> seed)
+{
+    std::array<uint8_t, CBLSSecretKey::SizeFor(BLSCurve::Bls24_509)> secret;
+    if (!bls24::KeyGen(secret.data(), {seed.data(), seed.size()})) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("seed must be at least %d bytes", bls24::SEED_MIN_SIZE));
+    }
+    CBLSSecretKey sk;
+    sk.SetBytes(secret, BLSCurve::Bls24_509);
+    memory_cleanse(secret.data(), secret.size());
+    CHECK_NONFATAL(sk.IsValid());
+    return sk;
+}
+
+static UniValue Bls24SeedToJson(Span<const uint8_t> seed)
+{
+    UniValue ret(UniValue::VOBJ);
+    ret.pushKV("seed", HexStr(seed));
+    ret.pushKVs(Bls24KeyToJson(Bls24KeyOfSeed(seed)));
+    return ret;
+}
+
+static std::vector<RPCResult> Bls24SeedHelp()
+{
+    std::vector<RPCResult> help{{RPCResult::Type::STR_HEX, "seed", "The seed that KeyGen made the secret key of"}};
+    for (auto& result : Bls24KeyHelp()) {
+        help.push_back(std::move(result));
+    }
+    return help;
+}
+
 static RPCHelpMan bls24_generate()
 {
     return RPCHelpMan{
         "bls24 generate",
-        "\nReturns a secret/public key pair on BLS24-509, the curve of the quorum types named *_bls24.\n",
+        "\nDraws a 32-byte seed and returns it with the secret/public key pair on BLS24-509 that KeyGen makes of it,\n"
+        "the curve of the quorum types named *_bls24.\n",
         {},
-        RPCResult{RPCResult::Type::OBJ, "", "", Bls24KeyHelp()},
+        RPCResult{RPCResult::Type::OBJ, "", "", Bls24SeedHelp()},
         RPCExamples{HelpExampleCli("bls24 generate", "")},
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
-            CBLSSecretKey sk;
-            sk.MakeNewKey(BLSCurve::Bls24_509);
-            return Bls24KeyToJson(sk);
+            std::array<uint8_t, bls24::SEED_MIN_SIZE> seed;
+            GetStrongRandBytes(seed);
+            UniValue ret{Bls24SeedToJson(seed)};
+            memory_cleanse(seed.data(), seed.size());
+            return ret;
+        },
+    };
+}
+
+static RPCHelpMan bls24_fromseed()
+{
+    return RPCHelpMan{
+        "bls24 fromseed",
+        "\nReturns the secret/public key pair on BLS24-509 that KeyGen makes of a seed.\n",
+        {
+            {"seed", RPCArg::Type::STR_HEX, RPCArg::Optional::NO, "The seed, of at least 32 bytes"},
+        },
+        RPCResult{RPCResult::Type::OBJ, "", "", Bls24SeedHelp()},
+        RPCExamples{HelpExampleCli("bls24 fromseed", "<64 hex characters>")},
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
+            const std::vector<uint8_t> seed{ParseHexV(request.params[0], "seed")};
+            return Bls24SeedToJson(seed);
         },
     };
 }
@@ -395,7 +449,8 @@ static RPCHelpMan bls24_help()
         "Set of commands for keys on BLS24-509.\n"
         "To get help on individual commands, use \"help bls24 command\".\n"
         "\nAvailable commands:\n"
-        "  generate          - Create a secret/public key pair on BLS24-509\n"
+        "  generate          - Create a seed and its secret/public key pair on BLS24-509\n"
+        "  fromseed          - Return the secret/public key pair on BLS24-509 of a seed\n"
         "  fromsecret        - Parse a secret key on BLS24-509 and return the secret/public key pair\n",
         {
             {"command", RPCArg::Type::STR, RPCArg::Optional::NO, "The command to execute"},
@@ -2835,6 +2890,7 @@ void RegisterEvoRPCCommands(CRPCTable& t)
         {"evo", &bls_fromsecret},
         {"evo", &bls24_help},
         {"evo", &bls24_generate},
+        {"evo", &bls24_fromseed},
         {"evo", &bls24_fromsecret},
         {"evo", &protx_help},
         {"evo", &protx_diff},
