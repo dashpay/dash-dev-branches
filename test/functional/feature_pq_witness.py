@@ -240,7 +240,7 @@ class PQWitnessTest(BitcoinTestFramework):
         self.log.info(f"Witnesses are active from height {self.active_height}")
 
         self.log.info("The wallet spends each kind of address through a witness")
-        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "mldsa", "shrincs-slhdsa")}
+        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "mldsa", "shrincs-slhdsa", "mldsa-slhdsa")}
         utxos = {t: self.fund(node, a, 10) for t, a in addresses.items()}
         self.mine()
         dest = keeper.getnewaddress()
@@ -300,7 +300,7 @@ class PQWitnessTest(BitcoinTestFramework):
         peer.send_and_ping(msg_tx(whole))
         assert whole.hash in keeper.getrawmempool()
         self.sync_mempools(self.net())
-        for t in ("slhdsa", "hybrid", "fallback", "mldsa", "shrincs-slhdsa"):
+        for t in ("slhdsa", "hybrid", "fallback", "mldsa", "shrincs-slhdsa", "mldsa-slhdsa"):
             node.sendrawtransaction(spends[t].serialize().hex())
         self.sync_mempools(self.net())
         entry = node.getmempoolentry(whole.hash)

@@ -32,11 +32,13 @@ enum class PQAddressType : uint8_t {
     HYBRID = 3,   //!< one leaf: an ECDSA key and a SHRINCS key, both of which must sign
     FALLBACK = 4, //!< two leaves: an ECDSA key alone, or a SHRINCS key alone
     SHRINCS_SLHDSA = 5, //!< two leaves: a SHRINCS key alone, or an SLH-DSA-SHA2-128s key alone
-    MLDSA = 6,          //!< two leaves: an ML-DSA-44 key alone, or an SLH-DSA-SHA2-128s key alone
+    MLDSA = 6,          //!< one leaf: an ML-DSA-65 key
+    MLDSA_SLHDSA = 7,   //!< two leaves: an ML-DSA-65 key alone, or an SLH-DSA-SHA2-128s key alone
 };
-inline constexpr std::array<PQAddressType, 6> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
+inline constexpr std::array<PQAddressType, 7> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
                                                                 PQAddressType::HYBRID, PQAddressType::FALLBACK,
-                                                                PQAddressType::SHRINCS_SLHDSA, PQAddressType::MLDSA};
+                                                                PQAddressType::SHRINCS_SLHDSA, PQAddressType::MLDSA,
+                                                                PQAddressType::MLDSA_SLHDSA};
 
 std::optional<PQAddressType> ParsePQAddressType(const std::string& name);
 std::string FormatPQAddressType(PQAddressType type);
@@ -222,7 +224,7 @@ public:
 
     void SetChainState(const PQChainState& state);
     PQChainState GetChainState() const;
-    //! The owner no longer trusts ML-DSA: "mldsa" addresses are spent through their SLH-DSA leaf (-pqavoidmldsa)
+    //! The owner no longer trusts ML-DSA: "mldsa-slhdsa" addresses are spent through their SLH-DSA leaf (-pqavoidmldsa)
     void SetAvoidMlDsa(bool avoid);
 
     struct AddressInfo {

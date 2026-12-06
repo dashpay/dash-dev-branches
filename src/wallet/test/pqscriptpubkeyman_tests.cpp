@@ -4,6 +4,7 @@
 
 #include <addresstype.h>
 #include <coins.h>
+#include <crypto/sha256.h>
 #include <hash.h>
 #include <key.h>
 #include <policy/policy.h>
@@ -16,8 +17,10 @@
 #include <script/solver.h>
 #include <streams.h>
 #include <test/util/setup_common.h>
+#include <util/strencodings.h>
 #include <util/string.h>
 #include <util/translation.h>
+#include <wallet/bip39.h>
 #include <wallet/hardenedtree.h>
 #include <wallet/pqscriptpubkeyman.h>
 #include <wallet/test/util.h>
@@ -35,6 +38,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -264,7 +268,7 @@ BOOST_AUTO_TEST_CASE(addresses_derive_from_the_seed_alone)
         BOOST_REQUIRE(a.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(type), uint32_t{0})), record));
         return record;
     }};
-    for (const PQAddressType type : {PQAddressType::SLHDSA, PQAddressType::SHRINCS_SLHDSA, PQAddressType::MLDSA}) {
+    for (const PQAddressType type : {PQAddressType::SLHDSA, PQAddressType::SHRINCS_SLHDSA, PQAddressType::MLDSA_SLHDSA}) {
         pqsig::SlhDsaSecKey sk;
         pqsig::SlhDsaPubKey pk;
         BOOST_REQUIRE(pqsig::SlhDsaKeyGen(leaf_seed(type, 8, "Dash hardened SLH_DSA_SHA2_128S", "SLH-DSA-SHA2-128s"), sk, pk));
@@ -276,12 +280,11 @@ BOOST_AUTO_TEST_CASE(addresses_derive_from_the_seed_alone)
         BOOST_REQUIRE(shrincs::KeyGen(leaf_seed(type, 10, "Dash hardened SHRINCS", "SHRINCS"), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, sk, pk));
         BOOST_CHECK(record_of(type).shrincs == pqsig::TypedShrincsPubKey(pk));
     }
-    {
-        // TODO(key-wallet): key type 11 and its tag are placeholders: ML-DSA-44 has none there
-        pqsig::MlDsa44SecKey sk;
-        pqsig::MlDsa44PubKey pk;
-        BOOST_REQUIRE(pqsig::MlDsa44KeyGen(Span{leaf_seed(PQAddressType::MLDSA, 11, "Dash hardened ML_DSA_44", "")}.first(pqsig::MLDSA44_SEED_SIZE), sk, pk));
-        BOOST_CHECK(record_of(PQAddressType::MLDSA).mldsa == pqsig::TypedMlDsa44PubKey(pk));
+    for (const PQAddressType type : {PQAddressType::MLDSA, PQAddressType::MLDSA_SLHDSA}) {
+        pqsig::MlDsa65SecKey sk;
+        pqsig::MlDsa65PubKey pk;
+        BOOST_REQUIRE(pqsig::MlDsa65KeyGen(Span{leaf_seed(type, 5, "Dash hardened ML_DSA_65", "")}.first(pqsig::MLDSA65_SEED_SIZE), sk, pk));
+        BOOST_CHECK(record_of(type).mldsa == pqsig::TypedMlDsa65PubKey(pk));
     }
     for (const PQAddressType type : {PQAddressType::HYBRID, PQAddressType::FALLBACK}) {
         const auto secret{leaf_seed(type, 0, "Dash hardened ECDSA_SECP256K1", "")};
@@ -418,7 +421,7 @@ BOOST_AUTO_TEST_CASE(the_two_leaf_address_follows_the_retirement)
 BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
 {
     TestWallet w{m_node.chain.get(), 7};
-    const CTxDestination dest{w.NewAddress(PQAddressType::MLDSA)};
+    const CTxDestination dest{w.NewAddress(PQAddressType::MLDSA_SLHDSA)};
     const auto provider{w.man.GetSolvingProvider(GetScriptForDestination(dest))};
     BOOST_REQUIRE(provider);
     std::vector<pqsig::LeafSpend> leaves;
@@ -427,16 +430,16 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     const auto lattice_keys{pqsig::ParseAllOfLeafScript(leaves[0].script)};
     const auto hash_keys{pqsig::ParseAllOfLeafScript(leaves[1].script)};
     BOOST_REQUIRE(lattice_keys && hash_keys);
-    BOOST_CHECK_EQUAL(lattice_keys->at(0).at(0), pqsig::KEY_TYPE_MLDSA44);
+    BOOST_CHECK_EQUAL(lattice_keys->at(0).at(0), pqsig::KEY_TYPE_MLDSA65);
     BOOST_CHECK_EQUAL(hash_keys->at(0).at(0), pqsig::KEY_TYPE_SLHDSA_SHA2_128S);
     // What the fee of a spend is worked out for is what the signature is
-    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(lattice_keys->at(0)), pqsig::MLDSA44_SIG_SIZE);
+    BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(lattice_keys->at(0)), pqsig::MLDSA65_SIG_SIZE);
     BOOST_CHECK_EQUAL(provider->GetPQSignatureSize(hash_keys->at(0)), pqsig::SLHDSA_SIG_SIZE);
 
     Spend lattice{w.man, dest};
     BOOST_CHECK(lattice.Verifies());
     BOOST_CHECK_EQUAL(lattice.SignatureSizes().size(), 1U);
-    BOOST_CHECK_EQUAL(lattice.SignatureSizes().at(0), pqsig::MLDSA44_SIG_SIZE + 1);
+    BOOST_CHECK_EQUAL(lattice.SignatureSizes().at(0), pqsig::MLDSA65_SIG_SIZE + 1);
     BOOST_CHECK_EQUAL(lattice.tx.vin[0].scriptWitness.stack.back().size(), 1U + 32U);
     BOOST_CHECK(pqsig::HasPQSpendShape(lattice.tx.vin[0]));
     // Signed again it is another signature: the wallet signs with fresh randomness
@@ -458,7 +461,7 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
         BOOST_REQUIRE(w.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(type), uint32_t{0})), record));
         return record;
     }};
-    const PQKeyRecord good{read_record(PQAddressType::MLDSA)};
+    const PQKeyRecord good{read_record(PQAddressType::MLDSA_SLHDSA)};
     BOOST_CHECK(good.mldsa == lattice_keys->at(0));
     BOOST_CHECK(good.slhdsa == hash_keys->at(0));
     w.NewAddress(PQAddressType::SLHDSA);
@@ -469,25 +472,77 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     TestWallet loaded{m_node.chain.get(), 7};
     PQKeyRecord without{good};
     without.mldsa.clear();
-    loaded.man.LoadKey(PQAddressType::MLDSA, 0, without);
+    loaded.man.LoadKey(PQAddressType::MLDSA_SLHDSA, 0, without);
     PQKeyRecord truncated{good};
     truncated.mldsa.pop_back();
-    loaded.man.LoadKey(PQAddressType::MLDSA, 0, truncated);
+    loaded.man.LoadKey(PQAddressType::MLDSA_SLHDSA, 0, truncated);
     PQKeyRecord other_scheme{good};
     other_scheme.mldsa = good.slhdsa;
-    loaded.man.LoadKey(PQAddressType::MLDSA, 0, other_scheme);
+    loaded.man.LoadKey(PQAddressType::MLDSA_SLHDSA, 0, other_scheme);
     PQKeyRecord swapped{good};
     swapped.slhdsa = good.mldsa;
-    loaded.man.LoadKey(PQAddressType::MLDSA, 0, swapped);
+    loaded.man.LoadKey(PQAddressType::MLDSA_SLHDSA, 0, swapped);
+    // nor one with an ML-DSA-44 key, as versions before this one made for "mldsa" addresses
+    PQKeyRecord with_mldsa44{good};
+    {
+        pqsig::MlDsa44SecKey sk44;
+        pqsig::MlDsa44PubKey pk44;
+        BOOST_REQUIRE(pqsig::MlDsa44KeyGen(std::vector<uint8_t>(pqsig::MLDSA44_SEED_SIZE, 3), sk44, pk44));
+        with_mldsa44.mldsa = pqsig::TypedMlDsa44PubKey(pk44);
+    }
+    loaded.man.LoadKey(PQAddressType::MLDSA_SLHDSA, 0, with_mldsa44);
+    loaded.man.LoadKey(PQAddressType::MLDSA, 0, with_mldsa44);
     // nor is a record of another address type with such a key in it
     PQKeyRecord stray{plain};
     stray.mldsa = good.mldsa;
     loaded.man.LoadKey(PQAddressType::SLHDSA, 0, stray);
     BOOST_CHECK(loaded.man.ListAddresses().empty());
-    loaded.man.LoadKey(PQAddressType::MLDSA, 0, good);
+    loaded.man.LoadKey(PQAddressType::MLDSA_SLHDSA, 0, good);
     BOOST_CHECK_EQUAL(loaded.man.IsMine(dest), ISMINE_SPENDABLE);
     BOOST_CHECK(Spend(loaded.man, dest).Verifies());
+
+    // The "mldsa" address is its ML-DSA-65 leaf alone, which it is spent through whatever the owner says
+    const CTxDestination alone{w.NewAddress(PQAddressType::MLDSA)};
+    const auto alone_provider{w.man.GetSolvingProvider(GetScriptForDestination(alone))};
+    BOOST_REQUIRE(alone_provider);
+    std::vector<pqsig::LeafSpend> alone_leaves;
+    BOOST_REQUIRE(alone_provider->GetPQLeafSpends(uint256{std::get<PQMerkleRoot>(alone)}, alone_leaves));
+    BOOST_REQUIRE_EQUAL(alone_leaves.size(), 1U);
+    BOOST_CHECK(pqsig::ParseAllOfLeafScript(alone_leaves[0].script)->at(0).at(0) == pqsig::KEY_TYPE_MLDSA65);
+    BOOST_CHECK(read_record(PQAddressType::MLDSA).slhdsa.empty());
+    w.man.SetAvoidMlDsa(true);
+    Spend alone_spend{w.man, alone};
+    w.man.SetAvoidMlDsa(false);
+    BOOST_CHECK(alone_spend.Verifies());
+    BOOST_CHECK_EQUAL(alone_spend.SignatureSizes().at(0), pqsig::MLDSA65_SIG_SIZE + 1);
+    BOOST_CHECK_EQUAL(alone_spend.tx.vin[0].scriptWitness.stack.back().size(), 1U);
 }
+
+// key-wallet's ML-DSA-65 vectors (rust-dashcore, key-wallet/src/derivation_hardened.rs at
+// d57ba6ed19da): paths of its identity layout (feature 5'), not of the wallet's addresses (64').
+// What they check is the hardened tree, the HKDF leaf of key type 5 and ML-DSA-65 key generation
+// from it, which the wallet's "mldsa" keys are made with.
+BOOST_AUTO_TEST_CASE(key_wallet_ml_dsa_65_keys)
+{
+    SecureVector seed;
+    CMnemonic::ToSeed(SecureString{"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"}, "", seed);
+    for (const auto& [path, private_key, public_key_sha256] : std::vector<std::tuple<std::vector<uint32_t>, std::string, std::string>>{
+             {{9, 5, 5, 0, 5, 0, 0}, "49292269c9b7a3617e500d3d6106a565539e73763d5e9decb7e76c6584972b17", "9a1f7fcaceac203a1b362671c18807a75abf6b8edfb135f164bde765382f5945"},
+             {{9, 1, 5, 0, 5, 1, 2}, "47ec49862f0eff151083bbf7c09bb6dca920fc7050bcbc91120028f58f061fdf", "20bb003de00cd2656b638d6271497430db26f2bac337bad14b94d1497ef61483"}}) {
+        wallet::hardened::Node node{wallet::hardened::Node::Master(seed)};
+        for (const uint32_t level : path) node = node.Child(level);
+        std::array<unsigned char, 32> key;
+        wallet::hardened::LeafKey(node, "Dash hardened ML_DSA_65", key);
+        BOOST_CHECK_EQUAL(HexStr(key), private_key);
+        pqsig::MlDsa65SecKey sk;
+        pqsig::MlDsa65PubKey pk;
+        BOOST_REQUIRE(pqsig::MlDsa65KeyGen(key, sk, pk));
+        std::array<unsigned char, CSHA256::OUTPUT_SIZE> hash;
+        CSHA256().Write(pk.data(), pk.size()).Finalize(hash.data());
+        BOOST_CHECK_EQUAL(HexStr(hash), public_key_sha256);
+    }
+}
+
 
 BOOST_AUTO_TEST_CASE(malformed_records_are_not_loaded)
 {

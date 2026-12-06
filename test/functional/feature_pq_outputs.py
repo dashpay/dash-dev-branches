@@ -27,8 +27,8 @@ PQ_ARGS = [
 
 SHRINCS_STATELESS_SIG = 5777
 SLHDSA_SIG = 7856
-MLDSA44_SIG = 2420
-MLDSA44_PUBKEY = 1312
+MLDSA65_SIG = 3309
+MLDSA65_PUBKEY = 1952
 
 
 def witness_items(vin):
@@ -159,7 +159,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.assert_block_rejected(loose, anyone.serialize().hex())
 
         self.log.info("Fund and spend an output of each address type")
-        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "shrincs-slhdsa", "mldsa")}
+        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "shrincs-slhdsa", "mldsa", "mldsa-slhdsa")}
         for address in addresses.values():
             assert address.startswith("Tq")
             assert_equal(len(address), 52)
@@ -187,7 +187,8 @@ class PQOutputsTest(BitcoinTestFramework):
             "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
             "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
             "shrincs-slhdsa": (1, SHRINCS_STATELESS_SIG + 1),  # the SHRINCS leaf
-            "mldsa": (1, MLDSA44_SIG + 1),  # the ML-DSA-44 leaf, unless the owner says otherwise
+            "mldsa": (1, MLDSA65_SIG + 1),
+            "mldsa-slhdsa": (1, MLDSA65_SIG + 1),  # the ML-DSA-65 leaf, unless the owner says otherwise
         }
         spends = {}
         for t, (txid, vout) in utxos.items():
@@ -203,11 +204,11 @@ class PQOutputsTest(BitcoinTestFramework):
             else:
                 assert_equal(max(len(e) for e in elements[:count]), largest)
             # two leaves: a control block with one sibling
-            assert_equal(len(elements[-1]), 33 if t in ("fallback", "shrincs-slhdsa", "mldsa") else 1)
-            if t == "mldsa":
+            assert_equal(len(elements[-1]), 33 if t in ("fallback", "shrincs-slhdsa", "mldsa-slhdsa") else 1)
+            if t in ("mldsa", "mldsa-slhdsa"):
                 # The leaf holds the key, which is larger than any element of a script was
-                assert_equal(len(elements[-2]), 3 + 1 + MLDSA44_PUBKEY + 1)
-                assert_equal(elements[-2][3], 0x20)
+                assert_equal(len(elements[-2]), 3 + 1 + MLDSA65_PUBKEY + 1)
+                assert_equal(elements[-2][3], 0x21)
             assert_equal(elements[-1][0], 0xd1)
             accept = node.testmempoolaccept([tx_hex])[0]
             assert_equal(accept["allowed"], True)
@@ -234,7 +235,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.generate(node, 1)
 
         self.log.info("A restart changes nothing")
-        txid, vout = self.fund(node, addresses["mldsa"], 5)
+        txid, vout = self.fund(node, addresses["mldsa-slhdsa"], 5)
         self.sync_mempools()
         self.generate(node, 1)
         # An owner who no longer trusts ML-DSA spends the same coins through the SLH-DSA leaf
