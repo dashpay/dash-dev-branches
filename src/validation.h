@@ -1409,6 +1409,13 @@ bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::Re
 /** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+enum class PQOutputsState { INACTIVE, ACTIVE, UNKNOWN };
+/**
+ * Whether post-quantum outputs are active for the block built on pindexPrev; UNKNOWN where this
+ * node's Evo state lacks what the deployment is read from (below the base of a snapshot).
+ */
+PQOutputsState GetPQOutputsState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** Whether an InstantSend lock binds the block built on pindexPrev (pqsig::LockBinds), by the block that begins the cycle of its quorum. */
 bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)

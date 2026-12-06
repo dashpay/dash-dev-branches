@@ -1769,6 +1769,19 @@ static bool ISLockBindsUnder(const uint256& cycle_hash, const CBlockIndex* pinde
     return pqsig::LockBinds(state, in_chain ? std::optional{cycle->nHeight} : std::nullopt, chainman.GetConsensus());
 }
 
+PQOutputsState GetPQOutputsState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    try {
+        return GetPQRetirementState(pindexPrev, chainman).pq_active ? PQOutputsState::ACTIVE : PQOutputsState::INACTIVE;
+    } catch (const evo::LocalStateError&) {
+        // (what a snapshot chain state lacks: no std::exception)
+        return PQOutputsState::UNKNOWN;
+    } catch (const EvoDbMissingStateError&) {
+        return PQOutputsState::UNKNOWN;
+    }
+}
+
 bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     AssertLockHeld(::cs_main);
@@ -7046,10 +7059,17 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
         // The retirement of ECDSA follows from marks that are made when blocks are connected.
         // A snapshot does not carry them, so a chain state built from one would not know of a
         // tripwire proof below its base. (Asked once the deployment state at the base can be
-        // read from the seeded section.)
+        // read from the seeded section.) Where that state cannot be read, the outputs may be
+        // active: refused as well.
         AssertLockHeld(::cs_main);
-        if (GetPQRetirementState(snapshot_start_block, *this).pq_active) {
+        switch (GetPQOutputsState(snapshot_start_block, *this)) {
+        case PQOutputsState::INACTIVE:
+            break;
+        case PQOutputsState::ACTIVE:
             LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
+            return false;
+        case PQOutputsState::UNKNOWN:
+            LogPrintf("[snapshot] refusing a snapshot: whether post-quantum outputs are active at its base cannot be read, and if they are it does not carry the state of the post-quantum tripwire\n");
             return false;
         }
     }
