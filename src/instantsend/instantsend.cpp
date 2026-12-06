@@ -483,11 +483,12 @@ std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSend
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
 
-void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx)
+void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx,
+                                                       const std::function<bool(const COutPoint&)>& only_with)
 {
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
         const auto islock = db.GetInstantSendLockByInput(outpoint);
-        if (islock && islock->txid != tx.GetHash()) {
+        if (islock && islock->txid != tx.GetHash() && (!only_with || std::ranges::any_of(islock->inputs, only_with))) {
             RemoveConflictingLock(::SerializeHash(*islock), *islock);
         }
     }

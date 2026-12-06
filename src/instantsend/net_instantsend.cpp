@@ -643,23 +643,19 @@ void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::share
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
-    // A lock with an input that is a collateral whose withdrawal address binds a block decides
-    // nothing about that block. Where the active chain has such a block, it overrides the lock as
-    // a ChainLock does.
-    bool overridden{false};
     if (Params().GetConsensus().PqmnCanActivate()) {
+        // A lock with an input that is a collateral whose withdrawal address binds a block
+        // decides nothing about that block
         LOCK(::cs_main);
-        Chainstate& chainstate{m_chainman.ActiveChainstate()};
+        auto& special_tx{m_chainman.ActiveChainstate().m_special_tx};
         std::erase_if(conflicts, [&](const auto& block) {
-            const auto exempt{chainstate.m_special_tx.LockedCollateralFilter(block.first->pprev)};
-            if (!exempt || !std::ranges::any_of(islock.inputs, exempt)) return false;
-            overridden = overridden || chainstate.m_chain.Contains(block.first);
-            return true;
+            const auto exempt{special_tx.LockedCollateralFilter(block.first->pprev)};
+            return exempt && std::ranges::any_of(islock.inputs, exempt);
         });
     }
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block
-    bool hasChainLockedConflict = overridden;
+    bool hasChainLockedConflict = false;
     for (const auto& p : conflicts) {
         const auto* pindex = p.first;
         if (m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash())) {

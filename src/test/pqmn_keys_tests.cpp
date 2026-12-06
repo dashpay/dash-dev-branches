@@ -293,7 +293,7 @@ BOOST_AUTO_TEST_CASE(the_operators_key_on_bls24_509_is_role_4_of_a_key_entry)
     BOOST_CHECK(state.Bls24OperatorKeyId() == *key_id && !state.IsNull());
     pqmn::CMnState decoded;
     BOOST_CHECK(Decodes(Bytes(state), decoded) && decoded == state);
-    // (a state with a key of another size cannot be written; its bytes are put together here)
+    // A state with a key of another size is refused when it is read
     state.bls24OperatorKey.clear();
     std::vector<uint8_t> malformed{Bytes(state)};
     // (the key's length is followed by lockSetHeight, -1)
@@ -855,7 +855,9 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
             pqmn::CMnState half{pq};
             if (address) half.lockSetHeight = -1; else half.scriptLock.clear();
             DataStream bad{};
-            BOOST_CHECK_THROW(bad << half, std::ios_base::failure);
+            bad << half;
+            pqmn::CMnState refused;
+            BOOST_CHECK_THROW(bad >> refused, std::ios_base::failure);
         }
     }
 

@@ -3073,6 +3073,8 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // DASH : CHECK TRANSACTIONS FOR INSTANTSEND
 
+    std::function<bool(const COutPoint&)> lock_override;
+    std::vector<CTransactionRef> lock_overriding;
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
@@ -3095,14 +3097,15 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                 }
             }
         }
-        // ... and a spend of such a collateral overrides the locks it conflicts with, as a
-        // ChainLock does
-        if (lock_exempt && !fJustCheck) {
+        // ... and a spend of such a collateral overrides those locks, as a ChainLock does, once
+        // the block is connected
+        if (lock_exempt) {
             for (const auto& tx : block.vtx) {
                 if (instantsend::HasLockInputs(*tx) && std::ranges::any_of(instantsend::GetLockInputs(*tx), lock_exempt)) {
-                    m_isman->RemoveConflictingISLocksByTx(*tx);
+                    lock_overriding.push_back(tx);
                 }
             }
+            lock_override = lock_exempt;
         }
     }
 
@@ -3163,6 +3166,10 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     if (fJustCheck)
         return true;
+
+    for (const auto& tx : lock_overriding) {
+        m_isman->RemoveConflictingISLocksByTx(*tx, lock_override);
+    }
 
     const auto time_6{SteadyClock::now()};
 

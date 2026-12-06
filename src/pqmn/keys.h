@@ -281,10 +281,14 @@ public:
     {
         READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight,
                   obj.operatorKeyHeight, obj.quorumExcluded, obj.bls24OperatorKey, obj.lockSetHeight);
-        if (obj.scriptLock.empty() != (obj.lockSetHeight == -1)) {
+        SER_READ(obj, obj.ThrowIfMalformed());
+    }
+    void ThrowIfMalformed() const
+    {
+        if (scriptLock.empty() != (lockSetHeight == -1)) {
             throw std::ios_base::failure("withdrawal address without the height that set it, or the other way round");
         }
-        if (!obj.bls24OperatorKey.empty() && obj.bls24OperatorKey.size() != BLS24_PUBKEY_SIZE) {
+        if (!bls24OperatorKey.empty() && bls24OperatorKey.size() != BLS24_PUBKEY_SIZE) {
             throw std::ios_base::failure("malformed BLS24-509 operator key");
         }
     }

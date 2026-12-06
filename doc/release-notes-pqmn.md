@@ -200,8 +200,10 @@ alone.
 InstantSend: no lock overrides the block that sets a withdrawal address. A lock made before
 that block on a spend of the collateral binds as any lock does until the address is in force;
 from then on a lock that has the collateral among its inputs decides nothing, about any of its
-inputs. Masternodes make no lock for a spend of a collateral that has an address: such a spend
-is confirmed by a block.
+inputs, and a block's spend of the collateral removes it. Masternodes make no lock for a spend
+of a collateral that has an address: such a spend is confirmed by a block. Without ChainLocks, a
+node that learns such a lock only after the collateral was spent treats it as any lock it learns
+late; with ChainLocks the blocks are locked and the lock decides nothing.
 
 New RPCs: `protx pq_keygen`, `pq_sign`, `pq_pop`, `pq_pop_registration`, `pq_key`,
 `pq_status`, `pq_register`, `pq_register_operator`, `pq_withdrawal_consent`,

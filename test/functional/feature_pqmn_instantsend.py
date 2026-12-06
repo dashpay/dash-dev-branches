@@ -115,6 +115,14 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
             self.wait_for_instantlock(txid, nodes=others)
             self.deprioritise(txid)
         late_lock = node.getislocks([pays[late_mn][1]])[0]
+        # node 1 keeps the locks and loses the payments: what follows holds for a node that has a
+        # lock without its transaction as for those that drop the lock with the transaction
+        keeper = self.nodes[1]
+        self.restart_node(1, extra_args=self.extra_args[1] + ["-persistmempool=0"])
+        keeper.setmocktime(self.mocktime)
+        self.connect_nodes(1, 0)
+        self.sync_blocks([node, keeper])
+        assert_equal(keeper.getrawmempool(), [])
         setters = [owner_update_raw(node, bank, mn, mn.owner_key, lock_address=withdrawal, consent=mn.sign_consent(withdrawal))
                    for mn in (mined_mn, late_mn)]
         setting_block = block_with(node, *setters)
@@ -129,7 +137,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
                 assert_equal(self.address_heights(mn, n), (s, s + k))
         for n in others:
             for _, txid in pays.values():
-                assert txid in n.getrawmempool() and self.locked_on(n, txid)
+                assert self.locked_on(n, txid) and (txid in n.getrawmempool()) != (n is keeper)
 
         self.log.info("... below S + K the lock binds: another spend of the collateral conflicts with it, in the mempool and in a block")
         to_address = spend_collaterals(bank, [late_mn], {withdrawal: 1000})
@@ -166,8 +174,11 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
             assert late_pay_txid not in n.getrawmempool()
             assert_raises_rpc_error(-26, "bad-collateral-withdrawal-address", n.sendrawtransaction, late_pay)
         self.refused_by_all(late_pay, "bad-collateral-withdrawal-address")
-        to_address_txid = node.sendrawtransaction(to_address)
-        spent_at = self.bury_tx(node, to_address_txid)
+        assert self.locked_on(keeper, late_pay_txid)
+        with keeper.assert_debug_log([f"RemoveConflictingLock -- txid={late_pay_txid}"]):
+            to_address_txid = node.sendrawtransaction(to_address)
+            spent_at = self.bury_tx(node, to_address_txid)
+        assert not self.locked_on(keeper, late_pay_txid)
         for n in self.nodes:
             assert_equal(n.getrawtransaction(to_address_txid, 1)["confirmations"], 1)
             assert not late_mn.listed(n)
