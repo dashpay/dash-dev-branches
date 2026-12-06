@@ -15,7 +15,6 @@
 #include <dbwrapper.h>
 #include <deploymentstatus.h>
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/dmnstate.h>
 #include <evo/evochainstate.h>
@@ -1252,153 +1251,6 @@ BOOST_AUTO_TEST_CASE(masternode_list_diff_version_2)
     BOOST_CHECK(!read(wrong_version, rejected));
 }
 
-BOOST_AUTO_TEST_CASE(operator_key_transaction)
-{
-    const CBLSSecretKey key{NewKey()};
-    CProUpBls24Tx ptx; // type17
-    ptx.proTxHash = InsecureRand256();
-    ptx.pubKeyOperatorBls24 = key.GetPublicKey();
-    ptx.possession = key.ProvePossession(CProUpBls24Tx::PossessionMessage(ptx.proTxHash, key.GetPublicKey())); // type17
-    ptx.inputsHash = InsecureRand256();
-    const size_t without_sig{2 + 32 + 1 + PK + SIG + 32};
-
-    const std::pair<CProUpBls24Tx::Auth, size_t> auths[]{ // type17
-        {CProUpBls24Tx::Auth::OPERATOR_BLS12_381, SIG_381}, // type17
-        {CProUpBls24Tx::Auth::OPERATOR_BLS24, SIG}, // type17
-        {CProUpBls24Tx::Auth::OWNER, 65}, // type17
-    };
-    for (const auto& [auth, sig_size] : auths) {
-        ptx.auth = auth;
-        ptx.vchSig.assign(sig_size, 1);
-        const auto bytes{RoundTrip(ptx, without_sig + 1 + sig_size)};
-        TxValidationState state;
-        BOOST_CHECK(ptx.IsTriviallyValid(state, /*check_sigs=*/true));
-        // The signature is not part of what is signed
-        CProUpBls24Tx other{ptx}; // type17
-        other.vchSig.assign(sig_size, 2);
-        BOOST_CHECK(::SerializeSigHash(other) == ::SerializeSigHash(ptx));
-        other.inputsHash = InsecureRand256();
-        BOOST_CHECK(::SerializeSigHash(other) != ::SerializeSigHash(ptx));
-        // A signature of the size of another way to authorise
-        for (const auto& [other_auth, other_size] : auths) {
-            if (other_size == sig_size) continue;
-            CProUpBls24Tx wrong{ptx}; // type17
-            wrong.vchSig.assign(other_size, 1);
-            TxValidationState wrong_state;
-            BOOST_CHECK(!wrong.IsTriviallyValid(wrong_state, /*check_sigs=*/true));
-            BOOST_CHECK_EQUAL(wrong_state.GetRejectReason(), "bad-protx-bls24-auth");
-        }
-        // A way to authorise that is not known is read and then refused
-        std::vector<uint8_t> unknown_auth{bytes};
-        unknown_auth[34] = 3;
-        BOOST_REQUIRE(Reads<CProUpBls24Tx>(unknown_auth)); // type17
-        TxValidationState unknown_state;
-        BOOST_CHECK(!Read<CProUpBls24Tx>(unknown_auth).IsTriviallyValid(unknown_state, /*check_sigs=*/true)); // type17
-        BOOST_CHECK_EQUAL(unknown_state.GetRejectReason(), "bad-protx-bls24-auth");
-    }
-
-    TxValidationState state;
-    CProUpBls24Tx bad{ptx}; // type17
-    bad.nVersion = 2;
-    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-version");
-
-    // The proof of possession of another key, and a signature that is none
-    bad = ptx;
-    bad.possession = NewKey().ProvePossession(CProUpBls24Tx::PossessionMessage(ptx.proTxHash, ptx.pubKeyOperatorBls24)); // type17
-    state = TxValidationState{};
-    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
-    // A key that is chosen to cancel another masternode's in a sum of keys: a key of one's own less that key.
-    // Nobody has its secret, and the proof that the secret of one's own key makes is none for it. Were such a
-    // key registered, the signature of its holder alone would be "the signature of both" under the sum of the
-    // two keys, which is what the members' signature of a commitment is verified against.
-    {
-        const CBLSSecretKey own{NewKey()}, other{NewKey()};
-        bls24::G2 rogue_point, own_point;
-        BOOST_REQUIRE(rogue_point.Decode(other.GetPublicKey().ToByteVector(BLSScheme::Bls24)));
-        BOOST_REQUIRE(own_point.Decode(own.GetPublicKey().ToByteVector(BLSScheme::Bls24)));
-        bls24::Scalar minus_one{bls24::GroupOrder()};
-        --minus_one.back();
-        rogue_point.Mul(minus_one.data());
-        rogue_point.Add(own_point);
-        std::vector<uint8_t> rogue_bytes(bls24::G2_SIZE);
-        rogue_point.Encode(rogue_bytes.data());
-        CBLSPublicKey rogue;
-        rogue.SetBytes(rogue_bytes, BLSScheme::Bls24);
-        BOOST_REQUIRE(rogue.IsValid());
-        const uint256 hash{InsecureRand256()};
-        std::vector<CBLSPublicKey> both{other.GetPublicKey(), rogue};
-        BOOST_CHECK(own.Sign(hash).VerifyAggregatedOfPossessedKeys(both, hash));
-        bad = ptx;
-        bad.pubKeyOperatorBls24 = rogue;
-        for (const CBLSSecretKey& prover : {own, other, key}) {
-            bad.possession = prover.ProvePossession(CProUpBls24Tx::PossessionMessage(ptx.proTxHash, rogue)); // type17
-            state = TxValidationState{};
-            BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-            BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
-        }
-        bad = ptx;
-    }
-    // The proof this key made for another masternode, for another chain, for another key and for nothing in particular
-    const CBLSPublicKey pk{key.GetPublicKey()};
-    const uint256 chain{Params().GenesisBlock().GetHash()};
-    uint256 other_chain{chain};
-    *other_chain.begin() ^= 1;
-    for (const uint256& m_pop : {CProUpBls24Tx::PossessionMessage(InsecureRand256(), pk),                // type17
-                                 CProUpBls24Tx::PossessionMessage(other_chain, ptx.proTxHash, pk),       // type17
-                                 CProUpBls24Tx::PossessionMessage(ptx.proTxHash, NewKey().GetPublicKey()), // type17
-                                 uint256{}}) {
-        bad.possession = key.ProvePossession(m_pop);
-        state = TxValidationState{};
-        BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
-    }
-    // It is the m_pop of the wire-format freeze (4.3) with anchor type 1, the proTxHash, on this chain's genesis block
-    const uint256 m_pop{CProUpBls24Tx::PossessionMessage(ptx.proTxHash, pk)}; // type17
-    BOOST_CHECK_EQUAL(m_pop, CProUpBls24Tx::PossessionMessage(chain, ptx.proTxHash, pk)); // type17
-    {
-        CBLSPublicKey vector_key;
-        vector_key.SetBytes(ParseHex("801e22ffbc2a0b8ff2730c9fb270478a10fb72d318b902dff000d15180e9dbc225c335fe765cd2c30d2f030a8830750787caf9b5803c943dc15a617dc9b0cd7005d4610c38570afdac7021b49efe298271ab7d6b990241aa7145c3bcee27395fe35d59cf156df880fbf59f171b203bc1c6a319891e8204a24553e1bb8d35ac3400b6a4af688ba0f47b91a562d840a649a986e64d510373cfc574a31615607cd25564b3fe8cbc89fe2c2ff3eb2c3113e1a6931d4d5866fc6fc3a396ae7e26607c03460e5d16846ca302ac2c5f6d144aafebea2ec1d31d2b2c1f6f1cba510374ee3c0d0c4c3fedfa96a8653292c577c414ca6d01c494424bdc28a177d619ed4921"),
-                            BLSScheme::Bls24);
-        BOOST_REQUIRE(vector_key.IsValid());
-        const uint256 vector_chain{ParseHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")};
-        const uint256 vector_protx{ParseHex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")};
-        // signatures/prove_possession/00 of src/bls24/vectors/signatures.json
-        const uint256 vector_m_pop{CProUpBls24Tx::PossessionMessage(vector_chain, vector_protx, vector_key)}; // type17
-        BOOST_CHECK_EQUAL(HexStr(vector_m_pop), "c0e1d2f4c85be2832d8d39557485fbb17d690362440327fb9c4ed2e6f210b5c6");
-        CBLSSignature vector_proof;
-        vector_proof.SetBytes(ParseHex("9023e1f380366efbc9b91f08a1d5e344ab4bf38c690d4e1c838e5817e679aa042db83dabba9bcca1b4c94ff6071821116291fb28bbb0f0fead28e7b41e92b062"),
-                              BLSScheme::Bls24);
-        BOOST_CHECK(vector_proof.VerifyPossession(vector_key, vector_m_pop));
-    }
-    BOOST_CHECK(bad.IsTriviallyValid(state, /*check_sigs=*/false));
-    // A signature of the key is no proof: of the hash of the key, or of the very m_pop that the proof signs.
-    // A proof is mapped to the curve under a tag of its own.
-    for (const uint256& signed_hash : {::SerializeHash(pk), m_pop}) {
-        bad.possession = key.Sign(signed_hash);
-        state = TxValidationState{};
-        BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-        BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
-    }
-
-    // No key, and a key of the other curve
-    bad = ptx;
-    bad.pubKeyOperatorBls24 = CBLSPublicKey();
-    state = TxValidationState{};
-    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-key");
-    bad.pubKeyOperatorBls24 = NewKey(BLSCurve::Bls12_381).GetPublicKey();
-    state = TxValidationState{};
-    BOOST_CHECK(!bad.IsTriviallyValid(state, true));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-key");
-
-    // A signature longer than any way to authorise has is not read
-    ptx.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381; // type17
-    ptx.vchSig.assign(CProUpBls24Tx::MAX_SIG_SIZE + 1, 1); // type17
-    BOOST_CHECK(!Reads<CProUpBls24Tx>(Bytes(ptx))); // type17
-}
-
 BOOST_AUTO_TEST_CASE(switch_waits_for_every_condition)
 {
     // Decision heights: every window of blocks, and not before the delay after activation
@@ -1484,40 +1336,48 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
     state.keyIDOwner = CKeyID{uint160{std::vector<uint8_t>(20, 7)}};
     state.keyIDVoting = state.keyIDOwner;
     BOOST_CHECK(!state.HasBls24OperatorKey());
+    constexpr OperatorKeyRules BEFORE_PQAI2{}, PQAI2{.bls24_active = true}, SIGNING{.bls24_active = true, .bls24_signing = true};
     // What signs for the operator: its key on BLS12-381 until the quorums on BLS24-509 sign, then nothing
-    BOOST_CHECK(*Assert(state.OperatorSigningKey(/*bls24_signing=*/false)) == state.pubKeyOperator.Get());
-    BOOST_CHECK(state.OperatorSigningKey(/*bls24_signing=*/true) == nullptr);
-    const auto without_key{Bytes(state)};
-    BOOST_CHECK(Bytes(Read<CDeterministicMNState>(without_key)) == without_key);
+    for (const auto rules : {BEFORE_PQAI2, PQAI2}) {
+        BOOST_CHECK(*Assert(state.OperatorSigningKey(rules)) == state.pubKeyOperator.Get());
+    }
+    BOOST_CHECK(state.OperatorSigningKey(SIGNING) == nullptr);
 
+    // The key on BLS24-509 is role 4 of the masternode's key entries, and the state has it there alone
     const CBLSPublicKey key{NewKey().GetPublicKey()};
-    state.pubKeyOperatorBls24.Set(key);
+    state.pq.bls24OperatorKey = key.ToByteVector(BLSScheme::Bls24);
     BOOST_CHECK(state.HasBls24OperatorKey());
-    // and with a key on BLS24-509 that key, before the switch and after it
-    for (const bool bls24_signing : {false, true})
-        BOOST_CHECK(*Assert(state.OperatorSigningKey(bls24_signing)) == key);
-    const auto with_key{Bytes(state)};
-    // The key is what is added, after everything a state without one has
-    BOOST_CHECK_EQUAL(with_key.size(), without_key.size() + PK);
-    BOOST_CHECK(std::equal(with_key.end() - PK, with_key.end(), key.ToByteVector(BLSScheme::Bls24).begin()));
-    const auto read{Read<CDeterministicMNState>(with_key)};
-    BOOST_CHECK(read.pubKeyOperatorBls24.Get() == key);
-    BOOST_CHECK(read.pubKeyOperator == state.pubKeyOperator);
+    // which signs for the operator from pqai2 on. Before pqai2 its key on BLS12-381 does, as for a node of the
+    // release that brought role 4 and not the curve
+    for (const auto rules : {PQAI2, SIGNING}) {
+        BOOST_CHECK(*Assert(state.OperatorSigningKey(rules)) == key);
+    }
+    BOOST_CHECK(*Assert(state.OperatorSigningKey(BEFORE_PQAI2)) == state.pubKeyOperator.Get());
+    const auto read{Read<CDeterministicMNState>(Bytes(state))};
+    BOOST_CHECK(read.pq == state.pq);
+    BOOST_CHECK(read.Bls24OperatorKey() == key);
     BOOST_CHECK(read.QuorumOperatorKey(/*bls24=*/true) == key);
     BOOST_CHECK(read.QuorumOperatorKey(/*bls24=*/false) == state.pubKeyOperator.Get());
 
-    // A change of the key is a field of the diff between two states, and only that
+    // A state that was copied from one whose key was read, and then given another key, has that other key
     CDeterministicMNState changed{state};
-    changed.pubKeyOperatorBls24.Set(NewKey().GetPublicKey());
+    const CBLSPublicKey other{NewKey().GetPublicKey()};
+    changed.pq.bls24OperatorKey = other.ToByteVector(BLSScheme::Bls24);
+    BOOST_CHECK(changed.Bls24OperatorKey() == other);
+    BOOST_CHECK(state.Bls24OperatorKey() == key);
+    // and so has a state that a diff gives it to
     const CDeterministicMNStateDiff diff{state, changed};
-    BOOST_CHECK_EQUAL(diff.fields, static_cast<uint32_t>(CDeterministicMNStateDiff::Field_pubKeyOperatorBls24));
-    const auto diff_bytes{Bytes(diff)};
-    CDeterministicMNStateDiff read_diff{Read<CDeterministicMNStateDiff>(diff_bytes)};
+    BOOST_CHECK_EQUAL(diff.fields, static_cast<uint32_t>(CDeterministicMNStateDiff::Field_pq));
     CDeterministicMNState applied{state};
-    read_diff.ApplyToState(applied);
-    BOOST_CHECK(applied.pubKeyOperatorBls24 == changed.pubKeyOperatorBls24);
-    BOOST_CHECK(applied.pubKeyOperator == state.pubKeyOperator);
-    BOOST_CHECK(CDeterministicMNStateDiff(state, state).fields == 0);
+    Read<CDeterministicMNStateDiff>(Bytes(diff)).ApplyToState(applied);
+    BOOST_CHECK(*Assert(applied.OperatorSigningKey(SIGNING)) == other);
+
+    // On a network without the curve the key is registered and nothing more: the operator is operated with its
+    // key on BLS12-381, and the masternode is no member of quorums on BLS24-509
+    bls24::SetEnabled(false);
+    BOOST_CHECK(!state.HasBls24OperatorKey());
+    BOOST_CHECK(*Assert(state.OperatorSigningKey(PQAI2)) == state.pubKeyOperator.Get());
+    bls24::SetEnabled(true);
 
     // A new operator key on BLS12-381 is a new operator: the key on BLS24-509 goes with the old one
     changed.ResetOperatorFields();

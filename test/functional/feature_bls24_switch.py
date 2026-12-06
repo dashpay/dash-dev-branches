@@ -20,6 +20,7 @@ left out of one of them the next decision height decides.
 import struct
 
 from test_framework.messages import CBlock, from_hex
+from test_framework.pqmn import pqai_args
 from test_framework.test_framework import DashTestFramework
 from test_framework.test_node import ErrorMatch
 from test_framework.util import (
@@ -32,6 +33,7 @@ from test_framework.util import (
 DKG_INTERVAL = 24
 V24_HEIGHT = 250
 ACTIVATION_HEIGHT = 15 * DKG_INTERVAL
+PQAI_HEIGHT = 300
 SWITCH_DELAY = 5 * DKG_INTERVAL  # the default of regtest
 SWITCH_WINDOW = 24
 
@@ -49,6 +51,8 @@ class Bls24SwitchTest(DashTestFramework):
     def set_test_params(self):
         args = [
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
+            # Masternodes register their keys on BLS24-509 as role 4 of their key entries, which pqai brings
+            pqai_args(PQAI_HEIGHT),
             f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             # ChainLocks and EHF signals move, to llmq_test_bls24: the other roles stay
             "-llmqinstantsenddip0024bls24=none",
@@ -80,10 +84,10 @@ class Bls24SwitchTest(DashTestFramework):
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, 1, sync_fun=self.sync_blocks)
         for mn, address in zip(masternodes, addresses):
-            key = node.bls24("generate")
-            self.bls24_keys[mn.proTxHash] = key
-            node.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)  # type17
+            self.bls24_keys[mn.proTxHash], _ = self.register_bls24_key(node, mn, address)
         self.mine_bls24_key_changes(masternodes)
+        for mn in masternodes:
+            assert_equal(self.bls24_operator_key(node, mn.proTxHash), self.bls24_keys[mn.proTxHash]["public"])
         for mn in masternodes:
             append_config(mn.get_node(self).datadir_path, [f"masternodebls24privkey={self.bls24_keys[mn.proTxHash]['secret']}"])
             self.stop_node(mn.nodeIdx)
@@ -110,8 +114,10 @@ class Bls24SwitchTest(DashTestFramework):
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
         self.mine_quorum()
-        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
         self.bls24_keys = {}
+        if not self.options.seats:
+            self.test_keys_before_activation()
+        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
 
         if self.options.seats:
             self.test_seats()
@@ -123,15 +129,41 @@ class Bls24SwitchTest(DashTestFramework):
         self.test_restart_and_fresh_node()
         self.test_competing_branch()
 
+    def test_keys_before_activation(self):
+        """Under pqai, before pqai2: the masternodes register keys, and an owner's first lattice key, signed with
+        its key of secp256k1, can still leave its masternode's key out"""
+        node = self.nodes[0]
+        self.mine_to(PQAI_HEIGHT)
+        self.register(self.mninfo[:3])
+        mn = self.mninfo[2]
+        self.owner_fees = [node.getnewaddress() for _ in range(2)]
+        node.sendmany("", {address: 1 for address in self.owner_fees})
+        self.sync_mempools()
+        self.bump_mocktime(10 * 60 + 1)
+        self.generate(node, 1, sync_fun=self.sync_blocks)
+        self.owner_seed = node.protx("pq_keygen", "owner", "")["seed"]
+        bootstrap = node.protx("pq_register", mn.proTxHash, {"owner": self.owner_seed}, "", "", self.owner_fees[0])
+        assert any("removes the operator's key on BLS24-509" in warning for warning in bootstrap["warnings"])
+        self.mine_bls24_key_changes([mn])
+        assert self.bls24_operator_key(node, mn.proTxHash) is None
+        assert_greater_than(ACTIVATION_HEIGHT - 2, node.getblockcount())
+
     def test_too_few_keys(self):
         node = self.nodes[0]
-        self.log.info("Three of five masternodes hold a key: no quorum on BLS24-509 forms, no block decides, nothing stalls")
-        self.generate(node, 1, sync_fun=self.sync_blocks)
-        self.register(self.mninfo[:3])
+        self.log.info("The owner's first lattice key cleared the key the operator registered: it does not count")
+        mn = self.mninfo[2]
         status = self.switch_info()["bls24_switch"]
         assert_equal(status["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY)
-        assert_equal((status["masternodes_valid"], status["masternodes_registered"], status["masternodes_required"]), (5, 3, 4))
+        assert_equal((status["masternodes_valid"], status["masternodes_registered"], status["masternodes_required"]), (5, 2, 4))
         assert_equal(status["ready"], False)
+
+        self.log.info("Three of five masternodes hold a key: no quorum on BLS24-509 forms, no block decides, nothing stalls")
+        # The owner names it again with its lattice key, and the key of the seed: the masternode holds that secret already
+        node.protx("pq_register", mn.proTxHash, {"operatorBls24": self.bls24_keys[mn.proTxHash]["seed"]}, "", self.owner_seed,
+                   self.owner_fees[1])
+        self.mine_bls24_key_changes([mn])
+        assert_equal(self.bls24_operator_key(node, mn.proTxHash), self.bls24_keys[mn.proTxHash]["public"])
+        assert_equal(self.switch_info()["bls24_switch"]["masternodes_registered"], 3)
 
         # Past two decision heights and three DKG cycles. Three members would make a quorum of
         # llmq_test_bls24, were its members not held back until the share of the switch has registered.
@@ -252,9 +284,12 @@ class Bls24SwitchTest(DashTestFramework):
         self.mine_to(node.getblockcount() - node.getblockcount() % DKG_INTERVAL + DKG_INTERVAL + 1)
         assert_equal(self.switch_info()["bls24_switch"]["quorums"],
                      {"llmq_test_bls24": {"mined": 0, "needed": 2, "members": 0, "members_valid": 0}})
-        self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
+        quorum_hash = self.mine_quorum(llmq_type_name="llmq_test_bls24", llmq_type=LLMQ_TEST_BLS24)
         assert_equal(self.switch_info()["bls24_switch"]["quorums"],
                      {"llmq_test_bls24": {"mined": 1, "needed": 2, "members": 3, "members_valid": 3}})
+        # Its members are drawn from the masternodes whose key on BLS24-509 is role 4 of their key entries
+        for member in node.quorum("info", LLMQ_TEST_BLS24, quorum_hash)["members"]:
+            assert_equal(self.bls24_operator_key(node, member["proTxHash"]), self.bls24_keys[member["proTxHash"]]["public"])
 
         # A member of the second quorum sends no contribution: the quorum forms with two valid members of three,
         # which is what a quorum takes. Until the sixth review that was the two quorums the switch asks for, with
@@ -434,7 +469,7 @@ class Bls24SwitchTest(DashTestFramework):
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, 1, sync_fun=self.no_op)
         assert_equal(node.getblockcount(), self.decision_height - 1)
-        assert "pubKeyOperatorBls24" not in node.protx("info", mn.proTxHash)["state"]
+        assert self.bls24_operator_key(node, mn.proTxHash) is None
         status = self.switch_info()["bls24_switch"]
         assert_equal((status["masternodes_valid"], status["masternodes_registered"], status["masternodes_required"]), (4, 3, 4))
         assert_equal(status["ready"], False)

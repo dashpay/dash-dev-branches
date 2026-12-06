@@ -307,7 +307,7 @@ int GetUTXOConfirmations(Chainstate& active_chainstate, const COutPoint& outpoin
 
 /** `pqmn_active`: whether DEPLOYMENT_PQAI is active for the block after pindexPrev. Until it is,
  *  special transaction type 19 is an unknown type and no payload is larger than it ever was. */
-static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool pqmn_active, const bool bls24_active)
+static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, bool pqmn_active)
 {
     bool fDIP0001Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001);
     bool fDIP0003Active_context = DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0003);
@@ -334,9 +334,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
                 tx.nType != TRANSACTION_PROVIDER_DISSOLVE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARE &&
                 tx.nType != TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR &&
-                !(pqmn_active && tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) &&
-                // A type like any other that is not known until its deployment is active
-                !(tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY && bls24_active)) { // type17
+                !(pqmn_active && tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-type");
             }
             if (tx.IsCoinBase() && tx.nType != TRANSACTION_COINBASE)
@@ -402,7 +400,7 @@ void Chainstate::RemoveStaleBls24Txs(const CBlockIndex& tip, bool operator_txs)
                                         TRANSACTION_PROVIDER_UPDATE_REGISTRAR,
                                         TRANSACTION_PROVIDER_UPDATE_REVOKE,
                                         TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR,
-                                        TRANSACTION_PROVIDER_UPDATE_BLS24_KEY}; // type17
+                                        TRANSACTION_PROVIDER_UPDATE_PQ};
     const auto& consensus{m_chainman.GetConsensus()};
     const SpecialTxRules rules{GetSpecialTxRules(&tip, m_chainman)};
     const auto& func{__func__};
@@ -921,10 +919,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return false; // state filled in by CheckTransaction
     }
 
-    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(), pqmn_active,
-                                    DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
-                                        DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman,
-                                                              Consensus::DEPLOYMENT_PQAI2))) {
+    if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(), pqmn_active)) {
         LogError("%s: ContextualCheckTransaction: %s, %s\n", __func__, hash.ToString(), state.ToString());
         return false;
     }
@@ -3823,7 +3818,9 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
             switch_height == pindexNew->nHeight + 1 ||
             (switch_height != 0 && switch_height <= pindexNew->nHeight &&
              std::ranges::any_of(blockConnecting.vtx, [](const CTransactionRef& tx) {
-                 return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY; // type17
+                 // What may give a masternode its key on BLS24-509 (role 4)
+                 return tx->IsSpecialTxVersion() &&
+                        (tx->nType == TRANSACTION_PROVIDER_UPDATE_PQ || tx->nType == TRANSACTION_PROVIDER_REGISTER);
              }))) {
             RemoveStaleBls24Txs(*pindexNew, /*operator_txs=*/true);
         }
@@ -4955,22 +4952,13 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Check that all transactions are finalized and not over-sized
     // Also count sigops
     unsigned int nSigOps = 0;
-    // pqai2 is an EHF deployment, whose state is read from the parent's signal record: only for a block that has
-    // the one transaction type it admits, as develop reads no such state here (the record is read where an error
-    // to read it is dealt with, in ConnectBlock)
-    const bool bls24_active{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
-                            std::ranges::any_of(block.vtx, [](const CTransactionRef& tx) {
-                                // type17
-                                return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
-                            }) &&
-                            DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI2)};
     const bool pqmn_active{PqmnMayBeActiveAfter(pindexPrev, chainman)};
     for (const auto& tx : block.vtx) {
         if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
         }
         TxValidationState tx_state;
-        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev, pqmn_active, bls24_active)) {
+        if (!ContextualCheckTransaction(*tx, tx_state, chainman.GetConsensus(), pindexPrev, pqmn_active)) {
             // ContextCheckTransaction() does validation checks than only should
             // fails as consensus failures.
             assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS);
@@ -7409,6 +7397,20 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
 
     // Something wrong with conditions above, they are not consistent
     assert(false);
+}
+
+void ChainstateManager::NoteBls24SigningAtTip(const CBlockIndex* tip) const
+{
+    m_bls24_signing_at_tip = IsBls24SigningActive(tip);
+    bool active{false};
+    try {
+        active = tip != nullptr && DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+                 DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_PQAI2);
+    } catch (const evo::LocalStateError&) {
+        // The signal record of a snapshot's tip that is not read yet: until it is, the operators sign as before pqai2
+    } catch (const std::runtime_error&) {
+    }
+    m_bls24_active_at_tip = active || m_bls24_signing_at_tip;
 }
 
 bool ChainstateManager::IsBls24SigningActive(const CBlockIndex* pindexPrev) const

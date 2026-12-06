@@ -5,7 +5,6 @@
 #include <common/bloom.h>
 
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h> // type17
 #include <evo/providertx.h>
 #include <evo/specialtx.h>
 #include <hash.h>
@@ -184,13 +183,6 @@ bool CBloomFilter::CheckSpecialTransactionMatchesAndUpdate(const CTransaction &t
     }
     case(TRANSACTION_PROVIDER_UPDATE_REVOKE): {
         if (const auto opt_proTx = GetTxPayload<CProUpRevTx>(tx)) {
-            if(contains(opt_proTx->proTxHash))
-                return true;
-        }
-        return false;
-    }
-    case(TRANSACTION_PROVIDER_UPDATE_BLS24_KEY): { // type17
-        if (const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx)) { // type17
             if(contains(opt_proTx->proTxHash))
                 return true;
         }

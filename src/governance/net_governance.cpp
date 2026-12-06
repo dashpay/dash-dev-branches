@@ -231,17 +231,17 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
             m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
             return;
         }
-        if ((vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE ||
-             vote.GetSignatureSize() == CGovernanceVote::LATTICE_BLS24_OPERATOR_SIG_SIZE) &&
-            !m_gov_manager.IsBls24Active()) {
-            // A signature of this size is one of an operator key on BLS24-509. Until the deployment is
-            // active it is the malformed vote it is without the curve.
-            m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
-            return;
-        }
         if (vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE && !m_gov_manager.AcceptsLatticeSignatures()) {
             // Ahead of its time on a chain that will have lattice keys: nodes do not agree to
             // the block about when that is, and the peer may be one block further
+            return;
+        }
+        if ((vote.GetSignatureSize() == CGovernanceVote::BLS24_SIG_SIZE ||
+             vote.GetSignatureSize() == CGovernanceVote::LATTICE_BLS24_OPERATOR_SIG_SIZE) &&
+            !m_gov_manager.IsBls24Active()) {
+            // A signature of this size is one of an operator key on BLS24-509. Until the deployment is active it is
+            // the malformed vote it is without the curve.
+            m_peer_manager->PeerMisbehaving(peer.GetId(), 100, "malformed governance vote");
             return;
         }
 
@@ -308,7 +308,7 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
                 // not know yet, or with a signal it does not take, cost no verification, and an honest peer relays one
                 const auto voter{tip_mn_list.GetMNByCollateral(vote.GetMasternodeOutpoint())};
                 const CBLSPublicKey* const operator_key{
-                    voter != nullptr ? voter->pdmnState->OperatorSigningKey(m_gov_manager.IsBls24SigningAtTip()) : nullptr};
+                    voter != nullptr ? voter->pdmnState->OperatorSigningKey(m_gov_manager.OperatorKeyRulesAtTip()) : nullptr};
                 if (bls24_vote && operator_key != nullptr &&
                     vote.GetMemoisedVerdict(*operator_key) == std::optional<bool>{false}) {
                     m_peer_manager->PeerDiscreditBls24(peer.GetId());

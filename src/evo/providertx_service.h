@@ -48,8 +48,6 @@ interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateRegistrar(
 interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> Revoke(node::NodeContext& node, interfaces::Wallet& wallet,
                                                                       const interfaces::ProviderRevokeRequest& request);
 
-interfaces::ProviderTxResult<interfaces::ProviderTxSubmission> UpdateBls24Key(
-    node::NodeContext& node, interfaces::Wallet& wallet, const interfaces::ProviderUpdateBls24KeyRequest& request);
 //! The message the key of a masternode's collateral signs to consent to a withdrawal address, and
 //! the address of that key. Refused for a masternode with a lattice owner key other than
 //! `owner_key`: that key is the one that will be able to use the consent.

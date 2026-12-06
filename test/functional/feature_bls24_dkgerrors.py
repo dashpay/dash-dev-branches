@@ -16,6 +16,7 @@ for its type. From the switch the quorum types of BLS12-381 run no DKG, and the 
 penalise.
 """
 
+from test_framework.pqmn import pqai_args
 from test_framework.util import assert_equal, assert_greater_than, initialize_datadir
 
 from feature_bls24_quorums import (
@@ -26,6 +27,7 @@ from feature_bls24_quorums import (
     LLMQ_TEST_BLS24,
     LLMQ_TEST_DIP0024_BLS24,
     LLMQ_TEST_PLATFORM_BLS24,
+    PQAI_HEIGHT,
     SWITCH_DELAY,
     V24_HEIGHT,
 )
@@ -39,6 +41,7 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
     def set_test_params(self):
         args = [
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
+            pqai_args(PQAI_HEIGHT),
             f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             "-llmqplatformbls24=none",
             # A member that sends a message which the others refuse outright (a complaint that names too many) is

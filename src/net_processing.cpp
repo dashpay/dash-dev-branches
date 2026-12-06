@@ -3876,7 +3876,7 @@ static DSTXValidationResult ValidateDSTX(CDeterministicMNManager& dmnman, CDSTXM
         // we have no idea about (e.g we were offline)? How to handle them?
     }
 
-    const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(chainman.Bls24SigningAtTip())};
+    const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(chainman.OperatorKeyRulesAtTip())};
     // A masternode that has no key that signs for its operator: not taken, and its sender not scored for it
     if (operator_key == nullptr) return {DSTXValidationScore::NONE, true};
     if (!dstx.CheckSignature(*operator_key)) {
@@ -4415,7 +4415,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         }
 
         if (is_masternode && !pfrom.m_masternode_probe_connection) {
-            CMNAuth::PushMNAUTH(pfrom, m_connman, *Assert(m_nodeman));
+            CMNAuth::PushMNAUTH(pfrom, m_connman, *Assert(m_nodeman), m_chainman.OperatorKeyRulesAtTip());
         }
 
         // Tell our peer we prefer to receive headers rather than inv's
@@ -6057,7 +6057,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (m_cj_walletman) {
             PostProcessMessage(m_cj_walletman->processMessage(pfrom, m_chainman.ActiveChainstate(), m_connman, m_mempool, msg_type, vRecv), pfrom.GetId());
         }
-        PostProcessMessage(CMNAuth::ProcessMessage(pfrom, peer->m_their_services, m_connman, m_mn_metaman, m_nodeman, m_mn_sync, m_chainman.ActiveEvo().dmnman->GetListAtChainTip(), m_chainman.Bls24SigningAtTip(), msg_type, vRecv, m_chainman.ActiveEvo().dmnman.get()), pfrom.GetId());
+        PostProcessMessage(CMNAuth::ProcessMessage(pfrom, peer->m_their_services, m_connman, m_mn_metaman, m_nodeman, m_mn_sync, m_chainman.ActiveEvo().dmnman->GetListAtChainTip(), m_chainman.OperatorKeyRulesAtTip(), msg_type, vRecv, m_chainman.ActiveEvo().dmnman.get()), pfrom.GetId());
         // Where the deployment is active: until then a hand-added peer is dealt with as without the curve
         const bool bls24_commitment{
             msg_type == NetMsgType::QFCOMMITMENT && bls24::Enabled() && vRecv.size() > 2 &&

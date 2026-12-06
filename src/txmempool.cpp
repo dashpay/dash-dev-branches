@@ -28,7 +28,6 @@
 
 #include <evo/specialtx.h>
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h> // type17
 #include <evo/providertx.h>
 #include <evo/deterministicmns.h>
 #include <instantsend/instantsend.h>
@@ -733,15 +732,6 @@ void CTxMemPool::addUncheckedProTx(indexed_transaction_set::iterator& newit, con
         if (dmn->pdmnState->pubKeyOperator.Get() != CBLSPublicKey()) {
             newit->isKeyChangeProTx = true;
         }
-    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) { // type17
-        auto proTx = *Assert(GetTxPayload<CProUpBls24Tx>(tx)); // type17
-        mapProTxRefs.emplace(proTx.proTxHash, tx_hash);
-        auto dmn = Assert(DMNManager().GetListAtChainTip().GetMN(proTx.proTxHash));
-        newit->validForProTxKey = dmn->pdmnState->OperatorKey().GetHash();
-        // It changes a key of the operator, and what authorises it may be the key another such
-        // transaction replaces: it counts as the one key change that may wait for a masternode.
-        newit->isKeyChangeProTx = true;
-        mapProTxBls24PubKeyHashes.emplace(proTx.KeyHash(), tx_hash);
     } else if (tx.nType == TRANSACTION_ASSET_UNLOCK) {
         const auto assetUnlockTx = *Assert(GetTxPayload<CAssetUnlockPayload>(tx));
         m_asset_unlock_indexes.emplace(assetUnlockTx.getIndex(), tx_hash);
@@ -890,13 +880,6 @@ void CTxMemPool::removeUncheckedProTx(const CTransaction& tx)
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
         auto proTx = *Assert(GetTxPayload<CProUpRevTx>(tx));
         eraseProTxRef(proTx.proTxHash, tx_hash);
-    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) { // type17
-        auto proTx = *Assert(GetTxPayload<CProUpBls24Tx>(tx)); // type17
-        eraseProTxRef(proTx.proTxHash, tx_hash);
-        if (const auto it = mapProTxBls24PubKeyHashes.find(proTx.KeyHash());
-            it != mapProTxBls24PubKeyHashes.end() && it->second == tx_hash) {
-            mapProTxBls24PubKeyHashes.erase(it);
-        }
     } else if (tx.nType == TRANSACTION_ASSET_UNLOCK) {
         const auto assetUnlockTx = *Assert(GetTxPayload<CAssetUnlockPayload>(tx));
         auto [begin, end] = m_asset_unlock_indexes.equal_range(assetUnlockTx.getIndex());
@@ -1423,38 +1406,6 @@ void CTxMemPool::removeProTxConflicts(const CTransaction& tx, const CDeterminist
         }
 
         removeProTxKeyChangedConflicts(tx, opt_proTx->proTxHash, ::SerializeHash(CBLSPublicKey()));
-    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) { // type17
-        const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx); // type17
-        if (!opt_proTx) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return;
-        }
-
-        // What the operator signed, it signed with a key this one replaced or put out of use:
-        // another such transaction, a service update, a revocation. None of them is valid any
-        // more, and a miner that does not check signatures again would build a block with one.
-        std::set<uint256> conflicting;
-        for (auto its = mapProTxRefs.equal_range(opt_proTx->proTxHash); its.first != its.second; ++its.first) {
-            const auto txit = mapTx.find(its.first->second);
-            if (txit == mapTx.end() || its.first->second == tx_hash) continue;
-            const uint16_t ref_type{txit->GetTx().nType};
-            // type17
-            if (ref_type == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY || ref_type == TRANSACTION_PROVIDER_UPDATE_SERVICE ||
-                ref_type == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
-                conflicting.emplace(its.first->second);
-            }
-        }
-        // The key is this masternode's now: another masternode's transaction that asks for the
-        // same one can never be mined
-        if (const auto it = mapProTxBls24PubKeyHashes.find(opt_proTx->KeyHash());
-            it != mapProTxBls24PubKeyHashes.end() && it->second != tx_hash) {
-            conflicting.emplace(it->second);
-        }
-        for (const uint256& hash : conflicting) {
-            if (const auto txit = mapTx.find(hash); txit != mapTx.end()) {
-                removeRecursive(txit->GetTx(), MemPoolRemovalReason::CONFLICT);
-            }
-        }
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_SHARED_REGISTRAR) {
         const auto opt_proTx = GetTxPayload<CProUpSharedRegTx>(tx);
         if (!opt_proTx) {
@@ -2136,22 +2087,6 @@ bool CTxMemPool::existsProviderTxConflict(const CTransaction &tx) const {
 
         auto it = mapProTxBlsPubKeyHashes.find(proTx.OperatorKey().GetHash());
         return it != mapProTxBlsPubKeyHashes.end() && it->second != proTx.proTxHash;
-    } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY) { // type17
-        const auto opt_proTx = GetTxPayload<CProUpBls24Tx>(tx); // type17
-        if (!opt_proTx) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Invalid transaction payload, tx: %s\n", __func__, tx_hash.ToString());
-            return true; // i.e. can't decode payload == conflict
-        }
-        // this method should only be called with validated ProTxs
-        if (!DMNManager().GetListAtChainTip().GetMN(opt_proTx->proTxHash)) {
-            LogPrint(BCLog::MEMPOOL, "%s: ERROR: Masternode is not in the list, proTxHash: %s\n", __func__, opt_proTx->proTxHash.ToString());
-            return true; // i.e. failed to find validated ProTx == conflict
-        }
-        // only allow one change of the operator's keys in the mempool
-        if (hasKeyChangeInMempool(opt_proTx->proTxHash)) return true;
-        // and one masternode on the way to a key
-        const auto it = mapProTxBls24PubKeyHashes.find(opt_proTx->KeyHash());
-        return it != mapProTxBls24PubKeyHashes.end() && it->second != tx_hash;
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_REVOKE) {
         const auto opt_proTx = GetTxPayload<CProUpRevTx>(tx);
         if (!opt_proTx) {

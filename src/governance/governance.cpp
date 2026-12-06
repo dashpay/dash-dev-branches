@@ -64,13 +64,13 @@ constexpr size_t MAX_LATTICE_ORPHAN_VOTES_PER_MASTERNODE_KEY{32};
 bool IsLatticeSigned(const CGovernanceVote& vote) { return vote.GetSignatureSize() > CGovernanceVote::BLS_SIG_SIZE; }
 
 bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, const CDeterministicMNList& tip_mn_list,
-                      bool bls24_signing, const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
+                      OperatorKeyRules key_rules, const governance::OrphanVote& orphan_vote, CDeterministicMNManager* pq_keys)
 {
     const auto& parent = orphan_vote.vote.GetParentHash();
     if (const auto cached{cache.Find(parent, orphan_vote)}) {
         // Only an unexpired vote that still verifies against the current key may suppress a new one
         const bool usable{cached->expiration >= Now<NodeSeconds>() &&
-                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote), bls24_signing, pq_keys)};
+                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote), key_rules, pq_keys)};
         if (usable && cached->vote.GetTimestamp() >= orphan_vote.vote.GetTimestamp()) return false;
         // (it takes the place of the vote it supersedes, in the same share)
         cache.Erase(parent, *cached);
@@ -379,7 +379,7 @@ void CGovernanceManager::CheckOrphanVotes(const std::shared_ptr<CGovernanceObjec
         CGovernanceException e;
         if (orphan_vote.expiration < now) {
             fRemove = true;
-        } else if (govobj->ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, m_chainman.Bls24SigningAtTip(), vote, e, &m_dmnman)) {
+        } else if (govobj->ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, m_chainman.OperatorKeyRulesAtTip(), vote, e, &m_dmnman)) {
             if (cmapVoteToObject.Insert(vote.GetHash(), govobj)) {
                 RelayVote(vote);
             }
@@ -751,7 +751,7 @@ std::vector<CInv> CGovernanceManager::GetSyncableVoteInvs(const uint256& nProp, 
 
     std::vector<CInv> invs;
     const auto tip_mn_list = m_dmnman.GetListAtChainTip();
-    const bool bls24_signing{m_chainman.Bls24SigningAtTip()};
+    const OperatorKeyRules key_rules{m_chainman.OperatorKeyRulesAtTip()};
 
     const auto& govobj = *Assert(it->second);
     LOCK(govobj.cs);
@@ -764,7 +764,7 @@ std::vector<CInv> CGovernanceManager::GetSyncableVoteInvs(const uint256& nProp, 
 
         bool onlyVotingKeyAllowed = govobj.GetObjectType() == GovernanceObject::PROPOSAL && vote.GetSignal() == VOTE_SIGNAL_FUNDING;
 
-        if (filter.contains(nVoteHash) || !vote.IsValid(tip_mn_list, onlyVotingKeyAllowed, bls24_signing, &m_dmnman)) {
+        if (filter.contains(nVoteHash) || !vote.IsValid(tip_mn_list, onlyVotingKeyAllowed, key_rules, &m_dmnman)) {
             return;
         }
         invs.emplace_back(MSG_GOVERNANCE_OBJECT_VOTE, nVoteHash);
@@ -920,7 +920,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
 
     auto it = mapObjects.find(nHashGovobj);
     if (it == mapObjects.end()) {
-        if (!vote.IsValidForUnknownParent(tip_mn_list, m_chainman.Bls24SigningAtTip(), &m_dmnman)) {
+        if (!vote.IsValidForUnknownParent(tip_mn_list, m_chainman.OperatorKeyRulesAtTip(), &m_dmnman)) {
             std::string msg{strprintf("CGovernanceManager::%s -- Invalid vote for unknown parent object %s, MN outpoint = %s, vote hash = %s",
                 __func__, nHashGovobj.ToString(), vote.GetMasternodeOutpoint().ToStringShort(), nHashVote.ToString())};
             LogPrint(BCLog::GOBJECT, "%s\n", msg);
@@ -928,7 +928,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
             // nor for one that cannot be judged without a lattice key this node does not have
             const auto voter{tip_mn_list.GetMNByCollateral(vote.GetMasternodeOutpoint())};
             const bool no_operator_key{voter != nullptr && vote.GetSignatureSize() != CGovernanceVote::COMPACT_SIG_SIZE &&
-                                       voter->pdmnState->OperatorSigningKey(m_chainman.Bls24SigningAtTip()) == nullptr};
+                                       voter->pdmnState->OperatorSigningKey(m_chainman.OperatorKeyRulesAtTip()) == nullptr};
             exception = vote.LacksLatticeKey(tip_mn_list, &m_dmnman)
                             ? CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING)
                             : CGovernanceException(msg, GOVERNANCE_EXCEPTION_PERMANENT_ERROR, no_operator_key ? 0 : 20);
@@ -940,7 +940,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         // which routinely happens during governance sync. Misbehaviour scores never decay.
         exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING);
         if (InsertOrphanVote(IsLatticeSigned(vote) ? cmmapOrphanVotesLattice : cmmapOrphanVotes, tip_mn_list,
-                             m_chainman.Bls24SigningAtTip(),
+                             m_chainman.OperatorKeyRulesAtTip(),
                              governance::OrphanVote{vote, Now<NodeSeconds>() + GOVERNANCE_ORPHAN_EXPIRATION_TIME},
                              &m_dmnman)) {
             hashToRequest = nHashGovobj; // Caller should request this object
@@ -957,7 +957,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         return false;
     }
 
-    bool fOk = govobj.ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, m_chainman.Bls24SigningAtTip(), vote, exception, &m_dmnman);
+    bool fOk = govobj.ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, m_chainman.OperatorKeyRulesAtTip(), vote, exception, &m_dmnman);
     if (fOk) {
         fOk = cmapVoteToObject.Insert(nHashVote, it->second);
     }
@@ -1053,7 +1053,7 @@ CBloomFilter CGovernanceManager::GetVoteBloomFilter(const uint256& nHash) const
 
 CDeterministicMNManager& CGovernanceManager::GetMNManager() { return m_dmnman; }
 
-bool CGovernanceManager::IsBls24SigningAtTip() const { return m_chainman.Bls24SigningAtTip(); }
+OperatorKeyRules CGovernanceManager::OperatorKeyRulesAtTip() const { return m_chainman.OperatorKeyRulesAtTip(); }
 
 bool CGovernanceManager::IsBls24Active() const
 {
@@ -1307,15 +1307,12 @@ void CGovernanceManager::RemoveInvalidVotes()
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperator) && pdmnState.state.pubKeyOperator != oldDmn->pdmnState->pubKeyOperator) {
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
-        } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pubKeyOperatorBls24) &&
-                   pdmnState.state.pubKeyOperatorBls24 != oldDmn->pdmnState->pubKeyOperatorBls24) {
-            // What the operator signs is checked with its key on BLS24-509 once it has one
-            changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         } else if ((pdmnState.fields & CDeterministicMNStateDiff::Field_pq) &&
                    (pdmnState.state.pq.votingKeyId != oldDmn->pdmnState->pq.votingKeyId ||
-                    pdmnState.state.pq.operatorKeyId != oldDmn->pdmnState->pq.operatorKeyId)) {
-            // A lattice key was set, replaced or removed: what the key before it signed, lattice
-            // or not, is no vote of this masternode any more
+                    pdmnState.state.pq.operatorKeyId != oldDmn->pdmnState->pq.operatorKeyId ||
+                    pdmnState.state.pq.bls24OperatorKey != oldDmn->pdmnState->pq.bls24OperatorKey)) {
+            // A lattice key, or the operator's key on BLS24-509 that it signs with once it has one, was set,
+            // replaced or removed: what the key before it signed is no vote of this masternode any more
             changedKeyMNs.emplace_back(oldDmn->collateralOutpoint);
         }
     }
@@ -1329,7 +1326,7 @@ void CGovernanceManager::RemoveInvalidVotes()
 
     for (const auto& outpoint : changedKeyMNs) {
         for (auto& [_, govobj] : mapObjects) {
-            auto removed = Assert(govobj)->RemoveInvalidVotes(tip_mn_list, m_chainman.Bls24SigningAtTip(), outpoint, &m_dmnman);
+            auto removed = Assert(govobj)->RemoveInvalidVotes(tip_mn_list, m_chainman.OperatorKeyRulesAtTip(), outpoint, &m_dmnman);
             if (removed.empty()) {
                 continue;
             }

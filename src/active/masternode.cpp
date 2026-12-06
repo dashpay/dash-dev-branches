@@ -331,13 +331,14 @@ CBLSPublicKey CActiveMasternodeManager::GetPubKey(bool bls24) const
     return bls24 ? m_operator_pk_bls24 : m_operator_pk;
 }
 
-bool CActiveMasternodeManager::SignsForOperator(bool bls24_signing) const
+bool CActiveMasternodeManager::SignsForOperator(OperatorKeyRules key_rules) const
 {
     AssertLockNotHeld(cs);
-    if (!bls24_signing) return true;
-    if (!HasBls24OperatorKey()) return false;
     const auto me{m_dmnman.GetListAtChainTip().GetMN(GetProTxHash())};
-    return me && me->pdmnState->HasBls24OperatorKey() && me->pdmnState->pubKeyOperatorBls24.Get() == GetPubKey(/*bls24=*/true);
+    if (!me) return !key_rules.bls24_signing;
+    const CBLSPublicKey* const key{me->pdmnState->OperatorSigningKey(key_rules)};
+    if (key == nullptr) return false;
+    return !key->IsBls24() || (HasBls24OperatorKey() && *key == GetPubKey(/*bls24=*/true));
 }
 
 void CActiveMasternodeManager::SetPqOperatorKey(pqmn::CSecretKey key)
@@ -384,14 +385,14 @@ std::vector<uint8_t> CActiveMasternodeManager::SignPq(const uint256& message) co
     return sig;
 }
 
-[[nodiscard]] std::vector<uint8_t> CActiveMasternodeManager::SignBasic(const uint256& hash) const
+[[nodiscard]] std::vector<uint8_t> CActiveMasternodeManager::SignBasic(const uint256& hash, OperatorKeyRules key_rules) const
 {
     AssertLockNotHeld(cs);
-    // A masternode that has registered an operator key on BLS24-509 is known by that key
-    if (HasBls24OperatorKey()) {
+    // A masternode that has registered an operator key on BLS24-509 is known by that key once pqai2 is active
+    if (key_rules.bls24_active && HasBls24OperatorKey()) {
         const auto me{m_dmnman.GetListAtChainTip().GetMN(GetProTxHash())};
         const CBLSPublicKey pubkey{GetPubKey(/*bls24=*/true)};
-        if (me && me->pdmnState->HasBls24OperatorKey() && me->pdmnState->pubKeyOperatorBls24.Get() == pubkey) {
+        if (me && me->pdmnState->HasBls24OperatorKey() && me->pdmnState->Bls24OperatorKey() == pubkey) {
             return Sign(hash, /*bls24=*/true).ToByteVector(BLSScheme::Bls24);
         }
     }

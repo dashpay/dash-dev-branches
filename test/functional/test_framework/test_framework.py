@@ -1609,6 +1609,9 @@ class DashTestFramework(BitcoinTestFramework):
         super().add_nodes(num_nodes, extra_args, rpchost=rpchost, binary=binary, binary_cli=binary_cli, versions=versions)
         for i in range(old_num_nodes, old_num_nodes + num_nodes):
             self.append_dip3_config(self.nodes[i].datadir_path)
+            # Masternodes sign pqai2's signal by themselves on regtest; a test that wants it active says
+            # when, by -testactivationheight=pqai2@ or its own -vbparams, which come after this
+            self.nodes[i].args.append("-vbparams=pqai2:-2:9223372036854775807")
         if old_num_nodes == 0:
             # controller node is the only node that has an extra option allowing it to submit sporks
             append_config(self.nodes[0].datadir_path, ["sporkkey=cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"])
@@ -1671,6 +1674,20 @@ class DashTestFramework(BitcoinTestFramework):
     def delay_v20_and_mn_rr(self, height=None):
         self.v20_height = height
         self.mn_rr_height = height
+
+    @staticmethod
+    def bls24_operator_key(node, pro_tx_hash):
+        """The masternode's operator key on BLS24-509 (role 4 of its key entries), or None"""
+        return node.protx("info", pro_tx_hash)["state"].get("pq", {}).get("pubKeyOperatorBls24")
+
+    @staticmethod
+    def register_bls24_key(node, mn, fee_source, submit=True):
+        """The operator of the masternode gives it an operator key on BLS24-509 (role 4 of its key entries) with its
+        key of BLS12-381, as it can while the masternode has no other operator key. Returns the key (seed, secret,
+        public) and the transaction (its id, or its hex if not submitted)."""
+        key = node.bls24("generate")
+        result = node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, "", key["seed"], fee_source, submit)
+        return key, result if isinstance(result, str) else result["txid"]
 
     def mine_bls24_key_changes(self, changed, miner=None, nodes=None):
         """Mines the mempool, in which the given masternodes set, replace or lose their operator

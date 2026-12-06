@@ -5,6 +5,7 @@
 #ifndef BITCOIN_GOVERNANCE_OBJECT_H
 #define BITCOIN_GOVERNANCE_OBJECT_H
 
+#include <evo/types.h>
 #include <governance/collateral.h>
 #include <governance/common.h>
 #include <governance/vote.h>
@@ -358,14 +359,14 @@ public:
     void GetData(UniValue& objResult) const;
 
     bool ProcessVote(CMasternodeMetaMan& mn_metaman, bool fRateChecksEnabled, const CDeterministicMNList& tip_mn_list,
-                     bool bls24_signing, const CGovernanceVote& vote, CGovernanceException& exception,
+                     OperatorKeyRules key_rules, const CGovernanceVote& vote, CGovernanceException& exception,
                      CDeterministicMNManager* pq_keys = nullptr) EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     // Revalidate all votes from this MN and delete them if validation fails.
     // This is the case for DIP3 MNs that changed voting or operator keys and
     // also for MNs that were removed from the list completely.
     // Returns deleted vote hashes.
-    std::set<uint256> RemoveInvalidVotes(const CDeterministicMNList& tip_mn_list, bool bls24_signing,
+    std::set<uint256> RemoveInvalidVotes(const CDeterministicMNList& tip_mn_list, OperatorKeyRules key_rules,
                                          const COutPoint& mnOutpoint, CDeterministicMNManager* pq_keys = nullptr)
         EXCLUSIVE_LOCKS_REQUIRED(!cs);
 

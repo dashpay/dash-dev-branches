@@ -7,6 +7,7 @@
 
 #include <bls/bls.h>
 #include <msg_result.h>
+#include <evo/types.h>
 #include <pqmn/keys.h>
 
 #include <protocol.h>
@@ -68,7 +69,10 @@ public:
         }
     }
 
-    static void PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternodeManager& mn_activeman);
+    //! key_rules: of the block after the sender's tip. Its signature of its key on BLS24-509 is sent once pqai2 is
+    //! active, which a node without the curve, or before it, would read as the start of the lattice signature.
+    static void PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternodeManager& mn_activeman,
+                           OperatorKeyRules key_rules);
 
     /**
      * @pre CMasternodeMetaMan's database must be successfully loaded before
@@ -76,7 +80,7 @@ public:
      */
     [[nodiscard]] static MessageProcessingResult ProcessMessage(CNode& peer, ServiceFlags node_services, CConnman& connman, CMasternodeMetaMan& mn_metaman,
                                                                 const CActiveMasternodeManager* const mn_activeman, const CMasternodeSync& mn_sync,
-                                                                const CDeterministicMNList& tip_mn_list, bool bls24_signing, std::string_view msg_type,
+                                                                const CDeterministicMNList& tip_mn_list, OperatorKeyRules key_rules, std::string_view msg_type,
                                                                 DataStream& vRecv, CDeterministicMNManager* pq_keys = nullptr);
     static void NotifyMasternodeListChanged(bool undo, const CDeterministicMNList& oldMNList, const CDeterministicMNListDiff& diff, CConnman& connman);
 

@@ -6,6 +6,7 @@
 
 #include <active/masternode.h>
 #include <bls/bls.h>
+#include <bls/bls24_enabled.h>
 #include <evo/deterministicmns.h>
 #include <llmq/utils.h>
 #include <masternode/meta.h>
@@ -20,10 +21,16 @@
 #include <random.h>
 #include <util/time.h>
 
-void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternodeManager& mn_activeman)
+void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternodeManager& mn_activeman,
+                         OperatorKeyRules key_rules)
 {
     CMNAuth mnauth;
     if (mn_activeman.GetProTxHash().IsNull()) {
+        return;
+    }
+    if (!mn_activeman.SignsForOperator(key_rules)) {
+        LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- not sending MNAUTH: the entry's operator key is not this node's, peer=%d\n",
+                 __func__, peer.GetId());
         return;
     }
 
@@ -47,7 +54,7 @@ void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternode
 
     // all clients uses basic BLS
     mnauth.sig = mn_activeman.Sign(signHash);
-    if (mn_activeman.HasBls24OperatorKey()) {
+    if (key_rules.bls24_active && mn_activeman.HasBls24OperatorKey()) {
         const CBLSPublicKey pubkey{mn_activeman.GetPubKey(/*bls24=*/true)};
         mnauth.sigBls24 = mn_activeman.Sign(::SerializeHash(std::make_tuple(BLSEncoded(pubkey, BLSScheme::Bls24), receivedMNAuthChallenge,
                                                                             peer.IsInboundConn(), nOurNodeVersion)),
@@ -68,7 +75,7 @@ void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternode
 
 MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_services, CConnman& connman, CMasternodeMetaMan& mn_metaman,
                                                 const CActiveMasternodeManager* const mn_activeman, const CMasternodeSync& mn_sync,
-                                                const CDeterministicMNList& tip_mn_list, bool bls24_signing, std::string_view msg_type,
+                                                const CDeterministicMNList& tip_mn_list, OperatorKeyRules key_rules, std::string_view msg_type,
                                                 DataStream& vRecv, CDeterministicMNManager* pq_keys)
 {
     assert(mn_metaman.IsValid());
@@ -124,7 +131,7 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
     // The key the masternode is known by: its key on BLS24-509 if it has registered one, and then no signature
     // of its key of BLS12-381 says anything. Without one it has none once the quorums on that curve sign: it stays
     // connected as any peer
-    const CBLSPublicKey* const key{dmn->pdmnState->OperatorSigningKey(bls24_signing)};
+    const CBLSPublicKey* const key{dmn->pdmnState->OperatorSigningKey(key_rules)};
     if (key == nullptr) {
         LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- masternode %s has no operator key on BLS24-509, peer=%d\n", __func__,
                  mnauth.proRegTxHash.ToString(), peer.GetId());
@@ -262,7 +269,7 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
 
     peer.m_mnauth_pq_verified = pq_verified;
     if (!connman.TryMarkVerified(peer.GetId(), mnauth.proRegTxHash,
-                                 bls24 ? dmn->pdmnState->Bls24OperatorKey().GetHash()
+                                 bls24 ? dmn->pdmnState->pq.Bls24OperatorKeyId()
                                        : dmn->pdmnState->OperatorKey().GetHash())) {
         // At the verified-inbound cap for this identity. Not a misbehavior: a legitimate
         // reconnect racing not-yet-reaped stale legs must not be banned.
@@ -342,8 +349,8 @@ void CMNAuth::NotifyMasternodeListChanged(bool undo, const CDeterministicMNList&
                 doRemove = true;
             }
             // The key the masternode is known by was set, replaced or cleared
-            if ((it->second.fields & CDeterministicMNStateDiff::Field_pubKeyOperatorBls24) &&
-                it->second.state.Bls24OperatorKey().GetHash() != pnode->GetVerifiedPubKeyHash()) {
+            if (bls24::Enabled() && (it->second.fields & CDeterministicMNStateDiff::Field_pq) &&
+                it->second.state.pq.bls24OperatorKey != verifiedDmn->pdmnState->pq.bls24OperatorKey) {
                 doRemove = true;
             }
             // The peer authenticated with the lattice operator key the entry named: with

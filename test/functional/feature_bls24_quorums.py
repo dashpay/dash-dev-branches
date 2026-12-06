@@ -46,6 +46,7 @@ from test_framework.messages import (
 )
 from test_framework.governance import prepare_object
 from test_framework.p2p import P2PInterface, P2PMnListDiffStore
+from test_framework.pqmn import pqai_args
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import (
     append_config,
@@ -61,6 +62,8 @@ from test_framework.util import (
 DKG_INTERVAL = 24
 V24_HEIGHT = 300
 ACTIVATION_HEIGHT = 20 * DKG_INTERVAL
+# pqai brings role 4 of the key entries, which is where a masternode registers its key on BLS24-509
+PQAI_HEIGHT = ACTIVATION_HEIGHT
 SWITCH_DELAY = 5 * DKG_INTERVAL  # the default of regtest
 # The penalty of the type on BLS24-509 is counted from the switch, whose height the chain decides
 DKG_PENALTY_AFTER_SWITCH = 20 * DKG_INTERVAL
@@ -212,6 +215,7 @@ class Bls24QuorumsTest(DashTestFramework):
             # v24 after the masternodes are registered: the framework reads their entries of the
             # masternode list as they were before it
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
+            pqai_args(PQAI_HEIGHT),
             f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             # No evo masternode here, so no Platform quorum on either curve
             "-llmqplatformbls24=none",
@@ -390,8 +394,9 @@ class Bls24QuorumsTest(DashTestFramework):
 
         mn = self.mninfo[0]
         fee_source = self.fee_sources(1)[0]
-        assert_raises_rpc_error(-1, "bad-protx-bls24-inactive", node.protx, "update_bls24_key", mn.proTxHash,  # type17
-                                key["secret"], mn.keyOperator, fee_source)
+        # Role 4 of a key entry, where the key is registered, is in a transaction type that pqai brings
+        assert not softfork_active(node, "pqai")
+        assert_raises_rpc_error(None, None, self.register_bls24_key, node, mn, fee_source)
 
         self.mine_quorum()
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
@@ -448,46 +453,25 @@ class Bls24QuorumsTest(DashTestFramework):
         assert_equal(len(cbtx["bestCLSignature"]), 2 * SIG_SIZE_BLS12_381)
 
         self.bls24_keys = {}
-        mn = self.mninfo[0]
-        fee_sources = self.fee_sources(len(self.mninfo) + 1)
-        other = node.bls24("generate")
-        self.log.info("A key is refused without the secret of an operator key or the owner key")
-        wrong_operator = node.bls("generate")["secret"]
-        assert_raises_rpc_error(-8, "the operator key does not belong to the registered public key", node.protx,
-                                # type17
-                                "update_bls24_key", mn.proTxHash, other["secret"], wrong_operator, fee_sources[0])
-        assert_raises_rpc_error(-8, "the operator key does not belong to the registered public key on BLS24-509",
-                                # type17
-                                node.protx, "update_bls24_key", mn.proTxHash, other["secret"], other["secret"], fee_sources[0])
-
+        fee_sources = self.fee_sources(len(self.mninfo))
+        self.log.info("Each operator registers its key on BLS24-509 as role 4 of a key entry, with its key of BLS12-381")
         for index, mn in enumerate(self.mninfo):
-            key = node.bls24("generate")
+            key, txid = self.register_bls24_key(node, mn, fee_sources[index])
             self.bls24_keys[mn.proTxHash] = key
-            # The first is authorised by the owner key, which is in the wallet of the controller,
-            # the others by the operator key on BLS12-381
-            operator_key = "" if index == 0 else mn.keyOperator
-            # type17
-            txid = node.protx("update_bls24_key", mn.proTxHash, key["secret"], operator_key, fee_sources[index])
             decoded = node.getrawtransaction(txid, True)
-            assert_equal(decoded["type"], 17)
-            assert_equal(decoded["proUpBls24Tx"]["pubKeyOperatorBls24"], key["public"])
+            assert_equal(decoded["type"], 19)
+            # The key of a seed is the same by "bls24 fromseed" and by "protx pq_keygen"
+            assert_equal(node.protx("pq_keygen", "operatorBls24", key["seed"])["publicKey"], key["public"])
         self.mine_bls24_key_changes(self.mninfo)
         assert_equal(node.getrawmempool(), [])
         for mn in self.mninfo:
             info = node.protx("info", mn.proTxHash)
-            assert_equal(info["state"]["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
+            assert_equal(self.bls24_operator_key(node, mn.proTxHash), self.bls24_keys[mn.proTxHash]["public"])
             # What was there before is as it was
             assert_equal(info["state"]["pubKeyOperator"], mn.pubKeyOperator)
-
-        self.log.info("A registered key is replaced with a signature of the key it replaces")
+        self.log.info("Once the operator has a key, its key of BLS12-381 registers no other")
         mn = self.mninfo[1]
-        replacement = node.bls24("generate")
-        # type17
-        node.protx("update_bls24_key", mn.proTxHash, replacement["secret"], self.bls24_keys[mn.proTxHash]["secret"],
-                   fee_sources[-1])
-        self.bls24_keys[mn.proTxHash] = replacement
-        self.mine_bls24_key_changes([mn])
-        assert_equal(node.protx("info", mn.proTxHash)["state"]["pubKeyOperatorBls24"], replacement["public"])
+        assert_raises_rpc_error(-8, "the operator's keys are set already", self.register_bls24_key, node, mn, fee_sources[0])
 
         self.log.info("Masternodes are given their secret keys")
         for mn in self.mninfo:
@@ -1552,7 +1536,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.generate(node, 6, sync_fun=self.sync_blocks)
         parent = int(node.gobject("submit", "0", 1, proposal_time, proposal["hex"], proposal["collateralHash"]), 16)
         info = node.protx("info", self.mninfo[0].proTxHash)
-        assert info["state"]["pubKeyOperatorBls24"] != ""
+        assert self.bls24_operator_key(node, self.mninfo[0].proTxHash) is not None
         outpoint = COutPoint(int(info["collateralHash"], 16), info["collateralIndex"])
         # A point of the group, so that the pairing is what refuses it
         signature = self.reference().encode(self.reference().sign(0x4242, b"\x11" * 32), SIG_SIZE_BLS24_509)
@@ -1743,7 +1727,7 @@ class Bls24QuorumsTest(DashTestFramework):
         assert not softfork_active(node, "pqai2")
         assert "llmq_test_bls24" not in node.quorum("list")
         for mn in self.mninfo:
-            assert "pubKeyOperatorBls24" not in node.protx("info", mn.proTxHash)["state"]
+            assert self.bls24_operator_key(node, mn.proTxHash) is None
         assert_equal(self.coinbase_payload(node)["version"], 4)
 
         node.reconsiderblock(node.getblockhash(ACTIVATION_HEIGHT - 2))
@@ -1822,7 +1806,7 @@ class Bls24QuorumsTest(DashTestFramework):
         self.sync_blocks()
         restarted = self.nodes[index]
         assert_equal(restarted.getbestblockhash(), tip)
-        assert_equal(restarted.protx("info", self.mninfo[0].proTxHash)["state"]["pubKeyOperatorBls24"],
+        assert_equal(self.bls24_operator_key(restarted, self.mninfo[0].proTxHash),
                      self.bls24_keys[self.mninfo[0].proTxHash]["public"])
         assert_equal(restarted.quorum("list")["llmq_test_bls24"], node.quorum("list")["llmq_test_bls24"])
 

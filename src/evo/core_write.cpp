@@ -3,7 +3,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/dmn_types.h>
 #include <evo/dmnstate.h>
@@ -208,9 +207,6 @@ UniValue CDeterministicMNState::ToJson(MnType nType) const
         obj.pushKV("payoutAddress", EncodeDestination(dest));
     }
     obj.pushKV("pubKeyOperator", OperatorKey().ToString());
-    if (HasBls24OperatorKey()) {
-        obj.pushKV("pubKeyOperatorBls24", pubKeyOperatorBls24.ToString(BLSScheme::Bls24));
-    }
     if (ExtractDestination(scriptOperatorPayout, dest)) {
         obj.pushKV("operatorPayoutAddress", EncodeDestination(dest));
     }
@@ -284,10 +280,6 @@ UniValue CDeterministicMNStateDiff::ToJson(MnType nType) const
     }
     if (fields & Field_pubKeyOperator) {
         obj.pushKV("pubKeyOperator", state.OperatorKey().ToString());
-    }
-    if (fields & Field_pubKeyOperatorBls24) {
-        // A key that was removed is all zeros
-        obj.pushKV("pubKeyOperatorBls24", state.pubKeyOperatorBls24.ToString(BLSScheme::Bls24));
     }
     if (nType == MnType::Evo) {
         if (fields & Field_platformNodeID) {
@@ -439,27 +431,6 @@ UniValue CProUpRegTx::ToJson() const
         ret.pushKV("payoutAddress", EncodeDestination(dest));
     }
     ret.pushKV("pubKeyOperator", OperatorKey().ToString());
-    ret.pushKV("inputsHash", inputsHash.ToString());
-    return ret;
-}
-
-UniValue CProUpBls24Tx::ToJson() const // type17
-{
-    UniValue ret(UniValue::VOBJ);
-    ret.pushKV("version", nVersion);
-    ret.pushKV("proTxHash", proTxHash.ToString());
-    switch (auth) {
-    case Auth::OPERATOR_BLS12_381:
-        ret.pushKV("authorizedBy", "operator");
-        break;
-    case Auth::OPERATOR_BLS24:
-        ret.pushKV("authorizedBy", "operator_bls24");
-        break;
-    case Auth::OWNER:
-        ret.pushKV("authorizedBy", "owner");
-        break;
-    }
-    ret.pushKV("pubKeyOperatorBls24", pubKeyOperatorBls24.ToString(BLSScheme::Bls24));
     ret.pushKV("inputsHash", inputsHash.ToString());
     return ret;
 }

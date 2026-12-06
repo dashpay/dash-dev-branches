@@ -26,6 +26,7 @@ from test_framework.messages import (
     hash256,
     ser_string,
 )
+from test_framework.pqmn import pqai_args
 from test_framework.script_util import key_to_p2pk_script
 from test_framework.test_framework import DashTestFramework, throttled
 from test_framework.util import (
@@ -40,6 +41,8 @@ from test_framework.wallet_util import generate_keypair
 
 V24_HEIGHT = 250
 ACTIVATION_HEIGHT = 360
+# Masternodes register their keys on BLS24-509 as role 4 of their key entries, which pqai brings
+PQAI_HEIGHT = 300
 SWITCH_DELAY = 120  # the default of regtest: no block decides the switch before
 
 LLMQ_TEST = 100
@@ -61,6 +64,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
     def set_test_params(self):
         self.set_asset_locks_test_params([
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
+            pqai_args(PQAI_HEIGHT),
             f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             "-llmqinstantsenddip0024bls24=none",
             # masternodes sign the signal of testdummy on their own; kept shut until the switch
@@ -233,16 +237,14 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         self.generate(node, 1)
         self.bls24_keys = {}
         for mn, address in zip(self.mninfo, addresses):
-            key = node_wallet.bls24("generate")
-            self.bls24_keys[mn.proTxHash] = key
-            node_wallet.protx("update_bls24_key", mn.proTxHash, key["secret"], mn.keyOperator, address)  # type17
+            self.bls24_keys[mn.proTxHash], _ = self.register_bls24_key(node_wallet, mn, address)
         self.sync_mempools()
         self.bump_mocktime(10 * 60 + 1)
         # A node drops a masternode whose key was set, for it to authenticate with that key: the
         # restart below connects them again
         self.generate(node, 1, sync_fun=self.no_op)
         for mn in self.mninfo:
-            assert_equal(node.protx("info", mn.proTxHash)["state"]["pubKeyOperatorBls24"], self.bls24_keys[mn.proTxHash]["public"])
+            assert_equal(self.bls24_operator_key(node, mn.proTxHash), self.bls24_keys[mn.proTxHash]["public"])
         self.restart_all(TESTDUMMY_NEVER)
         for mn in self.mninfo:
             self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")

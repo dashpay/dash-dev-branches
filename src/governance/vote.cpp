@@ -211,7 +211,7 @@ bool CGovernanceVote::CheckSignature(const CBLSPublicKey& pubKey) const
     return valid;
 }
 
-bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey, bool bls24_signing, CDeterministicMNManager* pq_keys) const
+bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey, OperatorKeyRules key_rules, CDeterministicMNManager* pq_keys) const
 {
     const auto max_time{std::chrono::time_point_cast<std::chrono::seconds>(NodeClock::now() + 1h)};
     if (Time() > max_time) {
@@ -241,20 +241,20 @@ bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useV
     // like: with a lattice key in the entry, the key it stands next to signs no vote alone
     const pqmn::CMnState& pq{dmn->pdmnState->pq};
     if (useVotingKey) {
-        if (pq.HasVotingKey()) return CheckLatticeSignature(*dmn, pqmn::Role::VOTING, bls24_signing, pq_keys);
+        if (pq.HasVotingKey()) return CheckLatticeSignature(*dmn, pqmn::Role::VOTING, key_rules, pq_keys);
         return CheckSignature(dmn->pdmnState->keyIDVoting);
     } else {
-        if (pq.HasOperatorKey()) return CheckLatticeSignature(*dmn, pqmn::Role::OPERATOR, bls24_signing, pq_keys);
-        const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(bls24_signing)};
+        if (pq.HasOperatorKey()) return CheckLatticeSignature(*dmn, pqmn::Role::OPERATOR, key_rules, pq_keys);
+        const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(key_rules)};
         return operator_key != nullptr && CheckSignature(*operator_key);
     }
 }
 
-bool CGovernanceVote::CheckLatticeSignature(const CDeterministicMN& dmn, pqmn::Role role, bool bls24_signing,
+bool CGovernanceVote::CheckLatticeSignature(const CDeterministicMN& dmn, pqmn::Role role, OperatorKeyRules key_rules,
                                             CDeterministicMNManager* pq_keys) const
 {
     // The operator signs with its BLS key first: the one it is operated with (on BLS24-509 once it has one)
-    const CBLSPublicKey* const bls_key{role == pqmn::Role::OPERATOR ? dmn.pdmnState->OperatorSigningKey(bls24_signing)
+    const CBLSPublicKey* const bls_key{role == pqmn::Role::OPERATOR ? dmn.pdmnState->OperatorSigningKey(key_rules)
                                                                     : nullptr};
     if (role == pqmn::Role::OPERATOR && bls_key == nullptr) return false;
     const size_t bls_size{bls_key == nullptr ? 0 : bls_key->IsBls24() ? BLS24_SIG_SIZE : BLS_SIG_SIZE};
@@ -304,13 +304,13 @@ bool CGovernanceVote::LacksLatticeKey(const CDeterministicMNList& tip_mn_list, C
            (pq.HasOperatorKey() && pq_keys->GetPqKey(pq.operatorKeyId) == nullptr);
 }
 
-bool CGovernanceVote::IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, bool bls24_signing,
+bool CGovernanceVote::IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, OperatorKeyRules key_rules,
                                               CDeterministicMNManager* pq_keys) const
 {
-    if (nVoteSignal == VOTE_SIGNAL_FUNDING && IsValid(tip_mn_list, /*useVotingKey=*/true, bls24_signing, pq_keys)) {
+    if (nVoteSignal == VOTE_SIGNAL_FUNDING && IsValid(tip_mn_list, /*useVotingKey=*/true, key_rules, pq_keys)) {
         return true;
     }
-    return IsValid(tip_mn_list, /*useVotingKey=*/false, bls24_signing, pq_keys);
+    return IsValid(tip_mn_list, /*useVotingKey=*/false, key_rules, pq_keys);
 }
 
 

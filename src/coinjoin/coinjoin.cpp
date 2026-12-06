@@ -774,7 +774,7 @@ bool CoinJoin::ValidateFinalTxComposition(size_t nTotalInputs, size_t nTotalOutp
 }
 
 CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const CDeterministicMNList& mn_list,
-                                                      bool bls24_signing,
+                                                      OperatorKeyRules key_rules,
                                                       const std::function<bool(const CCoinJoinQueue&)>& is_duplicate)
 {
     if (!IsValidDenomination(dsq.nDenom)) {
@@ -807,7 +807,7 @@ CoinJoin::DSQueueValidation CoinJoin::ValidateDSQueue(CCoinJoinQueue& dsq, const
         dsq.m_protxHash = dmn->proTxHash;
     }
 
-    const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(bls24_signing)};
+    const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(key_rules)};
     // A masternode that has no key that signs for its operator: what it sends is not taken, and its sender may
     // be a block behind
     if (operator_key == nullptr) return {};

@@ -11,9 +11,9 @@
 #include <crypto/sha256.h>
 #include <crypto/sha512.h>
 #include <evo/assetlocktx.h>
-#include <evo/bls24keytx.h> // type17
 #include <evo/cbtx.h>
 #include <evo/dmnstate.h>
+#include <evo/mnauth.h>
 #include <evo/mnhftx.h>
 #include <evo/smldiff.h>
 #include <instantsend/lock.h>
@@ -145,7 +145,7 @@ FUZZ_TARGET(bls24_structures_deserialize, .init = initialize_bls24_structures)
     case 3: CheckStructure<instantsend::InstantSendLock>(bytes); break;
     case 4: CheckStructure<MNHFTxPayload>(bytes); break;
     case 5: CheckStructure<CAssetUnlockPayload>(bytes); break;
-    case 6: CheckStructure<CProUpBls24Tx>(bytes); break; // type17
+    case 6: CheckStructure<CMNAuth>(bytes); break;
     case 7: CheckStructure<llmq::CFinalCommitment>(bytes); break;
     case 8: CheckStructure<llmq::CDKGContribution>(bytes); break;
     case 9: CheckStructure<llmq::CDKGComplaint>(bytes); break;

@@ -10,6 +10,7 @@
 
 
 #include <netaddress.h>
+#include <evo/types.h>
 #include <primitives/transaction.h>
 #include <threadsafety.h>
 #include <validationinterface.h>
@@ -80,11 +81,12 @@ public:
     [[nodiscard]] CBLSPublicKey GetPubKey(bool bls24) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
     //! As the operator, where the signature travels as bytes: with the key on BLS24-509 if it is
     //! the one registered for this masternode, else with the key of BLS12-381 in the basic scheme
-    [[nodiscard]] std::vector<uint8_t> SignBasic(const uint256& hash) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    [[nodiscard]] std::vector<uint8_t> SignBasic(const uint256& hash, OperatorKeyRules key_rules) const
+        EXCLUSIVE_LOCKS_REQUIRED(!cs);
     //! Whether this masternode has a key that signs for its operator (CDeterministicMNState::OperatorSigningKey):
-    //! where the quorums on BLS24-509 sign (bls24_signing) only its registered key on that curve does. Without one
+    //! where the quorums on BLS24-509 sign (key_rules) only its registered key on that curve does. Without one
     //! it signs nothing as its operator: no CoinJoin queue, no trigger, no vote
-    [[nodiscard]] bool SignsForOperator(bool bls24_signing) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
+    [[nodiscard]] bool SignsForOperator(OperatorKeyRules key_rules) const EXCLUSIVE_LOCKS_REQUIRED(!cs);
 
     void SetPqOperatorKey(pqmn::CSecretKey key);
     /** The signature of the operator's lattice key over `message`, if the list at the chain tip

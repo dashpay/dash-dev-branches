@@ -9,7 +9,6 @@
 #include <consensus/tx_verify.h>
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
-#include <evo/bls24keytx.h> // type17
 #include <evo/deterministicmns.h>
 #include <evo/evochainstate.h>
 #include <evo/netinfo.h>
@@ -57,7 +56,6 @@ using interfaces::ProviderPlatformEndpoints;
 using interfaces::ProviderPqUpdateRequest;
 using interfaces::ProviderRegistrationRequest;
 using interfaces::ProviderRevokeRequest;
-using interfaces::ProviderUpdateBls24KeyRequest;
 using interfaces::ProviderTxError;
 using interfaces::ProviderTxErrorCode;
 using interfaces::ProviderTxResult;
@@ -124,6 +122,8 @@ bool IPv4OptionalActive(node::NodeContext& node)
 
 struct ChainSnapshot {
     uint16_t provider_tx_version{0};
+    //! Which of an operator's keys signs in the next block
+    OperatorKeyRules key_rules;
     CDeterministicMNCPtr dmn;
     std::optional<Coin> collateral_coin;
 };
@@ -137,6 +137,7 @@ ChainSnapshot SnapshotChain(node::NodeContext& node, std::optional<uint256> pro_
 
     ChainSnapshot snapshot;
     snapshot.provider_tx_version = DeploymentToProtxVersion(chainman.ActiveChain().Tip(), chainman, basic_override);
+    snapshot.key_rules = chainman.OperatorKeyRulesAtTip();
     if (pro_tx_hash) snapshot.dmn = chainman.ActiveEvo().dmnman->GetListAtChainTip().GetMN(*pro_tx_hash);
     if (collateral_outpoint) {
         Coin coin;
@@ -371,12 +372,19 @@ void SignPayload(const CMutableTransaction& tx, Payload& payload, const CBLSSecr
     }
 }
 
-//! A masternode with an operator key on BLS24-509 is operated with it: the fee is for a payload
+//! A masternode with an operator key on BLS24-509 is operated with it once pqai2 is active: the fee is for a payload
 //! with a signature of that size.
-std::optional<ProviderTxError> CheckOperatorKey(const CBLSSecretKey& key, const CDeterministicMNState& mn_state)
+std::optional<ProviderTxError> CheckOperatorKey(const CBLSSecretKey& key, const CDeterministicMNState& mn_state,
+                                                OperatorKeyRules key_rules)
 {
-    if (mn_state.HasBls24OperatorKey()) {
-        if (!key.IsBls24() || key.GetPublicKey() != mn_state.pubKeyOperatorBls24.Get()) {
+    const CBLSPublicKey* const signing_key{mn_state.OperatorSigningKey(key_rules)};
+    if (signing_key == nullptr) {
+        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
+                     "the masternode has no operator key on BLS24-509, and the quorums on that curve sign: it has no "
+                     "operator signature");
+    }
+    if (signing_key->IsBls24()) {
+        if (!key.IsBls24() || key.GetPublicKey() != *signing_key) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                          "the masternode has an operator key on BLS24-509: operatorKey must be its secret key");
         }
@@ -1094,7 +1102,7 @@ ProviderTxResult<ProviderTxSubmission> UpdateService(node::NodeContext& node, Wa
                      strprintf("masternode with proTxHash %s is not a %s", request.pro_tx_hash.ToString(),
                                GetMnType(request.type).description));
     }
-    if (auto error{CheckOperatorKey(request.operator_key, *dmn->pdmnState)}) return *error;
+    if (auto error{CheckOperatorKey(request.operator_key, *dmn->pdmnState, chain_snapshot.key_rules)}) return *error;
 
     CProUpServTx payload;
     payload.fSigBls24 = request.operator_key.IsBls24();
@@ -1257,7 +1265,7 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
         return Error(ProviderTxErrorCode::INVALID_PARAMETER,
                      strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
     }
-    if (auto error{CheckOperatorKey(request.operator_key, *dmn->pdmnState)}) return *error;
+    if (auto error{CheckOperatorKey(request.operator_key, *dmn->pdmnState, chain_snapshot.key_rules)}) return *error;
 
     CProUpRevTx payload;
     payload.fSigBls24 = request.operator_key.IsBls24();
@@ -1288,83 +1296,6 @@ ProviderTxResult<ProviderTxSubmission> Revoke(node::NodeContext& node, Wallet& w
     SignPayload(tx, payload, request.operator_key);
     if (pq.HasOperatorKey()) {
         if (auto error{SignPqAuth(payload, payload.proTxHash, *request.pq_operator_key, payload.pqAuth)}) return *error;
-    }
-    SetTxPayload(tx, payload);
-    return Finish(node, wallet, tx, request.submit);
-}
-
-ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, Wallet& wallet,
-                                                      const ProviderUpdateBls24KeyRequest& request)
-{
-    if (!request.bls24_key.IsValid() || !request.bls24_key.IsBls24()) {
-        return Error(ProviderTxErrorCode::INVALID_PARAMETER, "bls24Key must be a valid secret key of BLS24-509");
-    }
-    if (auto error{CheckDestination(request.fee_source, "fee source")}) return *error;
-
-    const ChainSnapshot chain_snapshot{SnapshotChain(node, request.pro_tx_hash, std::nullopt)};
-    if (auto error{CheckWallet(wallet)}) return *error;
-    const auto& dmn{chain_snapshot.dmn};
-    if (!dmn) {
-        return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                     strprintf("masternode %s not found", request.pro_tx_hash.ToString()));
-    }
-
-    CProUpBls24Tx payload; // type17
-    payload.proTxHash = request.pro_tx_hash;
-    payload.pubKeyOperatorBls24 = request.bls24_key.GetPublicKey();
-    // type17
-    payload.possession = request.bls24_key.ProvePossession(
-        CProUpBls24Tx::PossessionMessage(payload.proTxHash, payload.pubKeyOperatorBls24));
-    if (!request.operator_key.IsValid()) {
-        payload.auth = CProUpBls24Tx::Auth::OWNER; // type17
-        if (dmn->pdmnState->IsShared()) {
-            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                         "a shared masternode has no owner key: authorise with an operator key");
-        }
-    } else if (request.operator_key.IsBls24()) {
-        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS24; // type17
-        if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperatorBls24.Get()) {
-            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                         "the operator key does not belong to the registered public key on BLS24-509");
-        }
-    } else {
-        payload.auth = CProUpBls24Tx::Auth::OPERATOR_BLS12_381; // type17
-        if (request.operator_key.GetPublicKey() != dmn->pdmnState->pubKeyOperator.Get()) {
-            return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                         "the operator key does not belong to the registered public key");
-        }
-        if (auto error{RequireV19ForOperatorSignature(chain_snapshot)}) return *error;
-    }
-
-    CTxDestination fund_destination;
-    if (auto error{ResolveFeeSource(request.fee_source, dmn->pdmnState->scriptOperatorPayout, *dmn->pdmnState,
-                                    "No payout or fee source addresses found, can't set the key", fund_destination)}) {
-        return *error;
-    }
-
-    if (payload.auth == CProUpBls24Tx::Auth::OWNER && // type17
-        !wallet.isSpendable(GetScriptForDestination(PKHash{dmn->pdmnState->keyIDOwner}))) {
-        return Error(ProviderTxErrorCode::CONSENSUS_REJECTED,
-                     strprintf("Private key for owner address %s not found in your wallet",
-                               EncodeDestination(PKHash{dmn->pdmnState->keyIDOwner})));
-    }
-
-    CMutableTransaction tx;
-    tx.nVersion = 3;
-    tx.nType = TRANSACTION_PROVIDER_UPDATE_BLS24_KEY; // type17
-    // The fee is for the transaction with its signature
-    payload.vchSig.resize(payload.auth == CProUpBls24Tx::Auth::OWNER // type17
-                              ? size_t{CPubKey::COMPACT_SIGNATURE_SIZE}
-                              : CBLSSignature::SizeFor(BLSSchemeOf(request.operator_key.GetCurve())));
-    auto funded_result{Fund(wallet, std::move(tx), payload, fund_destination)};
-    if (const auto* error{std::get_if<ProviderTxError>(&funded_result)}) return *error;
-    tx = std::get<CMutableTransaction>(std::move(funded_result));
-    if (payload.auth == CProUpBls24Tx::Auth::OWNER) { // type17
-        if (auto error{SignPayload(tx, payload, dmn->pdmnState->keyIDOwner, wallet)}) return *error;
-    } else {
-        UpdateInputsHash(tx, payload);
-        payload.vchSig = request.operator_key.Sign(::SerializeSigHash(payload))
-                             .ToByteVector(BLSSchemeOf(request.operator_key.GetCurve()));
     }
     SetTxPayload(tx, payload);
     return Finish(node, wallet, tx, request.submit);

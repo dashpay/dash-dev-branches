@@ -6,6 +6,7 @@
 #define BITCOIN_EVO_DMNSTATE_H
 
 #include <bls/bls.h>
+#include <bls/bls24_enabled.h>
 #include <crypto/sha256.h>
 #include <evo/netinfo.h>
 #include <evo/providertx.h>
@@ -13,6 +14,7 @@
 #include <netaddress.h>
 #include <pubkey.h>
 #include <script/script.h>
+#include <sync.h>
 #include <util/check.h>
 #include <util/helpers.h>
 
@@ -31,6 +33,32 @@ class CFinalCommitment;
 } // namespace llmq
 
 class UniValue;
+
+/** The operator's key on BLS24-509 of a masternode state, decoded from the bytes of role 4 the first time it is
+ *  asked for. A copy of the state shares what was decoded, and a state whose bytes change decodes them again. */
+class Bls24OperatorKeyCache
+{
+    mutable Mutex m_mutex;
+    mutable std::shared_ptr<const std::pair<std::vector<uint8_t>, CBLSPublicKey>> m_decoded GUARDED_BY(m_mutex);
+
+public:
+    Bls24OperatorKeyCache() = default;
+    Bls24OperatorKeyCache(const Bls24OperatorKeyCache& other) EXCLUSIVE_LOCKS_REQUIRED(!other.m_mutex) :
+        m_decoded{WITH_LOCK(other.m_mutex, return other.m_decoded)}
+    {
+    }
+    Bls24OperatorKeyCache& operator=(const Bls24OperatorKeyCache& other)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_mutex, !other.m_mutex)
+    {
+        if (this != &other) {
+            auto decoded{WITH_LOCK(other.m_mutex, return other.m_decoded)};
+            LOCK(m_mutex);
+            m_decoded = std::move(decoded);
+        }
+        return *this;
+    }
+    [[nodiscard]] const CBLSPublicKey& Get(const std::vector<uint8_t>& bytes) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex);
+};
 
 class CDeterministicMNState
 {
@@ -66,27 +94,29 @@ public:
     {
         return {pubKeyOperator, OperatorKeyScheme()};
     }
-    //! The operator's key on BLS24-509, if it registered one. It is what makes the masternode
-    //! eligible for quorums on that curve and is the key it acts with in them.
-    CBLSLazyPublicKey pubKeyOperatorBls24;
-    [[nodiscard]] bool HasBls24OperatorKey() const { return pubKeyOperatorBls24 != CBLSLazyPublicKey(); }
-    [[nodiscard]] BLSEncoded<const CBLSLazyPublicKey> Bls24OperatorKey() const
+    //! The operator's key on BLS24-509 (role 4 of its key entries, pq.bls24OperatorKey), on a network that has
+    //! the curve. It is what makes the masternode eligible for quorums on that curve and is the key it is operated
+    //! with and acts with in them.
+    [[nodiscard]] bool HasBls24OperatorKey() const { return bls24::Enabled() && pq.HasBls24OperatorKey(); }
+    [[nodiscard]] const CBLSPublicKey& Bls24OperatorKey() const
     {
-        return {pubKeyOperatorBls24, BLSScheme::Bls24};
+        Assume(HasBls24OperatorKey());
+        return m_bls24_operator_key.Get(pq.bls24OperatorKey);
     }
-    //! The key that signs for the operator wherever it signs as itself: ProUpServTx, ProUpRevTx, mnauth,
-    //! governance objects and votes, CoinJoin queue and broadcast messages. Its key on BLS24-509 once it has
-    //! registered one; its key on BLS12-381 until then; none for a masternode without a key on BLS24-509 where
-    //! the quorums on that curve sign (bls24_signing): it then has no operator signature.
-    [[nodiscard]] const CBLSPublicKey* OperatorSigningKey(bool bls24_signing) const
+    //! The key that signs for the operator wherever it signs as itself: ProUpServTx, ProUpRevTx, ProUpPqTx, mnauth,
+    //! governance objects and votes, CoinJoin queue and broadcast messages (decision 6b). Once pqai2 is active its key
+    //! on BLS24-509 if it has one, else its key on BLS12-381; none for a masternode without a key on BLS24-509 where
+    //! the quorums on that curve sign: it then has no operator signature. Before pqai2 the key on BLS12-381, whatever
+    //! role 4 holds, as for a node without the curve.
+    [[nodiscard]] const CBLSPublicKey* OperatorSigningKey(OperatorKeyRules rules) const
     {
-        if (HasBls24OperatorKey()) return &pubKeyOperatorBls24.Get();
-        return bls24_signing ? nullptr : &pubKeyOperator.Get();
+        if (rules.bls24_active && HasBls24OperatorKey()) return &Bls24OperatorKey();
+        return rules.bls24_signing ? nullptr : &pubKeyOperator.Get();
     }
     //! The operator key of a quorum's curve
     [[nodiscard]] const CBLSPublicKey& QuorumOperatorKey(bool bls24) const
     {
-        return bls24 ? pubKeyOperatorBls24.Get() : pubKeyOperator.Get();
+        return bls24 ? Bls24OperatorKey() : pubKeyOperator.Get();
     }
     CKeyID keyIDVoting;
     std::shared_ptr<NetInfoInterface> netInfo{nullptr};
@@ -106,6 +136,11 @@ public:
     //! the masternode's owner and voter, and authorise nothing once the lattice key is set.
     pqmn::CMnState pq;
 
+private:
+    //! What Bls24OperatorKey() decoded of pq.bls24OperatorKey
+    Bls24OperatorKeyCache m_bls24_operator_key;
+
+public:
     //! Set in the stored nVersion of a state whose `pq` is not null, which then follows the
     //! other fields. A state without it is stored as it always was.
     static constexpr int PQMN_STATE_FLAG{1 << 18};
@@ -140,17 +175,12 @@ public:
     template <typename Stream>
     CDeterministicMNState(deserialize_type, Stream& s) { s >> *this; }
 
-    //! Set in the stored version of a state that has a key on BLS24-509, which then follows the
-    //! other fields. A state without one is stored as it always was.
-    static constexpr int BLS24_KEY_FLAG{1 << 16};
-
     SERIALIZE_METHODS(CDeterministicMNState, obj)
     {
         int stored_version{0};
-        SER_WRITE(obj, stored_version = obj.nVersion | (obj.pq.IsNull() ? 0 : PQMN_STATE_FLAG) |
-                                        (obj.HasBls24OperatorKey() ? BLS24_KEY_FLAG : 0));
+        SER_WRITE(obj, stored_version = obj.nVersion | (obj.pq.IsNull() ? 0 : PQMN_STATE_FLAG));
         READWRITE(stored_version);
-        SER_READ(obj, obj.nVersion = stored_version & ~(PQMN_STATE_FLAG | BLS24_KEY_FLAG));
+        SER_READ(obj, obj.nVersion = stored_version & ~PQMN_STATE_FLAG);
         READWRITE(
             obj.nRegisteredHeight,
             obj.nLastPaidHeight,
@@ -180,11 +210,6 @@ public:
             obj.platformP2PPort,
             obj.platformHTTPPort);
         }
-        if (stored_version & BLS24_KEY_FLAG) {
-            READWRITE(BLSEncoded(const_cast<CBLSLazyPublicKey&>(obj.pubKeyOperatorBls24), BLSScheme::Bls24));
-        } else {
-            SER_READ(obj, obj.pubKeyOperatorBls24 = CBLSLazyPublicKey());
-        }
         if (stored_version & PQMN_STATE_FLAG) {
             READWRITE(obj.pq);
             if (obj.pq.IsNull()) throw std::ios_base::failure("lattice key flag set without data");
@@ -197,7 +222,6 @@ public:
     {
         nVersion = ProTxVersion::LegacyBLS;
         pubKeyOperator = CBLSLazyPublicKey();
-        pubKeyOperatorBls24 = CBLSLazyPublicKey();
         pq.ClearOperatorKey();
         netInfo = NetInfoInterface::MakeNetInfo(nVersion);
         scriptOperatorPayout = CScript();
@@ -276,7 +300,6 @@ public:
         Field_shares = 0x100000,
         Field_nEarlyPeriodBlocks = 0x200000,
         Field_nEarlyPenalty = 0x400000,
-        Field_pubKeyOperatorBls24 = 0x800000,
         Field_pq = 0x4000000,
     };
 
@@ -314,7 +337,6 @@ private:
         DMN_STATE_MEMBER(platformNodeID),
         DMN_STATE_MEMBER(platformP2PPort),
         DMN_STATE_MEMBER(platformHTTPPort),
-        DMN_STATE_MEMBER(pubKeyOperatorBls24),
         DMN_STATE_MEMBER(pq)
     );
 #undef DMN_STATE_MEMBER
@@ -383,10 +405,6 @@ public:
                 if (obj.fields & member.mask) {
                     READWRITE(NetInfoSerWrapper(const_cast<std::shared_ptr<NetInfoInterface>&>(obj.state.netInfo),
                                                 obj.state.nVersion >= ProTxVersion::ExtAddr));
-                }
-            } else if constexpr (BaseType::mask == Field_pubKeyOperatorBls24) {
-                if (obj.fields & member.mask) {
-                    READWRITE(BLSEncoded(const_cast<CBLSLazyPublicKey&>(obj.state.pubKeyOperatorBls24), BLSScheme::Bls24));
                 }
             } else {
                 if (obj.fields & member.mask) {

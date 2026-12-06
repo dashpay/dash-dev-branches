@@ -431,7 +431,6 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "protx pq_move", 12, "submit" },
     { "protx revoke", 3, "reason" },
     { "protx revoke", 5, "submit" },
-    { "protx update_bls24_key", 5, "submit" }, // type17
     { "protx shared_combine", 2, "signatures" },
     { "protx shared_combine", 3, "submit" },
     { "protx shared_dissolve", 2, "actorIndex" },

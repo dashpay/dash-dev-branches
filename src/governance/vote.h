@@ -7,6 +7,7 @@
 
 #include <bls/bls24_enabled.h>
 #include <hash.h>
+#include <evo/types.h>
 #include <primitives/transaction.h>
 #include <serialize.h>
 #include <uint256.h>
@@ -177,13 +178,13 @@ public:
     /** For a masternode with a lattice key of `role` (voting, operator): the signature of that
      *  key, behind the one of the operator's BLS key (CDeterministicMNState::OperatorSigningKey) for the
      *  operator. The key comes from `pq_keys`; a vote whose key the node does not have is not valid for it. */
-    bool CheckLatticeSignature(const CDeterministicMN& dmn, pqmn::Role role, bool bls24_signing,
+    bool CheckLatticeSignature(const CDeterministicMN& dmn, pqmn::Role role, OperatorKeyRules key_rules,
                                CDeterministicMNManager* pq_keys) const;
-    //! bls24_signing: whether the quorums on BLS24-509 sign the block after tip_mn_list's: a vote by an operator key
+    //! key_rules: of the block after tip_mn_list's (pqai2 active, the quorums on BLS24-509 signing): a vote by an operator key
     //! is then valid only from a masternode with a key on that curve (CDeterministicMNState::OperatorSigningKey).
     //! `pq_keys`: where the lattice keys of masternodes are; without it the vote of a masternode that votes with
     //! one is not valid.
-    bool IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey, bool bls24_signing,
+    bool IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey, OperatorKeyRules key_rules,
                  CDeterministicMNManager* pq_keys = nullptr) const;
     /**
      * Validation for a vote whose parent object is unknown, so the exact key
@@ -193,7 +194,7 @@ public:
      * key for every object type, and a funding vote on a non-proposal will be
      * re-checked against the operator-key requirement when its parent arrives.
      */
-    bool IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, bool bls24_signing,
+    bool IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, OperatorKeyRules key_rules,
                                  CDeterministicMNManager* pq_keys = nullptr) const;
     /** Whether the masternode of this vote has a lattice key that this node does not have (its
      *  chainstate came from a snapshot and the block with the key is not read yet). Such a vote

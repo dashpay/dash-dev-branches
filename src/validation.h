@@ -1255,6 +1255,7 @@ public:
     };
     mutable Bls24Decisions m_bls24_decisions;
     mutable std::atomic<bool> m_bls24_signing_at_tip{false};
+    mutable std::atomic<bool> m_bls24_active_at_tip{false};
     //! False if a record is there and cannot be read. That is a fault of this node's disk and
     //! not an answer: read as "no switch", it would make the node refuse the chain.
     [[nodiscard]] bool LoadBls24Decisions() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
@@ -1389,10 +1390,14 @@ public:
     //! pindexPrev has decided the switch and the block is at or above the height it decided.
     //! Before that they exist but have no role.
     bool IsBls24SigningActive(const CBlockIndex* pindexPrev) const;
-    //! The same for the block after the active chain's tip, as of the last change of the tip: for code that
-    //! checks what an operator signs (CDeterministicMNState::OperatorSigningKey) and does not hold cs_main
-    [[nodiscard]] bool Bls24SigningAtTip() const { return m_bls24_signing_at_tip.load(); }
-    void NoteBls24SigningAtTip(const CBlockIndex* tip) const { m_bls24_signing_at_tip = IsBls24SigningActive(tip); }
+    //! Which of an operator's keys signs in the block after the active chain's tip (whether pqai2 is active for it,
+    //! and whether the quorums on BLS24-509 sign), as of the last change of the tip: for code that checks or makes
+    //! what an operator signs (CDeterministicMNState::OperatorSigningKey) and does not hold cs_main
+    [[nodiscard]] OperatorKeyRules OperatorKeyRulesAtTip() const
+    {
+        return {.bls24_active = m_bls24_active_at_tip.load(), .bls24_signing = m_bls24_signing_at_tip.load()};
+    }
+    void NoteBls24SigningAtTip(const CBlockIndex* tip) const;
     //! The same for a block at the given height on the chain of `known`, which may be an ancestor of
     //! that block or a descendant. A chain decides the switch nBls24SwitchWindow blocks ahead, so
     //! the answer is exact for a height up to that many blocks above `known`.

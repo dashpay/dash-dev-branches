@@ -64,7 +64,7 @@ struct SpecialTxRules {
     //! Scheme for operator signatures in provider transactions. Commitment signatures are derived
     //! by the quorum block processor from BLSSchemeAfter.
     BLSScheme bls_scheme{BLSScheme::Basic};
-    //! The pqai2 deployment is active: masternodes may register operator keys on BLS24-509
+    //! The pqai2 deployment is active: a masternode with an operator key on BLS24-509 is operated with it
     bool bls24{false};
     //! The quorums on BLS24-509 sign: BLS12-381 is no longer relied on
     bool bls24_signing{false};
@@ -340,13 +340,6 @@ bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
 bool CheckProDisTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                    const Consensus::Params& consensus_params, bool is_v24_active, TxValidationState& state,
                    bool check_sigs);
-class CDeterministicMNState;
-class CProUpBls24Tx; // type17
-/** Whether the signature of a ProUpBls24Tx is that of who it names, for a masternode in the given // type17
- *  state. Sets the reason in state when it is not. */
-// type17
-bool CheckProUpBls24TxAuth(const CProUpBls24Tx& ptx, const CDeterministicMNState& mn_state, const SpecialTxRules& rules,
-                           TxValidationState& state, bool check_sigs = true);
 bool CheckProUpShareTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                        CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, bool is_v24_active,
                        TxValidationState& state, bool check_sigs);

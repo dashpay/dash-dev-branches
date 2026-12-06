@@ -1419,59 +1419,6 @@ static RPCHelpMan protx_revoke()
     };
 }
 
-static RPCHelpMan protx_update_bls24_key() // type17
-{
-    return RPCHelpMan{
-        "protx update_bls24_key", // type17
-        // type17
-        "\nCreates and sends a ProUpBls24Tx to the network. This sets the masternode's operator key on BLS24-509,\n"
-        "which it needs to be a member of the quorums on that curve. The masternode itself is given the same key\n"
-        "with -masternodebls24privkey. Valid once pqai2 is active.\n" +
-            HELP_REQUIRING_PASSPHRASE,
-        {
-            GetRpcArg("proTxHash"),
-            {"bls24Key", RPCArg::Type::STR_HEX, RPCArg::Optional::NO,
-             "The secret key on BLS24-509 to set as the operator key (\"bls24 generate\" makes one)."},
-            {"operatorKey", RPCArg::Type::STR, RPCArg::Default{""},
-             "The operator secret key that authorises it: the one on BLS12-381 (only until the quorums on BLS24-509 "
-             "have taken over signing), or the one on BLS24-509 that is replaced. If empty, the owner key authorises "
-             "it and must be in this wallet."},
-            GetRpcArg("feeSourceAddress"),
-            GetRpcArg("submit"),
-        },
-        {
-            RPCResult{"if \"submit\" is not set or set to true", RPCResult::Type::STR_HEX, "txid", "The transaction id"},
-            RPCResult{"if \"submit\" is set to false", RPCResult::Type::STR_HEX, "hex",
-                      "The serialized signed ProTx in hex format"},
-        },
-        RPCExamples{HelpExampleCli("protx",
-                                   // type17
-                                   "update_bls24_key \"0123456701234567012345670123456701234567012345670123456701234567\" "
-                                   "\"<bls24 secret>\" \"072f36a77261cdd5d64c32d97bac417540eddca1d5612f416feb07ff75a8e240\"")},
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue {
-            NodeContext& node{EnsureAnyNodeContext(request.context)};
-            std::shared_ptr<CWallet> const pwallet{GetWalletForJSONRPCRequest(request)};
-            if (!pwallet) return UniValue::VNULL;
-            EnsureWalletIsUnlocked(*pwallet);
-
-            interfaces::ProviderUpdateBls24KeyRequest typed_request;
-            typed_request.pro_tx_hash = ParseHashV(request.params[0], "proTxHash");
-            typed_request.bls24_key = ParseBls24SecretKey(request.params[1].get_str(), "bls24Key");
-            if (!request.params[2].isNull() && !request.params[2].get_str().empty()) {
-                const std::string operator_key{request.params[2].get_str()};
-                typed_request.operator_key = ParseOperatorSecretKey(operator_key, "operatorKey");
-            }
-            typed_request.fee_source = ParseFeeSource(request.params[3]);
-            if (!request.params[4].isNull()) {
-                typed_request.submit = ParseBoolV(request.params[4], "submit");
-            }
-
-            auto wallet_interface{MakeWalletInterface(node, pwallet)};
-            return SubmissionToString(UnwrapOrThrow(evo::provider::UpdateBls24Key(node, *wallet_interface, typed_request)));
-        },
-    };
-}
-
 static RPCHelpMan protx_shared_sign()
 {
     return RPCHelpMan{"protx shared_sign",
@@ -3376,7 +3323,6 @@ static RPCHelpMan protx_help()
         "  update_registrar         - Create and send ProUpRegTx to network\n"
         "  update_registrar_legacy  - (DEPRECATED) Create ProUpRegTx by parsing BLS using the legacy scheme, then send it to network\n"
         "  revoke                   - Create and send ProUpRevTx to network\n"
-        "  update_bls24_key         - Create and send ProUpBls24Tx to network (operator key on BLS24-509)\n" // type17
         "  shared_register_prepare         - Create an unsigned shared masternode ProTx\n"
         "  shared_register_prepare_evo     - Create an unsigned shared masternode ProTx for an EvoNode\n"
         "  shared_sign                     - Sign a shared masternode transaction with this wallet's share owner keys\n"
@@ -3667,7 +3613,6 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_register_submit},
         {"evo", &protx_update_registrar},
         {"evo", &protx_revoke},
-        {"evo", &protx_update_bls24_key}, // type17
         {"evo", &protx_shared_register_prepare},
         {"evo", &protx_shared_register_prepare_evo},
         {"evo", &protx_shared_sign},
