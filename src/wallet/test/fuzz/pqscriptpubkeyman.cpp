@@ -44,6 +44,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     CWallet wallet{g_setup->m_node.chain.get(), "", CreateMockableWalletDatabase()};
     PQScriptPubKeyMan man{wallet, wallet.cs_wallet,
                           [](SecureVector&) { return false; },
+                          [] { return false; },
                           /*coin_type=*/1, /*keypool_size=*/2};
 
     LIMITED_WHILE(provider.ConsumeBool(), 30)

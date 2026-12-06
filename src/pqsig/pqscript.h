@@ -15,8 +15,6 @@
 #include <optional>
 #include <vector>
 
-class CTxIn;
-
 /** Building and reading the script trees of post-quantum outputs. */
 namespace pqsig {
 
@@ -58,13 +56,6 @@ struct ScriptTree {
 std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scripts);
 
 CScript ScriptForMerkleRoot(const uint256& root);
-
-/**
- * Whether the scriptSig of an input ends the way a spend of a post-quantum output does: its
- * last element has the size and version of a control block. Says nothing about what the input
- * spends; a cheap test for what is worth a closer look.
- */
-bool HasPQSpendShape(const CTxIn& txin);
 
 } // namespace pqsig
 

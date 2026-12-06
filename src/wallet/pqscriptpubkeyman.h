@@ -123,6 +123,8 @@ class PQScriptPubKeyMan : public ScriptPubKeyMan
 public:
     /** Gives the 64 bytes of the BIP39 seed, or false while the wallet is locked or if it holds no mnemonic. */
     using SeedFn = std::function<bool(SecureVector&)>;
+    /** Whether the wallet holds the words of the seed SeedFn gives, which a locked wallet can tell too. */
+    using HoldsSeedFn = std::function<bool()>;
     /**
      * Shows take the BIP39 seed of each descriptor of the wallet that holds its words, whether
      * the descriptor is active or not, until take says that it is the one. False if none was.
@@ -130,7 +132,8 @@ public:
     using SeedSearchFn = std::function<bool(const std::function<bool(const SecureVector&)>& take)>;
     using KeyId = std::pair<PQAddressType, uint32_t>;
 
-    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, uint32_t coin_type, unsigned int keypool_size);
+    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, HoldsSeedFn holds_seed, uint32_t coin_type,
+                      unsigned int keypool_size);
 
     /**
      * The seed of the keys this wallet has is the one its records name, wherever in the wallet
@@ -228,6 +231,7 @@ private:
 
     RecursiveMutex& m_wallet_mutex;
     const SeedFn m_seed;
+    const HoldsSeedFn m_holds_seed;
     SeedSearchFn m_seed_search;
     //! The master node of the hardened tree of the seed the records name, or of the active
     //! seed for a wallet without records

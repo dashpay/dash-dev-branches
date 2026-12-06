@@ -4636,6 +4636,21 @@ PlatformKeyStatus CWallet::GetMnemonicSeed(SecureVector& seed) const
     return result;
 }
 
+bool CWallet::HoldsMnemonicSeed() const
+{
+    AssertLockHeld(cs_wallet);
+    const ScriptPubKeyMan* source{nullptr};
+    if (GetPlatformKeySource(source) != PlatformKeyStatus::SUCCESS) return false;
+    std::vector<unsigned char> root_id;
+    source->GetPlatformKeySource(root_id);
+    // Of the same root key as GetMnemonicSeed() takes the words from
+    const auto spk_mans{GetAllScriptPubKeyMans()};
+    return std::any_of(spk_mans.begin(), spk_mans.end(), [&](const ScriptPubKeyMan* spk_man) {
+        std::vector<unsigned char> candidate_id;
+        return spk_man->GetPlatformKeySource(candidate_id) == PlatformKeyStatus::SUCCESS && candidate_id == root_id && spk_man->HoldsMnemonic();
+    });
+}
+
 PlatformKeyStatus CWallet::DerivePlatformKey(const PlatformKeyRequest& request, platformkeys::ExtKey256& out) const
 {
     AssertLockHeld(cs_wallet);
@@ -5318,7 +5333,11 @@ PQScriptPubKeyMan* CWallet::SetupPQScriptPubKeyMan()
         return GetMnemonicSeed(out) == PlatformKeyStatus::SUCCESS;
     };
     const int64_t keypool{std::clamp<int64_t>(gArgs.GetIntArg("-pqkeypool", DEFAULT_PQ_KEYPOOL_SIZE), 1, 1000)};
-    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, static_cast<uint32_t>(Params().ExtCoinType()),
+    const auto holds_seed = [this] {
+        LOCK(cs_wallet);
+        return HoldsMnemonicSeed();
+    };
+    m_pq_spk_man = std::make_unique<PQScriptPubKeyMan>(*this, cs_wallet, seed, holds_seed, static_cast<uint32_t>(Params().ExtCoinType()),
                                                        static_cast<unsigned int>(keypool));
     // The keys a wallet has are of the seed its records name, which need not be the active one
     // any more: importdescriptors can make the descriptors of another seed the active ones, and
@@ -5374,7 +5393,13 @@ void CWallet::RefreshPQChainState()
 bool CWallet::WantsPQChange() const
 {
     AssertLockHeld(cs_wallet);
-    return m_pq_chain_state.active && (m_pq_chain_state.retirement_scheduled || gArgs.GetBoolArg("-pqchange", false));
+    if (!m_pq_chain_state.active || !(m_pq_chain_state.retirement_scheduled || gArgs.GetBoolArg("-pqchange", false))) return false;
+    // Not where no post-quantum address can be made: told without reading the seed, which this
+    // is asked for every payment
+    const PQScriptPubKeyMan* const man{PeekPQScriptPubKeyMan()};
+    // (what CannotSignReason found holds until the wallet's seeds or its lock change)
+    if (man != nullptr && man->RecordedSchemeNumber()) return !man->CannotSignReason();
+    return HoldsMnemonicSeed();
 }
 
 void CWallet::ConnectScriptPubKeyManNotifiers()

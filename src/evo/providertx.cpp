@@ -13,6 +13,7 @@
 #include <consensus/validation.h>
 #include <deploymentstatus.h>
 #include <hash.h>
+#include <script/solver.h>
 #include <tinyformat.h>
 
 #include <algorithm>
@@ -23,11 +24,12 @@ static bool IsValidLegacyPayoutScript(const CScript& script)
     return script.IsPayToPublicKeyHash() || script.IsPayToScriptHash();
 }
 
-/** An owner payout may also be a post-quantum output. Whether the chain allows one yet depends on
- *  its height, which the callers that know it check with HasPostQuantumPayout(). */
+/** An owner payout may also be a post-quantum output on a chain that knows them. Whether the chain
+ *  allows one yet depends on its height, which the callers that know it check with
+ *  HasPostQuantumPayout(). */
 static bool IsValidPayoutScript(const CScript& script)
 {
-    return IsValidLegacyPayoutScript(script) || script.IsPayToMerkleRoot();
+    return IsValidLegacyPayoutScript(script) || (script.IsPayToMerkleRoot() && ArePQOutputsKnown());
 }
 
 bool HasPostQuantumPayout(const MasternodePayoutShares& payouts)

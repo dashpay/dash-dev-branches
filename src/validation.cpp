@@ -95,6 +95,7 @@
 #include <optional>
 #include <ranges>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -353,7 +354,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /** What of the post-quantum rules applies to the block built on pindexPrev, as one value to compare. */
-static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+static std::tuple<unsigned int, bool, std::optional<int>> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
@@ -503,8 +504,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
     // The transactions of the disconnected blocks are back in the mempool or gone, so every
-    // input of a mempool transaction can be found again.
-    if (m_pq_rules_changed) UpdateMempoolForPQRules();
+    // input of a mempool transaction can be found again. With ECDSA retired a lock may bind again
+    // where the rules stay: the cycle of its quorum may be in one branch only.
+    if (m_pq_rules_changed || GetPQRetirementState(m_chain.Tip(), m_chainman).ecdsa_retired) UpdateMempoolForPQRules();
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
 }
@@ -1772,6 +1774,19 @@ static bool ISLockBindsUnder(const uint256& cycle_hash, const CBlockIndex* pinde
     return pqsig::LockBinds(state, in_chain ? std::optional{cycle->nHeight} : std::nullopt, chainman.GetConsensus());
 }
 
+PQOutputsState GetPQOutputsState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+{
+    AssertLockHeld(::cs_main);
+    try {
+        return GetPQRetirementState(pindexPrev, chainman).pq_active ? PQOutputsState::ACTIVE : PQOutputsState::INACTIVE;
+    } catch (const evo::LocalStateError&) {
+        // (what a snapshot chain state lacks: no std::exception)
+        return PQOutputsState::UNKNOWN;
+    } catch (const EvoDbMissingStateError&) {
+        return PQOutputsState::UNKNOWN;
+    }
+}
+
 bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     AssertLockHeld(::cs_main);
@@ -2556,11 +2571,14 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Chainst
 
 /** The consensus script flags of the block that would follow tip, which differ from tip's own
  *  at the heights where post-quantum outputs activate and where ECDSA is retired. */
-static std::pair<unsigned int, bool> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+static std::tuple<unsigned int, bool, std::optional<int>> PQRulesAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
     AssertLockHeld(::cs_main);
-    if (pindexPrev == nullptr) return {SCRIPT_VERIFY_NONE, false};
-    return {pqsig::ScriptFlagsFor(GetPQRetirementState(pindexPrev, chainman)), GetSpecialTxRules(pindexPrev, chainman).pq_mn_payouts};
+    if (pindexPrev == nullptr) return {SCRIPT_VERIFY_NONE, false, std::nullopt};
+    const pqsig::RetirementState state{GetPQRetirementState(pindexPrev, chainman)};
+    // (the retirement height decides which locks bind once ECDSA is retired)
+    return {pqsig::ScriptFlagsFor(state), GetSpecialTxRules(pindexPrev, chainman).pq_mn_payouts,
+            state.ecdsa_retired ? state.retirement_height : std::nullopt};
 }
 
 static unsigned int GetNextBlockScriptFlags(const CBlockIndex* tip, const ChainstateManager& chainman)
@@ -3793,8 +3811,9 @@ void Chainstate::UpdateMempoolForPQRules()
 
     // The post-quantum rules of the next block differ from those the mempool was filled under:
     // post-quantum outputs activate, ECDSA is retired, masternode scripts may become
-    // post-quantum, or a reorganisation undoes one of these. What each transaction has to do
-    // with those rules was recorded when it was accepted, so no script runs here.
+    // post-quantum, or a reorganisation undoes one of these or, with ECDSA retired, changes
+    // which locks bind. What each transaction has to do with those rules was recorded when it
+    // was accepted, so no script runs here.
     //
     //  - With ECDSA retired, an input that rests on ECDSA alone is invalid.
     //  - Without post-quantum outputs, spending one follows other rules and creating one is
@@ -3802,6 +3821,9 @@ void Chainstate::UpdateMempoolForPQRules()
     //    output is accepted before the activation, as it cannot leave a clean stack.
     //  - Provider transactions are judged by rules that name these states, and with ECDSA
     //    retired an asset unlock is invalid.
+    //  - A lock that bound nothing when a transaction that conflicts with it was accepted may
+    //    bind the next block (ISLockBindsBlockAfter): below the retirement, with an earlier one,
+    //    or where the cycle of its quorum is in this branch only.
     //
     // This runs once the mempool is consistent with the tip again.
     m_pq_rules_changed = false;
@@ -3809,7 +3831,12 @@ void Chainstate::UpdateMempoolForPQRules()
     const pqsig::RetirementState pq_state{GetPQRetirementState(tip, m_chainman)};
     const SpecialTxRules special_tx_rules{GetSpecialTxRules(tip, m_chainman)};
 
+    const auto disregard_lock{[&](const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        return !ISLockBindsUnder(islock.cycleHash, tip, m_chainman, pq_state);
+    }};
+
     std::vector<CTransactionRef> rejected;
+    std::vector<CTransactionRef> conflicting;
     for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
         const CTransaction& tx{entry.GetTx()};
         bool reject{PQRulesRefuse(tx, entry.GetPQFacts(), pq_state)};
@@ -3821,14 +3848,25 @@ void Chainstate::UpdateMempoolForPQRules()
             TxValidationState tx_state;
             reject = !m_special_tx.CheckSpecialTx(tx, tip, special_tx_rules, CoinsTip(), /*check_sigs=*/false, tx_state);
         }
-        if (reject) rejected.push_back(entry.GetSharedTx());
+        if (reject) {
+            rejected.push_back(entry.GetSharedTx());
+        } else if (m_isman && m_isman->ConflictingISLockIfAny(tx, disregard_lock)) {
+            conflicting.push_back(entry.GetSharedTx());
+        }
     }
     for (const CTransactionRef& tx : rejected) {
         m_mempool->removeRecursive(*tx, MemPoolRemovalReason::PQ_RULES);
     }
+    for (const CTransactionRef& tx : conflicting) {
+        m_mempool->removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+    }
     if (!rejected.empty()) {
         LogPrintf("Removed %u transactions from the mempool that the post-quantum rules of height %d do not allow\n",
                   rejected.size(), m_chain.Height() + 1);
+    }
+    if (!conflicting.empty()) {
+        LogPrintf("Removed %u transactions from the mempool that conflict with a lock that binds height %d\n",
+                  conflicting.size(), m_chain.Height() + 1);
     }
 }
 
@@ -7041,10 +7079,17 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
         // The retirement of ECDSA follows from marks that are made when blocks are connected.
         // A snapshot does not carry them, so a chain state built from one would not know of a
         // tripwire proof below its base. (Asked once the deployment state at the base can be
-        // read from the seeded section.)
-        LOCK(::cs_main);
-        if (GetPQRetirementState(snapshot_start_block, *this).pq_active) {
+        // read from the seeded section.) Where that state cannot be read, the outputs may be
+        // active: refused as well.
+        AssertLockHeld(::cs_main);
+        switch (GetPQOutputsState(snapshot_start_block, *this)) {
+        case PQOutputsState::INACTIVE:
+            break;
+        case PQOutputsState::ACTIVE:
             LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
+            return false;
+        case PQOutputsState::UNKNOWN:
+            LogPrintf("[snapshot] refusing a snapshot: whether post-quantum outputs are active at its base cannot be read, and if they are it does not carry the state of the post-quantum tripwire\n");
             return false;
         }
     }

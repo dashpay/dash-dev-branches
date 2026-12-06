@@ -92,8 +92,9 @@ public:
     bool GetKey(const CKeyID& keyid, CKey& key) const override { return m_with_secrets && m_man.GetEcdsaKey(keyid, key); }
 };
 
-PQScriptPubKeyMan::PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, uint32_t coin_type, unsigned int keypool_size)
-    : ScriptPubKeyMan{storage}, m_wallet_mutex{wallet_mutex}, m_seed{std::move(seed)}, m_coin_type{coin_type},
+PQScriptPubKeyMan::PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, HoldsSeedFn holds_seed, uint32_t coin_type,
+                                     unsigned int keypool_size)
+    : ScriptPubKeyMan{storage}, m_wallet_mutex{wallet_mutex}, m_seed{std::move(seed)}, m_holds_seed{std::move(holds_seed)}, m_coin_type{coin_type},
       m_keypool_size{keypool_size}
 {
 }
@@ -282,6 +283,11 @@ bool PQScriptPubKeyMan::MayMakeAddresses(bilingual_str& error) const
     LOCK(m_wallet_mutex);
     if (KeyScheme() != PQ_KEY_SCHEME_CURRENT) {
         error = strprintf(_("The post-quantum addresses of this wallet were made by a derivation scheme (%u) that this version does not derive by: use the version that made them"), m_meta->scheme);
+        return false;
+    }
+    // A wallet without records makes its first key from the seed of its mnemonic
+    if (!m_meta && !m_holds_seed()) {
+        error = _("Post-quantum addresses derive from the wallet's mnemonic, and this wallet holds none: they need a wallet made with a mnemonic");
         return false;
     }
     // Not when the wallet does not hold the seed its records name: what is ready cannot be
@@ -747,9 +753,7 @@ std::vector<std::string> PQScriptPubKeyMan::Warnings() const
 {
     LOCK(m_wallet_mutex);
     std::vector<std::string> out;
-    if (m_meta) {
-        if (bilingual_str why; !MayMakeAddresses(why)) out.push_back(why.original);
-    }
+    if (bilingual_str why; !MayMakeAddresses(why)) out.push_back(why.original);
     return out;
 }
 
