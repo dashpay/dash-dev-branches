@@ -7047,7 +7047,7 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
         // A snapshot does not carry them, so a chain state built from one would not know of a
         // tripwire proof below its base. (Asked once the deployment state at the base can be
         // read from the seeded section.)
-        LOCK(::cs_main);
+        AssertLockHeld(::cs_main);
         if (GetPQRetirementState(snapshot_start_block, *this).pq_active) {
             LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
             return false;
