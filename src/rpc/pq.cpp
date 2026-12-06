@@ -32,7 +32,6 @@ UniValue PQRetirementToJSON(const CBlockIndex* pindexPrev, const ChainstateManag
     obj.pushKV("active", state.pq_active);
     obj.pushKV("grace", chainman.GetConsensus().nPQRetirementGrace);
     if (state.tripwire_height) obj.pushKV("tripwire_height", *state.tripwire_height);
-    if (state.lockdown_height) obj.pushKV("lockdown_height", *state.lockdown_height);
     if (state.retirement_height) obj.pushKV("retirement_height", *state.retirement_height);
     obj.pushKV("ecdsa_retired", state.ecdsa_retired);
     return obj;
@@ -54,12 +53,10 @@ static RPCHelpMan getpqinfo()
                 {RPCResult::Type::BOOL, "active", "Whether post-quantum outputs are active for the next block"},
                 {RPCResult::Type::NUM, "grace", "Blocks between the start of the retirement of ECDSA and its effect"},
                 {RPCResult::Type::NUM, "tripwire_height", /*optional=*/true, "Height of the first block of this chain holding a tripwire proof"},
-                {RPCResult::Type::NUM, "lockdown_height", /*optional=*/true, "Height from which the miner lockdown counts"},
                 {RPCResult::Type::NUM, "retirement_height", /*optional=*/true, "First height at which a spend resting on ECDSA alone is invalid"},
                 {RPCResult::Type::BOOL, "ecdsa_retired", "Whether a spend resting on ECDSA alone is invalid in the next block"},
                 {RPCResult::Type::BOOL, "instantsend_cutoff", "Whether a retirement is foreseen or here, so that masternodes sign no InstantSend lock for a transaction the retirement makes invalid"},
                 {RPCResult::Type::BOOL, "masternode_payouts", "Whether masternode payout and collateral scripts may be post-quantum outputs in the next block"},
-                {RPCResult::Type::BOOL, "lockdown_signal", "Whether blocks this node creates signal for the miner lockdown"},
                 {RPCResult::Type::OBJ, "tripwire", "The key whose signature proves that ECDSA can be forged",
                 {
                     {RPCResult::Type::STR, "derivation", "What the key is derived from"},
@@ -103,7 +100,6 @@ static RPCHelpMan getpqinfo()
     result.pushKVs(PQRetirementToJSON(blockindex, chainman));
     result.pushKV("instantsend_cutoff", GetPQRetirementState(blockindex, chainman).retirement_foreseen);
     result.pushKV("masternode_payouts", GetSpecialTxRules(blockindex, chainman).pq_mn_payouts);
-    result.pushKV("lockdown_signal", pqsig::GetLockdownSignal());
 
     UniValue tripwire(UniValue::VOBJ);
     tripwire.pushKV("derivation", "0x02 || SHA256(\"" + pqsig::TRIPWIRE_TAG + "\" || counter), smallest 32-bit big-endian counter giving a curve point. Replaced on this chain if test_key is true");
@@ -127,31 +123,10 @@ static RPCHelpMan getpqinfo()
     };
 }
 
-static RPCHelpMan setpqlockdownsignal()
-{
-    return RPCHelpMan{"setpqlockdownsignal",
-        "\nSets whether blocks this node creates signal for the miner lockdown, which retires\n"
-        "ECDSA-only spending once a supermajority of blocks signals. Unlike other deployments this\n"
-        "one is never signalled unless the miner asks for it. The setting lasts until restart;\n"
-        "-pqlockdownsignal sets it at startup.\n",
-        {
-            {"signal", RPCArg::Type::BOOL, RPCArg::Optional::NO, "Whether to signal"},
-        },
-        RPCResult{RPCResult::Type::BOOL, "", "The setting now in effect"},
-        RPCExamples{HelpExampleCli("setpqlockdownsignal", "true")},
-        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
-{
-    pqsig::SetLockdownSignal(request.params[0].get_bool());
-    return pqsig::GetLockdownSignal();
-},
-    };
-}
-
 void RegisterPQRPCCommands(CRPCTable& t)
 {
     static const CRPCCommand commands[]{
         {"blockchain", &getpqinfo},
-        {"mining", &setpqlockdownsignal},
     };
     for (const auto& c : commands) {
         t.appendCommand(c.name, &c);

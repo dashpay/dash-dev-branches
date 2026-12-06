@@ -12,6 +12,7 @@
 #include <chain.h>
 #include <checkqueue.h>
 #include <consensus/amount.h>
+#include <consensus/consensus.h>
 #include <deploymentstatus.h>
 #include <evo/types.h>
 #include <kernel/chainparams.h>
@@ -37,7 +38,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -47,11 +47,9 @@
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
-class CBlockUndo;
 class Chainstate;
 class CChainParams;
 class CMNHFManager;
@@ -266,16 +264,6 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
- * What the mempool records of a transaction it accepts, for one that is not in the mempool:
- * whether an input rests on ECDSA signatures alone, found by running the scripts against the
- * outputs the transaction spends, by the rules of the next block but for the retirement of
- * ECDSA. Nothing if a script does not verify. For a transaction that a block of this node
- * holds, whose lock arrives afterwards (CInstantSendManager::IsVoidAtEcdsaRetirement).
- */
-std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
-    LOCKS_EXCLUDED(cs_main);
-
-/**
 * Validate (and maybe submit) a package to the mempool. See doc/policy/packages.md for full details
 * on package validation rules.
 * @param[in]    test_accept     When true, run validation checks but don't submit to mempool.
@@ -373,41 +361,6 @@ public:
 static_assert(std::is_nothrow_move_assignable_v<CScriptCheck>);
 static_assert(std::is_nothrow_move_constructible_v<CScriptCheck>);
 static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
-
-/**
- * The outputs that the last blocks of the chain spent, in the transactions among them that
- * spend a post-quantum output. A transaction that spends such an output again is refused, and
- * to verify a signature in it (CheckRefusedPQSpend) takes every output it spends, which the
- * chain state no longer has. Nothing here depends on a wallet, and nothing in consensus or in
- * what the mempool accepts depends on it. It is empty after a start and for blocks connected
- * during the initial download, and of one block it keeps no more than MAX_BYTES_OF_A_BLOCK:
- * what is missing here is a refused spend that is not looked at, and nothing else.
- */
-class PQRecentlySpent
-{
-public:
-    //! A second signer whose wallet has seen the block of the first spend does not sign; the
-    //! blocks that matter are the ones its payment raced.
-    static constexpr size_t MAX_BLOCKS{6};
-    //! What is kept of one block, counted as the outputs with their outpoints (the memory it
-    //! takes is two to three times that): a block of standard transactions stays under it,
-    //! and a script can be as long as a block has room for. With MAX_BLOCKS it bounds what is
-    //! kept.
-    static constexpr size_t MAX_BYTES_OF_A_BLOCK{2'000'000};
-    static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
-
-    //! What is kept of a block: every output spent by a transaction of it that spends a
-    //! post-quantum output; if that is over MAX_BYTES_OF_A_BLOCK, of the transactions with
-    //! the fewest bytes, as many as fit.
-    static std::vector<std::pair<COutPoint, CTxOut>> OfBlock(const CBlock& block, const CBlockUndo& undo);
-    void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);
-    void BlockDisconnected(const uint256& block);
-    const CTxOut* Find(const COutPoint& outpoint) const;
-
-private:
-    std::deque<std::pair<uint256, std::vector<COutPoint>>> m_blocks;
-    std::unordered_map<COutPoint, CTxOut, SaltedOutpointHasher> m_outputs;
-};
 
 /** Initializes the script-execution cache */
 [[nodiscard]] bool InitScriptExecutionCache(size_t max_size_bytes);
@@ -756,11 +709,7 @@ public:
 
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    /** pq_spent, if given, receives what PQRecentlySpent keeps of the block. */
-    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false,
-                      std::vector<std::pair<COutPoint, CTxOut>>* pq_spent = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    //! See PQRecentlySpent
-    PQRecentlySpent m_pq_recently_spent GUARDED_BY(::cs_main);
+    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Dash: the coinbase may pay out at most the block reward plus, on a
      *  triggered superblock, the payments governance expects at that height. */
@@ -800,6 +749,8 @@ public:
     bool AddGenesisBlock(const CBlock& block, BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     void TryAddBlockIndexCandidate(CBlockIndex* pindex) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
+    //! Dash: offer every block that could be a tip as a candidate, as startup does.
+    void RestoreBlockIndexCandidates() EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     void PruneBlockIndexCandidates();
 
@@ -912,7 +863,23 @@ enum class SnapshotCompletionResult {
     // Dash's derived Evo state or per-chainstate best-block markers did not
     // converge at the snapshot base block.
     EVO_STATE_MISMATCH,
+
+    // The background chainstate lacks data it needs to rebuild the evo
+    // section, so the snapshot is neither validated nor rejected yet.
+    EVO_DATA_UNAVAILABLE,
+
+    // This node's own data needed to validate the snapshot is unreadable or
+    // inconsistent. The snapshot is not rejected; the node stops.
+    EVO_LOCAL_FAILURE,
+
+    // Validating the snapshot hit an internal error. The snapshot is not
+    // rejected; the node stops.
+    EVO_INTERNAL_ERROR,
 };
+
+//! Why a node whose snapshot completion ended in EVO_LOCAL_FAILURE or
+//! EVO_INTERNAL_ERROR stops, and how it recovers.
+bilingual_str SnapshotCompletionStopMessage(SnapshotCompletionResult result, const std::string& reason);
 
 /**
  * Provides an interface for creating and interacting with one or two
@@ -1160,11 +1127,6 @@ public:
     /** Best header we've seen so far (used for getheaders queries' starting points). */
     CBlockIndex* m_best_header GUARDED_BY(::cs_main){nullptr};
 
-    //! Since this node started, three peers that it chose itself, in different parts
-    //! of the network, have each shown a block with at least the work of the tip. A node that
-    //! was put back from a copy has nothing else to tell it that the chain it has is the
-    //! chain there is, and one peer may be another copy, or whoever keeps the node behind.
-    std::atomic<bool> m_pq_peers_reached_tip{false};
 
     /** The last header for which a headerTip notification was issued. */
     CBlockIndex* m_last_notified_header GUARDED_BY(::cs_main){nullptr};
@@ -1446,6 +1408,13 @@ bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::Re
 /** Deployment* info via ChainstateManager */
 /** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+/** Whether an InstantSend lock binds the block built on pindexPrev (pqsig::LockBinds), by the block that begins the cycle of its quorum. */
+bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+/** Whether, with a retirement foreseen after pindexPrev, the lock will bind once ECDSA is retired; true while none is foreseen. */
+bool ISLockBindsOnceRetired(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 /**

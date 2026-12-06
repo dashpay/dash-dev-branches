@@ -2,11 +2,7 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""The miner lockdown, and masternodes with post-quantum scripts.
-
-Miners signal the lockdown only when they ask to. Once enough of a window
-signals, ECDSA-only spending is retired a grace period after the lockdown
-activates, with no tripwire proof.
+"""Masternodes with post-quantum scripts, before and after the retirement of ECDSA.
 
 Masternode payout and collateral scripts may be post-quantum outputs from a
 height of their own. After ECDSA is retired, the registered set changes only
@@ -17,29 +13,34 @@ is refused.
 
 from decimal import Decimal
 
+from test_framework.key import ECKey
+from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
+from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
+from test_framework.script_util import key_to_p2pkh_script
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
 GRACE = 12
 MN_PAYOUT_HEIGHT = 460
-LOCKDOWN_BIT = 1 << 19
-PQ_BIT = 1 << 18
+PQ_BIT = 1 << 17
 
 
-class PQLockdownTest(BitcoinTestFramework):
+class PQProviderTxsTest(BitcoinTestFramework):
     def add_options(self, parser):
         self.add_wallet_options(parser, legacy=False)
 
     def set_test_params(self):
         self.num_nodes = 2
+        self.tripwire_key = ECKey()
+        self.tripwire_key.generate()
         self.pq_args = [
-            f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
-            f"-pqvbparams=pq_lockdown:0:9999999999:0:{WINDOW}:8",
+            f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
             f"-pqretirementgrace={GRACE}",
             f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}",
+            f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
         ]
-        self.extra_args = [self.pq_args, self.pq_args + ["-pqlockdownsignal"]]
+        self.extra_args = [self.pq_args, self.pq_args]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -58,37 +59,39 @@ class PQLockdownTest(BitcoinTestFramework):
         return node.protx("register_fund", collateral_address, [f"127.0.0.1:{port}"], owner, bls["public"],
                           owner, 0, payout, fund_address), bls
 
-    def signalled(self, block_hash):
-        return (self.nodes[0].getblockheader(block_hash)["version"] & LOCKDOWN_BIT) != 0
+    def fund_tripwire(self):
+        """A bounty at the tripwire key: whoever can forge an ECDSA signature for it proves so by spending it"""
+        node = self.nodes[0]
+        script = key_to_p2pkh_script(self.tripwire_key.get_pubkey().get_bytes())
+        funding = CTransaction()
+        funding.nVersion = 2
+        funding.vout = [CTxOut(5 * COIN, script)]
+        funded = node.signrawtransactionwithwallet(node.fundrawtransaction(funding.serialize().hex())["hex"])["hex"]
+        txid = node.sendrawtransaction(funded)
+        return txid, next(o["n"] for o in node.decoderawtransaction(funded)["vout"] if o["scriptPubKey"]["hex"] == script.hex())
+
+    def spend_tripwire(self, bounty):
+        script = key_to_p2pkh_script(self.tripwire_key.get_pubkey().get_bytes())
+        claim = CTransaction()
+        claim.nVersion = 2
+        claim.vin = [CTxIn(COutPoint(int(bounty[0], 16), bounty[1]))]
+        claim.vout = [CTxOut(5 * COIN - 10000, script)]
+        sighash, err = LegacySignatureHash(script, claim, 0, SIGHASH_ALL)
+        assert err is None
+        claim.vin[0].scriptSig = CScript([self.tripwire_key.sign_ecdsa(sighash) + bytes([SIGHASH_ALL]), self.tripwire_key.get_pubkey().get_bytes()])
+        return self.nodes[0].sendrawtransaction(claim.serialize().hex())
 
     def run_test(self):
-        node, signalling_node = self.nodes
+        node, other_node = self.nodes
 
-        self.log.info("Post-quantum outputs activate; the lockdown is signalled only by miners that ask")
-        assert_equal(node.getpqinfo()["lockdown_signal"], False)
-        assert_equal(signalling_node.getpqinfo()["lockdown_signal"], True)
+        self.log.info("Post-quantum outputs activate with pqai2")
         first = self.generate(node, 1)[0]
         assert (node.getblockheader(first)["version"] & PQ_BIT) != 0
-        assert not self.signalled(first)
-        assert self.signalled(self.generate(signalling_node, 1)[0])
+        self.generate(other_node, 1)
         self.generate(node, 430 - node.getblockcount())
         assert_equal(node.getpqinfo()["active"], True)
-        lockdown = node.getdeploymentinfo()["deployments"]["pq_lockdown"]
-        assert_equal(lockdown["active"], False)
-        assert_equal(lockdown["bip9"]["status"], "started")
-        # A miner that did not ask is not offered the bit either: software that sets every
-        # available bit must not signal that ECDSA is broken by accident
-        template = node.getblocktemplate()
-        assert_equal(template["version"] & LOCKDOWN_BIT, 0)
-        assert "pq_lockdown" not in template["vbavailable"]
-        template = signalling_node.getblocktemplate()
-        assert template["version"] & LOCKDOWN_BIT
-        assert_equal(template["vbavailable"]["pq_lockdown"], 19)
-        assert_equal(node.setpqlockdownsignal(True), True)
-        assert_equal(node.getblocktemplate()["vbavailable"]["pq_lockdown"], 19)
-        assert_equal(node.setpqlockdownsignal(False), False)
-        assert "pq_lockdown" not in node.getblocktemplate()["vbavailable"]
-        assert "lockdown_height" not in node.getpqinfo()
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["active"], True)
+        bounty = self.fund_tripwire()
 
         self.log.info("Before their own height, masternode scripts cannot be post-quantum outputs")
         self.generate(node, 10)
@@ -193,33 +196,20 @@ class PQLockdownTest(BitcoinTestFramework):
                    for masternode in block["masternodes"] for payee in masternode["payees"]]
         assert any("pqAddress" in payee and payee["address"] == "" for payee in winners), winners
 
-        self.log.info("A window with too few signalling blocks does not lock the miners in")
+        self.log.info("A tripwire proof in a block starts the retirement")
         pq_funds = node.pqgetnewaddress()
         node.sendtoaddress(pq_funds, 5000)
-        self.generate(node, WINDOW - 1 - node.getblockcount() % WINDOW)
-        assert_equal(node.setpqlockdownsignal(True), True)
-        blocks = self.generate(node, 7)
-        assert all(self.signalled(b) for b in blocks)
-        assert_equal(node.setpqlockdownsignal(False), False)
-        self.generate(node, 3)
-        assert_equal(node.getdeploymentinfo()["deployments"]["pq_lockdown"]["bip9"]["status_next"], "started")
-
-        self.log.info("A window with enough of them does")
-        node.setpqlockdownsignal(True)
-        self.generate(node, 8)
-        node.setpqlockdownsignal(False)
-        self.generate(node, 2)
-        assert_equal(node.getdeploymentinfo()["deployments"]["pq_lockdown"]["bip9"]["status_next"], "locked_in")
-        assert "lockdown_height" not in node.getpqinfo()
-        self.generate(node, WINDOW)
-        lockdown_height = node.getblockcount() + 1
+        self.generate(node, 1)
+        assert "retirement_height" not in node.getpqinfo()
+        claim = self.spend_tripwire(bounty)
+        self.generate(node, 1)
+        retirement_start = node.getblockcount()
+        assert claim in node.getblock(node.getbestblockhash())["tx"]
         info = node.getpqinfo()
-        assert_equal(node.getdeploymentinfo()["deployments"]["pq_lockdown"]["active"], True)
-        assert_equal(info["lockdown_height"], lockdown_height)
-        assert_equal(info["retirement_height"], lockdown_height + GRACE)
+        assert_equal(info["tripwire_height"], retirement_start)
+        assert_equal(info["retirement_height"], retirement_start + GRACE)
         assert_equal(info["ecdsa_retired"], False)
-        assert "tripwire_height" not in info
-        assert_equal(signalling_node.getpqinfo() | {"lockdown_signal": False}, info)
+        assert_equal(other_node.getpqinfo(), info)
 
         self.log.info("During the grace period a masternode owner can still act with an ECDSA key")
         third_payout = node.pqgetnewaddress()
@@ -232,7 +222,7 @@ class PQLockdownTest(BitcoinTestFramework):
         collateral_vout = next(o["n"] for o in node.gettransaction(collateral_txid, True, True)["decoded"]["vout"] if o["value"] == 1000)
         operator_fees = node.pqgetnewaddress()
         node.sendtoaddress(operator_fees, 10)
-        self.generate(node, lockdown_height + GRACE - 2 - node.getblockcount())
+        self.generate(node, retirement_start + GRACE - 2 - node.getblockcount())
 
         self.log.info("An operator's update that is waiting in the mempool when ECDSA is retired leaves it")
         waiting = node.protx("update_service", pq_mn, ["127.0.0.1:20005"], pq_mn_bls["secret"], "", operator_fees)
@@ -276,8 +266,8 @@ class PQLockdownTest(BitcoinTestFramework):
         self.generate(node, 1)
         assert_equal(len(node.protx("list", "registered")), 3)
         # A wallet that holds legacy coins alone has nothing left to spend
-        assert_raises_rpc_error(-6, "Insufficient funds", signalling_node.sendtoaddress, pq_payout, Decimal("0.1"))
+        assert_raises_rpc_error(-6, "Insufficient funds", other_node.sendtoaddress, pq_payout, Decimal("0.1"))
 
 
 if __name__ == '__main__':
-    PQLockdownTest().main()
+    PQProviderTxsTest().main()

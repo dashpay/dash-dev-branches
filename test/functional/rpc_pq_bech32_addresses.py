@@ -30,7 +30,7 @@ from test_framework.test_node import ErrorMatch
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0"]
 HRP = "dsrt"
 ROOT = bytes(range(32))
 PQ_SCRIPT = "5220" + ROOT.hex()
@@ -64,7 +64,7 @@ class PQBech32AddressTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 3
         # Node 0 has no schedule for the outputs. Nodes 1 and 2 have one.
-        self.extra_args = [[], PQ_ARGS, PQ_ARGS]
+        self.extra_args = [["-vbparams=pqai2:-2:0"], PQ_ARGS, PQ_ARGS]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -126,7 +126,7 @@ class PQBech32AddressTest(BitcoinTestFramework):
         dormant, node, other = self.nodes
 
         self.log.info("Without a schedule the string is not an address, and the node says why")
-        assert "pq" not in dormant.getdeploymentinfo()["deployments"]
+        assert "pqai2" not in dormant.getdeploymentinfo()["deployments"]
         for address in (PQ_ADDRESS, PQ_ADDRESS.upper()):
             self.check_invalid(dormant, address, NOT_IN_USE)
             assert_raises_rpc_error(-5, f"Invalid Dash address: {address}", dormant.createrawtransaction, [], {address: 1})

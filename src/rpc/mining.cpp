@@ -23,6 +23,7 @@
 #include <deploymentstatus.h>
 #include <governance/superblock.h>
 #include <interfaces/mining.h>
+#include <addresstype.h>
 #include <key_io.h>
 #include <llmq/blockprocessor.h>
 #include <llmq/context.h>
@@ -41,12 +42,14 @@
 #include <script/descriptor.h>
 #include <script/script.h>
 #include <script/sign.h>
+#include <script/signingprovider.h>
 #include <shutdown.h>
 #include <txmempool.h>
 #include <univalue.h>
 #include <util/check.h>
 #include <util/strencodings.h>
 #include <util/string.h>
+#include <util/time.h>
 #include <util/translation.h>
 #include <validation.h>
 #include <validationinterface.h>
@@ -570,7 +573,7 @@ static RPCHelpMan getprioritisedtransactions()
                 if (delta_info.in_mempool) {
                     result_inner.pushKV("modified_fee", *delta_info.modified_fee);
                 }
-                rpc_result.pushKV(delta_info.txid.GetHex(), result_inner);
+                rpc_result.pushKV(delta_info.txid.GetHex(), std::move(result_inner));
             }
             return rpc_result;
         },
@@ -694,6 +697,7 @@ static RPCHelpMan getblocktemplate()
                         {RPCResult::Type::OBJ, "", "",
                             {
                                 {RPCResult::Type::STR_HEX, "payee", "payee address"},
+                                {RPCResult::Type::STR, "pqPayee", /*optional=*/true, "payee address if it is a post-quantum one; payee is empty then, and script is what the coinbase has to pay"},
                                 {RPCResult::Type::STR_HEX, "script", "payee scriptPubKey"},
                                 {RPCResult::Type::NUM, "amount", "required amount to pay"},
                             }},
@@ -705,6 +709,7 @@ static RPCHelpMan getblocktemplate()
                         {RPCResult::Type::OBJ, "", "",
                             {
                                 {RPCResult::Type::STR_HEX, "payee", "payee address"},
+                                {RPCResult::Type::STR, "pqPayee", /*optional=*/true, "payee address if it is a post-quantum one; payee is empty then, and script is what the coinbase has to pay"},
                                 {RPCResult::Type::STR_HEX, "script", "payee scriptPubKey"},
                                 {RPCResult::Type::NUM, "amount", "required amount to pay"},
                             }},
@@ -866,9 +871,7 @@ static RPCHelpMan getblocktemplate()
     static CBlockIndex* pindexPrev;
     static int64_t time_start;
     static std::unique_ptr<CBlockTemplate> pblocktemplate;
-    // The template's version carries the lockdown bit only for a miner who asked
-    static bool lockdown_signal;
-    if (!pindexPrev || pindexPrev->GetBlockHash() != tip || lockdown_signal != pqsig::GetLockdownSignal() ||
+    if (!pindexPrev || pindexPrev->GetBlockHash() != tip ||
         (miner.getTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - time_start > 5))
     {
         // Clear pindexPrev so future calls make a new block, despite any failures from here on
@@ -889,7 +892,6 @@ static RPCHelpMan getblocktemplate()
 
         // Need to update only after we know createNewBlock succeeded
         pindexPrev = pindexPrevNew;
-        lockdown_signal = pqsig::GetLockdownSignal();
     }
     CHECK_NONFATAL(pindexPrev);
     CBlock* pblock = &pblocktemplate->block; // pointer for convenience
@@ -923,13 +925,13 @@ static RPCHelpMan getblocktemplate()
             if (setTxIndex.count(in.prevout.hash))
                 deps.push_back(setTxIndex[in.prevout.hash]);
         }
-        entry.pushKV("depends", deps);
+        entry.pushKV("depends", std::move(deps));
 
         int index_in_template = i - 1;
         entry.pushKV("fee", pblocktemplate->vTxFees[index_in_template]);
         entry.pushKV("sigops", pblocktemplate->vTxSigOps[index_in_template]);
 
-        transactions.push_back(entry);
+        transactions.push_back(std::move(entry));
     }
 
     UniValue aux(UniValue::VOBJ);
@@ -942,7 +944,7 @@ static RPCHelpMan getblocktemplate()
     aMutable.push_back("prevblock");
 
     UniValue result(UniValue::VOBJ);
-    result.pushKV("capabilities", aCaps);
+    result.pushKV("capabilities", std::move(aCaps));
 
     UniValue aRules(UniValue::VARR);
     aRules.push_back("csv");
@@ -950,13 +952,6 @@ static RPCHelpMan getblocktemplate()
     for (int j = 0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
         Consensus::DeploymentPos pos = Consensus::DeploymentPos(j);
         ThresholdState state = chainman.m_versionbitscache.State(pindexPrev, consensusParams, pos);
-        if (pos == Consensus::DEPLOYMENT_PQ_LOCKDOWN && state == ThresholdState::STARTED && !pqsig::GetLockdownSignal()) {
-            // Signalling for the miner lockdown retires ECDSA-only spending. That is a decision
-            // and not a sign of readiness, so the bit is not offered to a miner who has not
-            // asked for it: software that sets every available bit would signal by accident.
-            pblock->nVersion &= ~chainman.m_versionbitscache.Mask(consensusParams, pos);
-            continue;
-        }
         switch (state) {
             case ThresholdState::DEFINED:
             case ThresholdState::FAILED:
@@ -994,19 +989,19 @@ static RPCHelpMan getblocktemplate()
         }
     }
     result.pushKV("version", pblock->nVersion);
-    result.pushKV("rules", aRules);
-    result.pushKV("vbavailable", vbavailable);
+    result.pushKV("rules", std::move(aRules));
+    result.pushKV("vbavailable", std::move(vbavailable));
     result.pushKV("vbrequired", int(0));
 
     const bool fDIP0001Active_context{DeploymentActiveAfter(pindexPrev, consensusParams, Consensus::DEPLOYMENT_DIP0001)};
     result.pushKV("previousblockhash", pblock->hashPrevBlock.GetHex());
-    result.pushKV("transactions", transactions);
-    result.pushKV("coinbaseaux", aux);
+    result.pushKV("transactions", std::move(transactions));
+    result.pushKV("coinbaseaux", std::move(aux));
     result.pushKV("coinbasevalue", (int64_t)pblock->vtx[0]->GetValueOut());
     result.pushKV("longpollid", tip.GetHex() + ToString(nTransactionsUpdatedLast));
     result.pushKV("target", hashTarget.GetHex());
     result.pushKV("mintime", (int64_t)pindexPrev->GetMedianTimePast()+1);
-    result.pushKV("mutable", aMutable);
+    result.pushKV("mutable", std::move(aMutable));
     result.pushKV("noncerange", "00000000ffffffff");
     result.pushKV("sigoplimit", (int64_t)MaxBlockSigOps(fDIP0001Active_context));
     result.pushKV("sizelimit", (int64_t)MaxBlockSize(fDIP0001Active_context));
@@ -1021,7 +1016,11 @@ static RPCHelpMan getblocktemplate()
         ExtractDestination(txout.scriptPubKey, dest);
 
         UniValue obj(UniValue::VOBJ);
-        obj.pushKV("payee", EncodeDestination(dest).c_str());
+        // "payee" keeps to the addresses it always held. For a post-quantum payee it is empty,
+        // as it is for any script that has no address, and "script" says what to pay.
+        const bool post_quantum{std::holds_alternative<PQMerkleRoot>(dest)};
+        obj.pushKV("payee", post_quantum ? "" : EncodeDestination(dest).c_str());
+        if (post_quantum) obj.pushKV("pqPayee", EncodeDestination(dest));
         obj.pushKV("script", HexStr(txout.scriptPubKey));
         obj.pushKV("amount", txout.nValue);
         masternodeObj.push_back(obj);
@@ -1037,7 +1036,9 @@ static RPCHelpMan getblocktemplate()
             UniValue entry(UniValue::VOBJ);
             CTxDestination dest;
             ExtractDestination(txout.scriptPubKey, dest);
-            entry.pushKV("payee", EncodeDestination(dest).c_str());
+            const bool post_quantum{std::holds_alternative<PQMerkleRoot>(dest)};
+            entry.pushKV("payee", post_quantum ? "" : EncodeDestination(dest).c_str());
+            if (post_quantum) entry.pushKV("pqPayee", EncodeDestination(dest));
             entry.pushKV("script", HexStr(txout.scriptPubKey));
             entry.pushKV("amount", txout.nValue);
             superblockObjArray.push_back(entry);

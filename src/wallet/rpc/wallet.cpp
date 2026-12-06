@@ -240,7 +240,7 @@ static RPCHelpMan getwalletinfo()
         UniValue scanning(UniValue::VOBJ);
         scanning.pushKV("duration", Ticks<std::chrono::seconds>(pwallet->ScanningDuration()));
         scanning.pushKV("progress", pwallet->ScanningProgress());
-        obj.pushKV("scanning", scanning);
+        obj.pushKV("scanning", std::move(scanning));
     } else {
         obj.pushKV("scanning", false);
     }
@@ -284,11 +284,11 @@ static RPCHelpMan listwalletdir()
     for (const auto& path : ListDatabases(GetWalletDir())) {
         UniValue wallet(UniValue::VOBJ);
         wallet.pushKV("name", path.utf8string());
-        wallets.push_back(wallet);
+        wallets.push_back(std::move(wallet));
     }
 
     UniValue result(UniValue::VOBJ);
-    result.pushKV("wallets", wallets);
+    result.pushKV("wallets", std::move(wallets));
     return result;
 },
     };
@@ -1208,8 +1208,6 @@ RPCHelpMan getnewaddress();
 RPCHelpMan pqgetnewaddress();
 RPCHelpMan pqgetwalletinfo();
 RPCHelpMan pqkeypoolrefill();
-RPCHelpMan pqsetstateful();
-RPCHelpMan pqsweepreused();
 RPCHelpMan getrawchangeaddress();
 RPCHelpMan setlabel();
 RPCHelpMan listaddressgroupings();
@@ -1301,8 +1299,6 @@ Span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &pqgetnewaddress},
         {"wallet", &pqgetwalletinfo},
         {"wallet", &pqkeypoolrefill},
-        {"wallet", &pqsetstateful},
-        {"wallet", &pqsweepreused},
         {"wallet", &getrawchangeaddress},
         {"wallet", &getreceivedbyaddress},
         {"wallet", &getreceivedbylabel},

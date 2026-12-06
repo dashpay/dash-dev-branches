@@ -5,11 +5,11 @@
 #ifndef BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
-#include <instantsend/instantsend.h>
 #include <net_processing.h>
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -73,19 +73,6 @@ protected:
                                     bool fInitialDownload) override;
     void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override;
     void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override;
-    void NoteRestsOnEcdsaAlone(const uint256& txid);
-    /**
-     * Whether an input of the transaction rests on ECDSA signatures alone, as far as this node
-     * can tell: what its mempool recorded when it ran the scripts, or, for a transaction that
-     * the node has only in a block, what the scripts show when they are run now.
-     */
-    std::optional<bool> RestsOnEcdsaAlone(const CTransaction& tx, bool in_mempool) const;
-    /**
-     * What the chain holds at an outpoint, for CInstantSendManager::IsVoidAtEcdsaRetirement.
-     * With held_against, an output that the lock names and that a block without a ChainLock
-     * spends for another transaction counts as it was before that block.
-     */
-    llmq::CInstantSendManager::LockedOutput ChainOutputAtTip(const COutPoint& outpoint, const instantsend::InstantSendLock* held_against = nullptr) const;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
     void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;
@@ -116,6 +103,14 @@ private:
         const std::vector<instantsend::PendingISLockEntry>& pend);
 
     void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
+    /**
+     * Whether the lock binds nothing after the tip (ISLockBindsBlockAfter) and a ChainLock
+     * covers the first block for which ECDSA is retired: then it can bind no block that this
+     * node will connect, and is dropped when it comes.
+     */
+    bool IsDroppedOnArrival(const instantsend::InstantSendLock& islock) const;
+    /** Once a ChainLock covers the retirement of ECDSA, forgets the locks that came before and bind nothing; once. */
+    void RemoveLocksThatBindNothing(const CBlockIndex* chainlocked);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 
@@ -130,6 +125,7 @@ private:
     const ChainstateManager& m_chainman;
     CTxMemPool& m_mempool;
     const CMasternodeSync& m_mn_sync;
+    std::atomic<bool> m_locks_that_bind_nothing_removed{false};
 
     std::thread workThread;
     CThreadInterrupt workInterrupt;

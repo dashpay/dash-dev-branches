@@ -125,12 +125,6 @@ bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
     for (int index = 0; index < Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++index) {
         if (consensus.vDeployments[index].bit == nBit) {
             auto& deployment = consensus.vDeployments[index];
-            // The post-quantum deployments do not exist for any purpose while they are not
-            // scheduled: their bits are then as unknown as they were before.
-            if ((index == Consensus::DEPLOYMENT_PQ || index == Consensus::DEPLOYMENT_PQ_LOCKDOWN) &&
-                deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) {
-                continue;
-            }
             if (timePast > deployment.nTimeout || timePast < deployment.nStartTime) {
                 LogPrintf("%s: activation by bit=%d deployment='%s' is out of time range start=%lld timeout=%lld\n", __func__, nBit, VersionBitsDeploymentInfo[Consensus::DeploymentPos(index)].name, deployment.nStartTime, deployment.nTimeout);
                 continue;
@@ -149,21 +143,25 @@ bool CChainParams::IsValidMNActivation(int nBit, int64_t timePast) const
 
 void CChainParams::ApplyPQOptions(const PQOptions& opts)
 {
-    for (const auto& [pos, vb] : opts.version_bits_parameters) {
-        assert(pos == Consensus::DEPLOYMENT_PQ || pos == Consensus::DEPLOYMENT_PQ_LOCKDOWN);
-        Consensus::BIP9Deployment& dep{consensus.vDeployments[pos]};
-        dep.nStartTime = vb.start_time;
-        dep.nTimeout = vb.timeout;
-        dep.min_activation_height = vb.min_activation_height;
-        dep.nWindowSize = vb.window_size;
-        dep.nThresholdStart = vb.threshold_start;
-        dep.nThresholdMin = vb.threshold_start;
-        dep.useEHF = false;
-    }
     if (opts.retirement_grace) consensus.nPQRetirementGrace = *opts.retirement_grace;
     if (opts.masternode_payout_height) consensus.PQMasternodePayoutHeight = *opts.masternode_payout_height;
     if (opts.masternode_payouts_with_retirement) consensus.fPQMasternodePayoutsWithRetirement = *opts.masternode_payouts_with_retirement;
     if (opts.test_tripwire_key) consensus.pqTestTripwirePubKey = *opts.test_tripwire_key;
+}
+
+int CChainParams::MinPQRetirementGrace() const
+{
+    const auto llmq{GetLLMQ(consensus.llmqTypeDIP0024InstantSend)};
+    assert(llmq.has_value());
+    return 2 * llmq->dkgInterval + llmq->dkgMiningWindowEnd + PQ_SIGN_HEIGHT_OFFSET;
+}
+
+void CChainParams::CheckPQRetirementGrace() const
+{
+    if (consensus.nPQRetirementGrace >= MinPQRetirementGrace()) return;
+    throw std::runtime_error(strprintf("The grace period before ECDSA is retired (%d blocks) is shorter than two DKG cycles of the InstantSend quorums, "
+                                       "their mining window and the signing offset (%d blocks)",
+                                       consensus.nPQRetirementGrace, MinPQRetirementGrace()));
 }
 
 void CChainParams::AddLLMQ(Consensus::LLMQType llmqType)
@@ -265,26 +263,34 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Post-quantum outputs and the ECDSA tripwire. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].bit = 18;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nWindowSize = 4032;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdStart = 3226; // 80% of 4032
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdMin = 3226;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = false;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1797292800;     // Tuesday, December 15, 2026 0:00:00
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = 1860451200;       // Friday, December 15, 2028 0:00:00
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 4032;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 3226;     // 80% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 2420;       // 60% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
 
-        // Miner lockdown: signalling by a hash rate supermajority retires ECDSA-only spending.
-        // Never signalled unless a miner opts in. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit = 19;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nWindowSize = 576;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdStart = 461; // 80% of 576
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 461;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 4032;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 3226;     // 80% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 2420;       // 60% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nWindowSize = 4032;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdStart = 3226;     // 80% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdMin = 2420;       // 60% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -420,6 +426,7 @@ public:
                             //   (the tx=... number in the ChainStateFlushed debug.log lines)
                 0.1306891420721072,      // * estimated number of transactions per second after that timestamp
         };
+        CheckPQRetirementGrace();
     }
 };
 
@@ -499,27 +506,35 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Post-quantum outputs and the ECDSA tripwire. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].bit = 18;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nWindowSize = 100;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdStart = 80; // 80% of 100
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdMin = 80;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = false;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1796601600;     // Monday, December 7, 2026 0:00:00
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 100;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 80;       // 80% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 60;         // 60% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
 
-        // Miner lockdown: signalling by a hash rate supermajority retires ECDSA-only spending.
-        // Never signalled unless a miner opts in. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit = 19;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nWindowSize = 100;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdStart = 80; // 80% of 100
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 80;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
-        consensus.nPQRetirementGrace = 576;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 100;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 80;       // 80% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 60;         // 60% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nWindowSize = 100;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdStart = 80;       // 80% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdMin = 60;         // 60% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
+        consensus.nPQRetirementGrace = 864;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
@@ -629,6 +644,7 @@ public:
                             //   (the tx=... number in the ChainStateFlushed debug.log lines)
                 0.0139463532250889,       // * estimated number of transactions per second after that timestamp
         };
+        CheckPQRetirementGrace();
     }
 };
 
@@ -707,27 +723,35 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Post-quantum outputs and the ECDSA tripwire. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].bit = 18;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nWindowSize = 120;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdStart = 96; // 80% of 120
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdMin = 96;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = false;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1751328000;    // July 1, 2025
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 120;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 96;       // 80% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 72;         // 60% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
 
-        // Miner lockdown: signalling by a hash rate supermajority retires ECDSA-only spending.
-        // Never signalled unless a miner opts in. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit = 19;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nWindowSize = 120;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdStart = 96; // 80% of 120
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 96;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
-        consensus.nPQRetirementGrace = 576;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 120;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 96;       // 80% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 72;         // 60% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nWindowSize = 120;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdStart = 96;       // 80% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdMin = 72;         // 60% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
+        consensus.nPQRetirementGrace = 864;
         consensus.fPQMasternodePayoutsWithRetirement = true;
 
         consensus.nMinimumChainWork = uint256{};
@@ -798,6 +822,7 @@ public:
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
         ApplyPQOptions(opts.pq);
+        CheckPQRetirementGrace();
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1029,26 +1054,34 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Post-quantum outputs and the ECDSA tripwire. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].bit = 18;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nWindowSize = 250;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdStart = 200; // 80% of 250
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nThresholdMin = 200;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ].useEHF = false;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE; // tests open the window with -vbparams
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
 
-        // Miner lockdown: signalling by a hash rate supermajority retires ECDSA-only spending.
-        // Never signalled unless a miner opts in. Not scheduled on any network.
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit = 19;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nWindowSize = 250;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdStart = 200; // 80% of 250
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nThresholdMin = 200;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nFalloffCoeff = 5;
-        consensus.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].useEHF = false;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;                 // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].bit = 17;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;                 // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
         consensus.nPQRetirementGrace = 100;
         consensus.fPQMasternodePayoutsWithRetirement = true;
 
@@ -1112,6 +1145,15 @@ public:
                 {AssumeutxoHash{uint256S("0x16e00a64db4fa48dd989dce86d8677f41797d52044e5fc86021aa88cc22b665b")}, EvoSnapshotHash{uint256{}}, 200},
             },
         };
+        for (const auto& [height, data] : opts.assumeutxo_data) {
+            const bool duplicate_block{std::ranges::any_of(m_assumeutxo_data, [&](const auto& entry) {
+                return entry.second.blockhash == data.blockhash;
+            })};
+            if (duplicate_block || !m_assumeutxo_data.emplace(height, data).second) {
+                throw std::runtime_error(strprintf("Duplicate height or block hash in -assumeutxodata (%d:%s)", height,
+                                                   data.blockhash.ToString()));
+            }
+        }
 
         chainTxData = ChainTxData{
             0,

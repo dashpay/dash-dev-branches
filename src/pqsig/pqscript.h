@@ -66,12 +66,6 @@ CScript ScriptForMerkleRoot(const uint256& root);
  */
 bool HasPQSpendShape(const CTxIn& txin);
 
-/**
- * Whether a scriptSig pushes an element of the size of a SHRINCS signature made with a state,
- * with its hash type. Says nothing about what the element is.
- */
-bool MayCarryStatefulSignature(const CScript& script_sig);
-
 } // namespace pqsig
 
 #endif // BITCOIN_PQSIG_PQSCRIPT_H

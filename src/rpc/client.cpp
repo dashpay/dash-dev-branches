@@ -277,9 +277,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "pruneblockchain", 0, "height" },
     { "keypoolrefill", 0, "newsize" },
     { "pqkeypoolrefill", 1, "count" },
-    { "pqsetstateful", 0, "stateful" },
     { "pqgetwalletinfo", 0, "verbose" },
-    { "setpqlockdownsignal", 0, "signal" },
     { "getrawmempool", 0, "verbose" },
     { "getrawmempool", 1, "mempool_sequence" },
     { "estimatesmartfee", 0, "conf_target" },
@@ -591,7 +589,7 @@ UniValue RPCConvertNamedValues(std::string strMethod, const std::vector<std::str
         // Use pushKVEnd instead of pushKV to avoid overwriting an explicit
         // "args" value with an implicit one. Let the RPC server handle the
         // request as given.
-        params.pushKVEnd("args", positional_args);
+        params.pushKVEnd("args", std::move(positional_args));
     }
 
     return params;

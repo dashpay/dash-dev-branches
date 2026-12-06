@@ -5,8 +5,10 @@
 #include <addresstype.h>
 #include <chain.h>
 #include <chainparams.h>
+#include <consensus/consensus.h>
 #include <core_io.h>
 #include <crypto/common.h>
+#include <crypto/sha256.h>
 #include <hash.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
@@ -29,7 +31,6 @@
 #include <script/solver.h>
 #include <spork.h>
 #include <test/util/setup_common.h>
-#include <undo.h>
 #include <util/strencodings.h>
 #include <validation.h>
 #include <validationinterface.h>
@@ -42,12 +43,12 @@
 #include <algorithm>
 #include <array>
 #include <functional>
-#include <future>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -231,10 +232,13 @@ BOOST_FIXTURE_TEST_SUITE(pq_script_tests, PQOutputsKnownSetup)
 BOOST_AUTO_TEST_CASE(unknown_without_a_schedule)
 {
     // On a chain whose rules do not schedule post-quantum outputs, the script is one of the many
-    // that mean nothing and the address is not one: mainnet, testnet and regtest as they are.
+    // that mean nothing and the address is not one: mainnet and testnet as they are. (Regtest
+    // can activate pqai2, and knows them.)
     const CScript spk{pqsig::ScriptForMerkleRoot(uint256::ONE)};
     const std::string address{EncodeDestination(PQMerkleRoot{uint256::ONE})};
-    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+    SelectParams(ChainType::REGTEST);
+    BOOST_CHECK(ArePQOutputsKnown());
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET}) {
         SelectParams(chain);
         BOOST_CHECK(!ArePQOutputsKnown());
         std::vector<valtype> solutions;
@@ -299,18 +303,12 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
         const auto params = CreateChainParams(*m_node.args, chain);
         BOOST_CHECK(params->GetConsensus().pqTestTripwirePubKey.empty());
         BOOST_CHECK(pqsig::TripwirePubKeyFor(params->GetConsensus()) == key);
-        BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
-        BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
-        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].bit, 18);
-        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit, 19);
+        // The outputs come with pqai2, which regtest can activate and the other networks cannot
+        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE, chain != ChainType::REGTEST);
+        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].bit, 17);
         BOOST_CHECK(params->GetConsensus().PQMasternodePayoutHeight == std::numeric_limits<int>::max());
         // Where Dash Platform runs, a retirement does not open post-quantum payouts by itself
         BOOST_CHECK_EQUAL(params->GetConsensus().fPQMasternodePayoutsWithRetirement, chain == ChainType::REGTEST);
-        // While the deployments are not scheduled, their bits are as unknown to the check of
-        // EHF signals as any bit that no deployment has
-        BOOST_CHECK(params->IsValidMNActivation(18, /*timePast=*/1700000000));
-        BOOST_CHECK(params->IsValidMNActivation(19, /*timePast=*/1700000000));
-        BOOST_CHECK(params->IsValidMNActivation(20, /*timePast=*/1700000000));
         BOOST_CHECK_GE(params->GetConsensus().nPQRetirementGrace, 1);
     }
     // A devnet opens them with a retirement unless it is told not to
@@ -319,6 +317,49 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
     BOOST_CHECK(CChainParams::DevNet(devnet)->GetConsensus().fPQMasternodePayoutsWithRetirement);
     devnet.pq.masternode_payouts_with_retirement = false;
     BOOST_CHECK(!CChainParams::DevNet(devnet)->GetConsensus().fPQMasternodePayoutsWithRetirement);
+}
+
+BOOST_AUTO_TEST_CASE(the_grace_period_is_long_enough_for_two_cycles_of_new_quorums)
+{
+    // A lock of a quorum that was formed before the retirement was set is the one lock that a
+    // node cannot judge by the chain alone when ECDSA is retired. The grace period is long
+    // enough that, wherever in a DKG cycle the event falls, the quorums of two cycles that
+    // began after it can sign before the retirement: two cycles, the mining window of the
+    // second and the offset at which a signing quorum is chosen. Every chain but regtest
+    // refuses less.
+    const auto main{CreateChainParams(*m_node.args, ChainType::MAIN)};
+    const auto testnet{CreateChainParams(*m_node.args, ChainType::TESTNET)};
+    // (both sign locks with quorums of 288-block cycles whose mining window ends at block 50)
+    BOOST_CHECK_EQUAL(main->MinPQRetirementGrace(), 2 * 288 + 50 + 8);
+    BOOST_CHECK_EQUAL(testnet->MinPQRetirementGrace(), 634);
+    BOOST_CHECK_EQUAL(main->GetConsensus().nPQRetirementGrace, 4032);
+    // Three cycles on the test network: the least, and a cycle to spare
+    BOOST_CHECK_EQUAL(testnet->GetConsensus().nPQRetirementGrace, 864);
+
+    CChainParams::DevNetOptions devnet;
+    devnet.name = "pq";
+    // (the default quorums of a devnet: 48-block cycles, mining window to block 20)
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->MinPQRetirementGrace(), 2 * 48 + 20 + 8);
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().nPQRetirementGrace, 864);
+    devnet.pq.retirement_grace = 124;
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().nPQRetirementGrace, 124);
+    devnet.pq.retirement_grace = 123;
+    BOOST_CHECK_EXCEPTION(CChainParams::DevNet(devnet), std::runtime_error, HasReason("The grace period before ECDSA is retired (123 blocks) is shorter than two DKG cycles of the InstantSend quorums, their mining window and the signing offset (124 blocks)"));
+    // The rule follows the quorums a devnet is told to use, and its default passes with any of them
+    devnet.llmq_dip0024_instantsend = "llmq_60_75";
+    devnet.pq.retirement_grace = 633;
+    BOOST_CHECK_EXCEPTION(CChainParams::DevNet(devnet), std::runtime_error, HasReason("(634 blocks)"));
+    devnet.pq.retirement_grace = 634;
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->MinPQRetirementGrace(), 634);
+    devnet.pq.retirement_grace.reset();
+    BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().nPQRetirementGrace, 864);
+
+    // Regtest is free: its tests retire ECDSA within a cycle
+    CChainParams::RegTestOptions regtest;
+    regtest.pq.retirement_grace = 1;
+    const auto short_grace{CChainParams::RegTest(regtest)};
+    BOOST_CHECK_EQUAL(short_grace->GetConsensus().nPQRetirementGrace, 1);
+    BOOST_CHECK_GT(short_grace->MinPQRetirementGrace(), 1);
 }
 
 BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
@@ -336,8 +377,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
         return pqsig::TripwireMarkParamsHash(other) != hash;
     }};
     BOOST_CHECK(changed([](Consensus::Params& p) { p.pqTestTripwirePubKey = ToByteVector(MakeEcdsaKey(3).GetPubKey()); }));
-    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
-        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nStartTime = 0; }));
+    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQAI2}) {
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nStartTime += 1; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nTimeout = 1; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].min_activation_height += 1; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nWindowSize += 1; }));
@@ -359,344 +400,16 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 5);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "9fb2854577aac0a9c54a061f989b28bf9394dbf760f5f7337449309151096a0d");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 7);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "70d5cb4f605cf06283a04eca45201b972befa7e96059db467c012d1112e9d307");
 }
 
-BOOST_AUTO_TEST_CASE(headers_that_show_blocks_ahead)
-{
-    // A wallet does not sign with a state while headers show blocks it has not seen. A header
-    // counts if it costs what a block costs at that moment: one that is dated ahead of the
-    // clock, to claim less work than a block needs now, does not.
-    const auto block{[](const CBlockIndex* prev, uint32_t bits, int64_t time) {
-        auto index{std::make_unique<CBlockIndex>()};
-        index->pprev = const_cast<CBlockIndex*>(prev);
-        index->nHeight = prev ? prev->nHeight + 1 : 0;
-        index->nBits = bits;
-        index->nTime = static_cast<uint32_t>(time);
-        index->nChainWork = (prev ? prev->nChainWork : arith_uint256{}) + GetBlockProof(*index);
-        return index;
-    }};
-    constexpr uint32_t HARD{0x1b0404cb};
-    constexpr uint32_t EASY{0x1e0fffff};
-    constexpr int64_t T{1'800'000'000};
-    constexpr int64_t TOLERANCE{pqsig::HEADER_CLOCK_TOLERANCE};
-    const auto genesis{block(nullptr, HARD, T - 150)};
-    const auto tip{block(genesis.get(), HARD, T)};
-    const int64_t now{T + 30};
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), nullptr, now));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(nullptr, tip.get(), now));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), tip.get(), now));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), genesis.get(), now));
-
-    // One block made now is one to wait for, whatever work it has: also a third of the tip's,
-    // which is what the next block may have after a long gap, and also the least there is
-    for (const uint32_t bits : {HARD, uint32_t{0x1b0c0e61}, EASY}) {
-        const auto next{block(tip.get(), bits, now)};
-        BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), next.get(), now));
-        // A miner's clock may be a little ahead of this node's
-        const auto ahead{block(tip.get(), bits, now + TOLERANCE)};
-        BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), ahead.get(), now));
-        const auto too_far{block(tip.get(), bits, now + TOLERANCE + 1)};
-        BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), too_far.get(), now));
-        // When the clock has caught up with its date it is a block that could have been made
-        BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), too_far.get(), now + 1));
-    }
-    // A rival of the tip with more work is a chain to move to
-    const auto rival{block(genesis.get(), 0x1b0404ca, T)};
-    BOOST_REQUIRE(rival->nChainWork > tip->nChainWork);
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), rival.get(), now));
-
-    // Headers dated ahead of the clock on top of each other do not count, however many
-    std::vector<std::unique_ptr<CBlockIndex>> chain;
-    const CBlockIndex* top{tip.get()};
-    for (int i = 0; i < 12; ++i) {
-        top = chain.emplace_back(block(top, EASY, T + 601 * (i + 1))).get();
-        BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(tip.get(), top, now));
-    }
-    // Nor does one of them hide a block that was made now and that they stand on
-    const auto real{block(tip.get(), HARD, now)};
-    const auto on_real{block(real.get(), EASY, now + 601)};
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(tip.get(), on_real.get(), now));
-
-    // What that is for, with the rules of the test network, which let a block that is dated
-    // more than ten minutes after the one before it have a tenth of its work, and one dated
-    // more than two hours after it the least there is. A chain of blocks made as fast as they
-    // should be, at the difficulty of the test network's first years:
-    const auto testnet{CreateChainParams(*m_node.args, ChainType::TESTNET)};
-    const Consensus::Params& consensus{testnet->GetConsensus()};
-    BOOST_REQUIRE(consensus.fPowAllowMinDifficultyBlocks);
-    std::vector<std::unique_ptr<CBlockIndex>> testnet_chain;
-    const CBlockIndex* testnet_tip{nullptr};
-    const int first_height{consensus.nPowDGWHeight + 100};
-    for (int i = 0; i < 30; ++i) {
-        auto index{block(testnet_tip, HARD, T + i * consensus.nPowTargetSpacing)};
-        index->nHeight = first_height + i;
-        testnet_tip = testnet_chain.emplace_back(std::move(index)).get();
-    }
-    const int64_t tip_time{testnet_tip->GetBlockTime()};
-    const auto header_at{[&](int64_t time) {
-        CBlockHeader header;
-        header.nTime = static_cast<uint32_t>(time);
-        return block(testnet_tip, GetNextWorkRequired(testnet_tip, &header, consensus), time);
-    }};
-    const arith_uint256 full_work{GetBlockProof(*header_at(tip_time + 1))};
-    // With the tip half a minute old, the cheaper headers are all dated ahead of the clock:
-    // whoever wants one that counts pays for a block
-    const auto tenth{header_at(tip_time + 4 * consensus.nPowTargetSpacing + 1)};
-    const auto least{header_at(tip_time + 2 * 60 * 60 + 1)};
-    BOOST_CHECK(GetBlockProof(*tenth) < full_work / 5);
-    BOOST_CHECK(GetBlockProof(*least) < GetBlockProof(*tenth));
-    const int64_t testnet_now{tip_time + 30};
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), testnet_now));
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, least.get(), testnet_now));
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, header_at(testnet_now).get(), testnet_now));
-    BOOST_CHECK(GetBlockProof(*header_at(testnet_now)) == full_work);
-    // Two of them on top of each other, which was enough under the rule before
-    const auto second{block(tenth.get(), EASY, tenth->GetBlockTime() + 601)};
-    BOOST_CHECK(!pqsig::HeadersShowBlocksAhead(testnet_tip, second.get(), testnet_now));
-    // When the chain has stood still for ten minutes, a block costs a tenth, and so does a header
-    BOOST_CHECK(pqsig::HeadersShowBlocksAhead(testnet_tip, tenth.get(), tenth->GetBlockTime()));
-}
-
-BOOST_AUTO_TEST_CASE(what_is_kept_of_a_block_for_refused_spends_has_a_bound_in_bytes)
-{
-    const CScript post_quantum{CScript{} << OP_2 << std::vector<unsigned char>(32, 1)};
-    BOOST_REQUIRE(post_quantum.IsPayToMerkleRoot());
-    struct Spend {
-        size_t inputs;
-        size_t script_size;
-        bool spends_pq{true};
-    };
-    // A block of a coinbase and these transactions, in this order. The first input of each
-    // spends a post-quantum output if asked, the others an output with a script of
-    // script_size. What is told: which of the transactions have their outputs kept.
-    const auto kept{[&](const std::vector<Spend>& spends) {
-        CBlock block;
-        block.vtx.push_back(MakeTransactionRef(CMutableTransaction{}));
-        CBlockUndo undo;
-        for (size_t t = 0; t < spends.size(); ++t) {
-            CMutableTransaction tx;
-            undo.vtxundo.emplace_back();
-            for (size_t i = 0; i < spends[t].inputs; ++i) {
-                tx.vin.emplace_back(COutPoint{uint256{static_cast<uint8_t>(t + 1)}, static_cast<uint32_t>(i)});
-                const std::vector<unsigned char> filler(spends[t].script_size, OP_NOP);
-                const CScript script{i == 0 && spends[t].spends_pq ? post_quantum : CScript(filler.begin(), filler.end())};
-                undo.vtxundo.back().vprevout.emplace_back(CTxOut{1, script}, 1, false);
-            }
-            block.vtx.push_back(MakeTransactionRef(tx));
-        }
-        std::map<size_t, size_t> outputs_of;
-        for (const auto& [outpoint, output] : PQRecentlySpent::OfBlock(block, undo)) ++outputs_of[outpoint.hash.begin()[0] - 1];
-        std::vector<size_t> which;
-        for (const auto& [t, outputs] : outputs_of) {
-            BOOST_CHECK_EQUAL(outputs, spends[t].inputs);
-            which.push_back(t);
-        }
-        return which;
-    }};
-    using Kept = std::vector<size_t>;
-    // Every output of a transaction that spends a post-quantum output, and none of another
-    BOOST_CHECK((kept({{3, 25}, {3, 25, false}, {1, 0}}) == Kept{0, 2}));
-    // Up to the bound, whatever the scripts are
-    const size_t each{PQRecentlySpent::BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT};
-    const size_t room{PQRecentlySpent::MAX_BYTES_OF_A_BLOCK - (each + post_quantum.size()) - each};
-    BOOST_CHECK((kept({{2, room}}) == Kept{0}));
-    BOOST_CHECK((kept({{2, room + 1}}) == Kept{}));
-    BOOST_CHECK((kept({{1 + 199, 10'000}}) == Kept{0}));
-    BOOST_CHECK((kept({{1 + 200, 10'000}}) == Kept{}));
-    // Over the bound the smallest are kept, wherever they stand in the block: outputs with
-    // long scripts, which whoever makes the block can put in it, do not push out a payment
-    // that is smaller than they are
-    BOOST_CHECK((kept({{2, room + 1}, {2, 25}, {1 + 150, 10'000}, {3, 25}}) == Kept{1, 2, 3}));
-    BOOST_CHECK((kept({{1 + 150, 10'000}, {1 + 100, 10'000}, {2, 25}}) == Kept{1, 2}));
-}
-
-namespace {
-struct SignatureListener final : CValidationInterface {
-    std::vector<uint256> told;
-    void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override
-    {
-        for (const auto& signature : verified) told.push_back(signature.id);
-    }
+//! A regtest chain on which pqai2 can never activate, as on mainnet and testnet today
+struct UnscheduledChain100Setup : TestChain100Setup {
+    UnscheduledChain100Setup() : TestChain100Setup{ChainType::REGTEST, {"-vbparams=pqai2:-2:0"}} {}
 };
-} // namespace
 
-BOOST_FIXTURE_TEST_CASE(a_verified_signature_is_told_once_between_two_blocks, TestChain100Setup)
-{
-    const auto verified{[](uint8_t which) {
-        pqsig::VerifiedStatefulSignature signature;
-        signature.pubkey.assign(49, which);
-        signature.signature.assign(548, which);
-        signature.id = pqsig::SignatureId(signature.signature);
-        return std::vector<pqsig::VerifiedStatefulSignature>{signature};
-    }};
-    const auto first{std::make_shared<SignatureListener>()};
-    RegisterSharedValidationInterface(first);
-    // Of a signature under a key that no listener has asked to hear of nothing is queued,
-    // whoever sends it and however many of them he has
-    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    for (uint8_t which = 3; which < 250; ++which) GetMainSignals().PQStatefulSignaturesVerified(verified(which));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(first->told.size(), 0U);
-    GetMainSignals().WatchPQStatefulKeys({std::vector<unsigned char>(49, 1), std::vector<unsigned char>(49, 2)});
-    // One signature, in however many refused transactions the node finds it
-    for (int i = 0; i < 50; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    GetMainSignals().PQStatefulSignaturesVerified(verified(2));
-    for (uint8_t which = 3; which < 250; ++which) GetMainSignals().PQStatefulSignaturesVerified(verified(which));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(first->told.size(), 2U);
-    BOOST_CHECK(first->told.at(0) != first->told.at(1));
-
-    // A listener that comes later was told nothing: it is told when the signature comes again
-    const auto second{std::make_shared<SignatureListener>()};
-    RegisterSharedValidationInterface(second);
-    for (int i = 0; i < 3; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(second->told.size(), 1U);
-    BOOST_CHECK_EQUAL(first->told.size(), 3U);
-
-    // And after a block every listener is told again, once: one that could not use it when it
-    // came (a wallet that was still being loaded) can now
-    CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
-    for (int i = 0; i < 3; ++i) GetMainSignals().PQStatefulSignaturesVerified(verified(1));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(second->told.size(), 2U);
-    BOOST_CHECK_EQUAL(first->told.size(), 4U);
-
-    UnregisterSharedValidationInterface(first);
-    UnregisterSharedValidationInterface(second);
-}
-
-BOOST_FIXTURE_TEST_CASE(no_more_signatures_wait_to_be_told_than_the_bound, TestChain100Setup)
-{
-    // While a listener is busy nothing leaves the queue. What waits there has a bound that
-    // does not depend on what is sent: signatures under one watched key, each another one
-    const std::vector<unsigned char> key(49, 7);
-    GetMainSignals().WatchPQStatefulKeys({key});
-    const auto slow{std::make_shared<SignatureListener>()};
-    RegisterSharedValidationInterface(slow);
-    std::promise<void> release;
-    std::promise<void> entered;
-    // The queue of the other notifications is not what is held up: this one is, by its first entry
-    struct Blocker final : CValidationInterface {
-        std::shared_future<void> wait;
-        std::promise<void>* entered;
-        bool first{true};
-        void PQStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>&) override
-        {
-            if (!std::exchange(first, false)) return;
-            entered->set_value();
-            wait.wait();
-        }
-    };
-    const auto blocker{std::make_shared<Blocker>()};
-    blocker->wait = release.get_future().share();
-    blocker->entered = &entered;
-    RegisterSharedValidationInterface(blocker);
-    const auto signature{[&](uint32_t which) {
-        pqsig::VerifiedStatefulSignature made;
-        made.pubkey = key;
-        made.signature.assign(548, 0);
-        WriteLE32(made.signature.data(), which);
-        made.id = pqsig::SignatureId(made.signature);
-        return std::vector<pqsig::VerifiedStatefulSignature>{made};
-    }};
-    GetMainSignals().PQStatefulSignaturesVerified(signature(0));
-    entered.get_future().wait();
-    constexpr uint32_t SENT{3 * 4096};
-    for (uint32_t which = 1; which <= SENT; ++which) GetMainSignals().PQStatefulSignaturesVerified(signature(which));
-    release.set_value();
-    SyncWithPQSignaturesQueue();
-    // The first, which was being told, and no more than 4,096 that waited behind it
-    BOOST_CHECK_EQUAL(slow->told.size(), 4096U);
-    // One that found no room was not marked as told: it is taken when it is sent again
-    GetMainSignals().PQStatefulSignaturesVerified(signature(SENT));
-    SyncWithPQSignaturesQueue();
-    BOOST_CHECK_EQUAL(slow->told.size(), 4097U);
-    UnregisterSharedValidationInterface(slow);
-    UnregisterSharedValidationInterface(blocker);
-}
-
-BOOST_FIXTURE_TEST_CASE(a_lock_that_was_set_aside_waits_on_and_what_is_set_aside_has_bounds, TestChain100Setup)
-{
-    constexpr const char* REGTEST_SPORK_PRIVKEY{"cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"};
-    BOOST_REQUIRE(m_node.sporkman->SetSporkAddress(Params().SporkAddress()));
-    BOOST_REQUIRE(m_node.sporkman->SetPrivKey(REGTEST_SPORK_PRIVKEY));
-    BOOST_REQUIRE(m_node.sporkman->UpdateSpork(SPORK_2_INSTANTSEND_ENABLED, 0).has_value());
-    auto& isman{*m_node.isman};
-
-    uint32_t made{0};
-    struct Waiting {
-        CTransactionRef tx;
-        instantsend::InstantSendLockPtr islock;
-        uint256 hash;
-    };
-    // A transaction with this many inputs and a lock for it, which comes without it
-    const auto waits{[&](size_t inputs) {
-        CMutableTransaction tx;
-        ++made;
-        for (size_t i = 0; i < inputs; ++i) tx.vin.emplace_back(COutPoint{uint256{1}, made * 4096 + static_cast<uint32_t>(i)});
-        Waiting waiting;
-        waiting.tx = MakeTransactionRef(tx);
-        auto islock{std::make_shared<instantsend::InstantSendLock>()};
-        islock->txid = waiting.tx->GetHash();
-        for (const CTxIn& txin : tx.vin) islock->inputs.push_back(txin.prevout);
-        waiting.islock = islock;
-        waiting.hash = ::SerializeHash(*islock);
-        isman.AddPendingISLock(waiting.hash, waiting.islock, /*from=*/0);
-        return waiting;
-    }};
-    const auto known{[&](const Waiting& waiting) { return isman.AlreadyHave(CInv{MSG_ISDLOCK, waiting.hash}); }};
-    const auto set_aside{[&] { return isman.SetAsideLocksThatWaitedSince(/*height=*/1000, /*tip_height=*/1000); }};
-
-    // Set aside, a lock is known, waits for its transaction and is joined to it, as before
-    const Waiting first{waits(2)};
-    const Waiting second{waits(1)};
-    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()));
-    BOOST_CHECK_EQUAL(set_aside(), 2U);
-    BOOST_CHECK(known(first) && isman.IsWaitingForTx(first.tx->GetHash()));
-    BOOST_CHECK(isman.AttachISLockToTx(first.tx) == first.islock);
-    BOOST_CHECK(known(first) && !isman.IsWaitingForTx(first.tx->GetHash()));
-    BOOST_CHECK(isman.AttachISLockToTx(first.tx) == nullptr);
-    BOOST_CHECK(known(second) && isman.IsWaitingForTx(second.tx->GetHash()));
-
-    // The last 4096 are kept. One that is pushed out is one this node never received.
-    std::vector<Waiting> later;
-    for (int round = 0; round < 4; ++round) {
-        for (int i = 0; i < 1024; ++i) later.push_back(waits(1));
-        BOOST_CHECK_EQUAL(set_aside(), 1024U);
-    }
-    BOOST_CHECK(!known(second) && !isman.IsWaitingForTx(second.tx->GetHash()));
-    BOOST_CHECK(isman.AttachISLockToTx(second.tx) == nullptr);
-    BOOST_CHECK(known(later.front()) && known(later.back()));
-
-    // And no more than name 64 * 4096 inputs together. A lock names as many as its
-    // transaction has, and the ones that name the most go first: a few locks of large
-    // transactions do not push out the many of small ones.
-    std::vector<Waiting> large;
-    for (int i = 0; i < 131; ++i) large.push_back(waits(2000));
-    BOOST_CHECK_EQUAL(set_aside(), 131U);
-    // 4096 + 131 * 2000 inputs were 3952 too many: two of the large ones went. Then there
-    // were 129 locks more than 4096: the oldest went, which are of the first round (the
-    // locks that are set aside at one block have no order among them).
-    BOOST_CHECK_EQUAL(std::count_if(large.begin(), large.end(), known), 129);
-    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 129);
-    BOOST_CHECK(std::all_of(later.begin() + 1024, later.end(), known));
-    const auto kept{std::find_if(large.begin(), large.end(), known)};
-    BOOST_REQUIRE(kept != large.end());
-    BOOST_CHECK(isman.AttachISLockToTx(kept->tx) == kept->islock);
-    BOOST_CHECK(isman.AttachISLockToTx(later.back().tx) == later.back().islock);
-    // Many more large ones push out one another, and none of the small ones
-    for (int i = 0; i < 300; ++i) large.push_back(waits(2000));
-    BOOST_CHECK_EQUAL(set_aside(), 300U);
-    BOOST_CHECK(std::all_of(later.begin() + 1024, later.end(), known));
-    BOOST_CHECK_EQUAL(std::count_if(later.begin(), later.begin() + 1024, known), 1024 - 129);
-    // (129 of them set aside, and the one that was joined above)
-    BOOST_CHECK_EQUAL(std::count_if(large.begin(), large.end(), known), 130);
-}
-
-BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)
+BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, UnscheduledChain100Setup)
 {
     // Where the outputs are not scheduled, the block index is what a version without this code
     // writes: no entry carries a bit of ours, and nothing is stored next to the entries
@@ -1489,229 +1202,6 @@ BOOST_AUTO_TEST_CASE(ecdsa_retirement_rule)
     BOOST_CHECK(not_ctx.Verify(0, SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_ECDSA_RETIRED) == SCRIPT_ERR_OK);
 }
 
-// The locks that CInstantSendManager::IsVoidAtEcdsaRetirement is asked about, here and in the
-// digest of the rules: that rule decides which blocks are valid once ECDSA is retired.
-struct LockCases {
-    explicit LockCases(llmq::CInstantSendManager& isman_in) : isman{isman_in} {}
-
-    llmq::CInstantSendManager& isman;
-    uint32_t made{0};
-    std::set<uint256> not_in_chain;
-    //! Transactions whose outputs in the chain are not post-quantum outputs
-    std::set<uint256> other_kind;
-    size_t looked_up{0};
-    instantsend::InstantSendLockPtr sound, unsound, unknown, other_sound, child_of_unsound, child_of_nothing, grandchild, child_of_sound, largest, top;
-    std::vector<instantsend::InstantSendLockPtr> package;
-
-    static uint256 TxidOf(uint32_t n) { return (HashWriter{} << std::string{"a transaction"} << n).GetSHA256(); }
-
-    llmq::CInstantSendManager::ChainOutput ChainOutput()
-    {
-        return [this](const COutPoint& outpoint) {
-            ++looked_up;
-            if (not_in_chain.count(outpoint.hash) > 0) return llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN;
-            return other_kind.count(outpoint.hash) > 0 ? llmq::CInstantSendManager::LockedOutput::OTHER : llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
-        };
-    }
-
-    /** A lock of a transaction that is in no block, with this many inputs: one output of each
-     *  of the parents, the rest outputs of the chain, post-quantum ones or of another kind. */
-    instantsend::InstantSendLockPtr LockOf(size_t inputs, const std::vector<uint256>& parents = {}, bool of_other_kind = false)
-    {
-        auto lock{std::make_shared<instantsend::InstantSendLock>()};
-        lock->txid = TxidOf(++made);
-        for (const uint256& parent : parents) lock->inputs.emplace_back(parent, 0);
-        const uint256 funding{TxidOf(++made)};
-        if (of_other_kind) other_kind.insert(funding);
-        while (lock->inputs.size() < inputs) lock->inputs.emplace_back(funding, static_cast<uint32_t>(lock->inputs.size()));
-        not_in_chain.insert(lock->txid);
-        return lock;
-    }
-
-    /** sound: what the scripts of its transaction showed, if the node ran them */
-    instantsend::InstantSendLockPtr Store(const instantsend::InstantSendLockPtr& lock, std::optional<bool> sound)
-    {
-        isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt, sound ? std::optional<bool>{!*sound} : std::nullopt);
-        return lock;
-    }
-
-    bool IsVoid(const instantsend::InstantSendLockPtr& lock)
-    {
-        looked_up = 0;
-        return isman.IsVoidAtEcdsaRetirement(*lock, ChainOutput());
-    }
-
-    std::vector<std::pair<std::string, bool>> Verdicts()
-    {
-        std::vector<std::pair<std::string, bool>> verdicts;
-        const auto judge{[&](const std::string& name, const instantsend::InstantSendLockPtr& lock) {
-            verdicts.emplace_back(name, IsVoid(lock));
-            return lock;
-        }};
-        // The record decides where the chain cannot: nothing says that a transaction with an
-        // ECDSA-only input is sound, and a lock the node has no record for is one of those as
-        // far as it can tell
-        sound = judge("sound", Store(LockOf(2), true));
-        unsound = judge("unsound", Store(LockOf(2), false));
-        unknown = judge("no record", Store(LockOf(2), std::nullopt));
-        // The chain decides where it can: an output of another kind than post-quantum
-        other_sound = judge("another kind of output, sound", Store(LockOf(2, {}, true), true));
-        judge("another kind of output, no record", Store(LockOf(2, {}, true), std::nullopt));
-        {
-            const auto mixed{LockOf(3)};
-            const uint256 other_funding{TxidOf(++made)};
-            other_kind.insert(other_funding);
-            mixed->inputs.emplace_back(other_funding, 0);
-            judge("one output of another kind among them, sound", Store(mixed, true));
-        }
-        // An output that is not in the chain: the lock binds if the lock above it does
-        child_of_sound = judge("child of sound", Store(LockOf(2, {sound->txid}), true));
-        child_of_unsound = judge("child of unsound", Store(LockOf(2, {unsound->txid}), true));
-        child_of_nothing = LockOf(2, {TxidOf(++made)});
-        not_in_chain.insert(child_of_nothing->inputs[0].hash);
-        judge("child of nothing", Store(child_of_nothing, true));
-        judge("child of another kind of output", Store(LockOf(2, {other_sound->txid}), true));
-        grandchild = judge("grandchild", Store(LockOf(2, {child_of_sound->txid, child_of_unsound->txid}), true));
-        // The largest transaction a block holds
-        largest = judge("the largest transaction", Store(LockOf(instantsend::InstantSendLock::MAX_INPUTS), true));
-        // The most a mempool holds under one transaction: DEFAULT_ANCESTOR_LIMIT transactions, itself
-        // included, that are DEFAULT_ANCESTOR_SIZE_LIMIT_KVB together, with the smallest inputs there are
-        constexpr size_t SMALLEST_INPUT{41};
-        constexpr size_t MOST_INPUTS{DEFAULT_ANCESTOR_SIZE_LIMIT_KVB * 1000 / SMALLEST_INPUT};
-        for (size_t i{0}; i < DEFAULT_ANCESTOR_LIMIT; ++i) {
-            package.push_back(Store(LockOf(MOST_INPUTS / DEFAULT_ANCESTOR_LIMIT, package.empty() ? std::vector<uint256>{} : std::vector<uint256>{package.back()->txid}), true));
-        }
-        judge("the top of the largest package", package.back());
-        // Thirty layers of two locks, each spending an output of both locks of the layer below
-        std::vector<uint256> layer;
-        for (int depth{0}; depth < 30; ++depth) {
-            std::vector<uint256> next;
-            for (int i{0}; i < 2; ++i) {
-                top = Store(LockOf(2, layer), true);
-                next.push_back(top->txid);
-            }
-            layer = next;
-        }
-        judge("the top of thirty layers", top);
-        // Past what any mempool holds the answer is the safe one: a chain of more transactions
-        // than four times the ancestor limit, or more outputs than one lock can name
-        std::vector<instantsend::InstantSendLockPtr> chain;
-        for (size_t i{0}; i < 4 * DEFAULT_ANCESTOR_LIMIT + 1; ++i) {
-            chain.push_back(Store(LockOf(1, chain.empty() ? std::vector<uint256>{} : std::vector<uint256>{chain.back()->txid}), true));
-        }
-        judge("the last lock within the limit", chain[4 * DEFAULT_ANCESTOR_LIMIT - 1]);
-        judge("the first lock past the limit", chain.back());
-        judge("above the largest transaction", Store(LockOf(2, {largest->txid}), true));
-        // A lock that waits for its transaction is asked about by the transaction, before its
-        // scripts are run: the chain, and the locks of what it spends from outside the chain
-        const auto waited{[&](const std::string& name, const std::vector<COutPoint>& spent) {
-            CMutableTransaction tx;
-            for (const COutPoint& outpoint : spent) tx.vin.emplace_back(outpoint);
-            looked_up = 0;
-            verdicts.emplace_back("waited for, " + name, isman.LockOfTxIsVoidAtEcdsaRetirement(CTransaction{tx}, ChainOutput()));
-        }};
-        const uint256 pq_funding{TxidOf(++made)}, other_funding{TxidOf(++made)};
-        other_kind.insert(other_funding);
-        waited("outputs of the chain", {{pq_funding, 0}, {pq_funding, 1}});
-        waited("an output of another kind", {{pq_funding, 0}, {other_funding, 0}});
-        waited("on sound", {{pq_funding, 0}, {sound->txid, 0}});
-        waited("on unsound", {{pq_funding, 0}, {unsound->txid, 0}});
-        waited("on no record", {{unknown->txid, 0}});
-        waited("on nothing", {{child_of_nothing->inputs[0].hash, 1}});
-        waited("on a child of unsound", {{child_of_unsound->txid, 0}});
-        return verdicts;
-    }
-
-    /**
-     * What the chain held at an outpoint before a block, as a block is asked when it is
-     * connected: the block spends a key-hash output, a post-quantum one and a script-hash one,
-     * and in a second transaction an output of the first.
-     */
-    static std::vector<std::pair<std::string, int>> OutputsBeforeABlock()
-    {
-        using LockedOutput = llmq::CInstantSendManager::LockedOutput;
-        const std::vector<unsigned char> root(32, 0x42), key_hash(20, 0x42);
-        const CScript post_quantum{CScript{} << OP_2 << root};
-        const CScript to_key_hash{CScript{} << OP_DUP << OP_HASH160 << key_hash << OP_EQUALVERIFY << OP_CHECKSIG};
-        const CScript to_script_hash{CScript{} << OP_HASH160 << key_hash << OP_EQUAL};
-        const COutPoint spent_key_hash{TxidOf(9001), 0}, spent_post_quantum{TxidOf(9002), 1}, spent_script_hash{TxidOf(9003), 2};
-        const COutPoint left_key_hash{TxidOf(9004), 0}, left_post_quantum{TxidOf(9005), 0}, nowhere{TxidOf(9006), 0};
-
-        CBlock block;
-        CMutableTransaction coinbase;
-        coinbase.vin.emplace_back(COutPoint{});
-        coinbase.vout.emplace_back(COIN, post_quantum);
-        CMutableTransaction first;
-        for (const COutPoint& outpoint : {spent_key_hash, spent_post_quantum, spent_script_hash}) first.vin.emplace_back(outpoint);
-        first.vout.emplace_back(COIN, post_quantum);
-        first.vout.emplace_back(COIN, to_key_hash);
-        CMutableTransaction second;
-        second.vin.emplace_back(COutPoint{first.GetHash(), 0});
-        second.vout.emplace_back(COIN, post_quantum);
-        for (const auto& tx : {coinbase, first, second}) block.vtx.push_back(MakeTransactionRef(tx));
-
-        CBlockUndo undo;
-        undo.vtxundo.resize(2);
-        for (const CScript& script : {to_key_hash, post_quantum, to_script_hash}) undo.vtxundo[0].vprevout.emplace_back(CTxOut{COIN, script}, 1, false);
-        undo.vtxundo[1].vprevout.emplace_back(CTxOut{COIN, post_quantum}, 2, false);
-
-        // The view after the block: what the block made, and what it left alone
-        const std::map<COutPoint, LockedOutput> after{
-            {COutPoint{block.vtx[0]->GetHash(), 0}, LockedOutput::POST_QUANTUM},
-            {COutPoint{first.GetHash(), 1}, LockedOutput::OTHER},
-            {COutPoint{second.GetHash(), 0}, LockedOutput::POST_QUANTUM},
-            {left_key_hash, LockedOutput::OTHER},
-            {left_post_quantum, LockedOutput::POST_QUANTUM},
-        };
-        const auto before{llmq::CInstantSendManager::ChainOutputBeforeBlock(block, undo, [&](const COutPoint& outpoint) {
-            const auto it{after.find(outpoint)};
-            return it == after.end() ? LockedOutput::NOT_IN_CHAIN : it->second;
-        })};
-        const std::vector<std::pair<std::string, COutPoint>> asked{
-            {"a key-hash output the block spends", spent_key_hash},
-            {"a post-quantum output the block spends", spent_post_quantum},
-            {"a script-hash output the block spends", spent_script_hash},
-            {"another output of a transaction the block spends from", COutPoint{spent_key_hash.hash, 1}},
-            {"an output the block makes and spends", COutPoint{first.GetHash(), 0}},
-            {"an output the block makes", COutPoint{first.GetHash(), 1}},
-            {"an output of the block's last transaction", COutPoint{second.GetHash(), 0}},
-            {"the block's reward", COutPoint{block.vtx[0]->GetHash(), 0}},
-            {"a key-hash output the block leaves alone", left_key_hash},
-            {"a post-quantum output the block leaves alone", left_post_quantum},
-            {"an output that is nowhere", nowhere},
-        };
-        std::vector<std::pair<std::string, int>> kinds;
-        for (const auto& [name, outpoint] : asked) kinds.emplace_back(name, static_cast<int>(before(outpoint)));
-        return kinds;
-    }
-
-    /** What kind of output a script is, for the test of the chain. */
-    static std::vector<std::pair<std::string, int>> KindsOfOutput()
-    {
-        const std::vector<unsigned char> root(32, 0x42), longer(33, 0x42), key_hash(20, 0x42);
-        const std::vector<std::pair<std::string, CScript>> scripts{
-            {"post-quantum", CScript{} << OP_2 << root},
-            {"empty", CScript{}},
-            {"key hash", CScript{} << OP_DUP << OP_HASH160 << key_hash << OP_EQUALVERIFY << OP_CHECKSIG},
-            {"script hash", CScript{} << OP_HASH160 << key_hash << OP_EQUAL},
-            {"key", CScript{} << longer << OP_CHECKSIG},
-            {"data", CScript{} << OP_RETURN << root},
-            {"anyone's", CScript{} << OP_TRUE},
-            {"OP_1 and 32 bytes", CScript{} << OP_1 << root},
-            {"OP_3 and 32 bytes", CScript{} << OP_3 << root},
-            {"OP_2 and 33 bytes", CScript{} << OP_2 << longer},
-            {"OP_2 and 20 bytes", CScript{} << OP_2 << key_hash},
-            {"OP_2, 32 bytes and more", CScript{} << OP_2 << root << OP_NOP},
-            {"32 bytes alone", CScript{} << root},
-        };
-        std::vector<std::pair<std::string, int>> kinds;
-        for (const auto& [name, script] : scripts) {
-            kinds.emplace_back(name, static_cast<int>(llmq::CInstantSendManager::KindOfLockedOutput(script)));
-        }
-        return kinds;
-    }
-};
-
 // What the post-quantum rules decide on a fixed set of cases, as one value for each revision of
 // the rules (pqsig::PQ_RULES_REVISION). A change to what the rules accept changes the value, and
 // the test below fails until the revision is raised and a row is added for it: with another
@@ -1723,6 +1213,8 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {3, "e3cb1553d471394416f5a24127d38256af34cd6b64247b8040605eb6f5083ec1"},
     {4, "f1dc4b674c812314ff9b93ba5b134f23d3fc541e9802f43884bd17e4268a4458"},
     {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
+    {6, "814658feae6c77b3556aca07ce8d5e032f61c07040c571494c0eb4f900aaffbb"},
+    {7, "b1bc46e23287150d29e0dd01f8ebd012540b9cf2290bd97d27ebfd03b74eda5d"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1730,19 +1222,17 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
 {
     HashWriter verdicts{};
     const auto note_state{[&](const pqsig::RetirementState& state) {
-        verdicts << state.pq_active << state.tripwire_height.value_or(-1) << state.lockdown_height.value_or(-1)
+        verdicts << state.pq_active << state.tripwire_height.value_or(-1)
                  << state.retirement_height.value_or(-1) << state.ecdsa_retired << state.retirement_foreseen;
     }};
 
     // The state of each block of a chain: with nothing scheduled, with post-quantum outputs
-    // active, with a proof of the tripwire in one block and in two, with one in a block of
-    // another branch, and with the lockdown active
+    // active, with a proof of the tripwire in one block and in two, and with one in a block of
+    // another branch
     const Consensus::Params regtest{CreateChainParams(*m_node.args, ChainType::REGTEST)->GetConsensus()};
     Consensus::Params active{regtest};
-    active.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+    active.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
     active.nPQRetirementGrace = 4;
-    Consensus::Params locked_down{active};
-    locked_down.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
 
     std::vector<CBlockIndex> chain(14);
     for (size_t i = 0; i < chain.size(); ++i) {
@@ -1779,8 +1269,6 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     walk(active, {&chain[6]});
     walk(active, {&chain[9], &chain[6]});
     walk(active, {&other_branch});
-    walk(locked_down, {});
-    walk(locked_down, {&chain[1]});
     // Among them: nothing active, active with no retirement in sight, a grace period, and ECDSA retired
     const auto have{[&](bool pq_active, bool foreseen, bool retired) {
         return std::any_of(states.begin(), states.end(), [&](const pqsig::RetirementState& state) {
@@ -1823,12 +1311,14 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
         }
     }
 
-    // Which InstantSend locks bind once ECDSA is retired: a block that spends what a binding
-    // lock names for another transaction is invalid until a ChainLock says otherwise
-    for (const auto& [name, is_void] : LockCases{*Assert(m_node.isman)}.Verdicts()) verdicts << name << is_void;
-    for (const auto& [name, kind] : LockCases::KindsOfOutput()) verdicts << name << kind;
-    // and what the chain held of the outputs a lock names before the block that is asked
-    for (const auto& [name, kind] : LockCases::OutputsBeforeABlock()) verdicts << name << kind;
+    // Which InstantSend locks bind each block, by the height at which their quorum's cycle
+    // began: a block that spends what a binding lock names for another transaction is invalid
+    // until a ChainLock says otherwise
+    for (const pqsig::RetirementState& state : states) {
+        for (int cycle_height{-1}; cycle_height < static_cast<int>(chain.size()); ++cycle_height) {
+            verdicts << pqsig::LockBinds(state, cycle_height < 0 ? std::nullopt : std::optional{cycle_height}, active);
+        }
+    }
 
     const std::string digest{HexStr(verdicts.GetSHA256())};
     BOOST_REQUIRE(!PQ_RULES_DIGESTS.empty());
@@ -1968,102 +1458,64 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
 
 BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
 {
-    // CInstantSendManager::IsVoidAtEcdsaRetirement. A lock that names an output in the chain
-    // which is not post-quantum binds nothing, whatever the node recorded. Any other binds only
-    // with the node's record that its transaction is sound, and only if every output it
-    // spends is in the chain or comes from a transaction whose lock binds. No lock is void for
-    // what it costs to judge, if it is one that masternodes sign: of a transaction of any size,
-    // on top of as many unconfirmed transactions as a mempool holds.
-    LockCases cases{*Assert(m_node.isman)};
-    const std::map<std::string, bool> expected{
-        {"sound", false}, {"unsound", true}, {"no record", true},
-        {"another kind of output, sound", true}, {"another kind of output, no record", true}, {"one output of another kind among them, sound", true},
-        {"child of sound", false}, {"child of unsound", true}, {"child of nothing", true}, {"child of another kind of output", true}, {"grandchild", true},
-        {"the largest transaction", false}, {"the top of the largest package", false}, {"the top of thirty layers", false},
-        {"the last lock within the limit", false}, {"the first lock past the limit", true}, {"above the largest transaction", true},
-        {"waited for, outputs of the chain", false}, {"waited for, an output of another kind", true}, {"waited for, on sound", false},
-        {"waited for, on unsound", true}, {"waited for, on no record", true}, {"waited for, on nothing", true}, {"waited for, on a child of unsound", true},
-    };
-    const auto verdicts{cases.Verdicts()};
-    BOOST_CHECK_EQUAL(verdicts.size(), expected.size());
-    for (const auto& [name, is_void] : verdicts) {
-        BOOST_REQUIRE_MESSAGE(expected.count(name) == 1, name);
-        BOOST_CHECK_MESSAGE(is_void == expected.at(name), name << ": void " << is_void);
-    }
+    // Before the retirement every lock binds; with it, a lock binds if the cycle of its quorum
+    // began in the chain at or after the height from which the retirement counts
+    Consensus::Params params{Params().GetConsensus()};
+    params.nPQRetirementGrace = 10;
+    pqsig::RetirementState state;
+    state.pq_active = true;
+    BOOST_CHECK(pqsig::LockBinds(state, std::nullopt, params));
+    state.retirement_foreseen = true;
+    state.retirement_height = 30;
+    BOOST_CHECK(pqsig::LockBinds(state, std::nullopt, params));
+    BOOST_CHECK(pqsig::LockBinds(state, 3, params));
+    state.ecdsa_retired = true;
+    BOOST_CHECK(!pqsig::LockBinds(state, std::nullopt, params));
+    BOOST_CHECK(!pqsig::LockBinds(state, 3, params));
+    BOOST_CHECK(!pqsig::LockBinds(state, 19, params));
+    BOOST_CHECK(pqsig::LockBinds(state, 20, params));
+    BOOST_CHECK(pqsig::LockBinds(state, 29, params));
+
+    // A lock that binds nothing is passed over where a lock is asked about, and the locks that
+    // came before a ChainLock covers the retirement are forgotten in one go, with what builds
+    // on them, as is one that waits for its transaction
     auto& isman{*Assert(m_node.isman)};
+    const uint256 old_cycle{uint256::ONE}, new_cycle{uint256::TWO};
+    uint32_t made{0};
+    const auto lock_of{[&](const uint256& cycle, std::vector<COutPoint> inputs) {
+        auto lock{std::make_shared<instantsend::InstantSendLock>()};
+        lock->txid = (HashWriter{} << std::string{"a transaction"} << ++made).GetSHA256();
+        lock->inputs = std::move(inputs);
+        lock->cycleHash = cycle;
+        return lock;
+    }};
+    const auto funding{[&](uint32_t n) { return COutPoint{(HashWriter{} << std::string{"funding"} << n).GetSHA256(), 0}; }};
+    const auto old_lock{lock_of(old_cycle, {funding(1)})};
+    const auto new_lock{lock_of(new_cycle, {funding(2)})};
+    const auto child_of_old{lock_of(new_cycle, {COutPoint{old_lock->txid, 0}})};
+    const auto waiting_old{lock_of(old_cycle, {funding(3)})};
+    const auto waiting_new{lock_of(new_cycle, {funding(4)})};
+    for (const auto& lock : {old_lock, new_lock, child_of_old}) isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt);
+    for (const auto& lock : {waiting_old, waiting_new}) isman.AddPendingISLock(::SerializeHash(*lock), lock, /*from=*/-1);
+    const llmq::CInstantSendManager::DisregardLock binds_nothing{[&](const instantsend::InstantSendLock& lock) { return lock.cycleHash == old_cycle; }};
 
-    // Before a block: what the block spends is what its undo data has, what it makes was in no
-    // block, and the rest is as the view has it
-    {
-        using LockedOutput = llmq::CInstantSendManager::LockedOutput;
-        const std::map<std::string, LockedOutput> expected{
-            {"a key-hash output the block spends", LockedOutput::OTHER},
-            {"a post-quantum output the block spends", LockedOutput::POST_QUANTUM},
-            {"a script-hash output the block spends", LockedOutput::OTHER},
-            {"another output of a transaction the block spends from", LockedOutput::NOT_IN_CHAIN},
-            {"an output the block makes and spends", LockedOutput::NOT_IN_CHAIN},
-            {"an output the block makes", LockedOutput::NOT_IN_CHAIN},
-            {"an output of the block's last transaction", LockedOutput::NOT_IN_CHAIN},
-            {"the block's reward", LockedOutput::NOT_IN_CHAIN},
-            {"a key-hash output the block leaves alone", LockedOutput::OTHER},
-            {"a post-quantum output the block leaves alone", LockedOutput::POST_QUANTUM},
-            {"an output that is nowhere", LockedOutput::NOT_IN_CHAIN},
-        };
-        const auto before{LockCases::OutputsBeforeABlock()};
-        BOOST_CHECK_EQUAL(before.size(), expected.size());
-        for (const auto& [name, kind] : before) BOOST_CHECK_MESSAGE(kind == static_cast<int>(expected.at(name)), name);
-    }
+    CMutableTransaction spends_old;
+    spends_old.vin.emplace_back(funding(1));
+    BOOST_CHECK(isman.GetConflictingLock(CTransaction{spends_old}) != nullptr);
+    BOOST_CHECK(isman.GetConflictingLock(CTransaction{spends_old}, binds_nothing) == nullptr);
+    CMutableTransaction spends_new;
+    spends_new.vin.emplace_back(funding(2));
+    BOOST_CHECK(isman.GetConflictingLock(CTransaction{spends_new}, binds_nothing) != nullptr);
+    BOOST_CHECK(isman.IsWaitingForTx(waiting_old->txid));
+    BOOST_CHECK(!isman.IsWaitingForTx(waiting_old->txid, binds_nothing));
+    BOOST_CHECK(isman.IsWaitingForTx(waiting_new->txid, binds_nothing));
 
-    // Only OP_2 and 32 bytes, with nothing after them, is a post-quantum output
-    for (const auto& [name, kind] : LockCases::KindsOfOutput()) {
-        const auto expected_kind{name == "post-quantum" ? llmq::CInstantSendManager::LockedOutput::POST_QUANTUM : llmq::CInstantSendManager::LockedOutput::OTHER};
-        BOOST_CHECK_MESSAGE(kind == static_cast<int>(expected_kind), name);
-    }
-
-    // What the chain shows by itself is the first of the two tests, and needs nothing stored
-    const auto on_other{cases.LockOf(2, {}, /*other_kind=*/true)}, on_pq{cases.LockOf(2)};
-    BOOST_CHECK(llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(*on_other, cases.ChainOutput()));
-    BOOST_CHECK(!llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(*on_pq, cases.ChainOutput()));
-    BOOST_CHECK(!llmq::CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(*cases.child_of_nothing, cases.ChainOutput()));
-
-    // The record is written with the lock, and follows what is learned of the transaction later
-    BOOST_CHECK(!cases.IsVoid(cases.sound));
-    isman.NoteRestsOnEcdsaAlone(cases.sound->txid, true);
-    BOOST_CHECK(cases.IsVoid(cases.sound));
-    isman.NoteRestsOnEcdsaAlone(cases.sound->txid, false);
-    BOOST_CHECK(!cases.IsVoid(cases.sound));
-
-    // The largest transaction a block holds: its lock is not void for its size
-    BOOST_CHECK(!cases.IsVoid(cases.largest));
-    BOOST_CHECK_EQUAL(cases.looked_up, instantsend::InstantSendLock::MAX_INPUTS);
-
-    // Nothing above the lowest lock of a package holds once that one does not
-    isman.NoteRestsOnEcdsaAlone(cases.package.front()->txid, true);
-    BOOST_CHECK(cases.IsVoid(cases.package.back()));
-    BOOST_CHECK(cases.IsVoid(cases.package[cases.package.size() / 2]));
-    isman.NoteRestsOnEcdsaAlone(cases.package.front()->txid, false);
-    BOOST_CHECK(!cases.IsVoid(cases.package.back()));
-
-    // Each lock is judged once, however many ways lead to it: thirty layers of two locks, each
-    // spending an output of both locks of the layer below, are sixty questions and not two to
-    // the power of thirty
-    BOOST_CHECK(!cases.IsVoid(cases.top));
-    BOOST_CHECK_LE(cases.looked_up, size_t{30 * 2 * 2});
-
-    // With ECDSA retired, what is void and in no mempool is not kept, with a record or without
-    const auto in_no_mempool{[](const uint256&) { return false; }};
-    BOOST_CHECK(isman.IsLocked(cases.child_of_unsound->txid) && isman.IsLocked(cases.unsound->txid) && isman.IsLocked(cases.sound->txid));
-    // (nothing if the chain has moved on since the caller was told of it: a block that this
-    // node has not been told of may hold a transaction that looks unmined)
-    BOOST_CHECK_EQUAL(isman.RemoveLocksVoidAtEcdsaRetirement(in_no_mempool, cases.ChainOutput(), [] { return false; }), 0U);
-    BOOST_CHECK(isman.IsLocked(cases.child_of_unsound->txid) && isman.IsLocked(cases.unsound->txid));
-    BOOST_CHECK_GT(isman.RemoveLocksVoidAtEcdsaRetirement(in_no_mempool, cases.ChainOutput(), [] { return true; }), 0U);
-    for (const auto& gone : {cases.unsound, cases.unknown, cases.other_sound, cases.child_of_unsound, cases.child_of_nothing, cases.grandchild}) {
-        BOOST_CHECK(!isman.IsLocked(gone->txid));
-    }
-    for (const auto& kept : {cases.sound, cases.child_of_sound, cases.largest, cases.top}) {
-        BOOST_CHECK(isman.IsLocked(kept->txid));
-    }
+    BOOST_CHECK_EQUAL(isman.RemoveUnminedLocks(binds_nothing), 2U);
+    BOOST_CHECK(!isman.IsLocked(old_lock->txid));
+    BOOST_CHECK(!isman.IsLocked(child_of_old->txid));
+    BOOST_CHECK(isman.IsLocked(new_lock->txid));
+    BOOST_CHECK(!isman.IsWaitingForTx(waiting_old->txid));
+    BOOST_CHECK(isman.IsWaitingForTx(waiting_new->txid));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

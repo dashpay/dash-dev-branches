@@ -37,7 +37,9 @@ from test_framework.util import assert_equal, assert_greater_than, assert_raises
 from test_framework.wallet import MiniWallet, getnewdestination
 
 PQ_WINDOW = 10
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{PQ_WINDOW}:8"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{PQ_WINDOW}:8:8:5:0"]
+# A chain on which the outputs can never activate: mainnet and testnet as they are
+NO_PQ = ["-vbparams=pqai2:-2:0"]
 ADDRESS_RPCS = ("getaddressbalance", "getaddressutxos", "getaddresstxids", "getaddressdeltas", "getaddressmempool")
 NO_BALANCE = {"balance": 0, "balance_immature": 0, "balance_spendable": 0, "received": 0}
 NOTHING = {"getaddressbalance": NO_BALANCE, "getaddressutxos": [], "getaddresstxids": [], "getaddressdeltas": [], "getaddressmempool": []}
@@ -63,10 +65,10 @@ class AddressIndexTest(BitcoinTestFramework):
         self.add_nodes(self.num_nodes)
         # Nodes 0/1 are "wallet" nodes
         self.start_node(0, [])
-        self.start_node(1, ["-addressindex"])
+        self.start_node(1, ["-addressindex"] + NO_PQ)
         # Nodes 2/3 are used for testing
-        self.start_node(2, ["-addressindex"])
-        self.start_node(3, ["-addressindex"])
+        self.start_node(2, ["-addressindex"] + NO_PQ)
+        self.start_node(3, ["-addressindex"] + NO_PQ)
         self.connect_nodes(0, 1)
         self.connect_nodes(0, 2)
         self.connect_nodes(0, 3)
@@ -381,7 +383,7 @@ class AddressIndexTest(BitcoinTestFramework):
         self.wait_index_synced(node)
         assert_greater_than(node.getaddressbalance(orphan_address)["received"], 0)
 
-        self.restart_node(3, ["-addressindex=0"])
+        self.restart_node(3, ["-addressindex=0"] + NO_PQ)
         node.invalidateblock(orphan_block)
         new_address = getnewdestination()[2]
         block_hashes = self.generatetoaddress(node, 2, new_address, sync_fun=self.no_op)
@@ -391,7 +393,7 @@ class AddressIndexTest(BitcoinTestFramework):
                    for vout in node.getblock(block_hash, 2)["tx"][0]["vout"]
                    if vout["scriptPubKey"].get("address") == new_address)
 
-        self.restart_node(3, ["-addressindex"])
+        self.restart_node(3, ["-addressindex"] + NO_PQ)
         self.wait_index_synced(node)
         assert_equal(node.getaddressbalance(new_address)["received"], paid)
         assert_equal(node.getaddressbalance(orphan_address)["received"], 0)
@@ -634,7 +636,7 @@ class AddressIndexTest(BitcoinTestFramework):
                 dormant.binary = binary
                 dormant.args[0] = binary
                 # The same data directory, and the index in it
-                self.start_node(3, ["-addressindex"])
+                self.start_node(3, ["-addressindex"] + (NO_PQ if binary == this_dashd else []))
                 connect(3)
                 for request, answer in zip(requests, ours):
                     assert_equal((request, self.raw_answer(dormant, *request)), (request, answer))
@@ -792,11 +794,11 @@ class AddressIndexTest(BitcoinTestFramework):
 
         self.log.info("So is one that a start without the schedule added a block to")
         # A start without the schedule that adds nothing leaves it usable
-        self.restart_node(1, ["-addressindex"])
+        self.restart_node(1, ["-addressindex"] + NO_PQ)
         self.restart_node(1, index_args[1])
         connect(1)
         assert_equal(settled(node1), final)
-        self.restart_node(1, ["-addressindex"])
+        self.restart_node(1, ["-addressindex"] + NO_PQ)
         connect(1)
         # A payment that is valid for a node without the schedule too
         self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(scripts["slhdsa"]), amount=COIN)
@@ -816,7 +818,7 @@ class AddressIndexTest(BitcoinTestFramework):
         self.disconnect_nodes(0, 1)
         node1.invalidateblock(last)
         self.wait_index_synced(node1)
-        self.restart_node(1, ["-addressindex"])
+        self.restart_node(1, ["-addressindex"] + NO_PQ)
         node1.reconsiderblock(last)
         self.wait_until(lambda: node1.getbestblockhash() == last)
         self.wait_index_synced(node1)
@@ -829,14 +831,14 @@ class AddressIndexTest(BitcoinTestFramework):
 
         self.log.info("An index is refused under another schedule than the one it was written under")
         self.stop_node(1)
-        never_active = ["-addressindex", f"-pqvbparams=pq:0:9999999999:1000000:{PQ_WINDOW}:8"]
+        never_active = ["-addressindex", f"-vbparams=pqai2:0:9999999999:1000000:{PQ_WINDOW}:8:8:5:0"]
         node1.assert_start_raises_init_error(never_active, PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(1, index_args[1])
         connect(1)
         assert_equal(settled(node1), final)
 
         self.log.info("The spent index is held to the same")
-        self.restart_node(2, ["-addressindex", "-spentindex"])
+        self.restart_node(2, ["-addressindex", "-spentindex"] + NO_PQ)
         connect(2)
         self.wallet.send_to(from_node=node0, scriptPubKey=bytes.fromhex(scripts["hybrid"]), amount=COIN)
         mine()
@@ -868,7 +870,7 @@ class AddressIndexTest(BitcoinTestFramework):
         assert_equal(with_block[paid_address]["getaddressbalance"]["balance"], 2999 * COIN // 1000)
         # Node 1 alone, without the schedule, takes the block back, and is started with it again
         following.remove(node1)
-        self.restart_node(1, ["-addressindex"])
+        self.restart_node(1, ["-addressindex"] + NO_PQ)
         node1.invalidateblock(taken_back)
         self.wait_index_synced(node1)
         # (at the default check level a start reconsiders an invalid block right above the tip)
@@ -920,7 +922,7 @@ class AddressIndexTest(BitcoinTestFramework):
         assert_equal(settled(node1), settled(node2))
 
         self.log.info("An index is kept when the schedule changes but not the activation height")
-        self.restart_node(1, ["-addressindex", f"-pqvbparams=pq:0:9999999998:0:{PQ_WINDOW}:8"])
+        self.restart_node(1, ["-addressindex", f"-vbparams=pqai2:0:9999999998:0:{PQ_WINDOW}:8:8:5:0"])
         connect(1)
         assert_equal(settled(node1), settled(node2))
         self.restart_node(1, index_args[1])
@@ -930,7 +932,7 @@ class AddressIndexTest(BitcoinTestFramework):
         initialize_datadir(self.options.tmpdir, len(self.nodes), self.chain)
         self.add_nodes(1)
         fresh = self.nodes[-1]
-        self.start_node(len(self.nodes) - 1, ["-addressindex", f"-pqvbparams=pq:-1:9999999999:0:{PQ_WINDOW}:8"])
+        self.start_node(len(self.nodes) - 1, ["-addressindex", f"-vbparams=pqai2:-1:9999999999:0:{PQ_WINDOW}:8:8:5:0"])
         first_block = self.generate(fresh, 1, sync_fun=self.no_op)[0]
         self.wait_index_synced(fresh)
         fresh.invalidateblock(first_block)
@@ -942,7 +944,7 @@ class AddressIndexTest(BitcoinTestFramework):
         self.log.info("The mempool lists no spend of a payment that it does not list")
         activation = 12 * PQ_WINDOW
         self.restart_node(fresh_index, ["-addressindex", "-acceptnonstdtxn=1", "-disablewallet=0",
-                                        f"-pqvbparams=pq:0:9999999999:{activation}:{PQ_WINDOW}:8"])
+                                        f"-vbparams=pqai2:0:9999999999:{activation}:{PQ_WINDOW}:8:8:5:0"])
         fresh.createwallet(wallet_name="fresh", descriptors=True)
         keys = fresh.get_wallet_rpc("fresh")
         coins = MiniWallet(fresh)

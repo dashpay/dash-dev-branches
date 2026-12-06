@@ -60,7 +60,6 @@ struct PQFacts {
     bool spends_pq{false};           //!< an input spends a post-quantum output
     bool creates_pq{false};          //!< an output is a post-quantum output
     bool rests_on_ecdsa_alone{false}; //!< an input is authorised by ECDSA signatures and nothing else
-    bool spends_other_than_pq{false}; //!< an input spends an output that is not a post-quantum output
 };
 
 /** \class CTxMemPoolEntry
@@ -98,6 +97,8 @@ private:
     const uint64_t entry_sequence;  //!< Sequence number used to determine whether this transaction is too recent for relay
     const unsigned int entryHeight; //!< Chain height when entering the mempool
     const bool spendsCoinbase;      //!< keep track of transactions that spend a coinbase
+    //! Never removed to make room: holds an InstantSend lock, or TrimToSize() found a descendant that does
+    bool m_instantsend_pinned{false};
     const int64_t sigOpCount;       //!< Legacy sig ops plus P2SH sig op count
     CAmount m_modified_fee;         //!< Used for determining the priority of the transaction for mining in a block
     mutable LockPoints lockPoints;  //!< Track the height and time at which tx was final
@@ -167,6 +168,8 @@ public:
     const LockPoints& GetLockPoints() const { return lockPoints; }
     const PQFacts& GetPQFacts() const { return m_pq_facts; }
     void SetPQFacts(const PQFacts& facts) { m_pq_facts = facts; }
+    bool IsInstantSendPinned() const { return m_instantsend_pinned; }
+    void PinForInstantSend() { m_instantsend_pinned = true; }
 
     // Adjusts the descendant state.
     void UpdateDescendantState(int32_t modifySize, CAmount modifyFee, int64_t modifyCount);

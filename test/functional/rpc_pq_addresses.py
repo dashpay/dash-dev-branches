@@ -16,6 +16,7 @@ may end the node, which the address index RPCs once did.
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import time
@@ -29,7 +30,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0"]
 ROOT = bytes(range(32))
 PQ_SCRIPT = "5220" + ROOT.hex()
 # The address of ROOT on regtest: version 2 and the Merkle root, in Bech32m
@@ -44,7 +45,8 @@ class PQAddressRPCTest(BitcoinTestFramework):
         self.num_nodes = 3
         # Node 0 runs with no post-quantum option at all. Nodes 1 and 2 schedule the outputs,
         # node 2 with the indexes that take addresses.
-        self.extra_args = [[], PQ_ARGS, PQ_ARGS + ["-addressindex", "-spentindex", "-timestampindex", "-txindex", "-reindex"]]
+        # (the first node's chain can never activate pqai2: mainnet and testnet as they are)
+        self.extra_args = [["-vbparams=pqai2:-2:0"], PQ_ARGS, PQ_ARGS + ["-addressindex", "-spentindex", "-timestampindex", "-txindex", "-reindex"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -119,11 +121,15 @@ class PQAddressRPCTest(BitcoinTestFramework):
             assert_equal(node.getblockcount(), node.getblockcount())
         return results
 
+    def wallet_file(self, node, name):
+        """The file of a wallet of this node, which is in the directory for wallets if the node has one."""
+        return next(path for path in (base / name / "wallet.dat" for base in (node.wallets_path, node.chain_path)) if path.exists())
+
     def run_test(self):
         dormant, active, indexed = self.nodes
 
         self.log.info("Without a schedule the node answers as it did before: no such address, no such script type")
-        assert "pq" not in dormant.getdeploymentinfo()["deployments"]
+        assert "pqai2" not in dormant.getdeploymentinfo()["deployments"]
         assert_equal(dormant.getpqinfo()["active"], False)
         results = self.every_address_rpc(dormant, PQ_ADDRESS)
         assert_equal(results["validateaddress"]["isvalid"], False)
@@ -167,6 +173,9 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_raises_rpc_error(-6, "Post-quantum outputs are not active on this chain", active.sendtoaddress, PQ_ADDRESS, 1)
         assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generatetoaddress, 1, PQ_ADDRESS, invalid_call=False)
         assert_raises_rpc_error(-5, "Post-quantum outputs are not active on this chain", active.generateblock, PQ_ADDRESS, [], invalid_call=False)
+        # The wallet makes no post-quantum key before that, by any call
+        assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", active.pqgetnewaddress)
+        assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", active.pqkeypoolrefill, "shrincs", 3)
 
         self.log.info("With the outputs active, every RPC that takes an address takes this one or says why not")
         while not active.getpqinfo()["active"]:
@@ -227,13 +236,17 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(lines[found], f"{found} outputs with an OP_2 <32 bytes> script, {scan['total_amount']:.8f} in all, among {coins} coins at block {base}")
         # The file does not say which network it is of: the operator is given the block to compare
         assert f"SCANNED: a snapshot made at block {base}; its newest coin is of height {indexed.getblockcount()}." in lines[found + 1:]
-        # A file that is cut short, or longer than it says, is an error and gives no list
+        # The evo section after the coins is not read, and a file without it is scanned alike
         whole = snapshot.read_bytes()
+        coins_only = whole[:whole.index((0x004f564548534144).to_bytes(8, "little"))]
         damaged = indexed.datadir_path / "utxo-damaged.dat"
-        for content, message in ((whole[:-5], f"is cut short: it announces {coins} coins and ends in coin {coins}"),
-                                 (whole[:len(whole) // 2], "is cut short"),
+        damaged.write_bytes(coins_only)
+        assert_equal(subprocess.run([sys.executable, scanner, str(damaged)], check=True, capture_output=True, text=True).stdout.splitlines(), lines)
+        # A file that is cut short, or has more than that section after its coins, is an error and gives no list
+        for content, message in ((coins_only[:-5], f"is cut short: it announces {coins} coins and ends in coin {coins}"),
+                                 (coins_only[:len(coins_only) // 2], "is cut short"),
                                  (whole[:20], "is too short to be a snapshot"),
-                                 (whole + b"\x00", f"is longer than the {coins} coins it announces")):
+                                 (coins_only + b"\x00", f"is longer than the {coins} coins it announces, and what follows them is no evo section")):
             damaged.write_bytes(content)
             result = subprocess.run([sys.executable, scanner, str(damaged)], capture_output=True, text=True)
             assert_equal((result.returncode, result.stdout), (1, ""))
@@ -276,6 +289,88 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(active.getaddressinfo(labelled)["labels"], ["pqlabel"])
         assert_equal(active.getreceivedbyaddress(labelled), 1)
         assert labelled in [entry["address"] for entry in active.listreceivedbyaddress(0, True, True)]
+
+        self.log.info("A wallet that avoids reuse marks a post-quantum address as spent from, and leaves what arrives there later")
+        active.createwallet(wallet_name="avoids", avoid_reuse=True)
+        avoids = active.get_wallet_rpc("avoids")
+        funder = active.get_wallet_rpc(self.default_wallet_name)
+        paid_twice = avoids.pqgetnewaddress()
+        first, second = (funder.sendtoaddress(paid_twice, 1), funder.sendtoaddress(paid_twice, 2))
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal(sorted((u["amount"], u["reused"]) for u in avoids.listunspent()), [(1, False), (2, False)])
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (3, 0))
+        coin = next({"txid": u["txid"], "vout": u["vout"]} for u in avoids.listunspent() if u["txid"] == first)
+        spend = avoids.signrawtransactionwithwallet(avoids.createrawtransaction([coin], {funder.getnewaddress(): Decimal("0.999")}))
+        assert spend["complete"]
+        active.sendrawtransaction(spend["hex"])
+        # The other coin at that address is one at a reused address from the moment the wallet has the spend
+        assert_equal([(u["txid"], u["amount"], u["reused"]) for u in avoids.listunspent(0)], [(second, 2, True)])
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (0, 2))
+        assert_equal(avoids.getbalance(), 0)
+        assert_equal(avoids.getbalance(avoid_reuse=False), 2)
+        # It is not spent unless the caller says so, and neither is what arrives there afterwards
+        assert_raises_rpc_error(-6, "Insufficient funds", avoids.sendtoaddress, funder.getnewaddress(), 1)
+        funder.sendtoaddress(paid_twice, 4)
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal(sorted((u["amount"], u["reused"]) for u in avoids.listunspent()), [(2, True), (4, True)])
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (0, 6))
+        # An address that was not spent from is not touched by any of that
+        fresh = avoids.pqgetnewaddress()
+        funder.sendtoaddress(fresh, 5)
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal((avoids.getbalances()["mine"]["trusted"], avoids.getbalances()["mine"]["used"]), (5, 6))
+        assert_equal([u["reused"] for u in avoids.listunspent() if u["address"] == fresh], [False])
+        # A caller who says so spends what is at the reused address: more than the other address holds
+        avoids.sendtoaddress(address=funder.getnewaddress(), amount=8, avoid_reuse=False)
+        assert sum(u["amount"] for u in avoids.listunspent(0) if u.get("address") == paid_twice) < 6
+        funder.sendtoaddress(paid_twice, 1)
+        self.generate(active, 1, sync_fun=self.no_op)
+        avoids.unloadwallet()
+        # The mark is kept under the root of the address's script tree, not under the address as
+        # it is written: no record of the wallet file holds the address as text for it
+        database = sqlite3.connect(f"file:{self.wallet_file(active, 'avoids')}?mode=ro", uri=True)
+        try:
+            records = [(bytes(key), bytes(value)) for key, value in database.execute("SELECT key, value FROM main")]
+        finally:
+            database.close()
+        root = bytes.fromhex(active.validateaddress(paid_twice)["scriptPubKey"])[2:]
+        assert_equal(len(root), 32)
+        assert_equal([value for key, value in records if key == b"\x0bpqspentfrom" + root], [b"\x01"])
+        assert not any(paid_twice.encode() in key and key.endswith(b"\x04used") for key, _ in records)
+        # and is there when the wallet is loaded again
+        active.loadwallet("avoids")
+        at_the_reused_address = [u["reused"] for u in avoids.listunspent(0) if u.get("address") == paid_twice]
+        assert at_the_reused_address and all(at_the_reused_address)
+        avoids.unloadwallet()
+
+        self.log.info("A wallet file with copies of a key's record at indexes no wallet reaches is loaded without them, and a payment to the key's address is taken as any other")
+        active.createwallet("farindex")
+        damaged = active.get_wallet_rpc("farindex")
+        address = damaged.pqgetnewaddress()
+        damaged.unloadwallet()
+        prefix = b"\x05pqkey"
+        database = sqlite3.connect(self.wallet_file(active, "farindex"))
+        try:
+            key_records = [(bytes(key), bytes(value)) for key, value in database.execute("SELECT key, value FROM main") if bytes(key).startswith(prefix)]
+            first_key, first_record = next((key, value) for key, value in key_records if key[len(prefix) + 1:] == bytes(4))
+            for index in (2**32 - 1, 2**31):
+                database.execute("INSERT INTO main (key, value) VALUES (?, ?)", (first_key[:len(prefix) + 1] + index.to_bytes(4, "little"), first_record))
+            database.commit()
+        finally:
+            database.close()
+        with active.assert_debug_log([f"address {2**32 - 1}: no wallet has that many addresses", f"address {2**31}: no wallet has that many addresses"]):
+            active.loadwallet("farindex")
+        funder.sendtoaddress(address, 1)
+        # The wallet goes through the payment and answers: it does not count up to an index that is not there
+        self.wait_until(lambda: damaged.getbalances()["mine"]["untrusted_pending"] == 1, timeout=30)
+        self.generate(active, 1, sync_fun=self.no_op)
+        assert_equal(damaged.getbalance(), 1)
+        # and the coin is with the record that signs for it
+        (coin,) = damaged.listunspent()
+        assert damaged.signrawtransactionwithwallet(damaged.createrawtransaction([coin], {funder.getnewaddress(): Decimal("0.999")}))["complete"]
+        assert_equal(damaged.pqgetnewaddress() == address, False)
+        damaged.unloadwallet()
 
 
 if __name__ == '__main__':

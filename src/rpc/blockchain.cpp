@@ -57,6 +57,7 @@
 #include <evo/evochainstate.h>
 #include <evo/evodb.h>
 #include <evo/mnhftx.h>
+#include <evo/snapshot.h>
 #include <evo/specialtxman.h>
 #include <evo/specialtx.h>
 #include <evo/specialtx_filter.h>
@@ -443,7 +444,7 @@ static RPCHelpMan waitforblockheight()
 static RPCHelpMan syncwithvalidationinterfacequeue()
 {
     return RPCHelpMan{"syncwithvalidationinterfacequeue",
-                "\nWaits for the validation interface queues to catch up on everything that was there when we entered this function.\n",
+                "\nWaits for the validation interface queue to catch up on everything that was there when we entered this function.\n",
                 {},
                 RPCResult{RPCResult::Type::NONE, "", ""},
                 RPCExamples{
@@ -453,7 +454,6 @@ static RPCHelpMan syncwithvalidationinterfacequeue()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     SyncWithValidationInterfaceQueue();
-    SyncWithPQSignaturesQueue();
     return UniValue::VNULL;
 },
     };
@@ -1303,9 +1303,9 @@ static RPCHelpMan gettxoutsetinfo()
             unspendables.pushKV("genesis_block", ValueFromAmount(stats.total_unspendables_genesis_block - prev_stats.total_unspendables_genesis_block));
             unspendables.pushKV("scripts", ValueFromAmount(stats.total_unspendables_scripts - prev_stats.total_unspendables_scripts));
             unspendables.pushKV("unclaimed_rewards", ValueFromAmount(stats.total_unspendables_unclaimed_rewards - prev_stats.total_unspendables_unclaimed_rewards));
-            block_info.pushKV("unspendables", unspendables);
+            block_info.pushKV("unspendables", std::move(unspendables));
 
-            ret.pushKV("block_info", block_info);
+            ret.pushKV("block_info", std::move(block_info));
         }
     } else {
         throw JSONRPCError(RPC_INTERNAL_ERROR, "Unable to read UTXO set");
@@ -1392,7 +1392,7 @@ static RPCHelpMan gettxout()
     ret.pushKV("value", ValueFromAmount(coin.out.nValue));
     UniValue o(UniValue::VOBJ);
     ScriptToUniv(coin.out.scriptPubKey, /*out=*/o, /*include_hex=*/true, /*include_address=*/true);
-    ret.pushKV("scriptPubKey", o);
+    ret.pushKV("scriptPubKey", std::move(o));
     ret.pushKV("coinbase", (bool)coin.fCoinBase);
 
     return ret;
@@ -1444,7 +1444,7 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, UniValue& softfo
     // one below the activation height
     rv.pushKV("active", DeploymentActiveAfter(blockindex, chainman.GetConsensus(), dep));
     rv.pushKV("height", chainman.GetConsensus().DeploymentHeight(dep));
-    softforks.pushKV(DeploymentName(dep), rv);
+    softforks.pushKV(DeploymentName(dep), std::move(rv));
 }
 
 static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEHFManager::Signals& signals, UniValue& softforks, const ChainstateManager& chainman, Consensus::DeploymentPos id)
@@ -1505,7 +1505,7 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
             statsUV.pushKV("threshold", statsStruct.threshold);
             statsUV.pushKV("possible", statsStruct.possible);
         }
-        bip9.pushKV("statistics", statsUV);
+        bip9.pushKV("statistics", std::move(statsUV));
 
         std::string sig;
         sig.reserve(signals.size());
@@ -1521,9 +1521,9 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
         rv.pushKV("height", chainman.m_versionbitscache.StateSinceHeight(blockindex, chainman.GetConsensus(), id));
     }
     rv.pushKV("active", ThresholdState::ACTIVE == next_state);
-    rv.pushKV("bip9", bip9);
+    rv.pushKV("bip9", std::move(bip9));
 
-    softforks.pushKV(DeploymentName(id), rv);
+    softforks.pushKV(DeploymentName(id), std::move(rv));
 }
 
 namespace {
@@ -1683,8 +1683,9 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
     for (auto ehf_deploy : { /* sorted by activation block */
                              Consensus::DEPLOYMENT_V24,
                              Consensus::DEPLOYMENT_EVO_SHARES,
-                             Consensus::DEPLOYMENT_PQ,
-                             Consensus::DEPLOYMENT_PQ_LOCKDOWN,
+                             Consensus::DEPLOYMENT_RELAY_FEE,
+                             Consensus::DEPLOYMENT_PQAI,
+                             Consensus::DEPLOYMENT_PQAI2,
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
     }
@@ -1706,11 +1707,10 @@ RPCHelpMan getdeploymentinfo()
                 {RPCResult::Type::OBJ_DYN, "deployments", "", {
                     {RPCResult::Type::OBJ, "xxxx", "name of the deployment", RPCHelpForDeployment}
                 }},
-                {RPCResult::Type::OBJ, "pq_retirement", /*optional=*/true, "state of the retirement of ECDSA-only spending for the next block, where post-quantum outputs are scheduled (see getpqinfo)", {
+                {RPCResult::Type::OBJ, "pq_retirement", /*optional=*/true, "state of the retirement of ECDSA-only spending for the next block, once post-quantum outputs are active (see getpqinfo)", {
                     {RPCResult::Type::BOOL, "active", "whether post-quantum outputs are active"},
                     {RPCResult::Type::NUM, "grace", "blocks between the start of the retirement and its effect"},
                     {RPCResult::Type::NUM, "tripwire_height", /*optional=*/true, "height of the first block holding a tripwire proof"},
-                    {RPCResult::Type::NUM, "lockdown_height", /*optional=*/true, "height from which the miner lockdown counts"},
                     {RPCResult::Type::NUM, "retirement_height", /*optional=*/true, "first height at which a spend resting on ECDSA alone is invalid"},
                     {RPCResult::Type::BOOL, "ecdsa_retired", "whether a spend resting on ECDSA alone is invalid in the next block"},
                 }},
@@ -1749,10 +1749,10 @@ RPCHelpMan getdeploymentinfo()
             deploymentinfo.pushKV("height", blockindex->nHeight);
             deploymentinfo.pushKV("deployments", DeploymentInfo(blockindex, ehf_signals, chainman));
             // The retirement of ECDSA-only spending is no deployment of its own: a tripwire proof
-            // can start it, which no version bit shows. Reported wherever post-quantum outputs
-            // are scheduled at all.
-            if (DeploymentEnabled(chainman, Consensus::DEPLOYMENT_PQ)) {
-                deploymentinfo.pushKV("pq_retirement", PQRetirementToJSON(blockindex, chainman));
+            // can start it, which no version bit shows. Reported once post-quantum outputs are
+            // active (pqai2).
+            if (UniValue pq_retirement{PQRetirementToJSON(blockindex, chainman)}; pq_retirement["active"].get_bool()) {
+                deploymentinfo.pushKV("pq_retirement", std::move(pq_retirement));
             }
             return deploymentinfo;
         },
@@ -1954,7 +1954,7 @@ static RPCHelpMan getchaintips()
         }
         obj.pushKV("status", status);
 
-        res.push_back(obj);
+        res.push_back(std::move(obj));
     }
 
     return res;
@@ -2429,7 +2429,7 @@ static RPCHelpMan getblockstats()
     ret_all.pushKV("avgfeerate", total_size ? totalfee / total_size : 0); // Unit: sat/byte
     ret_all.pushKV("avgtxsize", (block.vtx.size() > 1) ? total_size / (block.vtx.size() - 1) : 0);
     ret_all.pushKV("blockhash", pindex.GetBlockHash().GetHex());
-    ret_all.pushKV("feerate_percentiles", feerates_res);
+    ret_all.pushKV("feerate_percentiles", std::move(feerates_res));
     ret_all.pushKV("height", (int64_t)pindex.nHeight);
     ret_all.pushKV("ins", inputs);
     ret_all.pushKV("maxfee", maxfee);
@@ -2818,9 +2818,9 @@ static RPCHelpMan scantxoutset()
             unspent.pushKV("blockhash", coinb_block.GetBlockHash().GetHex());
             unspent.pushKV("confirmations", tip->nHeight - coin.nHeight + 1);
 
-            unspents.push_back(unspent);
+            unspents.push_back(std::move(unspent));
         }
-        result.pushKV("unspents", unspents);
+        result.pushKV("unspents", std::move(unspents));
         result.pushKV("total_amount", ValueFromAmount(total_in));
     } else {
         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Invalid action '%s'", action));
@@ -3065,7 +3065,7 @@ static RPCHelpMan scanblocks()
 
         ret.pushKV("from_height", start_block_height);
         ret.pushKV("to_height", start_index->nHeight); // start_index is always the last scanned block here
-        ret.pushKV("relevant_blocks", blocks);
+        ret.pushKV("relevant_blocks", std::move(blocks));
         ret.pushKV("completed", completed);
     }
     else {
@@ -3177,6 +3177,31 @@ static RPCHelpMan dumptxoutset()
                     {RPCResult::Type::STR, "path", "the absolute path that the snapshot was written to"},
                     {RPCResult::Type::STR_HEX, "txoutset_hash", "the hash of the UTXO set contents"},
                     {RPCResult::Type::NUM, "nchaintx", "the number of transactions in the chain up to and including the base block"},
+                    {RPCResult::Type::OBJ, "evo", "the Dash evo section appended after the coins",
+                    {
+                        {RPCResult::Type::STR_HEX, "hash", "the single SHA256 of the canonical evo section"},
+                        {RPCResult::Type::NUM, "version", "the evo section format version"},
+                        {RPCResult::Type::NUM, "mn_count", "the number of masternodes in the base list"},
+                        {RPCResult::Type::ARR, "quorums", "the carried state of each quorum type",
+                        {
+                            {RPCResult::Type::OBJ, "", "",
+                            {
+                                {RPCResult::Type::NUM, "llmq_type", "the quorum type"},
+                                {RPCResult::Type::BOOL, "rotation", "whether rotation is enabled for the type at the base"},
+                                {RPCResult::Type::NUM, "active_commitments", "the number of active commitments"},
+                                {RPCResult::Type::NUM, "safety_commitments", "the number of retained older commitments"},
+                                {RPCResult::Type::ARR, "rotation_cycles", /*optional=*/true, "the heights of the cycles whose rotation quarters are carried, for a type with rotation",
+                                    {{RPCResult::Type::NUM, "", "height"}}},
+                                {RPCResult::Type::ARR, "bootstrap_work", "the cycle heights of the bootstrap work entries",
+                                    {{RPCResult::Type::NUM, "", "height"}}},
+                            }},
+                        }},
+                        {RPCResult::Type::NUM, "historical_mn_lists", "the number of historical masternode lists"},
+                        {RPCResult::Type::NUM, "quorum_modifiers", "the number of quorum score modifiers"},
+                        {RPCResult::Type::NUM, "credit_history", "the number of credit-pool window entries"},
+                        {RPCResult::Type::BOOL, "base_coinbase", "whether the header-proven base coinbase is carried"},
+                        {RPCResult::Type::NUM, "mnhf_signals", "the number of hard-fork signals"},
+                    }},
                 }
         },
         RPCExamples{
@@ -3184,6 +3209,7 @@ static RPCHelpMan dumptxoutset()
         },
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
+    EnsureEvoHistoryAvailable(EnsureAnyChainman(request.context), "Dumping the UTXO set");
     const ArgsManager& args{EnsureAnyArgsman(request.context)};
     const fs::path path = fsbridge::AbsPathJoin(args.GetDataDirNet(), fs::u8path(request.params[0].get_str()));
     // Write to a temporary path and then move into `path` on completion
@@ -3216,6 +3242,44 @@ static RPCHelpMan dumptxoutset()
     };
 }
 
+static UniValue EvoSnapshotSummary(const evo::EvoSnapshot& snapshot, const node::BlockManager& blockman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    const auto height = [&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        return CHECK_NONFATAL(blockman.LookupBlockIndex(hash))->nHeight;
+    };
+    UniValue quorums(UniValue::VARR);
+    for (const auto& data : snapshot.quorums) {
+        UniValue bootstrap(UniValue::VARR);
+        for (const auto& entry : data.bootstrap_work)
+            bootstrap.push_back(entry.cycle_base_height);
+        UniValue quorum(UniValue::VOBJ);
+        quorum.pushKV("llmq_type", static_cast<int>(data.llmq_type));
+        quorum.pushKV("rotation", data.rotation_enabled);
+        quorum.pushKV("active_commitments", data.active_commitments.size());
+        quorum.pushKV("safety_commitments", data.safety_commitments.size());
+        if (data.rotation_enabled) {
+            UniValue cycles(UniValue::VARR);
+            for (const auto& entry : data.rotation_snapshots)
+                cycles.push_back(height(entry.cycle_base_block_hash));
+            quorum.pushKV("rotation_cycles", std::move(cycles));
+        }
+        quorum.pushKV("bootstrap_work", std::move(bootstrap));
+        quorums.push_back(std::move(quorum));
+    }
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("hash", evo::GetEvoSnapshotHash(snapshot).ToString());
+    result.pushKV("version", snapshot.version);
+    result.pushKV("mn_count", snapshot.mn_list.GetCounts().total());
+    result.pushKV("quorums", std::move(quorums));
+    result.pushKV("historical_mn_lists", snapshot.historical_mn_list_diffs.size());
+    result.pushKV("quorum_modifiers", snapshot.quorum_modifiers.size());
+    result.pushKV("credit_history", snapshot.credit_history.size());
+    result.pushKV("base_coinbase", snapshot.base_coinbase != nullptr);
+    result.pushKV("mnhf_signals", snapshot.mnhf_signals.size());
+    return result;
+}
+
 UniValue CreateUTXOSnapshot(
     NodeContext& node,
     Chainstate& chainstate,
@@ -3226,6 +3290,8 @@ UniValue CreateUTXOSnapshot(
     std::unique_ptr<CCoinsViewCursor> pcursor;
     std::optional<CCoinsStats> maybe_stats;
     const CBlockIndex* tip;
+    evo::EvoSnapshot evo_snapshot;
+    UniValue evo_summary;
 
     {
         // We need to lock cs_main to ensure that the coinsdb isn't written to
@@ -3251,6 +3317,28 @@ UniValue CreateUTXOSnapshot(
 
         pcursor = chainstate.CoinsDB().Cursor();
         tip = CHECK_NONFATAL(chainstate.m_blockman.LookupBlockIndex(maybe_stats->hashBlock));
+
+        // Build the evo section from the dumped chainstate's own Evo state at
+        // the same cs_main-pinned point as the coins cursor.
+        auto& special_tx{chainstate.m_special_tx};
+        std::string evo_error;
+        evo::EvoSectionFailure evo_failure;
+        if (!evo::BuildEvoSnapshot(chainstate.m_chainman.GetParams(), chainstate.m_chainman,
+                                   special_tx.DeterministicMNManager(), special_tx.QuorumBlockProcessor(),
+                                   special_tx.QuorumSnapshotManager(), *CHECK_NONFATAL(special_tx.m_cpoolman),
+                                   *CHECK_NONFATAL(special_tx.m_mnhfman), tip, evo_snapshot, evo_error, &evo_failure)) {
+            // Built from this node's own state, a section that fails its
+            // context check marks a base that cannot be exported.
+            const std::string kind{evo_failure == evo::EvoSectionFailure::DISAGREEMENT
+                                       ? "not exportable at this block"
+                                       : evo::EvoSectionFailureName(evo_failure)};
+            throw JSONRPCError(RPC_INTERNAL_ERROR,
+                               strprintf("Unable to build the evo snapshot section (%s): %s", kind, evo_error));
+        }
+        if (!evo::PreflightEvoSnapshot(evo_snapshot, chainstate.m_chainman, tip, evo_error)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR, "The evo snapshot section fails the chain checks: " + evo_error);
+        }
+        evo_summary = EvoSnapshotSummary(evo_snapshot, chainstate.m_blockman);
     }
 
     LOG_TIME_SECONDS(strprintf("writing UTXO snapshot at height %s (%s) to file %s (via %s)",
@@ -3276,6 +3364,11 @@ UniValue CreateUTXOSnapshot(
         pcursor->Next();
     }
 
+    // The evo section follows the last coin: [marker][EvoSnapshot], where the
+    // section begins with its own format version.
+    afile << evo::EVO_SNAPSHOT_MARKER;
+    afile << evo_snapshot;
+
     afile.fclose();
 
     UniValue result(UniValue::VOBJ);
@@ -3285,6 +3378,7 @@ UniValue CreateUTXOSnapshot(
     result.pushKV("path", path.utf8string());
     result.pushKV("txoutset_hash", maybe_stats->hashSerialized.ToString());
     result.pushKV("nchaintx", tip->nChainTx);
+    result.pushKV("evo", std::move(evo_summary));
     return result;
 }
 

@@ -22,11 +22,10 @@ struct Params;
 /**
  * The retirement of ECDSA-only spending.
  *
- * Once post-quantum outputs are active, either of two events starts it: a
- * block spends an output locked to the tripwire key, which proves that
- * secp256k1 ECDSA signatures can be forged, or miners activate the lockdown
- * deployment. A grace period later, an input whose script rests on ECDSA
- * signatures alone is invalid.
+ * Once post-quantum outputs are active, a block that spends an output locked
+ * to the tripwire key, which proves that secp256k1 ECDSA signatures can be
+ * forged, starts it. A grace period later, an input whose script rests on
+ * ECDSA signatures alone is invalid.
  */
 namespace pqsig {
 
@@ -54,13 +53,11 @@ struct RetirementState {
     bool pq_active{false};
     //! Height of the first block of this chain that holds a tripwire proof.
     std::optional<int> tripwire_height;
-    //! Height from which the miner lockdown counts as active.
-    std::optional<int> lockdown_height;
     //! Height of the first block in which an ECDSA-only spend is invalid.
     std::optional<int> retirement_height;
     //! Whether an ECDSA-only spend is invalid in the next block.
     bool ecdsa_retired{false};
-    //! A retirement is scheduled, or the miner lockdown is locked in and will schedule one.
+    //! A retirement is scheduled.
     bool retirement_foreseen{false};
 };
 
@@ -85,16 +82,26 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
 bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Consensus::Params& params);
 
 /**
+ * Whether an InstantSend lock binds the block that `state` applies to, by the height at which
+ * the cycle of the quorum that signed it began in that block's chain (nothing if it did not
+ * begin there). Every lock binds a block for which ECDSA is not retired. Where it is retired,
+ * only a lock of a quorum formed once the retirement was set does: its cycle began at or after
+ * retirement_height minus the grace period, and its masternodes lock no transaction that the
+ * retirement makes invalid.
+ */
+bool LockBinds(const RetirementState& state, std::optional<int> cycle_height, const Consensus::Params& params);
+
+/**
  * The revision of the post-quantum rules a block is connected under. It goes up with every
  * change to what these rules accept in a block, so that a node connects again the blocks that
  * a version with other rules connected.
  */
-inline constexpr int32_t PQ_RULES_REVISION{5}; // a change here needs a new row in the table of pq_script_tests.cpp
+inline constexpr int32_t PQ_RULES_REVISION{7}; // a change here needs a new row in the table of pq_script_tests.cpp
 
 /**
  * Identifies everything besides the chain that the post-quantum rules read when a block is
- * connected: the revision of the rules, the tripwire key, the two deployments (the outputs and
- * the miner lockdown), the grace period, and the two parameters that say from when a masternode
+ * connected: the revision of the rules, the tripwire key, the deployment of the outputs, the
+ * grace period, and the two parameters that say from when a masternode
  * payout may be a post-quantum output. What is recorded of a block under one value (that this
  * version connected it, and whether it holds a tripwire proof) says nothing under another.
  * Nothing else is in it: a parameter that these rules do not read changes no answer.
@@ -124,34 +131,12 @@ bool IsEcdsaRetiredAtTip();
 /** Record what the questions above answer for the block that follows the one state is for. */
 void SetStateAtTip(const RetirementState& state);
 
-//! How far ahead of this node's clock a header may be dated and still count in HeadersShowBlocksAhead()
-static constexpr int64_t HEADER_CLOCK_TOLERANCE{2 * 60};
-
-/**
- * Whether the headers this node has show blocks beyond tip that a wallet has to see before it
- * signs with a state. Headers at the top of the best chain of headers that are dated ahead of
- * the clock (now, in seconds) are left out first; what remains counts if it has more work than
- * the tip.
- *
- * A header stays the best one for as long as its block does not come, so whoever makes one
- * and keeps the block holds every such wallet on large signatures. A header that counts
- * therefore has to cost what a block costs at that moment. Where the rules let a block that
- * is dated long enough after the one before it have less work, a header can claim that date
- * before the time has come, and such a header is dated ahead of the clock. A block that an
- * honest miner has just made is not.
- */
-bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header, int64_t now);
-
 /**
  * Whether this node records which blocks hold a tripwire proof, which it always does. A test
  * switches it off to stand in for a version that does not have this code.
  */
 bool TracksTripwire();
 void SetTracksTripwire(bool tracks);
-
-/** Whether blocks this node creates signal for the miner lockdown. Off unless the miner asks. */
-bool GetLockdownSignal();
-void SetLockdownSignal(bool signal);
 
 } // namespace pqsig
 

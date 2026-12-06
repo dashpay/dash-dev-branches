@@ -13,6 +13,7 @@ unsigned-integer-overflow:blst/
 unsigned-integer-overflow:FuzzedDataProvider::ConsumeIntegralInRange
 unsigned-integer-overflow:leveldb/
 unsigned-integer-overflow:minisketch/
+unsigned-integer-overflow:pqsig/slhdsa-c/
 unsigned-integer-overflow:secp256k1*
 unsigned-integer-overflow:test/fuzz/crypto_diff_fuzz_chacha20.cpp
 implicit-integer-sign-change:*/include/boost/
@@ -41,6 +42,10 @@ shift-base:minisketch/
 # two keys share a full 64-bit hash. Only reachable through deliberately
 # colliding test keys (evo_snapshot_tests MN fixtures); harmless in immer.
 shift-base:immer/
+shift-base:pqsig/slhdsa-c/plat_local.h
+shift-base:pqsig/slhdsa-c/sha2_256.c
+shift-base:pqsig/slhdsa-c/sha2_512.c
+shift-base:pqsig/slhdsa-c/slh_dsa.c
 shift-base:secp256k1*
 shift-base:test/fuzz/crypto_diff_fuzz_chacha20.cpp
 # Unsigned integer overflow occurs when the result of an unsigned integer
@@ -62,6 +67,10 @@ unsigned-integer-overflow:CCoinsViewCache::Uncache
 unsigned-integer-overflow:CompressAmount
 unsigned-integer-overflow:DecompressAmount
 unsigned-integer-overflow:crypto/
+# Vendored immer's RRB tree (flex_vector) counts tree levels in an unsigned
+# shift that ends at BL - B, which wraps when leaves hold fewer bits than inner
+# nodes (the default for larger elements). The wrap is by design.
+unsigned-integer-overflow:immer/
 unsigned-integer-overflow:lcg.h
 # The quorum snapshot skip list stores offsets relative to the first skipped
 # index, and the index wraps around the sorted MN list, so an offset can be

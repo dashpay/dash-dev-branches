@@ -71,9 +71,9 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
     RetirementState state;
     if (pindexPrev == nullptr) return state;
 
-    state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache);
+    state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQAI2, versionbitscache);
     if (!state.pq_active) return state;
-    const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ)};
+    const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQAI2)};
 
     for (const CBlockIndex* marked : tripwire_blocks) {
         // A proof counts only in a block for which post-quantum outputs are active
@@ -82,21 +82,19 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
         if (!state.tripwire_height || marked->nHeight < *state.tripwire_height) state.tripwire_height = marked->nHeight;
     }
 
-    if (DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN, versionbitscache)) {
-        const int since{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN)};
-        state.lockdown_height = std::max(since, pq_height);
-    }
-    state.retirement_foreseen = state.tripwire_height.has_value() || state.lockdown_height.has_value() ||
-                                versionbitscache.State(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN) == ThresholdState::LOCKED_IN;
-
-    std::optional<int> start{state.tripwire_height};
-    if (state.lockdown_height && (!start || *state.lockdown_height < *start)) start = state.lockdown_height;
-    if (start) {
+    state.retirement_foreseen = state.tripwire_height.has_value();
+    if (state.tripwire_height) {
         assert(params.nPQRetirementGrace >= 1);
-        state.retirement_height = *start + params.nPQRetirementGrace;
+        state.retirement_height = *state.tripwire_height + params.nPQRetirementGrace;
         state.ecdsa_retired = pindexPrev->nHeight + 1 >= *state.retirement_height;
     }
     return state;
+}
+
+bool LockBinds(const RetirementState& state, std::optional<int> cycle_height, const Consensus::Params& params)
+{
+    if (!state.ecdsa_retired) return true;
+    return cycle_height.has_value() && state.retirement_height.has_value() && *cycle_height >= *state.retirement_height - params.nPQRetirementGrace;
 }
 
 bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Consensus::Params& params)
@@ -109,8 +107,8 @@ uint256 TripwireMarkParamsHash(const Consensus::Params& params)
 {
     HashWriter hasher{};
     hasher << std::string{"DashPQ/tripwire marks"} << PQ_RULES_REVISION << Span{TripwirePubKeyFor(params)};
-    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
-        const Consensus::BIP9Deployment& deployment{params.vDeployments[pos]};
+    {
+        const Consensus::BIP9Deployment& deployment{params.vDeployments[Consensus::DEPLOYMENT_PQAI2]};
         hasher << deployment.bit << deployment.nStartTime << deployment.nTimeout << deployment.min_activation_height
                << deployment.nWindowSize << deployment.nThresholdStart << deployment.nThresholdMin
                << deployment.nFalloffCoeff << deployment.useEHF;
@@ -130,20 +128,6 @@ unsigned int ScriptFlagsFor(const RetirementState& state)
 unsigned int PQScriptFlagsMask()
 {
     return SCRIPT_VERIFY_PQ | SCRIPT_VERIFY_ECDSA_RETIRED;
-}
-
-bool HeadersShowBlocksAhead(const CBlockIndex* tip, const CBlockIndex* best_header, int64_t now)
-{
-    if (!tip || !best_header) return false;
-    // No node accepts a header dated more than two hours ahead, and one that follows the
-    // median of the eleven before it gains a second in six: no more headers than this can be
-    // dated ahead of the clock
-    static constexpr int MAX_HEADERS_AHEAD_OF_CLOCK{50'000};
-    const CBlockIndex* header{best_header};
-    for (int walked{0}; header != nullptr && header->GetBlockTime() > now + HEADER_CLOCK_TOLERANCE; header = header->pprev) {
-        if (++walked > MAX_HEADERS_AHEAD_OF_CLOCK) return true;
-    }
-    return header != nullptr && header->nChainWork > tip->nChainWork;
 }
 
 static std::atomic<bool> g_outputs_active_at_tip{false};
@@ -171,10 +155,5 @@ static std::atomic<bool> g_tracks_tripwire{true};
 
 bool TracksTripwire() { return g_tracks_tripwire; }
 void SetTracksTripwire(bool tracks) { g_tracks_tripwire = tracks; }
-
-static std::atomic<bool> g_lockdown_signal{false};
-
-bool GetLockdownSignal() { return g_lockdown_signal; }
-void SetLockdownSignal(bool signal) { g_lockdown_signal = signal; }
 
 } // namespace pqsig

@@ -560,10 +560,6 @@ private:
     std::set<uint256> m_pq_left_a_block GUARDED_BY(cs_wallet);
     // What the chain last said about post-quantum outputs and the retirement of ECDSA.
     PQChainState m_pq_chain_state GUARDED_BY(cs_wallet);
-    //! The seed this wallet generated in this session, if it did
-    std::optional<uint256> m_pq_seed_generated_here GUARDED_BY(cs_wallet);
-    //! Held while a backup copy is made, see BackupWallet().
-    mutable RecursiveMutex m_pq_backup_mutex;
 
     // Appends spk managers into the main 'm_spk_managers'.
     // Must be the only method adding data to it.
@@ -945,17 +941,8 @@ public:
     };
     ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress);
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
-    void pqStatefulSignaturesVerified(const std::vector<pqsig::VerifiedStatefulSignature>& verified) override;
-    /**
-     * The height a scan has to start at, or before, for the post-quantum keys that were made
-     * after the wallet was allowed to sign with a state to sign with one; nullopt if no key
-     * waits for a scan.
-     */
-    std::optional<int> PQStatefulScanStart() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     /** For a script of one of this wallet's post-quantum addresses that this version cannot sign for: why not. */
     std::optional<std::string> PQCannotSignReason(const CScript& script) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    /** Runs that scan, to the tip. False if there is nothing to scan, another scan runs, or it did not complete. */
-    bool ScanForPQStatefulKeys();
     /** Set the next time this wallet should resend transactions to 1-3hours from now, ~2 hours on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
     /** Return true if all conditions for periodically resending transactions are met. */
