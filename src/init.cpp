@@ -77,6 +77,7 @@
 #include <policy/fees_args.h>
 #include <policy/policy.h>
 #include <policy/settings.h>
+#include <pqsig/lockrule.h>
 #include <pqsig/retirement.h>
 #include <rpc/blockchain.h>
 #include <rpc/register.h>
@@ -2085,6 +2086,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
         node.chainman = std::make_unique<ChainstateManager>(node.kernel->interrupt, chainman_opts, blockman_opts);
         ChainstateManager& chainman = *node.chainman;
+        if (node.isman) pqsig::RegisterLockRule(*node.isman, chainman);
 
         node::ChainstateLoadOptions options;
         options.chainlocks = Assert(node.chainlocks.get());

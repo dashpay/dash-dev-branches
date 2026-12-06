@@ -18,7 +18,6 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
-#include <vector>
 
 class CBlock;
 class CBlockIndex;
@@ -38,6 +37,10 @@ private:
     static constexpr int CURRENT_VERSION{1};
 
     int best_confirmed_height GUARDED_BY(cs_db){0};
+    //! Whether locks of epochs other than 0 can exist: only then are their indexes read
+    bool m_epochs GUARDED_BY(cs_db){false};
+    //! Whether a lock of another epoch was ever stored (until one is, its indexes are not read)
+    bool m_has_epoch_locks GUARDED_BY(cs_db){false};
 
     std::unique_ptr<CDBWrapper> db GUARDED_BY(cs_db){nullptr};
     mutable Uint256LruHashMap<InstantSendLockPtr, 10000> islockCache GUARDED_BY(cs_db);
@@ -81,6 +84,11 @@ private:
      * See GetInstantSendLockHashByTxid
      */
     uint256 GetInstantSendLockHashByTxidInternal(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    //! The hashes of the locks of epochs other than 0 under an index key prefix, for a txid or an outpoint
+    template <typename Key>
+    std::vector<uint256> GetEpochLockHashes(std::string_view prefix, const Key& key) const EXCLUSIVE_LOCKS_REQUIRED(cs_db);
+    //! Every lock hash of the txid, of every epoch
+    std::vector<uint256> GetInstantSendLockHashesByTxidInternal(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(cs_db);
 
 
     void Upgrade(const util::DbWrapperParams& db_params) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
@@ -88,6 +96,9 @@ private:
 public:
     explicit CInstantSendDb(const util::DbWrapperParams& db_params);
     ~CInstantSendDb();
+
+    /** Whether locks of epochs other than 0 can exist on this chain (see instantsend/epochs.h) */
+    void SetEpochs(bool epochs) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
 
     /**
      * This method is called when an InstantSend Lock is processed and adds the lock to the database
@@ -114,8 +125,6 @@ public:
     void RemoveArchivedInstantSendLocks(int nUntilHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     void WriteBlockInstantSendLocks(const gsl::not_null<std::shared_ptr<const CBlock>>& pblock, gsl::not_null<const CBlockIndex*> pindexConnected) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     void RemoveBlockInstantSendLocks(const gsl::not_null<std::shared_ptr<const CBlock>>& pblock, gsl::not_null<const CBlockIndex*> pindexDisconnected) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
-    /** The locks whose transaction is in no block: there is no record of a height for them. */
-    std::vector<InstantSendLockPtr> UnminedLocks() const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     bool KnownInstantSendLock(const uint256& islockHash) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Gets the number of IS Locks which have not been confirmed by a block
@@ -155,6 +164,14 @@ public:
      * @return IS Lock Pointer associated with that input.
      */
     InstantSendLockPtr GetInstantSendLockByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** The locks of the txid, of every epoch (the one of epoch 0 first) */
+    std::vector<InstantSendLockPtr> GetInstantSendLocksByTxid(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** The locks that name the input, of every epoch (the one of epoch 0 first) */
+    std::vector<InstantSendLockPtr> GetInstantSendLocksByInput(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** Every stored lock, with its hash */
+    std::vector<std::pair<uint256, InstantSendLockPtr>> GetAllInstantSendLocks() const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** Removes the lock alone, none that builds on it, and remembers its hash as an archived one (nHeight: the tip's) */
+    void RemoveInstantSendLockAlone(const uint256& hash, const InstantSendLock& islock, int nHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /**
      * Called when a ChainLock invalidated a IS Lock, removes any chained/children IS Locks and the invalidated IS Lock
      * @param islockHash IS Lock hash which has been invalidated

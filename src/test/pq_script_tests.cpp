@@ -402,8 +402,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 7);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "70d5cb4f605cf06283a04eca45201b972befa7e96059db467c012d1112e9d307");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 8);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "f5835564fd11c792b9c96fb57c84fa57b5953e2911fc0dc0c07c1d33017a1d71");
 }
 
 //! A regtest chain on which pqai2 can never activate, as on mainnet and testnet today
@@ -1319,6 +1319,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
     {6, "814658feae6c77b3556aca07ce8d5e032f61c07040c571494c0eb4f900aaffbb"},
     {7, "b1bc46e23287150d29e0dd01f8ebd012540b9cf2290bd97d27ebfd03b74eda5d"},
+    {8, "7da2b7272ae8d5317d48bee08911176132748c84a97ddeb2dbe896a9530e745b"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1418,9 +1419,13 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     // Which InstantSend locks bind each block, by the height at which their quorum's cycle
     // began: a block that spends what a binding lock names for another transaction is invalid
     // until a ChainLock says otherwise
+    // of either epoch, and which are forgotten by the height of the best ChainLock
     for (const pqsig::RetirementState& state : states) {
-        for (int cycle_height{-1}; cycle_height < static_cast<int>(chain.size()); ++cycle_height) {
-            verdicts << pqsig::LockBinds(state, cycle_height < 0 ? std::nullopt : std::optional{cycle_height}, active);
+        for (const uint32_t epoch : {instantsend::EPOCH_DEVELOP, instantsend::EPOCH_ECDSA_RETIREMENT, instantsend::EventEpoch(5)}) {
+            for (int height{-1}; height < static_cast<int>(chain.size()); ++height) {
+                const std::optional<int> at{height < 0 ? std::nullopt : std::optional{height}};
+                verdicts << pqsig::LockBinds(state, epoch, at, active) << pqsig::LockForgotten(state, epoch, at);
+            }
         }
     }
 
@@ -1560,69 +1565,75 @@ BOOST_AUTO_TEST_CASE(signing_through_providers)
     BOOST_CHECK(ctx4.tx.vin[0].scriptSig.empty());
 }
 
-BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
+BOOST_AUTO_TEST_CASE(which_locks_bind_once_ecdsa_is_retired)
 {
-    // Before the retirement every lock binds; with it, a lock binds if the cycle of its quorum
-    // began in the chain at or after the height from which the retirement counts
+    // Which locks bind the next block, and which are forgotten, by the state of the retirement at
+    // the tip, the epoch of the lock, the height at which the cycle of its quorum began in the
+    // chain and that of the best ChainLock in the active chain (-1: none). The tripwire proof is
+    // at 20 and the retirement at 30.
     Consensus::Params params{Params().GetConsensus()};
     params.nPQRetirementGrace = 10;
-    pqsig::RetirementState state;
-    state.pq_active = true;
-    BOOST_CHECK(pqsig::LockBinds(state, std::nullopt, params));
-    state.retirement_foreseen = true;
-    state.retirement_height = 30;
-    BOOST_CHECK(pqsig::LockBinds(state, std::nullopt, params));
-    BOOST_CHECK(pqsig::LockBinds(state, 3, params));
-    state.ecdsa_retired = true;
-    BOOST_CHECK(!pqsig::LockBinds(state, std::nullopt, params));
-    BOOST_CHECK(!pqsig::LockBinds(state, 3, params));
-    BOOST_CHECK(!pqsig::LockBinds(state, 19, params));
-    BOOST_CHECK(pqsig::LockBinds(state, 20, params));
-    BOOST_CHECK(pqsig::LockBinds(state, 29, params));
-
-    // A lock that binds nothing is passed over where a lock is asked about, and the locks that
-    // came before a ChainLock covers the retirement are forgotten in one go, with what builds
-    // on them, as is one that waits for its transaction
-    auto& isman{*Assert(m_node.isman)};
-    const uint256 old_cycle{uint256::ONE}, new_cycle{uint256::TWO};
-    uint32_t made{0};
-    const auto lock_of{[&](const uint256& cycle, std::vector<COutPoint> inputs) {
-        auto lock{std::make_shared<instantsend::InstantSendLock>()};
-        lock->txid = (HashWriter{} << std::string{"a transaction"} << ++made).GetSHA256();
-        lock->inputs = std::move(inputs);
-        lock->cycleHash = cycle;
-        return lock;
-    }};
-    const auto funding{[&](uint32_t n) { return COutPoint{(HashWriter{} << std::string{"funding"} << n).GetSHA256(), 0}; }};
-    const auto old_lock{lock_of(old_cycle, {funding(1)})};
-    const auto new_lock{lock_of(new_cycle, {funding(2)})};
-    const auto child_of_old{lock_of(new_cycle, {COutPoint{old_lock->txid, 0}})};
-    const auto waiting_old{lock_of(old_cycle, {funding(3)})};
-    const auto waiting_new{lock_of(new_cycle, {funding(4)})};
-    for (const auto& lock : {old_lock, new_lock, child_of_old}) isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt);
-    for (const auto& lock : {waiting_old, waiting_new}) isman.AddPendingISLock(::SerializeHash(*lock), lock, /*from=*/-1);
-    const llmq::CInstantSendManager::DisregardLock binds_nothing{[&](const instantsend::InstantSendLock& lock) { return lock.cycleHash == old_cycle; }};
-
-    CMutableTransaction spends_old;
-    spends_old.vin.emplace_back(funding(1));
-    BOOST_CHECK(isman.GetConflictingLock(CTransaction{spends_old}) != nullptr);
-    BOOST_CHECK(isman.GetConflictingLock(CTransaction{spends_old}, binds_nothing) == nullptr);
-    CMutableTransaction spends_new;
-    spends_new.vin.emplace_back(funding(2));
-    BOOST_CHECK(isman.GetConflictingLock(CTransaction{spends_new}, binds_nothing) != nullptr);
-    BOOST_CHECK(isman.IsWaitingForTx(waiting_old->txid));
-    BOOST_CHECK(!isman.IsWaitingForTx(waiting_old->txid, binds_nothing));
-    BOOST_CHECK(isman.IsWaitingForTx(waiting_new->txid, binds_nothing));
-
-    const auto removed{isman.RemoveUnminedLocks(binds_nothing)};
-    BOOST_REQUIRE_EQUAL(removed.size(), 2U);
-    BOOST_CHECK(removed[0]->txid == old_lock->txid);
-    BOOST_CHECK(removed[1]->txid == waiting_old->txid);
-    BOOST_CHECK(!isman.IsLocked(old_lock->txid));
-    BOOST_CHECK(!isman.IsLocked(child_of_old->txid));
-    BOOST_CHECK(isman.IsLocked(new_lock->txid));
-    BOOST_CHECK(!isman.IsWaitingForTx(waiting_old->txid));
-    BOOST_CHECK(isman.IsWaitingForTx(waiting_new->txid));
+    constexpr uint32_t OLD{instantsend::EPOCH_DEVELOP}, NEW{instantsend::EPOCH_ECDSA_RETIREMENT};
+    // (an epoch another rule gives, such as one opened by an event at height 5)
+    constexpr uint32_t EVENT{instantsend::EventEpoch(5)};
+    struct Row {
+        bool foreseen;
+        bool retired;
+        uint32_t epoch;
+        int cycle;
+        int chainlocked;
+        bool binds;
+        bool forgotten;
+    };
+    for (const Row& row : std::vector<Row>{
+             // No retirement foreseen: every lock binds, none is forgotten
+             {false, false, OLD, -1, -1, true, false},
+             {false, false, OLD, 3, 40, true, false},
+             {false, false, NEW, 3, 40, true, false},
+             // Foreseen, below the retirement: a lock of either epoch binds, of any quorum
+             {true, false, OLD, 3, -1, true, false},
+             {true, false, NEW, 3, -1, true, false},
+             {true, false, OLD, 3, 29, true, false},
+             // With ECDSA retired: only a lock of the retirement epoch of a quorum of a cycle that
+             // began at or after 20
+             {true, true, OLD, 25, -1, false, false},
+             {true, true, NEW, -1, -1, false, false},
+             {true, true, NEW, 19, -1, false, false},
+             {true, true, NEW, 20, -1, true, false},
+             {true, true, NEW, 29, -1, true, false},
+             // and so of an epoch another rule gives, as far as the retirement is concerned
+             {true, false, EVENT, 3, -1, true, false},
+             {true, true, EVENT, 20, -1, true, false},
+             {true, true, EVENT, 19, -1, false, false},
+             {true, true, EVENT, 20, 45, true, false},
+             // Once the best ChainLock is at or above the retirement, every lock of epoch 0 is
+             // forgotten, and only those
+             {true, true, OLD, 25, 29, false, false},
+             {true, true, OLD, 25, 30, false, true},
+             {true, true, OLD, 3, 45, false, true},
+             {true, true, NEW, 3, 30, false, false},
+             {true, true, NEW, 20, 30, true, false},
+         }) {
+        pqsig::RetirementState state;
+        state.pq_active = true;
+        if (row.foreseen) {
+            state.retirement_foreseen = true;
+            state.tripwire_height = 20;
+            state.retirement_height = 30;
+        }
+        state.ecdsa_retired = row.retired;
+        const auto at{[](int height) { return height < 0 ? std::nullopt : std::optional{height}; }};
+        BOOST_CHECK_EQUAL(pqsig::LockBinds(state, row.epoch, at(row.cycle), params), row.binds);
+        BOOST_CHECK_EQUAL(pqsig::LockForgotten(state, row.epoch, at(row.chainlocked)), row.forgotten);
+        if (!row.forgotten) continue;
+        // A forgotten lock binds no block that a chain extending the ChainLock adds: ECDSA is
+        // retired for each, whatever the quorum
+        pqsig::RetirementState later{state};
+        later.ecdsa_retired = true;
+        for (int cycle{-1}; cycle < 60; ++cycle) {
+            BOOST_CHECK(!pqsig::LockBinds(later, row.epoch, at(cycle), params));
+        }
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
