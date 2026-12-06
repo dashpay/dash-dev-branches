@@ -8,6 +8,8 @@
 #include <chainlock/chainlock.h>
 #include <crypto/common.h>
 #include <evo/deterministicmns.h>
+#include <evo/evodb.h>
+#include <evo/snapshot_types.h>
 #include <evo/specialtxman.h>
 #include <hash.h>
 #include <instantsend/instantsend.h>
@@ -63,8 +65,15 @@ public:
     {
         AssertLockHeld(::cs_main);
         if (pindexPrev == nullptr) return true;
-        const auto binds_nothing{m_chainman.ActiveChainstate().m_special_tx.LockBindsNothingFilter(pindexPrev)};
-        return !(binds_nothing && std::ranges::any_of(lock.inputs, binds_nothing));
+        try {
+            const auto binds_nothing{m_chainman.ActiveChainstate().m_special_tx.LockBindsNothingFilter(pindexPrev)};
+            return !(binds_nothing && std::ranges::any_of(lock.inputs, binds_nothing));
+        } catch (const evo::LocalStateError&) {
+            // (a block below the base of a snapshot chainstate: the rule has no say)
+            return true;
+        } catch (const EvoDbMissingStateError&) {
+            return true;
+        }
     }
 
     std::vector<EpochCandidate> SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const override
