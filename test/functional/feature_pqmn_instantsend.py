@@ -146,6 +146,8 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         for n in others:
             for _, txid in pays.values():
                 assert self.locked_on(n, txid) and (txid in n.getrawmempool()) != (n is keeper)
+        # (the payments are locked, unconfirmed: the merchant's wallet counts them with the locked)
+        assert_equal(keeper.getreceivedbyaddress(merchant, 1, True), 2000)
 
         self.log.info("... below S + K the lock binds: another spend of the collateral conflicts with it, in the mempool and in a block")
         to_address = spend_collaterals(bank, [late_mn], {withdrawal: 1000})
@@ -175,6 +177,9 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
             assert_equal(n.getrawtransaction(pays[mined_mn][1], 1)["confirmations"], 1)
             assert not mined_mn.listed(n)
         assert_equal(self.nodes[1].getreceivedbyaddress(merchant), 1000)
+        # the lock of the payment that was not mined binds nothing from S + K: the wallet, which saw
+        # it locked, asks again
+        assert_equal(keeper.getreceivedbyaddress(merchant, 1, True), 1000)
 
         self.log.info("From S + K the address binds every spend, the lock decides nothing, and the payment that was not mined is out")
         late_pay, late_pay_txid = pays[late_mn]

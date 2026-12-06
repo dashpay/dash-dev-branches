@@ -4690,7 +4690,8 @@ bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
     AssertLockHeld(cs_wallet);
     if (wtx.fIsChainlocked) {
         wtx.fIsInstantSendLocked = false;
-    } else if (!wtx.fIsInstantSendLocked) {
+    } else if (!wtx.fIsInstantSendLocked || Params().GetConsensus().PqmnCanActivate()) {
+        // (where a lock of a collateral spend can come to bind nothing, a "yes" is asked again)
         wtx.fIsInstantSendLocked = chain().isInstantSendLockedTx(wtx.GetHash());
     }
     return wtx.fIsInstantSendLocked;
