@@ -187,7 +187,10 @@ otherwise when it stands in the way of another transaction or lock. Until then a
 one of its inputs is held back, and masternodes make none; afterwards they make it. A node that
 learns such a lock after that ChainLock drops it.
 After a reorganisation the mempool drops spends that a lock binds again. Masternodes make no
-lock for a spend of a collateral that has an address: such a spend is confirmed by a block.
+lock for a spend of a collateral that has an address: such a spend is confirmed by a block, and
+once it is mined the lock they make for it lets its block be ChainLocked at once. Where `pqai`
+can activate (devnets and regtest today), from before its activation, they lock no transaction
+that builds on a spend of any masternode collateral that is unconfirmed or not yet ChainLocked.
 
 New RPCs: `protx pq_keygen`, `pq_sign`, `pq_pop`, `pq_pop_registration`, `pq_key`,
 `pq_status`, `pq_register`, `pq_register_operator`, `pq_withdrawal_consent`,
