@@ -135,8 +135,10 @@ public:
     /**
      * Forgets every lock that binds nothing by `binds_nothing` and whose transaction is in no
      * block, with the locks that build on it, and every such lock that waits for its transaction.
+     * Returns the forgotten locks but those that built on one, for which the masternodes' votes
+     * stay until they expire.
      */
-    size_t RemoveUnminedLocks(const DisregardLock& binds_nothing) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_pendingLocks);
+    std::vector<instantsend::InstantSendLockPtr> RemoveUnminedLocks(const DisregardLock& binds_nothing) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_pendingLocks);
     void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
@@ -160,7 +162,16 @@ public:
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
-    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
+    /**
+     * Whether a lock that arrives is taken: not if it is known, or if a stored lock names its
+     * transaction or one of its inputs. A stored lock on an input that `pass_over` passes over
+     * does not refuse it, and `passed_over` says whether there was one.
+     */
+    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from,
+                         const DisregardLock& pass_over = {}, bool* passed_over = nullptr) const;
+    /** Queues a lock that was held back to be verified and processed again. */
+    void RequeueISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
     bool AlreadyHave(const CInv& inv) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     bool GetInstantSendLockByHash(const uint256& hash, instantsend::InstantSendLock& ret) const

@@ -1511,7 +1511,10 @@ BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
     BOOST_CHECK(!isman.IsWaitingForTx(waiting_old->txid, binds_nothing));
     BOOST_CHECK(isman.IsWaitingForTx(waiting_new->txid, binds_nothing));
 
-    BOOST_CHECK_EQUAL(isman.RemoveUnminedLocks(binds_nothing), 2U);
+    const auto removed{isman.RemoveUnminedLocks(binds_nothing)};
+    BOOST_REQUIRE_EQUAL(removed.size(), 2U);
+    BOOST_CHECK(removed[0]->txid == old_lock->txid);
+    BOOST_CHECK(removed[1]->txid == waiting_old->txid);
     BOOST_CHECK(!isman.IsLocked(old_lock->txid));
     BOOST_CHECK(!isman.IsLocked(child_of_old->txid));
     BOOST_CHECK(isman.IsLocked(new_lock->txid));
