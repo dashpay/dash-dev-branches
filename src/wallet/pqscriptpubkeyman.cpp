@@ -640,7 +640,7 @@ size_t PQScriptPubKeyMan::SignatureSize(Span<const unsigned char> typed_pubkey) 
     const auto it = m_typed_keys.find(pqsig::TypedPubKey{typed_pubkey.begin(), typed_pubkey.end()});
     if (it == m_typed_keys.end()) return 0;
     if (typed_pubkey[0] == pqsig::KEY_TYPE_SLHDSA_SHA2_128S) return pqsig::SLHDSA_SIG_SIZE;
-    return shrincs::SignatureSize(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, /*state=*/std::nullopt);
+    return shrincs::SignatureSize(shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, /*state_ctr=*/std::nullopt);
 }
 
 bool PQScriptPubKeyMan::SignPQ(Span<const unsigned char> typed_pubkey, const uint256& sighash, std::vector<unsigned char>& sig) const
@@ -678,7 +678,7 @@ bool PQScriptPubKeyMan::SignPQ(Span<const unsigned char> typed_pubkey, const uin
 
     unsigned char random[16];
     GetStrongRandBytes(random);
-    return pqsig::SignTyped(key_type, seckey, /*state=*/std::nullopt, random, sighash, sig);
+    return pqsig::SignTyped(key_type, seckey, /*shrincs_state=*/std::nullopt, random, sighash, sig);
 }
 
 bool PQScriptPubKeyMan::GetEcdsaPubKey(const CKeyID& keyid, CPubKey& pubkey) const
