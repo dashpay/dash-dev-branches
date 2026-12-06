@@ -100,10 +100,11 @@ Seeds:
   writable by its group or by others (`chmod 700` or `755`): a seed that others can read, or a directory in
   which others can put a file, is refused with the reason. The directory's owner is not
   checked: a directory that belongs to another user is accepted, and that user can rename,
-  remove or replace the node's seed files in it. Keep the seed directory owned by the
-  user the node runs as. On Windows none of these checks is made: the name is checked and
-  the file must not be a link when it is looked at, and nothing else; keep the seed directory
-  where only the node's account can write and read. `-masternodepqkey` in the node's
+  remove or exchange the node's seed files in it. Keep the seed directory owned by the
+  user the node runs as. On Windows none of these checks is made: the name is checked, and
+  that what it names, after any link is followed, is a regular file; links of either kind
+  are not detected. Keep the seed directory where only the node's account can write and
+  read. `-masternodepqkey` in the node's
   own configuration also takes `file:<absolute path>`, and a file it names in either form
   may be a link and have other permissions (a mounted secret is a link that belongs to
   root): there the operator answers for who can read it. With hex a seed is in the shell history and in the process list;
