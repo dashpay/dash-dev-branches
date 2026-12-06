@@ -101,6 +101,7 @@ RPCHelpMan pqkeypoolrefill()
     EnsureWalletIsUnlocked(*pwallet);
     bilingual_str error;
     PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
+    pwallet->RefreshPQChainState();
     // (no key is made, and so none is named to the node, where there is nothing to pay to it)
     if (!pwallet->GetPQChainState().active) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum outputs are not active on this chain");
