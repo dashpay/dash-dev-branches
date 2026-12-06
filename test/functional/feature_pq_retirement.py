@@ -14,6 +14,7 @@ restart, reindex or sync from nothing reach the same state.
 
 from decimal import Decimal
 
+from test_framework.descriptors import descsum_create
 from test_framework.key import ECKey
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
 from test_framework.script import CScript, LegacySignatureHash, SIGHASH_ALL
@@ -23,6 +24,8 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
 GRACE = 12
+# A key of no wallet's mnemonic, for a wallet that holds none
+XPRV = "tprv8ZgxMBicQKsPdSNWUhDiwTScDr6JfkZuLshTRwzvZGnMSnGikV6jxpmdDkC3YRc4T3GD6Nvg9uv6hQg73RVv1EiTXDZwxVbsLugVHU8B1aq"
 RETIRED = "mandatory-script-verify-flag-failed (Spend relies on ECDSA alone after ECDSA was retired)"
 SHRINCS_STATELESS_SIG = 5777
 
@@ -218,6 +221,24 @@ class PQRetirementTest(BitcoinTestFramework):
         tx = node.gettransaction(txid, True, True)["decoded"]
         change = next(o for o in tx["vout"] if o["scriptPubKey"]["address"] != legacy_address)
         assert_equal(change["scriptPubKey"]["type"], "pqmerkleroot")
+        # A wallet that holds no mnemonic can make no post-quantum address: it says so, and its
+        # change stays where it can be made
+        node.createwallet(wallet_name="no_mnemonic", blank=True)
+        bare = node.get_wallet_rpc("no_mnemonic")
+        imported = bare.importdescriptors([{"desc": descsum_create(f"pkh({XPRV}/{internal}/*)"), "timestamp": "now", "active": True, "internal": internal == 1}
+                                           for internal in (0, 1)])
+        assert all(result["success"] for result in imported)
+        bare_info = bare.pqgetwalletinfo()
+        assert_equal(bare_info["supported"], False)
+        assert_equal(bare_info["key_scheme_makes_addresses"], False)
+        assert_equal(bare_info["change_is_post_quantum"], False)
+        assert any("mnemonic" in warning for warning in bare_info["warnings"])
+        node.get_wallet_rpc(self.default_wallet_name).sendtoaddress(bare.getnewaddress(), 3)
+        self.mine()
+        bare_tx = bare.gettransaction(bare.sendtoaddress(legacy_address, 1), True, True)["decoded"]
+        bare_change = next(o for o in bare_tx["vout"] if o["scriptPubKey"]["address"] != legacy_address)
+        assert_equal(bare_change["scriptPubKey"]["type"], "pubkeyhash")
+        bare.unloadwallet()
         # The two-leaf address is spent through its SHRINCS leaf from now on
         fallback_spend = self.spend(node, *utxos["fallback"].pop(), Decimal(5), addresses["shrincs"])
         elements = pushed_elements(node.decoderawtransaction(fallback_spend)["vin"][0]["scriptSig"]["hex"])

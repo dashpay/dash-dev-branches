@@ -255,6 +255,8 @@ public:
     {
         return PlatformKeyStatus::NOT_SUPPORTED;
     }
+    //! Whether words of a mnemonic are stored with the root key, which a locked wallet can tell too
+    virtual bool HoldsMnemonic() const { return false; }
     //! Derive the DIP-3 operator keys at indexes [first, first + count) from the mnemonic behind the root key.
     virtual PlatformKeyStatus DeriveOperatorKeys(uint32_t coin_type, uint32_t first, uint32_t count,
                                                  std::vector<CBLSSecretKey>& out) const
@@ -696,6 +698,7 @@ public:
     PlatformKeyStatus GetPlatformKeySource(std::vector<unsigned char>& identifier) const override;
     PlatformKeyStatus DerivePlatformKey(const platformkeys::Path& path, platformkeys::ExtKey256& out) const override;
     PlatformKeyStatus MnemonicSeed(SecureVector& seed) const override { return OperatorKeySeed(seed); }
+    bool HoldsMnemonic() const override;
     PlatformKeyStatus DeriveOperatorKeys(uint32_t coin_type, uint32_t first, uint32_t count,
                                          std::vector<CBLSSecretKey>& out) const override;
     TransactionError FillPSBT(PartiallySignedTransaction& psbt, const PrecomputedTransactionData& txdata, int sighash_type = 1 /* SIGHASH_ALL */, bool sign = true, bool bip32derivs = false, int* n_signed = nullptr, bool finalize = true) const override;

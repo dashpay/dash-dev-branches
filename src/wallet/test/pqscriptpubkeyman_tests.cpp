@@ -87,6 +87,7 @@ struct TestWallet {
                   seed.assign(64, seed_byte);
                   return true;
               },
+              [] { return true; },
               /*coin_type=*/1, TEST_KEYPOOL}
     {
         man.SetSeedSearch([this](const std::function<bool(const SecureVector&)>& take) {
