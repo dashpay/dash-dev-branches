@@ -85,11 +85,21 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
 bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Consensus::Params& params);
 
 /**
+ * Whether an InstantSend lock binds the block that `state` applies to, by the height at which
+ * the cycle of the quorum that signed it began in that block's chain (nothing if it did not
+ * begin there). Every lock binds a block for which ECDSA is not retired. Where it is retired,
+ * only a lock of a quorum formed once the retirement was set does: its cycle began at or after
+ * retirement_height minus the grace period, and its masternodes lock no transaction that the
+ * retirement makes invalid.
+ */
+bool LockBinds(const RetirementState& state, std::optional<int> cycle_height, const Consensus::Params& params);
+
+/**
  * The revision of the post-quantum rules a block is connected under. It goes up with every
  * change to what these rules accept in a block, so that a node connects again the blocks that
  * a version with other rules connected.
  */
-inline constexpr int32_t PQ_RULES_REVISION{5}; // a change here needs a new row in the table of pq_script_tests.cpp
+inline constexpr int32_t PQ_RULES_REVISION{6}; // a change here needs a new row in the table of pq_script_tests.cpp
 
 /**
  * Identifies everything besides the chain that the post-quantum rules read when a block is

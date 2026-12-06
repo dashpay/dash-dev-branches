@@ -128,6 +128,5 @@ src/wallet/pqscriptpubkeyman.*
 src/wallet/rpc/pq.cpp
 src/bench/pq_sig.cpp
 src/test/fuzz/pq.cpp
-src/test/fuzz/pq_ledger.cpp
 src/wallet/test/fuzz/pqscriptpubkeyman.cpp
 src/wallet/test/pqscriptpubkeyman_tests.cpp

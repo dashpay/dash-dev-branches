@@ -38,7 +38,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -48,11 +47,9 @@
 #include <string>
 #include <thread>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
-class CBlockUndo;
 class Chainstate;
 class CChainParams;
 class CMNHFManager;
@@ -267,16 +264,6 @@ MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTra
     EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
 /**
- * What the mempool records of a transaction it accepts, for one that is not in the mempool:
- * whether an input rests on ECDSA signatures alone, found by running the scripts against the
- * outputs the transaction spends, by the rules of the next block but for the retirement of
- * ECDSA. Nothing if a script does not verify. For a transaction that a block of this node
- * holds, whose lock arrives afterwards (CInstantSendManager::IsVoidAtEcdsaRetirement).
- */
-std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
-    LOCKS_EXCLUDED(cs_main);
-
-/**
 * Validate (and maybe submit) a package to the mempool. See doc/policy/packages.md for full details
 * on package validation rules.
 * @param[in]    test_accept     When true, run validation checks but don't submit to mempool.
@@ -374,61 +361,6 @@ public:
 static_assert(std::is_nothrow_move_assignable_v<CScriptCheck>);
 static_assert(std::is_nothrow_move_constructible_v<CScriptCheck>);
 static_assert(std::is_nothrow_destructible_v<CScriptCheck>);
-
-/**
- * The outputs that the last blocks of the chain spent, in the transactions among them that
- * spend a post-quantum output. A transaction that spends such an output again is refused, and
- * to verify a signature in it (CheckRefusedPQSpend) takes every output it spends, which the
- * chain state no longer has. Nothing here depends on a wallet, and nothing in consensus or in
- * what the mempool accepts depends on it. It is empty after a start and for blocks connected
- * during the initial download, and of one block it keeps no more than MaxBytesOf() that block:
- * what is missing here is a refused spend that is not looked at, and nothing else.
- */
-class PQRecentlySpent
-{
-public:
-    //! A second signer whose wallet has seen the block of the first spend does not sign; the
-    //! blocks that matter are the ones its payment raced.
-    static constexpr size_t MAX_BLOCKS{6};
-    static constexpr size_t BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT{36 + 8 + 1};
-    //! Of a transaction that spends an output whose script is longer than any that a
-    //! standard transaction makes, nothing is kept: 201 bytes, a bare multisig of one of
-    //! three keys of 65 bytes. Longer ones exist only where a miner put them (a multisig of
-    //! twenty keys is 1323 bytes, and anyone may then spend it with a standard transaction,
-    //! at 52 bytes), and no wallet of this software pays with one.
-    static constexpr size_t MAX_SCRIPT_SIZE{201};
-    //! What is kept of one block, counted as the outputs with their outpoints (the memory it
-    //! takes is two to three times that), is at most this many times the size of the block
-    //! itself. With MAX_BLOCKS that bounds what is kept by the size that a block may have,
-    //! whatever that is: the bound follows the block, and is no constant of this software.
-    //!
-    //! No block of standard transactions reaches it, so that nobody but a miner decides what
-    //! is kept, and that is so by counting bytes: it rests on nothing that a signer cannot
-    //! do. An output that is kept counts 246 bytes at the most (MAX_SCRIPT_SIZE and 45). An
-    //! input is 41 bytes of a block and what unlocks the output, and a standard transaction
-    //! unlocks nothing with less than a signature, which is no shorter than 9 bytes with its
-    //! type, and 10 with the byte that pushes it: for the bare multisig, an empty element and
-    //! the signature, an input of 52 bytes, 4.73 times. (Such a signature exists for whoever wants one: the
-    //! message of a SIGHASH_SINGLE input without an output of its number is the number one
-    //! for every transaction, and a key is easily made for which a given short signature
-    //! signs that. With signatures that sign their transaction it is 2.39 times, with the
-    //! nonce one half.) An output that is spent with nothing at all is one of a kind that
-    //! only a miner spends.
-    static constexpr size_t MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK{5};
-    static size_t MaxBytesOf(const CBlock& block);
-
-    //! What is kept of a block: every output spent by a transaction of it that spends a
-    //! post-quantum output and no output with a script over MAX_SCRIPT_SIZE; if that is over
-    //! MaxBytesOf() the block, of the transactions with the fewest bytes, as many as fit.
-    static std::vector<std::pair<COutPoint, CTxOut>> OfBlock(const CBlock& block, const CBlockUndo& undo);
-    void BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent);
-    void BlockDisconnected(const uint256& block);
-    const CTxOut* Find(const COutPoint& outpoint) const;
-
-private:
-    std::deque<std::pair<uint256, std::vector<COutPoint>>> m_blocks;
-    std::unordered_map<COutPoint, CTxOut, SaltedOutpointHasher> m_outputs;
-};
 
 /** Initializes the script-execution cache */
 [[nodiscard]] bool InitScriptExecutionCache(size_t max_size_bytes);
@@ -777,11 +709,7 @@ public:
 
     // Block (dis)connection on a given view:
     DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    /** pq_spent, if given, receives what PQRecentlySpent keeps of the block. */
-    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false,
-                      std::vector<std::pair<COutPoint, CTxOut>>* pq_spent = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
-    //! See PQRecentlySpent
-    PQRecentlySpent m_pq_recently_spent GUARDED_BY(::cs_main);
+    bool ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, bool fJustCheck = false) EXCLUSIVE_LOCKS_REQUIRED(cs_main);
 
     /** Dash: the coinbase may pay out at most the block reward plus, on a
      *  triggered superblock, the payments governance expects at that height. */
@@ -1462,6 +1390,10 @@ bool PQRulesRefuse(const CTransaction& tx, const PQFacts& facts, const pqsig::Re
 /** Deployment* info via ChainstateManager */
 /** The state of post-quantum outputs and of the retirement of ECDSA for the block built on pindexPrev. */
 pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+    EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+
+/** Whether an InstantSend lock binds the block built on pindexPrev (pqsig::LockBinds), by the block that begins the cycle of its quorum. */
+bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 template<typename DEP>

@@ -7,13 +7,8 @@
 #include <chainparams.h>
 #include <consensus/validation.h>
 #include <node/blockstorage.h>
-#include <policy/policy.h>
 #include <spork.h>
 #include <stats/client.h>
-#include <undo.h>
-#include <util/check.h>
-
-#include <algorithm>
 
 using node::fImporting;
 using node::fReindex;
@@ -117,15 +112,17 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
 }
 
 void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
-                                         std::optional<int> minedHeight, std::optional<bool> rests_on_ecdsa_alone)
+                                         std::optional<int> minedHeight)
 {
-    db.WriteNewInstantSendLock(hash, islock, minedHeight, /*holds_at_ecdsa_retirement=*/rests_on_ecdsa_alone && !*rests_on_ecdsa_alone);
+    db.WriteNewInstantSendLock(hash, islock);
+    if (minedHeight.has_value()) {
+        db.WriteInstantSendLockMined(hash, *minedHeight);
+    }
 }
 
 void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
 {
     // put it in a separate pending map and try again later
-    const int tip_height{GetTipHeight()};
     LOCK(cs_pendingLocks);
     if (pendingNoTxInstantSendLocks.size() >= MAX_PENDING_INSTANTSEND_LOCKS) {
         // Bound this queue too: a malicious quorum could otherwise mint valid islocks
@@ -135,140 +132,7 @@ void CInstantSendManager::AddPendingISLock(const uint256& hash, const instantsen
                  __func__, pendingNoTxInstantSendLocks.size(), hash.ToString(), from);
         return;
     }
-    pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock, /*verified=*/false, tip_height});
-}
-
-size_t CInstantSendManager::SetAsideLocksThatWaitedSince(int height, int tip_height)
-{
-    LOCK(cs_pendingLocks);
-    size_t set_aside{0};
-    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
-        // (GetTipHeight() says 0 while it has no tip)
-        if (it->second.parked_height <= 0) it->second.parked_height = tip_height;
-        if (it->second.parked_height > height) {
-            ++it;
-            continue;
-        }
-        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s: waited for its transaction since block %d with ECDSA retired: set aside\n",
-                 __func__, it->second.islock->txid.ToString(), it->first.ToString(), it->second.parked_height);
-        const instantsend::InstantSendLock& islock{*it->second.islock};
-        const auto first_inputs{Span{islock.inputs}.first(std::min(islock.inputs.size(), WAITING_INPUTS_LOOKED_AT))};
-        if (m_set_aside.emplace(it->first, SetAside{islock.nVersion, islock.txid, islock.cycleHash, islock.sig,
-                                                    {first_inputs.begin(), first_inputs.end()}, it->second.spent_in}).second) {
-            m_set_aside_by_txid.emplace(islock.txid, it->first);
-            m_set_aside_order.push_back(it->first);
-        }
-        it = pendingNoTxInstantSendLocks.erase(it);
-        ++set_aside;
-    }
-    // When there are too many of them, the oldest go
-    while (m_set_aside_order.size() > MAX_SET_ASIDE) {
-        const uint256 oldest{m_set_aside_order.front()};
-        if (!Assume(m_set_aside.count(oldest) > 0)) {
-            m_set_aside_order.pop_front();
-            continue;
-        }
-        ForgetSetAside(oldest);
-    }
-    return set_aside;
-}
-
-void CInstantSendManager::NoteSpentByBlock(const CBlock& block, const CBlockIndex* pindex)
-{
-    LOCK(cs_pendingLocks);
-    if (pendingNoTxInstantSendLocks.empty() && m_set_aside.empty()) return;
-    std::unordered_map<COutPoint, uint256, SaltedOutpointHasher> spent;
-    for (const auto& tx : block.vtx) {
-        if (!instantsend::HasLockInputs(*tx)) continue;
-        for (const COutPoint& outpoint : instantsend::GetLockInputs(*tx)) spent.emplace(outpoint, tx->GetHash());
-    }
-    const auto for_another{[&](const uint256& txid, Span<const COutPoint> inputs) {
-        for (const COutPoint& outpoint : inputs.first(std::min(inputs.size(), WAITING_INPUTS_LOOKED_AT))) {
-            if (const auto it{spent.find(outpoint)}; it != spent.end() && it->second != txid) return true;
-        }
-        return false;
-    }};
-    for (auto& [hash, pending] : pendingNoTxInstantSendLocks) {
-        if (for_another(pending.islock->txid, pending.islock->inputs)) pending.spent_in = pindex;
-    }
-    for (auto& [hash, kept] : m_set_aside) {
-        if (for_another(kept.txid, kept.first_inputs)) kept.spent_in = pindex;
-    }
-}
-
-void CInstantSendManager::NoteSpentBeforeItCame(const uint256& hash, const instantsend::InstantSendLock& islock)
-{
-    const CBlockIndex* spent_in{nullptr};
-    for (const COutPoint& outpoint : Span{islock.inputs}.first(std::min(islock.inputs.size(), WAITING_INPUTS_LOOKED_AT))) {
-        if (const auto spender{UnlockedBlockTxSpending(outpoint, islock.txid)}) {
-            spent_in = spender->first;
-            break;
-        }
-    }
-    if (spent_in == nullptr) return;
-    LOCK(cs_pendingLocks);
-    if (const auto it{pendingNoTxInstantSendLocks.find(hash)}; it != pendingNoTxInstantSendLocks.end()) it->second.spent_in = spent_in;
-}
-
-size_t CInstantSendManager::ForgetWaitingLocksSpentUnder(const CBlockIndex* pindex)
-{
-    LOCK(cs_pendingLocks);
-    const auto under{[&](const CBlockIndex* spent_in) {
-        return spent_in != nullptr && spent_in->nHeight <= pindex->nHeight && pindex->GetAncestor(spent_in->nHeight) == spent_in;
-    }};
-    std::vector<uint256> decided_against;
-    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
-        if (!under(it->second.spent_in)) {
-            ++it;
-            continue;
-        }
-        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s: a block under a ChainLock spent what it names for another transaction: forgotten\n",
-                 __func__, it->second.islock->txid.ToString(), it->first.ToString());
-        decided_against.push_back(it->first);
-        it = pendingNoTxInstantSendLocks.erase(it);
-    }
-    std::vector<uint256> spent;
-    for (const auto& [hash, kept] : m_set_aside) {
-        if (under(kept.spent_in)) spent.push_back(hash);
-    }
-    decided_against.insert(decided_against.end(), spent.begin(), spent.end());
-    for (const uint256& hash : spent) {
-        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s, which was set aside: a block under a ChainLock spent what it names for another transaction: forgotten\n",
-                 __func__, m_set_aside.at(hash).txid.ToString(), hash.ToString());
-        ForgetSetAside(hash, /*order_is_tidied_later=*/true);
-    }
-    if (!spent.empty()) {
-        const auto forgotten{[&](const uint256& hash) EXCLUSIVE_LOCKS_REQUIRED(cs_pendingLocks) { return m_set_aside.count(hash) == 0; }};
-        std::erase_if(m_set_aside_order, forgotten);
-        std::erase_if(m_set_aside_unseen_order, forgotten);
-    }
-    for (const uint256& hash : decided_against) {
-        if (!m_decided_against.insert(hash).second) continue;
-        m_decided_against_order.push_back(hash);
-        if (m_decided_against_order.size() > MAX_SET_ASIDE) {
-            m_decided_against.erase(m_decided_against_order.front());
-            m_decided_against_order.pop_front();
-        }
-    }
-    return decided_against.size();
-}
-
-void CInstantSendManager::ForgetSetAside(const uint256& hash, bool order_is_tidied_later)
-{
-    const auto it{m_set_aside.find(hash)};
-    if (it == m_set_aside.end()) return;
-    const auto [first, last]{m_set_aside_by_txid.equal_range(it->second.txid)};
-    for (auto by_txid{first}; by_txid != last; ++by_txid) {
-        if (by_txid->second == hash) {
-            m_set_aside_by_txid.erase(by_txid);
-            break;
-        }
-    }
-    std::deque<uint256>& order{it->second.unseen ? m_set_aside_unseen_order : m_set_aside_order};
-    m_set_aside.erase(it);
-    if (!order_is_tidied_later) {
-        if (const auto in_order{std::find(order.begin(), order.end(), hash)}; in_order != order.end()) order.erase(in_order);
-    }
+    pendingNoTxInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock});
 }
 
 void CInstantSendManager::TransactionIsRemoved(const CTransactionRef& tx)
@@ -313,27 +177,6 @@ instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTra
         // A copy that a peer sent meanwhile may already be queued.
         pendingInstantSendLocks.try_emplace(it->first, it->second).first->second.verified = true;
         pendingNoTxInstantSendLocks.erase(it);
-        return islock;
-    }
-    // One that waited longer than the queue lets a lock wait with ECDSA retired
-    std::vector<uint256> set_aside_for_it;
-    const auto [first, last]{m_set_aside_by_txid.equal_range(tx->GetHash())};
-    for (auto by_txid{first}; by_txid != last; ++by_txid) set_aside_for_it.push_back(by_txid->second);
-    for (const uint256& hash : set_aside_for_it) {
-        const SetAside& kept{m_set_aside.at(hash)};
-        // The lock as it came: it names what its transaction spends, in that order
-        const auto islock{std::make_shared<instantsend::InstantSendLock>()};
-        islock->nVersion = kept.version;
-        islock->inputs = instantsend::GetLockInputs(*tx);
-        islock->txid = kept.txid;
-        islock->cycleHash = kept.cycle_hash;
-        islock->sig = kept.sig;
-        const bool as_it_came{::SerializeHash(*islock) == hash};
-        LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s, which was set aside%s\n", __func__,
-                 tx->GetHash().ToString(), hash.ToString(), as_it_came ? "" : ": it named other outputs than its transaction spends, and is for nothing");
-        ForgetSetAside(hash);
-        if (!as_it_came) continue;
-        pendingInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{/*node_id=*/-1, islock}).first->second.verified = true;
         return islock;
     }
     return nullptr;
@@ -498,83 +341,6 @@ std::unordered_map<const CBlockIndex*, Uint256HashMap<CTransactionRef>> CInstant
     return conflicts;
 }
 
-std::optional<std::pair<const CBlockIndex*, CTransactionRef>> CInstantSendManager::UnlockedBlockTxSpending(const COutPoint& outpoint, const uint256& txid) const
-{
-    LOCK(cs_nonLocked);
-    const auto it{nonLockedTxsByOutpoints.find(outpoint)};
-    if (it == nonLockedTxsByOutpoints.end() || it->second == txid) return std::nullopt;
-    const auto jt{nonLockedTxs.find(it->second)};
-    if (jt == nonLockedTxs.end() || jt->second.pindexMined == nullptr || jt->second.tx == nullptr) return std::nullopt;
-    return std::pair{jt->second.pindexMined, jt->second.tx};
-}
-
-bool CInstantSendManager::UnlockedTxSpends(const COutPoint& outpoint) const
-{
-    LOCK(cs_nonLocked);
-    return nonLockedTxsByOutpoints.count(outpoint) != 0;
-}
-
-bool CInstantSendManager::HoldsSeenLockForAny(const Uint256HashSet& txids) const
-{
-    if (std::ranges::any_of(txids, [&](const uint256& txid) { return db.HoldsLockOfUnconfirmedTx(txid); })) return true;
-    LOCK(cs_pendingLocks);
-    for (const uint256& txid : txids) {
-        const auto [first, last]{m_set_aside_by_txid.equal_range(txid)};
-        for (auto by_txid{first}; by_txid != last; ++by_txid) {
-            if (!m_set_aside.at(by_txid->second).unseen) return true;
-        }
-    }
-    return std::ranges::any_of(pendingNoTxInstantSendLocks, [&](const auto& waiting) { return txids.count(waiting.second.islock->txid) != 0; });
-}
-
-void CInstantSendManager::SetAsideUnseen(const uint256& hash, const instantsend::InstantSendLock& islock, const std::function<bool(Span<const COutPoint>)>& names_nothing_seen)
-{
-    {
-        LOCK(cs_pendingLocks);
-        const auto first_inputs{Span{islock.inputs}.first(std::min(islock.inputs.size(), WAITING_INPUTS_LOOKED_AT))};
-        if (!m_set_aside.emplace(hash, SetAside{islock.nVersion, islock.txid, islock.cycleHash, islock.sig, {first_inputs.begin(), first_inputs.end()}, nullptr, /*unseen=*/true}).second) return;
-        m_set_aside_by_txid.emplace(islock.txid, hash);
-        m_set_aside_unseen_order.push_back(hash);
-    }
-    while (true) {
-        uint256 oldest;
-        std::vector<COutPoint> named;
-        {
-            LOCK(cs_pendingLocks);
-            if (m_set_aside_unseen_order.size() <= MAX_SET_ASIDE_UNSEEN) return;
-            oldest = m_set_aside_unseen_order.front();
-            const auto it{m_set_aside.find(oldest)};
-            if (!Assume(it != m_set_aside.end() && it->second.unseen)) {
-                m_set_aside_unseen_order.pop_front();
-                continue;
-            }
-            named = it->second.first_inputs;
-        }
-        const bool pushed_out{names_nothing_seen(named)};
-        LOCK(cs_pendingLocks);
-        const auto it{m_set_aside.find(oldest)};
-        // (its transaction may have come meanwhile)
-        if (it == m_set_aside.end() || !it->second.unseen) continue;
-        if (pushed_out) {
-            ForgetSetAside(oldest);
-            continue;
-        }
-        it->second.unseen = false;
-        if (const auto in_order{std::find(m_set_aside_unseen_order.begin(), m_set_aside_unseen_order.end(), oldest)}; in_order != m_set_aside_unseen_order.end()) {
-            m_set_aside_unseen_order.erase(in_order);
-        }
-        m_set_aside_order.push_back(oldest);
-        while (m_set_aside_order.size() > MAX_SET_ASIDE) {
-            const uint256 first{m_set_aside_order.front()};
-            if (!Assume(m_set_aside.count(first) > 0)) {
-                m_set_aside_order.pop_front();
-                continue;
-            }
-            ForgetSetAside(first);
-        }
-    }
-}
-
 bool CInstantSendManager::HasTxForLock(const uint256& islockHash) const
 {
     LOCK(cs_pendingLocks);
@@ -601,9 +367,7 @@ bool CInstantSendManager::AlreadyHave(const CInv& inv) const
     }
 
     return WITH_LOCK(cs_pendingLocks, return pendingInstantSendLocks.count(inv.hash) != 0 ||
-                                             pendingNoTxInstantSendLocks.count(inv.hash) != 0 ||
-                                             m_set_aside.count(inv.hash) != 0 ||
-                                             m_decided_against.count(inv.hash) != 0) ||
+                                             pendingNoTxInstantSendLocks.count(inv.hash) != 0) ||
            db.KnownInstantSendLock(inv.hash);
 }
 
@@ -651,7 +415,7 @@ bool CInstantSendManager::IsLocked(const uint256& txHash) const
     return db.KnownInstantSendLock(db.GetInstantSendLockHashByTxid(txHash));
 }
 
-bool CInstantSendManager::IsWaitingForTx(const uint256& txHash, bool in_queue) const
+bool CInstantSendManager::IsWaitingForTx(const uint256& txHash, const DisregardLock& disregard) const
 {
     if (!IsInstantSendEnabled()) {
         return false;
@@ -660,16 +424,14 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash, bool in_queue) c
     LOCK(cs_pendingLocks);
     auto it = pendingNoTxInstantSendLocks.begin();
     while (it != pendingNoTxInstantSendLocks.end()) {
-        if (it->second.islock->txid == txHash) {
+        if (it->second.islock->txid == txHash && !(disregard && disregard(*it->second.islock))) {
             LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s\n", __func__, txHash.ToString(),
                      it->first.ToString());
             return true;
         }
         ++it;
     }
-    // A lock that was set aside waits for its transaction as one in the queue does: whether
-    // a lock waits for a transaction does not depend on how long it has waited
-    return !in_queue && m_set_aside_by_txid.count(txHash) != 0;
+    return false;
 }
 
 instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard) const
@@ -684,125 +446,11 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
             continue;
         }
 
-        if (otherIsLock->txid != tx.GetHash() && !(disregard && disregard(outpoint, *otherIsLock))) {
+        if (otherIsLock->txid != tx.GetHash() && !(disregard && disregard(*otherIsLock))) {
             return otherIsLock;
         }
     }
     return nullptr;
-}
-
-CInstantSendManager::LockedOutput CInstantSendManager::KindOfLockedOutput(const CScript& script_pub_key)
-{
-    return script_pub_key.IsPayToMerkleRoot() ? LockedOutput::POST_QUANTUM : LockedOutput::OTHER;
-}
-
-CInstantSendManager::ChainOutput CInstantSendManager::ChainOutputBeforeBlock(const CBlock& block, const CBlockUndo& blockundo, ChainOutput view_after)
-{
-    struct Before {
-        std::map<COutPoint, LockedOutput> spent;
-        std::set<uint256> made;
-    };
-    // Built when the first lock asks: most blocks conflict with no lock
-    return [&block, &blockundo, view_after = std::move(view_after), before = std::shared_ptr<Before>{}](const COutPoint& outpoint) mutable {
-        if (!before) {
-            before = std::make_shared<Before>();
-            for (size_t i = 0; i < block.vtx.size(); ++i) {
-                const CTransaction& tx{*block.vtx[i]};
-                before->made.insert(tx.GetHash());
-                if (i == 0 || i > blockundo.vtxundo.size() || blockundo.vtxundo[i - 1].vprevout.size() != tx.vin.size()) continue;
-                for (size_t j = 0; j < tx.vin.size(); ++j) {
-                    before->spent.emplace(tx.vin[j].prevout, KindOfLockedOutput(blockundo.vtxundo[i - 1].vprevout[j].out.scriptPubKey));
-                }
-            }
-        }
-        if (before->made.count(outpoint.hash) > 0) return LockedOutput::NOT_IN_CHAIN;
-        if (const auto it{before->spent.find(outpoint)}; it != before->spent.end()) return it->second;
-        return view_after(outpoint);
-    };
-}
-
-bool CInstantSendManager::ChainShowsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output)
-{
-    return std::any_of(islock.inputs.begin(), islock.inputs.end(), [&](const COutPoint& outpoint) {
-        return chain_output(outpoint) == LockedOutput::OTHER;
-    });
-}
-
-bool CInstantSendManager::IsVoidAtEcdsaRetirement(const instantsend::InstantSendLock& islock, const ChainOutput& chain_output) const
-{
-    // Each lock on the way down is judged once, and the question as a whole looks at a bounded
-    // number of locks and of outputs. The bounds are beyond what a lock that binds can need:
-    // one lock names at most InstantSendLock::MAX_INPUTS outputs, and a mempool holds a
-    // transaction with at most DEFAULT_ANCESTOR_LIMIT unconfirmed ancestors, itself included.
-    // Whoever goes past them has built what no mempool holds, and gets the safe answer: void.
-    static constexpr size_t MAX_LOCKS{4 * DEFAULT_ANCESTOR_LIMIT};
-    static constexpr size_t MAX_OUTPUTS{instantsend::InstantSendLock::MAX_INPUTS};
-    Uint256HashMap<bool> judged;
-    size_t outputs{0};
-    const std::function<bool(const instantsend::InstantSendLock&)> is_void{[&](const instantsend::InstantSendLock& lock) {
-        if (const auto it{judged.find(lock.txid)}; it != judged.end()) return it->second;
-        if (judged.size() >= MAX_LOCKS) return true;
-        // Void while it is being judged, so that a lock does not hold because of itself
-        judged.emplace(lock.txid, true);
-        for (const COutPoint& outpoint : lock.inputs) {
-            if (++outputs > MAX_OUTPUTS) return true;
-            switch (chain_output(outpoint)) {
-            case LockedOutput::OTHER:
-                // What every node sees alike. Such a lock binds nothing by rule, also where
-                // a block could still hold the spend because no ECDSA signature guards it.
-                return true;
-            case LockedOutput::POST_QUANTUM:
-                continue;
-            case LockedOutput::NOT_IN_CHAIN:
-                break;
-            }
-            // An output of a transaction that is not in the chain: this one can be in a block
-            // only if that one can. A lock is given to a transaction only if what it spends is
-            // locked or in the chain, so the parent's lock is here, unless the parent is gone.
-            const auto parent{db.GetInstantSendLockByTxid(outpoint.hash)};
-            if (parent == nullptr || is_void(*parent)) return true;
-        }
-        // What the chain cannot say: through which leaf the post-quantum outputs are spent
-        if (!db.HoldsAtEcdsaRetirement(::SerializeHash(lock))) return true;
-        judged[lock.txid] = false;
-        return false;
-    }};
-    return is_void(islock);
-}
-
-bool CInstantSendManager::LockOfTxIsVoidAtEcdsaRetirement(const CTransaction& tx, const ChainOutput& chain_output) const
-{
-    for (const COutPoint& outpoint : instantsend::GetLockInputs(tx)) {
-        switch (chain_output(outpoint)) {
-        case LockedOutput::OTHER:
-            return true;
-        case LockedOutput::POST_QUANTUM:
-            continue;
-        case LockedOutput::NOT_IN_CHAIN:
-            break;
-        }
-        const auto parent{db.GetInstantSendLockByTxid(outpoint.hash)};
-        if (parent == nullptr || IsVoidAtEcdsaRetirement(*parent, chain_output)) return true;
-    }
-    return false;
-}
-
-void CInstantSendManager::NoteRestsOnEcdsaAlone(const uint256& txid, std::optional<bool> rests_on_ecdsa_alone)
-{
-    {
-        LOCK(cs_nonLocked);
-        if (const auto it{nonLockedTxs.find(txid)}; it != nonLockedTxs.end()) {
-            if (rests_on_ecdsa_alone) {
-                it->second.rests_on_ecdsa_alone = rests_on_ecdsa_alone;
-            } else {
-                rests_on_ecdsa_alone = it->second.rests_on_ecdsa_alone;
-            }
-        }
-    }
-    if (!rests_on_ecdsa_alone) return;
-    if (const uint256 islock_hash{db.GetInstantSendLockHashByTxid(txid)}; !islock_hash.IsNull()) {
-        db.WriteHoldsAtEcdsaRetirement(islock_hash, !*rests_on_ecdsa_alone);
-    }
 }
 
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
@@ -813,28 +461,19 @@ std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSend
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
 
-std::optional<bool> CInstantSendManager::NotedRestsOnEcdsaAlone(const uint256& txid) const
-{
-    LOCK(cs_nonLocked);
-    const auto it{nonLockedTxs.find(txid)};
-    return it != nonLockedTxs.end() ? it->second.rests_on_ecdsa_alone : std::nullopt;
-}
-
-size_t CInstantSendManager::RemoveLocksVoidAtEcdsaRetirement(const std::function<bool(const uint256& txid)>& in_mempool, const ChainOutput& chain_output,
-                                                             const std::function<bool()>& chain_is_as_judged)
+size_t CInstantSendManager::RemoveUnminedLocks(const DisregardLock& binds_nothing)
 {
     size_t removed{0};
     for (const auto& islock : db.UnminedLocks()) {
-        if (in_mempool(islock->txid) || !IsVoidAtEcdsaRetirement(*islock, chain_output)) continue;
-        // A block that was connected meanwhile may hold the transaction, and this node has
-        // not been told of it yet: what is unmined is asked again when it has been
-        if (!chain_is_as_judged()) break;
+        if (!binds_nothing(*islock)) continue;
         // It may have gone with a lock that was removed before it in this loop
         const uint256 hash{db.GetInstantSendLockHashByTxid(islock->txid)};
         if (hash.IsNull()) continue;
         RemoveConflictingLock(hash, *islock);
         ++removed;
     }
+    LOCK(cs_pendingLocks);
+    removed += std::erase_if(pendingNoTxInstantSendLocks, [&](const auto& waiting) { return binds_nothing(*waiting.second.islock); });
     return removed;
 }
 
@@ -860,7 +499,7 @@ CInstantSendManager::Counts CInstantSendManager::GetCounts() const
     {
         LOCK(cs_pendingLocks);
         ret.m_unverified = pendingInstantSendLocks.size();
-        ret.m_awaiting_tx = pendingNoTxInstantSendLocks.size() + m_set_aside.size();
+        ret.m_awaiting_tx = pendingNoTxInstantSendLocks.size();
     }
     {
         LOCK(cs_nonLocked);

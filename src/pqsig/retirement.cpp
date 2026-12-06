@@ -99,6 +99,12 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
     return state;
 }
 
+bool LockBinds(const RetirementState& state, std::optional<int> cycle_height, const Consensus::Params& params)
+{
+    if (!state.ecdsa_retired) return true;
+    return cycle_height.has_value() && state.retirement_height.has_value() && *cycle_height >= *state.retirement_height - params.nPQRetirementGrace;
+}
+
 bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Consensus::Params& params)
 {
     return state.pq_active && (height >= params.PQMasternodePayoutHeight ||

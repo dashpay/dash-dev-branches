@@ -8,12 +8,8 @@
 #include <instantsend/lock.h>
 #include <llmq/signing.h>
 #include <primitives/transaction.h>
-#include <saltedhasher.h>
 #include <sync.h>
 #include <threadsafety.h>
-#include <unordered_lru_cache.h>
-
-#include <optional>
 
 class CMasternodeSync;
 class ChainstateManager;
@@ -34,15 +30,6 @@ class CQuorumManager;
 } // namespace llmq
 
 namespace instantsend {
-/**
- * Whether an input of the transaction rests on ECDSA signatures alone, as far as this node can
- * tell: what its mempool recorded when it ran the scripts (in_mempool), what it noted of a
- * transaction it tracks, or, for a transaction that the node has only in a block, what the
- * scripts show when they are run now against the outputs it spends. Nothing if it cannot tell.
- */
-std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTxMemPool& mempool, const llmq::CInstantSendManager& isman,
-                                      const CTransaction& tx, bool in_mempool);
-
 
 class InstantSendSigner final : public llmq::CRecoveredSigsListener
 {
@@ -104,31 +91,11 @@ public:
 
 private:
     /**
-     * Whether a retirement of ECDSA is foreseen and takes this transaction with it: one in the
-     * mempool by the mempool's record of it and of what it spends from there, one in a block
-     * by its scripts. Such a one gets no lock.
+     * Whether a retirement of ECDSA is foreseen and the transaction gets no lock for it: one in
+     * the mempool that leaves it at the retirement, by the mempool's record of it and of what it
+     * spends from there, and every one that is in a block.
      */
     [[nodiscard]] bool IsLostToEcdsaRetirement(const CTransaction& tx) const;
-    //! What the scripts of a transaction in a block said, so that they are run once
-    class MinedAnswers
-    {
-        mutable Mutex m_mutex;
-        mutable unordered_lru_cache<uint256, bool, StaticSaltedHasher, 4096> m_rests_on_ecdsa_alone GUARDED_BY(m_mutex);
-
-    public:
-        std::optional<bool> Get(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
-        {
-            LOCK(m_mutex);
-            bool known;
-            return m_rests_on_ecdsa_alone.get(txid, known) ? std::optional<bool>{known} : std::nullopt;
-        }
-        void Put(const uint256& txid, bool rests_on_ecdsa_alone) const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
-        {
-            LOCK(m_mutex);
-            m_rests_on_ecdsa_alone.insert(txid, rests_on_ecdsa_alone);
-        }
-    };
-    MinedAnswers m_mined;
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;

@@ -4988,7 +4988,7 @@ bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
 {
     AssertLockHeld(cs_wallet);
     if (IsLostToEcdsaRetirement(wtx)) {
-        // Whatever lock it had binds nothing: see CInstantSendManager::IsVoidAtEcdsaRetirement.
+        // Whatever lock it had binds nothing once ECDSA is retired.
         // One that is only missing from this node's mempool has its lock again when it is back.
         wtx.fIsInstantSendLocked = false;
         return false;

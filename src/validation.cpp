@@ -705,11 +705,6 @@ private:
         /** Txid. */
         const Txid& m_hash;
         TxValidationState m_state;
-        /** With ECDSA retired, an InstantSend lock that this node holds waits for this
-         * transaction: what conflicts with it in the mempool gives way, once it has passed
-         * every check and is added. Never set while ECDSA is not retired, where what conflicts
-         * gives way in PreChecks as it always did. */
-        bool m_lock_waits{false};
         /** A temporary cache containing serialized transaction data for signature verification.
          * Reused across PolicyScriptChecks and ConsensusScriptChecks. */
         PrecomputedTransactionData m_precomputed_txdata;
@@ -795,8 +790,6 @@ private:
     Chainstate& m_active_chainstate;
     CSpecialTxProcessor& m_special_tx;
     llmq::CInstantSendManager* const m_isman;
-    //! More than one transaction is being looked at: nothing in the mempool gives way to one of them
-    bool m_package{false};
 
 };
 
@@ -890,41 +883,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // With ECDSA retired, a lock may bind nothing (CInstantSendManager::IsVoidAtEcdsaRetirement).
-    // To find that out can take a look at every output that the transaction and the unconfirmed
-    // ones below it spend, and at the lock of each of those. A peer asks as often as it sends a
-    // transaction that conflicts with a lock, at no cost to it. So the mempool does not ask where
-    // it has the answer (the lock of a transaction in the mempool stands: that transaction can be
-    // in a block), and elsewhere looks, for one transaction, at a bounded number of outputs and of
-    // outputs that are in no block. A lock that is not found void within that stands: a mempool
-    // may refuse what a block may hold, and a block is judged in full (ConnectBlock).
-    static constexpr size_t MAX_OUTPUTS_FOR_VOID_LOCKS{100};
-    static constexpr size_t MAX_UNCONFIRMED_FOR_VOID_LOCKS{5};
-    size_t looked_up{0};
-    size_t unconfirmed{0};
-    const auto past_limits{[&] { return looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS || unconfirmed > MAX_UNCONFIRMED_FOR_VOID_LOCKS; }};
-    const auto chain_output{[&](const COutPoint& which) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
-        // Past the limits nothing is looked up, and the answer that comes of it is not used
-        if (past_limits() || ++looked_up > MAX_OUTPUTS_FOR_VOID_LOCKS) return llmq::CInstantSendManager::LockedOutput::POST_QUANTUM;
-        CCoinsViewCache& coins{m_active_chainstate.CoinsTip()};
-        const bool was_cached{coins.HaveCoinInCache(which)};
-        const Coin& coin{coins.AccessCoin(which)};
-        const auto kind{coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey)};
-        if (!was_cached) coins.Uncache(which);
-        if (kind == llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN) ++unconfirmed;
-        return kind;
-    }};
-    const auto disregard_lock{[&](const COutPoint& outpoint, const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
-        if (!pqsig::IsEcdsaRetiredAtTip() || m_pool.exists(islock.txid)) return false;
-        const CTransactionRef parent{m_pool.get(outpoint.hash)};
-        if (!(parent ? outpoint.n < parent->vout.size() : chain_output(outpoint) != llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN)) return false;
-        const bool is_void{m_isman->IsVoidAtEcdsaRetirement(islock, chain_output)};
-        if (past_limits()) {
-            LogPrint(BCLog::INSTANTSEND, "%s: the lock of %s was not found void within the limits of the mempool: it stands\n", __func__,
-                     islock.txid.ToString());
-            return false;
-        }
-        return is_void;
+    // A lock that binds nothing in the next block is passed over (ISLockBindsBlockAfter)
+    const auto disregard_lock{[&](const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        return !ISLockBindsBlockAfter(islock.cycleHash, m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman);
     }};
     if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
@@ -934,23 +895,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
-    // An InstantSend lock that this node holds may wait for this transaction: what conflicts
-    // with it in the mempool gives way to it. While ECDSA is not retired that happens here, as
-    // it always did: a lock is only ever made for a valid transaction.
-    // With ECDSA retired, the transaction of an old lock can be one that no block can hold,
-    // and whoever kept such a lock could have a node drop the payer's new spend for it as often
-    // as he sent it. From then on what conflicts gives way only when the transaction has
-    // passed every check, its scripts included, and is added (Finalize), and never for one
-    // that is then refused or was only being tried.
-    // In a package nothing gives way then: the other members were checked against a mempool
-    // that still held what would leave, and one of them may spend from it. A member that a lock
-    // waits for is a transaction like any other there, refused if something conflicts with it;
-    // sent alone, it makes that give way.
-    const bool lock_waits{m_isman && m_isman->IsWaitingForTx(hash)};
-    const bool ecdsa_retired{pqsig::IsEcdsaRetiredAtTip()};
-    if (lock_waits && ecdsa_retired && !m_package) {
-        ws.m_lock_waits = true;
-    } else if (lock_waits && !ecdsa_retired) {
+    if (m_isman && m_isman->IsWaitingForTx(hash, disregard_lock)) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
         m_pool.removeAssetUnlockConflicts(tx);
@@ -1000,14 +945,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         // Two claimants would otherwise inflate the pending withdrawal total and keep InstantSend
         // from locking either. Checked before the quorum signature so a stale instance costs no
         // signature verification.
-        // (not for the instance that a lock waits for: the others give way to it)
-        if (!ws.m_lock_waits) {
-            for (const uint256& other_txid : m_pool.GetAssetUnlockTxidsByIndex(opt_unlock->getIndex())) {
-                const CTransactionRef other = m_pool.get(other_txid);
-                const auto other_payload = other ? GetTxPayload<CAssetUnlockPayload>(*other) : std::nullopt;
-                if (!Assume(other_payload) || opt_unlock->getRequestedHeight() <= other_payload->getRequestedHeight()) {
-                    return state.Invalid(TxValidationResult::TX_CONFLICT, "assetunlock-stale-instance");
-                }
+        for (const uint256& other_txid : m_pool.GetAssetUnlockTxidsByIndex(opt_unlock->getIndex())) {
+            const CTransactionRef other = m_pool.get(other_txid);
+            const auto other_payload = other ? GetTxPayload<CAssetUnlockPayload>(*other) : std::nullopt;
+            if (!Assume(other_payload) || opt_unlock->getRequestedHeight() <= other_payload->getRequestedHeight()) {
+                return state.Invalid(TxValidationResult::TX_CONFLICT, "assetunlock-stale-instance");
             }
         }
     }
@@ -1032,26 +974,6 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
             // Otherwise assume this might be an orphan tx for which we just haven't seen parents yet
             return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
         }
-    }
-
-    // With ECDSA retired, a lock binds nothing if it names an output in the chain that is not a
-    // post-quantum output, or an output of a transaction outside the chain whose own lock binds
-    // nothing (CInstantSendManager::IsVoidAtEcdsaRetirement; what that rule takes from a record
-    // of this transaction's scripts is found below, where they are run). A transaction that
-    // such a lock waits for is one that no lock waits for.
-    // That an input spends another kind of output is seen at once, for every input. The locks
-    // of the transactions it spends from are asked within the bounds above; past them the
-    // lock is taken to wait.
-    if (ws.m_lock_waits &&
-        (std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
-             return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
-         }) ||
-         (m_isman->LockOfTxIsVoidAtEcdsaRetirement(tx, chain_output) && !past_limits()))) {
-        ws.m_lock_waits = false;
-        const bool conflicts_with_mempool{std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
-            return m_pool.GetConflictTx(txin.prevout) != nullptr;
-        })};
-        if (conflicts_with_mempool) return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-mempool-conflict");
     }
 
     // This is const, but calls into the back end CoinsViews. The CCoinsViewDB at the bottom of the
@@ -1179,24 +1101,11 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     const CBlockIndex* tip{m_active_chainstate.m_chain.Tip()};
     if (!CheckSpecialTxForMempool(tx, GetSpecialTxRules(tip, m_active_chainstate.m_chainman), state)) return false;
 
-    // (a provider transaction that a lock waits for has what conflicts with it removed when it is added)
-    if ((!ws.m_lock_waits && m_pool.existsProviderTxConflict(tx)) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
+    if (m_pool.existsProviderTxConflict(tx) || m_pool.IsUnorderableServiceUpdate(tx, *ancestors)) {
         return state.Invalid(TxValidationResult::TX_CONFLICT, "protx-dup");
     }
 
     ws.m_ancestors = *ancestors;
-
-    // What conflicts with a transaction that a lock waits for is removed when it is added, with
-    // everything that spends from it. If this transaction spends from it too, its inputs go
-    // with that: they are as good as missing.
-    if (ws.m_lock_waits && std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(m_pool.cs) {
-            const CTransaction* const conflict{m_pool.GetConflictTx(txin.prevout)};
-            if (conflict == nullptr) return false;
-            const auto conflict_it{m_pool.GetIter(conflict->GetHash())};
-            return conflict_it && ws.m_ancestors.count(*conflict_it) > 0;
-        })) {
-        return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
-    }
 
 
     // The check above compares operator keys per BLS encoding, so it cannot see a second in-flight
@@ -1285,9 +1194,6 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     facts.spends_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [this](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
         return m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
     });
-    facts.spends_other_than_pq = std::any_of(tx.vin.begin(), tx.vin.end(), [this](const CTxIn& txin) EXCLUSIVE_LOCKS_REQUIRED(::cs_main, m_pool.cs) {
-        return !m_view.AccessCoin(txin.prevout).out.scriptPubKey.IsPayToMerkleRoot();
-    });
     facts.creates_pq = std::any_of(tx.vout.begin(), tx.vout.end(), [](const CTxOut& txout) { return txout.scriptPubKey.IsPayToMerkleRoot(); });
     ws.m_entry->SetPQFacts(facts);
 
@@ -1348,25 +1254,8 @@ bool MemPoolAccept::Finalize(const ATMPArgs& args, Workspace& ws)
     bool validForFeeEstimation = (ws.m_modified_fees != 0) &&
                                  !bypass_limits && !args.m_package_submission && IsCurrentForFeeEstimation(m_active_chainstate) && m_pool.HasNoInputsOf(tx);
 
-    // With ECDSA retired, what conflicts with a transaction that an InstantSend lock waits for
-    // gives way to it now that it has passed every check
-    if (ws.m_lock_waits) {
-        std::vector<uint256> spends_from;
-        spends_from.reserve(ws.m_ancestors.size());
-        for (const auto& ancestor : ws.m_ancestors) spends_from.push_back(ancestor->GetTx().GetHash());
-        m_pool.removeConflicts(tx);
-        m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
-        // What gave way may be something this transaction spends from: a provider update, say,
-        // of the masternode whose collateral it spends. Its inputs went with that, and
-        // ws.m_ancestors points at entries that are gone.
-        if (std::any_of(spends_from.begin(), spends_from.end(), [&](const uint256& txid) { return !m_pool.exists(txid); })) {
-            ws.m_ancestors.clear();
-            return state.Invalid(TxValidationResult::TX_MISSING_INPUTS, "bad-txns-inputs-missingorspent");
-        }
-    }
     // PreChecks admits an asset unlock alongside another claimant of its withdrawal index only
-    // when this one is fresher, or when a lock waits for this one; the held claimant and its
-    // descendants give way now.
+    // when this one is fresher; the held claimant and its descendants give way now.
     m_pool.removeAssetUnlockConflicts(tx);
 
     // Store transaction in memory
@@ -1592,7 +1481,6 @@ static bool CheckPackageWithAssetUnlocks(const Package& package, PackageValidati
 PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::vector<CTransactionRef>& txns, ATMPArgs& args)
 {
     AssertLockHeld(cs_main);
-    m_package = true;
 
     // These context-free package limits can be done before taking the mempool lock.
     PackageValidationState package_state;
@@ -1683,7 +1571,6 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptMultipleTransactions(const std::
 PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, ATMPArgs& args)
 {
     AssertLockHeld(cs_main);
-    m_package = true;
     // Used if returning a PackageMempoolAcceptResult directly from this function.
     PackageValidationState package_state_quit_early;
 
@@ -1846,99 +1733,14 @@ PackageMempoolAcceptResult MemPoolAccept::AcceptPackage(const Package& package, 
 
 } // anon namespace
 
-std::optional<bool> RestsOnEcdsaAlone(const ChainstateManager& chainman, const CTransaction& tx, std::vector<CTxOut> spent_outputs)
+bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
-    AssertLockNotHeld(::cs_main);
-    if (spent_outputs.size() != tx.vin.size()) return std::nullopt;
-    PrecomputedTransactionData txdata;
-    txdata.Init(tx, std::move(spent_outputs), /*force=*/true);
-    // By the rules of the chain but for the retirement of ECDSA, which is what is asked about.
-    // The scripts are run without the lock of the chain: a signature can take a while.
-    const unsigned int flags{WITH_LOCK(::cs_main, return GetNextBlockScriptFlags(chainman.ActiveChain().Tip(), chainman)) & ~SCRIPT_VERIFY_ECDSA_RETIRED};
-    bool any_rests_on_ecdsa_alone{false};
-    for (unsigned int i = 0; i < tx.vin.size(); ++i) {
-        const CTxOut& txout{txdata.m_spent_outputs[i]};
-        bool rests_on_ecdsa_alone{false};
-        if (!VerifyScript(tx.vin[i].scriptSig, txout.scriptPubKey, flags,
-                          TransactionSignatureChecker(&tx, i, txout.nValue, txdata, MissingDataBehavior::FAIL), nullptr, &rests_on_ecdsa_alone)) {
-            return std::nullopt;
-        }
-        any_rests_on_ecdsa_alone |= rests_on_ecdsa_alone;
-    }
-    return any_rests_on_ecdsa_alone;
-}
-
-size_t PQRecentlySpent::MaxBytesOf(const CBlock& block)
-{
-    return MAX_BYTES_FOR_A_BYTE_OF_THE_BLOCK * ::GetSerializeSize(block);
-}
-
-std::vector<std::pair<COutPoint, CTxOut>> PQRecentlySpent::OfBlock(const CBlock& block, const CBlockUndo& undo)
-{
-    // The transactions that spend a post-quantum output, each with what keeping its outputs counts
-    std::vector<std::pair<size_t, size_t>> wanted;
-    for (size_t i = 1; i < block.vtx.size() && i <= undo.vtxundo.size(); ++i) {
-        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
-        if (coins.size() != block.vtx[i]->vin.size()) continue;
-        if (std::none_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.IsPayToMerkleRoot(); })) continue;
-        if (std::any_of(coins.begin(), coins.end(), [](const Coin& coin) { return coin.out.scriptPubKey.size() > MAX_SCRIPT_SIZE; })) continue;
-        size_t bytes{0};
-        for (const Coin& coin : coins) bytes += BYTES_OF_AN_OUTPUT_WITHOUT_ITS_SCRIPT + coin.out.scriptPubKey.size();
-        wanted.emplace_back(bytes, i);
-    }
-    // The smallest first, until the next does not fit. Only whoever makes the block can go
-    // over the bound, with spends that are not standard; taken in this order they do not
-    // push out a payment that is smaller than they are, and a block has room for only so
-    // many transactions.
-    std::vector<std::pair<COutPoint, CTxOut>> spent;
-    if (wanted.empty()) return spent;
-    std::sort(wanted.begin(), wanted.end());
-    const size_t max_bytes{MaxBytesOf(block)};
-    size_t bytes{0};
-    size_t kept{0};
-    for (const auto& [tx_bytes, i] : wanted) {
-        if (tx_bytes > max_bytes - bytes) break;
-        bytes += tx_bytes;
-        ++kept;
-        const CTransaction& tx{*block.vtx[i]};
-        const std::vector<Coin>& coins{undo.vtxundo[i - 1].vprevout};
-        for (size_t j = 0; j < coins.size(); ++j) spent.emplace_back(tx.vin[j].prevout, coins[j].out);
-    }
-    if (kept < wanted.size()) {
-        LogPrintf("%s: the outputs that block %s spends next to post-quantum outputs take more than %u bytes: those of %u of %u transactions are kept, the smallest, and a spend of one of the others again is not looked at\n",
-                  __func__, block.GetHash().ToString(), max_bytes, kept, wanted.size());
-    }
-    return spent;
-}
-
-void PQRecentlySpent::BlockConnected(const uint256& block, std::vector<std::pair<COutPoint, CTxOut>>&& spent)
-{
-    std::vector<COutPoint> outpoints;
-    outpoints.reserve(spent.size());
-    for (auto& [outpoint, output] : spent) {
-        outpoints.push_back(outpoint);
-        m_outputs.insert_or_assign(outpoint, std::move(output));
-    }
-    m_blocks.emplace_back(block, std::move(outpoints));
-    while (m_blocks.size() > MAX_BLOCKS) {
-        for (const COutPoint& outpoint : m_blocks.front().second) m_outputs.erase(outpoint);
-        m_blocks.pop_front();
-    }
-}
-
-void PQRecentlySpent::BlockDisconnected(const uint256& block)
-{
-    // The outputs are in the chain state again. A block that is not the last one here was
-    // connected when nothing was kept.
-    if (m_blocks.empty() || m_blocks.back().first != block) return;
-    for (const COutPoint& outpoint : m_blocks.back().second) m_outputs.erase(outpoint);
-    m_blocks.pop_back();
-}
-
-const CTxOut* PQRecentlySpent::Find(const COutPoint& outpoint) const
-{
-    const auto it{m_outputs.find(outpoint)};
-    return it == m_outputs.end() ? nullptr : &it->second;
+    AssertLockHeld(::cs_main);
+    const auto state{GetPQRetirementState(pindexPrev, chainman)};
+    if (!state.ecdsa_retired) return true;
+    const CBlockIndex* const cycle{chainman.m_blockman.LookupBlockIndex(cycle_hash)};
+    const bool in_chain{cycle != nullptr && pindexPrev->GetAncestor(cycle->nHeight) == cycle};
+    return pqsig::LockBinds(state, in_chain ? std::optional{cycle->nHeight} : std::nullopt, chainman.GetConsensus());
 }
 
 MempoolAcceptResult AcceptToMemoryPool(Chainstate& active_chainstate, const CTransactionRef& tx,
@@ -2920,7 +2722,7 @@ bool Chainstate::IsBlockPayeeValid(const CBlock& block, const CBlockIndex* pinde
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, CBlockIndex* pindex,
-                               CCoinsViewCache& view, bool fJustCheck, std::vector<std::pair<COutPoint, CTxOut>>* pq_spent)
+                               CCoinsViewCache& view, bool fJustCheck)
 {
     const auto time_start{SteadyClock::now()};
     const CChainParams& params{m_chainman.GetParams()};
@@ -3247,18 +3049,9 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
-        // Where ECDSA is retired for this block, the lock of a transaction that can no longer be
-        // in a block binds nothing. No node takes such a lock for binding, whatever it saw of
-        // the transaction and when (CInstantSendManager::IsVoidAtEcdsaRetirement): no block is
-        // invalid for a node that holds the lock and valid for one that never can.
-        const bool ecdsa_retired{GetPQRetirementState(pindex->pprev, m_chainman).ecdsa_retired};
-        // A lock is judged by the coins as they were before the block
-        const auto chain_output_before{llmq::CInstantSendManager::ChainOutputBeforeBlock(block, blockundo, [&](const COutPoint& outpoint) {
-            const Coin& coin{view.AccessCoin(outpoint)};
-            return coin.IsSpent() ? llmq::CInstantSendManager::LockedOutput::NOT_IN_CHAIN : llmq::CInstantSendManager::KindOfLockedOutput(coin.out.scriptPubKey);
-        })};
-        const auto disregard_lock{[&](const COutPoint&, const instantsend::InstantSendLock& islock) {
-            return ecdsa_retired && m_isman->IsVoidAtEcdsaRetirement(islock, chain_output_before);
+        // A lock that binds nothing in this block is passed over (ISLockBindsBlockAfter)
+        const auto disregard_lock{[&](const instantsend::InstantSendLock& islock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+            return !ISLockBindsBlockAfter(islock.cycleHash, pindex->pprev, m_chainman);
         }};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
@@ -3331,8 +3124,6 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
              Ticks<MillisecondsDouble>(m_chainman.time_dash_specific) / m_chainman.num_blocks_total);
 
     // END DASH
-
-    if (pq_spent) *pq_spent = PQRecentlySpent::OfBlock(block, blockundo);
 
     if (fJustCheck)
         return true;
@@ -3748,7 +3539,6 @@ bool Chainstate::DisconnectTip(BlockValidationState& state, DisconnectedBlockTra
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
-        m_pq_recently_spent.BlockDisconnected(pindexDelete->GetBlockHash());
     } catch (const evo::LocalStateError& e) {
         return LocalEvoStateError(m_chainman, e, state);
     }
@@ -4022,11 +3812,8 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
 
         CCoinsViewCache view(&CoinsTip());
         bool rv{false};
-        std::vector<std::pair<COutPoint, CTxOut>> pq_spent;
-        // (PQRecentlySpent: nothing while post-quantum outputs are not active, or the node is catching up)
-        const bool keep_spent{pqsig::AreOutputsActiveAtTip() && !m_chainman.IsInitialBlockDownload()};
         try {
-            rv = ConnectBlock(blockConnecting, state, pindexNew, view, /*fJustCheck=*/false, keep_spent ? &pq_spent : nullptr);
+            rv = ConnectBlock(blockConnecting, state, pindexNew, view);
         } catch (const evo::LocalStateError& e) {
             rv = LocalEvoStateError(m_chainman, e, state);
         }
@@ -4051,7 +3838,6 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
         bool flushed = view.Flush();
         assert(flushed);
         dbTx->Commit();
-        if (keep_spent) m_pq_recently_spent.BlockConnected(pindexNew->GetBlockHash(), std::move(pq_spent));
     }
     const auto time_4{SteadyClock::now()};
     m_chainman.time_flush += time_4 - time_3;
