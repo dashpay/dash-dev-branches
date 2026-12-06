@@ -119,9 +119,12 @@ public:
     }
     bool BindsNext(const InstantSendLock& lock) const override
     {
-        // (the lock of such a spend is of the transaction the chain holds: it counts for a ChainLock of its block)
-        if (m_spent_above_final.contains(lock.txid)) return true;
         return std::ranges::none_of(lock.inputs, [&](const COutPoint& in) { return m_nothing_after_tip.contains(in); });
+    }
+    //! (the kept lock of such a spend is of the transaction the chain holds: it settles it for the ChainLock of its block)
+    bool SettlesForChainLock(const InstantSendLock& lock) const override
+    {
+        return m_spent_above_final.contains(lock.txid) || BindsNext(lock);
     }
     //! (an event epoch of another rule may have the value of one of these: liveness alone says which are not)
     bool EpochForgotten(uint32_t epoch) const override { return false; }
