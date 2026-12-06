@@ -136,6 +136,15 @@ static bool IsOperatorPqKeyHeld(const CDeterministicMNList& mn_list, const uint2
     const auto holder{mn_list.GetUniquePropertyMN(PqOperatorKeySlot{key_id})};
     return holder != nullptr && holder->proTxHash != self;
 }
+//! The same for the operator keys that key entries bring: its lattice key and its key on
+//! BLS24-509 (their identifiers never coincide: the algorithm is part of one)
+static bool IsAnOperatorKeyHeld(const CDeterministicMNList& mn_list, const std::vector<pqmn::CKeyEntry>& keys, const uint256& self)
+{
+    return std::ranges::any_of(keys, [&](const pqmn::CKeyEntry& key) {
+        return (key.GetRole() == pqmn::Role::OPERATOR || key.GetRole() == pqmn::Role::BLS24_OPERATOR) &&
+               IsOperatorPqKeyHeld(mn_list, key.GetKeyId(), self);
+    });
+}
 static CDeterministicMNCPtr FindMovedMasternode(const CTransaction& tx, const CDeterministicMNList& mn_list, bool& ok);
 
 // Raising a masternode's state version out of the legacy BLS scheme re-encodes its operator key and
@@ -510,8 +519,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
 
         // Before a move takes its masternode out of the list: the record a move ends keeps its
         // operator lattice key, and the new one brings its own
-        if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(proTx.pqKeys, pqmn::Role::OPERATOR)};
-            pq_operator != nullptr && IsOperatorPqKeyHeld(newList, pq_operator->GetKeyId(), /*self=*/uint256())) {
+        if (IsAnOperatorKeyHeld(newList, proTx.pqKeys, /*self=*/uint256())) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-key");
         }
 
@@ -580,7 +588,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
 
         auto dmnState = std::make_shared<CDeterministicMNState>(proTx);
         dmnState->nRegisteredHeight = nHeight;
-        if (dmnState->pq.HasOwnerKey() || dmnState->pq.HasOperatorKey()) {
+        if (dmnState->pq.HasOwnerKey() || dmnState->pq.HasPqOperatorKey()) {
             // the keys of a new masternode rest on the keys that registered it
             dmnState->pq.classicalAuthHeight = nHeight;
         }
@@ -722,8 +730,8 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
 
         if (operator_changed) {
             // reset all operator related fields and put MN into PoSe-banned state in case the operator key changes
-            if (newState->pq.HasOperatorKey() && !newState->pq.HasOwnerKey()) {
-                // an ECDSA owner key alone takes the operator's lattice key away
+            if (newState->pq.HasPqOperatorKey() && !newState->pq.HasOwnerKey()) {
+                // an ECDSA owner key alone takes the operator's post-quantum keys away
                 newState->pq.classicalAuthHeight = nHeight;
             }
             newState->ResetOperatorFields();
@@ -774,6 +782,10 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         uint16_t target_version{ProTxVersion::LegacyBLS};
         if (is_v24_active) {
             target_version = std::max<uint16_t>(old_version, opt_proTx->nVersion);
+        }
+        if (newState->pq.HasBls24OperatorKey() && !newState->pq.HasOperatorKey()) {
+            // the BLS operator key alone takes the operator's key on BLS24-509 away
+            newState->pq.classicalAuthHeight = nHeight;
         }
         newState->ResetOperatorFields();
         if (target_version >= ProTxVersion::BasicBLS && !SetStateVersion(*newState, target_version, dmn->nType, state)) {
@@ -838,8 +850,8 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         if (operator_changed) {
             // Operator-key change semantics match ProUpRegTx: reset all operator related
             // fields and put the MN into PoSe-banned state until a new ProUpServTx arrives
-            if (newState->pq.HasOperatorKey()) {
-                // the share owners' ECDSA keys take the operator's lattice key away
+            if (newState->pq.HasPqOperatorKey()) {
+                // the share owners' ECDSA keys take the operator's post-quantum keys away
                 newState->pq.classicalAuthHeight = nHeight;
             }
             newState->ResetOperatorFields();
@@ -898,14 +910,13 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
             break;
         case CProUpPqTx::AUTH_OPERATOR: {
             // The BLS signature was checked against the operator of the previous block. The
-            // operator the block has by now must be who signed: checked against that key
-            // itself, so that nothing but the list being built is read.
+            // operator the block has by now must be who signed, and must have no key besides
+            // its BLS12-381 key yet: checked against the list being built.
             CBLSSignature sig;
             sig.SetBytes(proTx.vchSig, BLSScheme::Basic);
             const CBLSPublicKey operator_key{dmn->pdmnState->pubKeyOperator.Get()};
-            authorised = operator_key.IsValid() && sig.IsValid() &&
-                         sig.VerifyInsecure(operator_key, ::SerializeSigHash(proTx), BLSScheme::Basic) &&
-                         pq.OperatorSetsOwnKey() && PqAuthMatchesState(proTx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId);
+            authorised = !pq.HasPqOperatorKey() && operator_key.IsValid() && sig.IsValid() &&
+                         sig.VerifyInsecure(operator_key, ::SerializeSigHash(proTx), BLSScheme::Basic);
             break;
         }
         }
@@ -914,19 +925,20 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         }
 
         auto newState = std::make_shared<CDeterministicMNState>(*dmn->pdmnState);
-        // The bootstrap by the ECDSA owner key, and the operator's first key by its BLS key
-        if (proTx.nAuth == CProUpPqTx::AUTH_ECDSA_OWNER ||
-            (proTx.nAuth == CProUpPqTx::AUTH_OPERATOR && !pq.HasOperatorKey())) {
+        // The bootstrap by the ECDSA owner key, and the operator's first keys by its BLS key
+        if (proTx.nAuth != CProUpPqTx::AUTH_PQ_OWNER) {
             newState->pq.classicalAuthHeight = nHeight;
         }
         if (proTx.nAuth == CProUpPqTx::AUTH_ECDSA_OWNER) {
-            // The owner's first lattice key states the lattice keys of the masternode anew. An
-            // operator key that was set before it rests on the BLS key alone: the owner names
-            // it here, with the operator's proof, or the masternode has none.
+            // The owner's first lattice key states the masternode's keys anew. Operator keys
+            // set before it rest on the BLS key alone: the owner names them here, with their
+            // proofs, or the masternode has none.
             newState->pq.ClearOperatorKey();
         }
         for (const auto& key : proTx.keys) {
-            if (!newState->pq.SetKeyId(key.GetRole(), key.GetKeyId(), nHeight)) {
+            if (key.GetRole() == pqmn::Role::BLS24_OPERATOR) {
+                newState->pq.bls24OperatorKey = key.pubKey;
+            } else if (!newState->pq.SetKeyId(key.GetRole(), key.GetKeyId(), nHeight)) {
                 return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-pq-key");
             }
         }
@@ -947,7 +959,7 @@ bool CSpecialTxProcessor::ApplyTxToList(const CTransaction& tx, gsl::not_null<co
         }
 
         // (a transaction earlier in this block may have given the key to another masternode)
-        if (newState->pq.HasOperatorKey() && IsOperatorPqKeyHeld(newList, newState->pq.operatorKeyId, proTx.proTxHash)) {
+        if (IsAnOperatorKeyHeld(newList, proTx.keys, proTx.proTxHash)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-protx-dup-key");
         }
 
@@ -1772,15 +1784,16 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         pqmn::CMnState keys;
         bool held{pqmn::AreKeyEntriesWellFormed(opt_ptx->pqKeys)};
         for (const auto& key : opt_ptx->pqKeys) {
-            held = held && keys.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/0);
+            held = held && (key.GetRole() == pqmn::Role::BLS24_OPERATOR || keys.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/0));
         }
         if (!held) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-pq-key");
         }
         // A shared masternode has no owner key of any kind, and its voting key is set by its
-        // share owners: the operator's key is the one lattice key it can have
-        if (opt_ptx->IsShared() &&
-            (opt_ptx->pqKeys.size() > 1 || (opt_ptx->pqKeys.size() == 1 && opt_ptx->pqKeys[0].GetRole() != pqmn::Role::OPERATOR))) {
+        // share owners: the operator's keys are the ones it can have
+        if (opt_ptx->IsShared() && std::ranges::any_of(opt_ptx->pqKeys, [](const pqmn::CKeyEntry& key) {
+                return key.GetRole() != pqmn::Role::OPERATOR && key.GetRole() != pqmn::Role::BLS24_OPERATOR;
+            })) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-shared");
         }
         if (rules.pqmn_keys_required) {
@@ -1878,8 +1891,7 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
 
         // One operator lattice key is one masternode's. Nothing is excluded here either: a move
         // does not take the key of the masternode it ends.
-        if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(opt_ptx->pqKeys, pqmn::Role::OPERATOR)};
-            pq_operator != nullptr && IsOperatorPqKeyHeld(mnList, pq_operator->GetKeyId(), /*self=*/uint256())) {
+        if (IsAnOperatorKeyHeld(mnList, opt_ptx->pqKeys, /*self=*/uint256())) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
         }
 
@@ -2246,10 +2258,11 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
         }
         break;
     case CProUpPqTx::AUTH_OPERATOR:
-        // An operator that was revoked or replaced and not appointed anew has no key to sign with.
-        // Its BLS signature is of the basic scheme: there are no lattice keys before v19.
-        if (rules.bls_scheme != BLSScheme::Basic || !mn_state.pubKeyOperator.Get().IsValid() ||
-            !pq.OperatorSetsOwnKey() || !PqAuthMatchesState(ptx.pqAuth, pqmn::Role::OPERATOR, pq.operatorKeyId)) {
+        // The operator's BLS12-381 key sets its other keys while it has none: once one is set,
+        // only the owner sets, replaces or clears them. An operator that was revoked or replaced
+        // and not appointed anew has no key to sign with. Its BLS signature is of the basic
+        // scheme: there are no lattice keys before v19.
+        if (rules.bls_scheme != BLSScheme::Basic || !mn_state.pubKeyOperator.Get().IsValid() || pq.HasPqOperatorKey()) {
             return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-pq-auth");
         }
         break;
@@ -2301,8 +2314,7 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
     }
 
     // One operator lattice key is one masternode's; the masternode may be given the key it has
-    if (const pqmn::CKeyEntry* pq_operator{pqmn::FindKeyEntry(ptx.keys, pqmn::Role::OPERATOR)};
-        pq_operator != nullptr && IsOperatorPqKeyHeld(mnList, pq_operator->GetKeyId(), ptx.proTxHash)) {
+    if (IsAnOperatorKeyHeld(mnList, ptx.keys, ptx.proTxHash)) {
         return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-dup-key");
     }
 
@@ -2349,10 +2361,6 @@ bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pi
                 !sig.VerifyInsecure(mn_state.pubKeyOperator.Get(), ::SerializeSigHash(ptx), rules.bls_scheme)) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-sig");
             }
-        }
-        if (!CheckOperatorPqAuth(ptx, *dmn, consensus_params, check_sigs, state)) {
-            // pass the state returned by the function above
-            return false;
         }
         break;
     }

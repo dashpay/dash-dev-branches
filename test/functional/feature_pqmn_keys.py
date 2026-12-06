@@ -21,7 +21,6 @@ from test_framework.pqmn import (
     ROLE_VOTING,
     TX_TYPE_PROUPPQ,
     assert_rejected,
-    block_with,
     flip_last_byte,
     fund_fee_addresses,
     hash_to_bytes,
@@ -187,13 +186,13 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
                                 {"voting": voting_key.seed}, "", owner_key.seed)
         owner_key = new_owner_key
 
-        self.log.info("The operator's first lattice key: set by the lattice owner key once the masternode has one")
-        assert_rejected(node, stale_operator_key, "bad-protx-pq-auth")
-        assert_raises_rpc_error(-8, "the owner registers the operator's first lattice key", mn.pq_register_operator, operator_key.seed)
+        self.log.info("The operator's first keys: the owner can always set them; the operator's BLS key only while there are none")
         operator_pop = node.protx("pq_pop", "operator", operator_key.seed, mn.pro_tx_hash)
         assert_equal(operator_pop["publicKey"], operator_key.pubkey.hex())
         self.bury(mn.pq_register({"operator": {"publicKey": operator_pop["publicKey"], "pop": operator_pop["pop"]}}, "", owner_key.seed))
         assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
+        assert_rejected(node, stale_operator_key, "bad-protx-pq-auth")
+        assert_raises_rpc_error(-8, "the operator's keys are set already", mn.pq_register_operator, PqKey(node, ROLE_OPERATOR).seed)
         # set by a lattice key: the last change by an elliptic curve key is still the bootstrap
         assert_equal(mn.state(node)["pq"]["classicalAuthHeight"], height_of(node, bootstrap))
         self.log.info("From then on the operator signs with both its keys")
@@ -208,16 +207,7 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         self.bury(node.sendrawtransaction(signed))
         assert_equal(mn.state(node)["addresses"]["core_p2p"], ["127.0.0.1:21011"])
 
-        self.log.info("It replaces its key with the two it has; its BLS key alone does not")
-        new_operator_key = PqKey(node, ROLE_OPERATOR)
-        assert_raises_rpc_error(-8, "its seed is needed to sign", mn.pq_register_operator, new_operator_key.seed)
-        by_old_key = mn.pq_register_operator(PqKey(node, ROLE_OPERATOR).seed, operator_key.seed, fee_address=fees[9])
-        self.bury(mn.pq_register_operator(new_operator_key.seed, operator_key.seed))
-        assert_equal(mn.state(node)["pq"]["operatorKeyId"], new_operator_key.key_id_hex)
-        assert_rejected(node, by_old_key, "bad-protx-pq-auth")
-        operator_key = new_operator_key
-
-        self.log.info("The owner can set the operator's key as well")
+        self.log.info("The owner replaces the operator's key")
         owner_set_key = PqKey(node, ROLE_OPERATOR)
         self.bury(mn.pq_register({"operator": owner_set_key.seed}, "", owner_key.seed))
         assert_equal(mn.state(node)["pq"]["operatorKeyId"], owner_set_key.key_id_hex)
@@ -236,8 +226,9 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         assert "operatorKeyId" not in mn.state(node)["pq"]
         self.bury(wallet.protx("update_service", mn.pro_tx_hash, ["127.0.0.1:21012"], mn.bls["secret"], "", fees[8]))
         assert_equal(mn.state(node)["PoSeBanHeight"], -1)
-        assert_raises_rpc_error(-8, "the owner registers the operator's first lattice key", mn.pq_register_operator, operator_key.seed)
-        self.bury(mn.pq_register({"operator": operator_key.seed}, "", owner_key.seed))
+        self.log.info("... and sets its first key with its BLS key, though the masternode has a lattice owner key")
+        self.bury(mn.pq_register_operator(operator_key.seed))
+        assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
         self.log.info("... and an operator the owner replaces loses the key it had")
         mn.bls = wallet.bls("generate")
         self.bury(wallet.protx("update_registrar", mn.pro_tx_hash, mn.bls["public"], "", "", fees[7], True, owner_key.seed))
@@ -246,11 +237,9 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("While a masternode has no lattice owner key, its operator sets its first lattice key with its BLS key")
         legacy = PqMasternode(self, bank, wallet, 21004)
         legacy_operator_key = PqKey(node, ROLE_OPERATOR)
-        self.log.info("... but not in a block that has given the masternode a lattice owner key before")
         by_operator = legacy.pq_register_operator(legacy_operator_key.seed, fee_address=fees[11])
         legacy_owner_key = PqKey(node, ROLE_OWNER)
         by_owner = legacy.pq_register({"owner": legacy_owner_key.seed}, fee_address=fees[10])
-        assert_equal(node.submitblock(block_with(node, by_owner, by_operator)), "bad-protx-pq-auth")
         self.log.info("... and the mempool holds one such transaction for a masternode at a time: what the owner sends takes "
                       "the place of what the operator sent, if it pays for both, and not the other way round")
         by_operator_txid = node.sendrawtransaction(by_operator)
@@ -262,16 +251,19 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_operator)
         self.bury(by_owner_txid)
         assert_equal(without_heights(legacy.state(node)["pq"]), {"ownerKeyId": legacy_owner_key.key_id_hex, "withdrawalAddressSet": False})
-        assert_rejected(node, by_operator, "bad-protx-pq-auth")
+        # what the operator sent is valid again once the owner's transaction is mined: the operator has no key yet
+        self.bury(node.sendrawtransaction(by_operator))
+        assert_equal(legacy.state(node)["pq"]["operatorKeyId"], legacy_operator_key.key_id_hex)
 
         self.log.info("An operator's first key by its BLS key ...")
         second = PqMasternode(self, bank, wallet, 21007)
-        second_txid = second.pq_register_operator(legacy_operator_key.seed)
+        first_operator_key = PqKey(node, ROLE_OPERATOR)
+        second_txid = second.pq_register_operator(first_operator_key.seed)
         self.bury(second_txid)
         operator_height = height_of(node, second_txid)
-        assert_equal(second.state(node)["pq"], {"operatorKeyId": legacy_operator_key.key_id_hex, "withdrawalAddressSet": False,
+        assert_equal(second.state(node)["pq"], {"operatorKeyId": first_operator_key.key_id_hex, "withdrawalAddressSet": False,
                                                 "operatorKeyHeight": operator_height, "classicalAuthHeight": operator_height})
-        assert_raises_rpc_error(-8, "its seed is needed to sign", second.pq_register_operator, operator_key.seed)
+        assert_raises_rpc_error(-8, "the operator's keys are set already", second.pq_register_operator, PqKey(node, ROLE_OPERATOR).seed)
         self.log.info("... is removed by its owner's first lattice key if that does not name it: a key that the BLS key alone "
                       "registered is the owner's to vouch for")
         second_owner_key = PqKey(node, ROLE_OWNER)
@@ -283,12 +275,12 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(second.state(node)["pq"]["classicalAuthHeight"], height_of(node, second_bootstrap))
         self.log.info("... and stays if the owner names it, with the proof the operator made")
         named = PqMasternode(self, bank, wallet, 21008)
-        self.bury(named.pq_register_operator(legacy_operator_key.seed))
-        operator_pop = node.protx("pq_pop", "operator", legacy_operator_key.seed, named.pro_tx_hash)
+        self.bury(named.pq_register_operator(first_operator_key.seed))
+        operator_pop = node.protx("pq_pop", "operator", first_operator_key.seed, named.pro_tx_hash)
         named_voting_key = PqKey(node, ROLE_VOTING)
         self.bury(named.pq_register({"owner": second_owner_key.seed, "voting": named_voting_key.seed,
                                      "operator": {"publicKey": operator_pop["publicKey"], "pop": operator_pop["pop"]}}))
-        assert_equal(named.state(node)["pq"]["operatorKeyId"], legacy_operator_key.key_id_hex)
+        assert_equal(named.state(node)["pq"]["operatorKeyId"], first_operator_key.key_id_hex)
         assert_equal(named.warnings, ["the masternode has no predefined withdrawal address: the key of its collateral alone "
                                       "spends the collateral and replaces the registration"])
 
@@ -327,7 +319,7 @@ class PqmnKeysTest(NoClockJumpInFlight, DashTestFramework):
                 assert_equal(node.testmempoolaccept([raw])[0]["allowed"], True)
         status = node.protx("pq_status")
         assert_equal((status["active"], status["total"], status["ownerKey"], status["votingKey"], status["operatorKey"]),
-                     (True, 5, 5, 3, 2))
+                     (True, 5, 5, 3, 3))
         assert_equal((status["fullSet"], status["withWithdrawalAddress"], status["registrationHeight"], status["deadlineHeight"]), (2, 0, -1, -1))
 
         self.log.info("A block that is disconnected takes its keys with it; connected again it brings them back")

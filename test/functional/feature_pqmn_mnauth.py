@@ -134,7 +134,7 @@ class PqmnMnauthTest(NoClockJumpInFlight, DashTestFramework):
     def register_operator_key(self, mn, fee, sync=True):
         node = self.nodes[0]
         mn.pq_operator = PqKey(node, ROLE_OPERATOR)
-        node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, "", fee)
+        node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, {}, fee)
         self.mine(sync=sync)
         state = node.protx("info", mn.proTxHash)["state"]["pq"]
         assert_equal(state["operatorKeyId"], mn.pq_operator.key_id_hex)

@@ -189,7 +189,7 @@ public:
             uint8_t count{0};
             SER_WRITE(obj, count = static_cast<uint8_t>(obj.keys.size()));
             READWRITE(count);
-            if (count > 3) throw std::ios_base::failure("too many lattice keys");
+            if (count > 4) throw std::ios_base::failure("too many keys");
             SER_READ(obj, obj.keys.resize(count));
             for (auto& key : obj.keys) {
                 READWRITE(key);
@@ -659,7 +659,7 @@ public:
         uint8_t count{0};
         SER_WRITE(obj, count = static_cast<uint8_t>(obj.keys.size()));
         READWRITE(count);
-        if (count > 3) throw std::ios_base::failure("too many lattice keys");
+        if (count > 4) throw std::ios_base::failure("too many keys");
         SER_READ(obj, obj.keys.resize(count));
         for (auto& key : obj.keys) {
             READWRITE(key);

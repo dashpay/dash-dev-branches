@@ -12,6 +12,17 @@ Once active:
   key (ML-DSA-65), registered with the new transaction `ProUpPqTx` (type 19) or with the
   registration itself. From the block that gives a masternode a lattice owner key, its ECDSA
   owner key signs nothing for it. The operator signs with its BLS key and its lattice key.
+- The operator's key on BLS24-509 is registered as role 4 of the same key entries
+  (`operatorBls24`; a 256-byte key and a 64-byte proof of possession). Nothing signs with it in
+  this release. This build cannot verify such a key and refuses every entry of role 4
+  (`bad-protx-pq-pop`), in the mempool and in a block: the curve's library must be merged
+  before these rules are activated anywhere.
+- The operator's BLS key sets the operator's post-quantum keys (role 3, role 4 or both) only
+  while the masternode has neither; set both in one transaction (`protx pq_register_operator
+  <proTxHash> <operatorKey> <seed> <bls24Key>`, whose fourth argument is new). Afterwards only
+  the owner sets, replaces or clears them: the operator no longer replaces its own lattice key.
+  The owner's first lattice key clears both unless it names them again, and appointing another
+  operator (`ProUpRegTx`, `ProUpSharedRegTx`) or `ProUpRevTx` clears both.
 - An owner can give the masternode a **predefined withdrawal address**: the one address its
   collateral may ever be sent to. A spend of the collateral that does not pay that address its
   full value is invalid, and a registration on the collateral no longer replaces the
@@ -28,10 +39,10 @@ Once active:
   address (P2PKH); a shared masternode has no address. The consent publishes the collateral's
   public key: from then on the collateral is protected by the rule and not by the hash of its
   key.
-- One operator lattice key is one masternode's: a transaction that would give a masternode a
-  key that another masternode of the list has is invalid (`bad-protx-dup-key`). An operator
-  of several masternodes makes a key for each, and a collateral that moves into a new
-  registration gets a new operator key.
+- One operator lattice key, or key on BLS24-509, is one masternode's: a transaction that would
+  give a masternode a key that another masternode of the list has is invalid
+  (`bad-protx-dup-key`). An operator of several masternodes makes a key for each, and a
+  collateral that moves into a new registration gets a new operator key.
 - Governance votes and triggers of a masternode with lattice keys carry lattice signatures, as
   does `mnauth` (`-masternodepqkey` gives a masternode its operator's lattice key).
 
@@ -159,7 +170,8 @@ For operators:
   the deadline the masternode is banned. Register before the selection height.
 - A node refuses to start on a data directory that was written with these rules active if it
   is started without them or with another activation height, and the reverse. A devnet data
-  directory written by an earlier build of this code with lattice keys in it needs `-reindex`.
+  directory written by an earlier build of this code with lattice keys in it needs `-reindex`
+  (the stored masternode state has grown).
   A devnet on which an earlier build set a withdrawal address, removed one, or let two
   masternodes share an operator lattice key has blocks that these rules refuse: it is started
   anew.
@@ -197,7 +209,7 @@ fields and returns it. `protx register*` accepts `pqKeys`, `protx update_service
 
 Updated RPCs: `protx info`, `protx list` and `protx diff` show `state.pq` for a masternode
 with lattice data (`ownerKeyId`, `votingKeyId`, `operatorKeyId`, `operatorKeyHeight`,
-`classicalAuthHeight`, `quorumExcluded`, `withdrawalAddressSet`, `withdrawalScript`,
-`withdrawalAddress`); `getdeploymentinfo` shows the entry `pqmn`, with `selection_height`, on a
+`pubKeyOperatorBls24`, `classicalAuthHeight`, `quorumExcluded`, `withdrawalAddressSet`,
+`withdrawalScript`, `withdrawalAddress`); `getdeploymentinfo` shows the entry `pqmn`, with `selection_height`, on a
 chain where it is scheduled; `getpeerinfo` has `verified_pq_operator_key` for a masternode peer
 that authenticated with its lattice key.

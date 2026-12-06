@@ -190,10 +190,8 @@ struct ProviderPqUpdateRequest {
     //! The masternode's lattice owner key. Without it, and without an operator key, the wallet
     //! signs with the ECDSA owner key, which can give the masternode its first lattice owner key.
     std::optional<pqmn::CSecretKey> owner_key;
-    //! The operator's BLS key: the operator registers or replaces its own lattice key
+    //! The operator's BLS key: the operator registers its other keys while it has none
     std::optional<CBLSSecretKey> operator_bls_key;
-    //! The operator's current lattice key, for a masternode that has one
-    std::optional<pqmn::CSecretKey> operator_pq_key;
     std::optional<CTxDestination> fee_source;
     bool submit{true};
 };

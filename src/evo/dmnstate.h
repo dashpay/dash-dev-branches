@@ -106,6 +106,10 @@ public:
         platformHTTPPort(proTx.platformHTTPPort)
     {
         for (const auto& key : proTx.pqKeys) {
+            if (key.GetRole() == pqmn::Role::BLS24_OPERATOR) {
+                pq.bls24OperatorKey = key.pubKey;
+                continue;
+            }
             // the block that registers it sets the height; the registration's check refused a key of any other role
             const bool held{pq.SetKeyId(key.GetRole(), key.GetKeyId(), /*height=*/-1)};
             Assume(held);

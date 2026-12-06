@@ -629,20 +629,23 @@ static CAmount GetAssetUnlockAmount(const CTransaction& tx, const CAssetUnlockPa
     return tx.GetValueOut() + payload.getFee();
 }
 
-/** The identifier of the operator lattice key that a transaction gives to a masternode, if it does */
-static std::optional<uint256> PqOperatorKeyOf(const CTransaction& tx)
+/** The identifiers of the keys that a transaction gives to a masternode and that are one
+ *  masternode's: the operator's lattice key and its key on BLS24-509 */
+static std::vector<uint256> PqOperatorKeysOf(const CTransaction& tx)
 {
-    const auto operator_key_in = [](const std::vector<pqmn::CKeyEntry>& keys) -> std::optional<uint256> {
-        const pqmn::CKeyEntry* entry{pqmn::FindKeyEntry(keys, pqmn::Role::OPERATOR)};
-        if (entry == nullptr) return std::nullopt;
-        return entry->GetKeyId();
+    const auto operator_keys_in = [](const std::vector<pqmn::CKeyEntry>& keys) {
+        std::vector<uint256> key_ids;
+        for (const pqmn::Role role : {pqmn::Role::OPERATOR, pqmn::Role::BLS24_OPERATOR}) {
+            if (const pqmn::CKeyEntry* entry{pqmn::FindKeyEntry(keys, role)}) key_ids.push_back(entry->GetKeyId());
+        }
+        return key_ids;
     };
     if (tx.nType == TRANSACTION_PROVIDER_REGISTER) {
-        if (const auto registration{GetTxPayload<CProRegTx>(tx)}) return operator_key_in(registration->pqKeys);
+        if (const auto registration{GetTxPayload<CProRegTx>(tx)}) return operator_keys_in(registration->pqKeys);
     } else if (tx.nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
-        if (const auto update{GetTxPayload<CProUpPqTx>(tx)}) return operator_key_in(update->keys);
+        if (const auto update{GetTxPayload<CProUpPqTx>(tx)}) return operator_keys_in(update->keys);
     }
-    return std::nullopt;
+    return {};
 }
 
 bool CTxMemPool::IsLatticeProviderTx(const CTransaction& tx)
@@ -656,18 +659,18 @@ bool CTxMemPool::IsLatticeProviderTx(const CTransaction& tx)
 bool CTxMemPool::HasPqOperatorKeyConflict(const CTransaction& tx, const std::vector<CTransactionRef>& leaving) const
 {
     AssertLockHeld(cs);
-    const auto key_id{PqOperatorKeyOf(tx)};
-    if (!key_id) return false;
-    const auto it{mapProTxPqOperatorKeys.find(*key_id)};
-    if (it == mapProTxPqOperatorKeys.end() || it->second == tx.GetHash()) return false;
-    return std::ranges::none_of(leaving, [&](const CTransactionRef& gone) { return gone->GetHash() == it->second; });
+    return std::ranges::any_of(PqOperatorKeysOf(tx), [&](const uint256& key_id) {
+        const auto it{mapProTxPqOperatorKeys.find(key_id)};
+        if (it == mapProTxPqOperatorKeys.end() || it->second == tx.GetHash()) return false;
+        return std::ranges::none_of(leaving, [&](const CTransactionRef& gone) { return gone->GetHash() == it->second; });
+    });
 }
 
 void CTxMemPool::addUncheckedProTx(indexed_transaction_set::iterator& newit, const CTransaction& tx)
 {
     AssertLockHeld(cs);
     const uint256 tx_hash{tx.GetHash()};
-    if (const auto key_id{PqOperatorKeyOf(tx)}) mapProTxPqOperatorKeys.insert_or_assign(*key_id, tx_hash);
+    for (const uint256& key_id : PqOperatorKeysOf(tx)) mapProTxPqOperatorKeys.insert_or_assign(key_id, tx_hash);
     if (tx.nType == TRANSACTION_PROVIDER_REGISTER) {
         auto proTx = *Assert(GetTxPayload<CProRegTx>(tx));
         if (!proTx.collateralOutpoint.hash.IsNull()) {
@@ -815,9 +818,9 @@ void CTxMemPool::removeUnchecked(txiter it, MemPoolRemovalReason reason)
 void CTxMemPool::removeUncheckedProTx(const CTransaction& tx)
 {
     AssertLockHeld(cs);
-    if (const auto key_id{PqOperatorKeyOf(tx)}) {
+    for (const uint256& key_id : PqOperatorKeysOf(tx)) {
         // (a transaction that replaced this one for the key has the entry already)
-        if (const auto it{mapProTxPqOperatorKeys.find(*key_id)};
+        if (const auto it{mapProTxPqOperatorKeys.find(key_id)};
             it != mapProTxPqOperatorKeys.end() && it->second == tx.GetHash()) {
             mapProTxPqOperatorKeys.erase(it);
         }
@@ -1298,8 +1301,8 @@ void CTxMemPool::removeProTxConflicts(const CTransaction& tx, const CDeterminist
     removeProTxSpentCollateralConflicts(tx, prev_mn_list);
 
     // A block gave an operator lattice key to a masternode: what waits to give it to another goes
-    if (const auto key_id{PqOperatorKeyOf(tx)}) {
-        if (const auto it{mapProTxPqOperatorKeys.find(*key_id)};
+    for (const uint256& key_id : PqOperatorKeysOf(tx)) {
+        if (const auto it{mapProTxPqOperatorKeys.find(key_id)};
             it != mapProTxPqOperatorKeys.end() && it->second != tx.GetHash()) {
             if (const auto conflict{mapTx.find(it->second)}; conflict != mapTx.end()) {
                 removeRecursive(conflict->GetTx(), MemPoolRemovalReason::CONFLICT);

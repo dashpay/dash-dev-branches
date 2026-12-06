@@ -5,6 +5,7 @@
 #ifndef BITCOIN_PQMN_KEYS_H
 #define BITCOIN_PQMN_KEYS_H
 
+#include <pqmn/bls24_seam.h>
 #include <pqmn/mldsa.h>
 #include <primitives/transaction.h>
 #include <script/script.h>
@@ -39,12 +40,14 @@ enum class Role : uint8_t {
     OWNER = 1,    //!< ML-DSA-87
     VOTING = 2,   //!< ML-DSA-44
     OPERATOR = 3, //!< ML-DSA-65, next to the BLS operator key
+    BLS24_OPERATOR = 4, //!< the operator's key on BLS24-509 (pqmn/bls24_seam.h)
 };
-// Role 4 is reserved for the operator's BLS24-509 key, which is not registered by this code.
 
-[[nodiscard]] constexpr bool IsValidRole(uint8_t value) { return value >= 1 && value <= 3; }
-//! The algorithm of a role's keys; nothing for a role this code does not know, so that every
-//! size compared with it and every key checked against it is refused
+[[nodiscard]] constexpr bool IsValidRole(uint8_t value) { return value >= 1 && value <= 4; }
+//! The algorithm id of a BLS24-509 public key in a key identifier (1, 3 and 4 are ML-DSA levels)
+inline constexpr uint8_t BLS24_ALGORITHM_ID{5};
+//! The ML-DSA level of a role's keys; nothing for the BLS24-509 key and for a role this code
+//! does not know, so that no ML-DSA key, signature or proof is taken for one of them
 [[nodiscard]] constexpr std::optional<MlDsa> RoleAlgorithm(Role role)
 {
     switch (role) {
@@ -54,16 +57,22 @@ enum class Role : uint8_t {
         return MlDsa::LEVEL_44;
     case Role::OPERATOR:
         return MlDsa::LEVEL_65;
+    case Role::BLS24_OPERATOR:
+        return std::nullopt;
     }
     return std::nullopt;
 }
+//! Nothing for a role this code does not know, so that every size compared with it is refused
 [[nodiscard]] constexpr std::optional<size_t> RolePubKeySize(Role role)
 {
+    if (role == Role::BLS24_OPERATOR) return BLS24_PUBKEY_SIZE;
     if (const auto algorithm{RoleAlgorithm(role)}) return GetMlDsaSizes(*algorithm).pubkey;
     return std::nullopt;
 }
+//! Of a signature, and of the proof of possession in a key entry
 [[nodiscard]] constexpr std::optional<size_t> RoleSigSize(Role role)
 {
+    if (role == Role::BLS24_OPERATOR) return BLS24_SIG_SIZE;
     if (const auto algorithm{RoleAlgorithm(role)}) return GetMlDsaSizes(*algorithm).sig;
     return std::nullopt;
 }
@@ -74,11 +83,8 @@ enum class Role : uint8_t {
 
 /** SHA256d(algorithm id || CompactSize(len) || public key). */
 [[nodiscard]] uint256 KeyId(MlDsa algorithm, Span<const uint8_t> pubkey);
-[[nodiscard]] inline std::optional<uint256> KeyId(Role role, Span<const uint8_t> pubkey)
-{
-    if (const auto algorithm{RoleAlgorithm(role)}) return KeyId(*algorithm, pubkey);
-    return std::nullopt;
-}
+//! Nothing for a role this code does not know
+[[nodiscard]] std::optional<uint256> KeyId(Role role, Span<const uint8_t> pubkey);
 
 /** The network a signature is for: the devnet genesis block of a devnet, else the genesis block. */
 [[nodiscard]] uint256 ChainId(const Consensus::Params& params);
@@ -250,8 +256,8 @@ public:
     uint256 operatorKeyId;
     //! The one script a spend of the collateral must pay, or empty: the collateral lock
     CScript scriptLock;
-    //! The height of the last block in which the owner key or the operator key above was set
-    //! or removed with no lattice key of the masternode signing for it: by an ECDSA owner
+    //! The height of the last block in which the owner key or an operator key (lattice or
+    //! BLS24-509) was set or removed with no lattice key of the masternode signing for it: by an ECDSA owner
     //! key, the BLS operator key, the share owners, or the registration itself. -1: never.
     //! What relies on these keys alone (a set of signers that is fixed at some height) follows
     //! a masternode's operator key only while this height is not above its own.
@@ -265,30 +271,42 @@ public:
     //! as not valid, so that a light client selects the members a node selects. It is paid, it
     //! authenticates and it signs in the quorums it is in, until the deadline bans it.
     bool quorumExcluded{false};
+    //! The operator's key on BLS24-509 (role 4): empty, or the 256 bytes as registered
+    std::vector<uint8_t> bls24OperatorKey;
 
     SERIALIZE_METHODS(CMnState, obj)
     {
         READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight,
-                  obj.operatorKeyHeight, obj.quorumExcluded);
+                  obj.operatorKeyHeight, obj.quorumExcluded, obj.bls24OperatorKey);
+        if (!obj.bls24OperatorKey.empty() && obj.bls24OperatorKey.size() != BLS24_PUBKEY_SIZE) {
+            throw std::ios_base::failure("malformed BLS24-509 operator key");
+        }
     }
 
     [[nodiscard]] bool IsNull() const
     {
         return ownerKeyId.IsNull() && votingKeyId.IsNull() && operatorKeyId.IsNull() && scriptLock.empty() &&
-               classicalAuthHeight == -1 && operatorKeyHeight == -1 && !quorumExcluded;
+               classicalAuthHeight == -1 && operatorKeyHeight == -1 && !quorumExcluded && bls24OperatorKey.empty();
     }
     [[nodiscard]] bool HasOwnerKey() const { return !ownerKeyId.IsNull(); }
     [[nodiscard]] bool HasVotingKey() const { return !votingKeyId.IsNull(); }
     [[nodiscard]] bool HasOperatorKey() const { return !operatorKeyId.IsNull(); }
+    [[nodiscard]] bool HasBls24OperatorKey() const { return !bls24OperatorKey.empty(); }
+    //! The keys of the operator that are not its BLS12-381 key: its lattice key and its key on BLS24-509
+    [[nodiscard]] bool HasPqOperatorKey() const { return HasOperatorKey() || HasBls24OperatorKey(); }
+    //! As a key entry's identifier (algorithm id 5); null without a key
+    [[nodiscard]] uint256 Bls24OperatorKeyId() const;
     //! Null for a role this state has no key of
     [[nodiscard]] const uint256& KeyIdOf(Role role) const;
     //! `height`: of the block that sets the key (kept for the operator's key). False, and
     //! nothing set, for a role this state has no key of.
     [[nodiscard]] bool SetKeyId(Role role, const uint256& key_id, int32_t height);
+    //! Both keys of the operator that are not its BLS12-381 key
     void ClearOperatorKey()
     {
         operatorKeyId.SetNull();
         operatorKeyHeight = -1;
+        bls24OperatorKey.clear();
     }
     //! Every key a masternode must have at the deadline: all three, or the operator key alone
     //! for a shared masternode, which has no owner key of any kind
@@ -297,11 +315,6 @@ public:
         return HasOperatorKey() && (shared || (HasOwnerKey() && HasVotingKey()));
     }
     [[nodiscard]] bool IsLocked() const { return !scriptLock.empty(); }
-    //! Whether the operator sets its lattice key itself. It replaces the one it has, signing
-    //! with it. Its first one it sets with its BLS key alone only while the masternode has no
-    //! lattice owner key: once there is one, that key sets it, so that no lattice key of the
-    //! masternode rests on an elliptic curve key alone.
-    [[nodiscard]] bool OperatorSetsOwnKey() const { return HasOperatorKey() || !HasOwnerKey(); }
 
     [[nodiscard]] std::string ToString() const;
     [[nodiscard]] UniValue ToJson() const;

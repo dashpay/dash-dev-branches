@@ -119,6 +119,7 @@ BASE_SCRIPTS = [
     'feature_masternode_payout_shares.py',
     'feature_pqmn_attacker.py',
     'feature_pqmn_keys.py',
+    'feature_pqmn_bls24_operator_key.py',
     'feature_pqmn_withdrawal_address.py',
     'feature_pqmn_activation.py',
     'feature_pqmn_governance.py',

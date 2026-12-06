@@ -571,7 +571,9 @@ struct LatticeKey {
 
     [[nodiscard]] bool IsWellFormed() const
     {
-        return pqmn::IsValidRole(role) && pubkey.size() == pqmn::RolePubKeySize(static_cast<pqmn::Role>(role));
+        // (the key table holds lattice keys; the operator's key on BLS24-509 is in the state itself)
+        return pqmn::IsValidRole(role) && pqmn::RoleAlgorithm(static_cast<pqmn::Role>(role)) &&
+               pubkey.size() == pqmn::RolePubKeySize(static_cast<pqmn::Role>(role));
     }
     //! Only for a well-formed key
     [[nodiscard]] uint256 GetKeyId() const { return pqmn::KeyId(static_cast<pqmn::Role>(role), pubkey).value_or(uint256{}); }
@@ -587,7 +589,9 @@ struct LatticeKey {
     {
         s >> role;
         const auto size{pqmn::RolePubKeySize(static_cast<pqmn::Role>(role))};
-        if (!pqmn::IsValidRole(role) || !size) throw std::ios_base::failure("unknown evo snapshot lattice key role");
+        if (!pqmn::IsValidRole(role) || !pqmn::RoleAlgorithm(static_cast<pqmn::Role>(role)) || !size) {
+            throw std::ios_base::failure("unknown evo snapshot lattice key role");
+        }
         pubkey.resize(*size);
         s.read(MakeWritableByteSpan(pubkey));
     }

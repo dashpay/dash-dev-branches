@@ -189,7 +189,7 @@ BOOST_AUTO_TEST_CASE(a_role_this_code_does_not_know_has_no_algorithm_no_key_and_
     BOOST_REQUIRE(pqmn::MlDsaKeyGen(pqmn::MlDsa::LEVEL_65, std::vector<uint8_t>(32, 3), bare_pubkey, bare_seckey));
     std::vector<uint8_t> bare_sig;
     BOOST_REQUIRE(pqmn::MlDsaSign(pqmn::MlDsa::LEVEL_65, bare_seckey, message, {}, std::vector<uint8_t>(32, 0), bare_sig));
-    for (const uint8_t value : {uint8_t{0}, uint8_t{4}, uint8_t{5}, uint8_t{255}}) {
+    for (const uint8_t value : {uint8_t{0}, uint8_t{5}, uint8_t{6}, uint8_t{255}}) {
         const auto role{static_cast<pqmn::Role>(value)};
         BOOST_CHECK(!pqmn::IsValidRole(value));
         BOOST_CHECK(!pqmn::RoleAlgorithm(role));
@@ -222,6 +222,82 @@ BOOST_AUTO_TEST_CASE(a_role_this_code_does_not_know_has_no_algorithm_no_key_and_
         BOOST_CHECK(state.votingKeyId.IsNull() && state.operatorKeyId.IsNull());
         BOOST_CHECK_EQUAL(state.operatorKeyHeight, -1);
     }
+}
+
+BOOST_AUTO_TEST_CASE(the_operators_key_on_bls24_509_is_role_4_of_a_key_entry)
+{
+    const uint256 chain_id{uint256S("0a")};
+    const uint256 pro_tx_hash{uint256S("0b")};
+    std::vector<uint8_t> key(pqmn::BLS24_PUBKEY_SIZE);
+    for (size_t i{0}; i < key.size(); ++i) key[i] = static_cast<uint8_t>(i + 1);
+
+    // keyId = SHA256d(05 || fd 00 01 || key)
+    const auto key_id{pqmn::KeyId(pqmn::Role::BLS24_OPERATOR, key)};
+    BOOST_REQUIRE(key_id);
+    std::vector<uint8_t> id_preimage{0x05, 0xfd, 0x00, 0x01};
+    id_preimage.insert(id_preimage.end(), key.begin(), key.end());
+    BOOST_CHECK(*key_id == Hash(id_preimage));
+    BOOST_CHECK(!pqmn::RoleAlgorithm(pqmn::Role::BLS24_OPERATOR));
+    BOOST_CHECK_EQUAL(pqmn::RoleName(pqmn::Role::BLS24_OPERATOR), "operatorBls24");
+    BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::BLS24_OPERATOR, std::vector<uint8_t>(32, 1)));
+
+    const uint256 m_pop{pqmn::PopMessage(chain_id, pqmn::Role::BLS24_OPERATOR, pqmn::Anchor::PROTX, pro_tx_hash, *key_id)};
+    pqmn::CKeyEntry entry;
+    entry.role = 4;
+    entry.pubKey = key;
+    entry.pop = pqmn::Bls24StandInPop(key, m_pop);
+    // The frozen form: 04, fd 00 01 and the key, 40 and the proof: 325 bytes
+    const auto bytes{Bytes(entry)};
+    BOOST_REQUIRE_EQUAL(bytes.size(), 325U);
+    BOOST_CHECK_EQUAL(HexStr(Span{bytes}.first(4)), "04fd0001");
+    BOOST_CHECK_EQUAL(bytes[260], 0x40);
+    BOOST_CHECK(entry.IsWellFormed() && entry.GetKeyId() == *key_id);
+
+    // This build has no curve: no key on it is proven, whatever its proof
+    BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+
+    pqmn::SetBls24StandInForTesting(true);
+    BOOST_CHECK(entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+    // the proof is of this key for this masternode on this chain under role 4, and nothing else
+    BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, uint256S("0c")));
+    BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::REGISTRATION, pro_tx_hash));
+    BOOST_CHECK(!entry.VerifyPop(uint256S("0d"), pqmn::Anchor::PROTX, pro_tx_hash));
+    pqmn::CKeyEntry other{entry};
+    other.pubKey[0] ^= 1;
+    BOOST_CHECK(!other.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+    // a key and a proof of the sizes of another role are not an entry of this one
+    pqmn::CKeyEntry wrong_size{entry};
+    wrong_size.pubKey.pop_back();
+    BOOST_CHECK(!wrong_size.IsWellFormed() && !wrong_size.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+    const pqmn::CKeyEntry operator_entry{pqmn::MakeKeyEntry(KeyFromByte(pqmn::Role::OPERATOR, 2), chain_id, pqmn::Anchor::PROTX, pro_tx_hash)};
+    pqmn::CKeyEntry lattice_as_role_4{operator_entry};
+    lattice_as_role_4.role = 4;
+    BOOST_CHECK(!lattice_as_role_4.IsWellFormed());
+    pqmn::CKeyEntry zero_key{entry};
+    zero_key.pubKey.assign(pqmn::BLS24_PUBKEY_SIZE, 0);
+    zero_key.pop = pqmn::Bls24StandInPop(zero_key.pubKey, m_pop);
+    BOOST_CHECK(!zero_key.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+    pqmn::SetBls24StandInForTesting(false);
+
+    // Roles ascending, at most one of each: role 4 after role 3
+    BOOST_CHECK(pqmn::AreKeyEntriesWellFormed({operator_entry, entry}));
+    BOOST_CHECK(!pqmn::AreKeyEntriesWellFormed({entry, operator_entry}));
+    BOOST_CHECK(!pqmn::AreKeyEntriesWellFormed({entry, entry}));
+
+    // In the state the key is 256 bytes or nothing
+    pqmn::CMnState state;
+    state.bls24OperatorKey = key;
+    BOOST_CHECK(state.Bls24OperatorKeyId() == *key_id && !state.IsNull());
+    pqmn::CMnState decoded;
+    BOOST_CHECK(Decodes(Bytes(state), decoded) && decoded == state);
+    // (a state with a key of another size cannot be written; its bytes are put together here)
+    state.bls24OperatorKey.clear();
+    std::vector<uint8_t> malformed{Bytes(state)};
+    BOOST_REQUIRE_EQUAL(malformed.back(), 0);
+    malformed.back() = 0xfd;
+    malformed.insert(malformed.end(), {0xff, 0x00});
+    malformed.insert(malformed.end(), 255, 7);
+    BOOST_CHECK(!Decodes(malformed, decoded));
 }
 
 BOOST_AUTO_TEST_CASE(a_key_entry_is_well_formed_and_proves_possession_for_one_anchor)
@@ -309,7 +385,7 @@ BOOST_AUTO_TEST_CASE(payloads_without_lattice_data_have_the_bytes_they_always_ha
     const std::vector<uint8_t> state_with_keys{Bytes(state)};
     BOOST_CHECK_EQUAL(ReadLE32(plain_state.data()) & CDeterministicMNState::PQMN_STATE_FLAG, 0U);
     BOOST_CHECK_EQUAL(ReadLE32(state_with_keys.data()), static_cast<uint32_t>(ProTxVersion::BasicBLS) | CDeterministicMNState::PQMN_STATE_FLAG);
-    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 106);
+    BOOST_CHECK_EQUAL(state_with_keys.size(), plain_state.size() + 107);
     BOOST_CHECK(std::equal(plain_state.begin() + 4, plain_state.end(), state_with_keys.begin() + 4));
     CDeterministicMNState decoded_state;
     BOOST_CHECK(Decodes(state_with_keys, decoded_state));
@@ -519,7 +595,11 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     CProUpPqTx by_owner;
     by_owner.proTxHash = pro_tx_hash;
     by_owner.nAuth = CProUpPqTx::AUTH_PQ_OWNER;
-    by_owner.keys = {entry(pqmn::Role::OWNER), entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR)};
+    pqmn::CKeyEntry largest_bls24_entry;
+    largest_bls24_entry.role = 4;
+    largest_bls24_entry.pubKey.assign(pqmn::BLS24_PUBKEY_SIZE, 2);
+    largest_bls24_entry.pop.assign(pqmn::BLS24_SIG_SIZE, 3);
+    by_owner.keys = {entry(pqmn::Role::OWNER), entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR), largest_bls24_entry};
     by_owner.lockOp = static_cast<uint8_t>(pqmn::LockOp::SET);
     by_owner.scriptLock = P2PKH(1);
     by_owner.pqAuth = owner_auth;
@@ -532,8 +612,10 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     };
     by_owner.vchCollateralSig = consent_of_form();
     BOOST_CHECK_EQUAL(TrivialReason(by_owner), "");
-    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23620U);
+    BOOST_CHECK_EQUAL(Bytes(by_owner).size(), 23945U);
     BOOST_CHECK_LE(Bytes(by_owner).size(), MAX_TX_EXTRA_PAYLOAD_PQMN);
+    // ... and the largest lattice section of a registration: four keys and the move of a collateral
+    BOOST_CHECK_EQUAL(::GetSerializeSize(CProRegTx::PqSection{by_owner.keys, owner_auth}), MAX_PROREG_PQMN_SECTION);
     CProUpPqTx decoded;
     BOOST_CHECK(Decodes(Bytes(by_owner), decoded));
     BOOST_CHECK(decoded.keys == by_owner.keys && decoded.scriptLock == by_owner.scriptLock && decoded.pqAuth == by_owner.pqAuth);
@@ -557,7 +639,7 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.nVersion = 2; }), "bad-protx-version");
     BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { p.keys.clear(); without_address(p, 0); }), "bad-protx-pq-empty");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { std::swap(p.keys[0], p.keys[1]); }), "bad-protx-pq-key");
-    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.keys[2].role = 4; }), "bad-protx-pq-key");
+    BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.keys[3].pubKey.pop_back(); }), "bad-protx-pq-key");
     BOOST_CHECK_EQUAL(with(by_owner, [](auto& p) { p.lockOp = 3; }), "bad-protx-pq-withdrawal");
     BOOST_CHECK_EQUAL(with(by_owner, [&](auto& p) { without_address(p, 0); }), "");
     // there is no operation that removes an address
@@ -614,8 +696,17 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     by_operator.vchSig.assign(96, 1);
     BOOST_CHECK_EQUAL(TrivialReason(by_operator), "");
     BOOST_CHECK_EQUAL(Bytes(by_operator).size(), 5436U);
-    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = operator_auth; }), "");
+    // with its BLS12-381 key alone: it sets keys only while it has none, so no key of its own signs
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = operator_auth; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.pqAuth = owner_auth; }), "bad-protx-pq-auth");
+    pqmn::CKeyEntry bls24_entry;
+    bls24_entry.role = 4;
+    bls24_entry.pubKey.assign(pqmn::BLS24_PUBKEY_SIZE, 2);
+    bls24_entry.pop.assign(pqmn::BLS24_SIG_SIZE, 3);
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::OPERATOR), bls24_entry}; }), "");
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {bls24_entry}; }), "");
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {bls24_entry, entry(pqmn::Role::OPERATOR)}; }), "bad-protx-pq-key");
+    BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {}; }), "bad-protx-pq-empty");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING)}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) { p.keys = {entry(pqmn::Role::VOTING), entry(pqmn::Role::OPERATOR)}; }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [&](auto& p) {
@@ -625,10 +716,11 @@ BOOST_AUTO_TEST_CASE(a_lattice_key_update_is_checked_for_what_needs_no_masternod
     }), "bad-protx-pq-auth");
     BOOST_CHECK_EQUAL(with(by_operator, [](auto& p) { p.vchSig.assign(65, 1); }), "bad-protx-pq-auth");
 
-    // More than three keys is not read at all
-    auto four_keys{Bytes(by_owner)};
-    four_keys[35] = 4;
-    BOOST_CHECK(!Decodes(four_keys, decoded));
+    // More than four keys is not read at all
+    auto five_keys{Bytes(by_owner)};
+    BOOST_REQUIRE_EQUAL(five_keys[35], 4);
+    five_keys[35] = 5;
+    BOOST_CHECK(!Decodes(five_keys, decoded));
 }
 
 BOOST_AUTO_TEST_CASE(the_height_that_requires_an_operator_key_is_the_masternodes_own)
@@ -716,15 +808,20 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
     BOOST_CHECK(!pqmn::IsLockDestination(CScript{} << OP_TRUE));
 
     pqmn::CMnState pq;
-    BOOST_CHECK(pq.IsNull() && !pq.HasFullSet(false) && !pq.HasFullSet(true) && pq.OperatorSetsOwnKey());
+    BOOST_CHECK(pq.IsNull() && !pq.HasFullSet(false) && !pq.HasFullSet(true) && !pq.HasPqOperatorKey());
     pq.operatorKeyId = uint256S("01");
-    BOOST_CHECK(!pq.HasFullSet(false) && pq.HasFullSet(true) && pq.OperatorSetsOwnKey());
+    BOOST_CHECK(!pq.HasFullSet(false) && pq.HasFullSet(true) && pq.HasPqOperatorKey());
     pq.ownerKeyId = uint256S("02");
-    BOOST_CHECK(!pq.HasFullSet(false) && pq.OperatorSetsOwnKey());
+    BOOST_CHECK(!pq.HasFullSet(false));
     pq.votingKeyId = uint256S("03");
     BOOST_CHECK(pq.HasFullSet(false));
     pq.operatorKeyId.SetNull();
-    BOOST_CHECK(!pq.HasFullSet(false) && !pq.HasFullSet(true) && !pq.OperatorSetsOwnKey());
+    BOOST_CHECK(!pq.HasFullSet(false) && !pq.HasFullSet(true) && !pq.HasPqOperatorKey());
+    // the operator's key on BLS24-509 is an operator key, and no part of the set the deadline asks for
+    pq.bls24OperatorKey.assign(pqmn::BLS24_PUBKEY_SIZE, 7);
+    BOOST_CHECK(pq.HasPqOperatorKey() && !pq.HasFullSet(true));
+    pq.ClearOperatorKey();
+    BOOST_CHECK(!pq.HasBls24OperatorKey() && !pq.HasPqOperatorKey());
     BOOST_CHECK(!pq.IsLocked());
     pq.scriptLock = P2PKH(1);
     BOOST_CHECK(pq.IsLocked() && !pq.IsNull());

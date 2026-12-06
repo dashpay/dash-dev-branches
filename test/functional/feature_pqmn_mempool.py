@@ -13,7 +13,9 @@ is itself not sent away by the operator's."""
 from decimal import Decimal
 from types import SimpleNamespace
 
-from test_framework.messages import msg_tx, tx_from_hex
+import math
+
+from test_framework.messages import COIN, msg_tx, tx_from_hex
 from test_framework.p2p import P2PInterface
 from test_framework.pqmn import (
     NoClockJumpInFlight,
@@ -123,20 +125,22 @@ class PqmnMempoolTest(NoClockJumpInFlight, DashTestFramework):
         self.mine()
         assert_equal(mn.state(node)["pq"]["ownerKeyId"], new_owner_key.key_id_hex)
 
-        self.log.info("A change of the operator's lattice key by the operator is of the operator's authority: it gives way to the owner too")
-        operator_key, next_operator_key, named = (PqKey(node, ROLE_OPERATOR) for _ in range(3))
+        self.log.info("The operator's first keys, set with its BLS key, are of the operator's authority: they give way to the owner too")
+        next_operator_key, named = (PqKey(node, ROLE_OPERATOR) for _ in range(2))
 
         def name_operator(key, fee=30000):
             return owner_update_raw(node, bank, mn, new_owner_key, [key.entry(node, ANCHOR_PROTX, hash_to_bytes(mn.pro_tx_hash))], fee=fee)
 
-        node.sendrawtransaction(name_operator(operator_key))
-        self.mine()
-        assert_equal(mn.state(node)["pq"]["operatorKeyId"], operator_key.key_id_hex)
-        by_operator = mn.pq_register_operator(next_operator_key.seed, operator_key.seed, fees[4])
+        assert "operatorKeyId" not in mn.state(node)["pq"]
+        by_operator = mn.pq_register_operator(next_operator_key.seed, fee_address=fees[4])
         by_operator_txid = node.sendrawtransaction(by_operator)
         self.waits_everywhere([by_operator_txid])
-        assert_raises_rpc_error(-26, "protx-replacement-fee", node.sendrawtransaction, name_operator(named))
-        naming = node.sendrawtransaction(name_operator(named, fee=80000))
+        # the owner's transaction pays for the one it sends away and for itself
+        waiting_fee = round(node.getmempoolentry(by_operator_txid)["fees"]["base"] * COIN)
+        per_byte = node.getmempoolinfo()["minrelaytxfee"] * COIN / 1000
+        required = waiting_fee + math.ceil(len(bytes.fromhex(name_operator(named))) * per_byte)
+        assert_raises_rpc_error(-26, "protx-replacement-fee", node.sendrawtransaction, name_operator(named, fee=int(required) - 1))
+        naming = node.sendrawtransaction(name_operator(named, fee=int(required) + 1000))
         self.waits_everywhere([naming], absent=[by_operator_txid])
         assert_raises_rpc_error(-26, "protx-dup", node.sendrawtransaction, by_operator)
         self.mine()

@@ -85,7 +85,7 @@ class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
         for mn in self.mninfo:
             assert self.verified_by_controller(mn)
             mn.pq_operator = PqKey(node, ROLE_OPERATOR)
-            node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, "", next(fees))
+            node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, {}, next(fees))
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.no_op)
         self.sync_blocks()
@@ -102,7 +102,8 @@ class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("... and one that authenticated with a lattice key the entry no longer names is disconnected")
         rotated = PqKey(node, ROLE_OPERATOR)
-        node.protx("pq_register_operator", third.proTxHash, third.keyOperator, rotated.seed, third.pq_operator.seed, next(fees))
+        # (the operator's keys are set: the owner replaces them, here in its bootstrap)
+        node.protx("pq_register", third.proTxHash, {"owner": PqKey(node, ROLE_OWNER).seed, "operator": rotated.seed}, "", "", next(fees))
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.no_op)
         self.wait_until(lambda: not self.verified_by_controller(third))

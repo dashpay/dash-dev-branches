@@ -1281,7 +1281,7 @@ std::string ForeignOwnerKeyText(const pqmn::CMnState& pq, bool seed_given)
 {
     return strprintf("the masternode has the lattice owner key %s, and %s. A first "
                      "lattice owner key is set by the masternode's ECDSA owner key or at its registration, and block "
-                     "%d is the last in which an elliptic curve key decided about this masternode's lattice keys. If "
+                     "%d is the last in which an elliptic curve key decided about this masternode's post-quantum keys. If "
                      "you did not register that key, do not consent to a withdrawal address for it: whoever holds it "
                      "would set the address. Register the masternode anew on its collateral instead",
                      pq.ownerKeyId.ToString(),
@@ -1355,18 +1355,16 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
                          "the operator key does not belong to the registered public key");
         }
         if (auto error{RequireV19ForOperatorSignature(chain_snapshot)}) return *error;
-        if (!pq.OperatorSetsOwnKey()) {
+        if (pq.HasPqOperatorKey()) {
             return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                         "the masternode has a lattice owner key and its operator no lattice key yet: the owner registers "
-                         "the operator's first lattice key (protx pq_register with the public key and the proof of "
-                         "possession from protx pq_pop)");
+                         mn_state.IsShared()
+                             ? "the operator's keys are set already: they change only when the share owners appoint "
+                               "an operator again or the operator revokes, which clears them"
+                             : "the operator's keys are set already: only the owner replaces or adds to them (protx "
+                               "pq_register with the public keys and the proofs of possession from protx pq_pop)");
         }
         payload.nAuth = CProUpPqTx::AUTH_OPERATOR;
         payload.vchSig.resize(CBLSSignature::SerSize);
-        if (pq.HasOperatorKey()) {
-            if (auto error{RequirePqKey(request.operator_pq_key, pqmn::Role::OPERATOR, pq.operatorKeyId, "operator")}) return *error;
-            payload.pqAuth = PlaceholderPqAuth(pqmn::Role::OPERATOR);
-        }
         if (auto error{ResolveFeeSource(request.fee_source, mn_state.scriptOperatorPayout, mn_state,
                                         "masternode has no default fee source; specify feeSourceAddress",
                                         fund_destination)}) {
@@ -1383,7 +1381,8 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
         } else {
             if (mn_state.IsShared()) {
                 return Error(ProviderTxErrorCode::INVALID_PARAMETER,
-                             "a shared masternode has no owner key: its operator registers its lattice key");
+                             "a shared masternode has no owner key: its operator registers its post-quantum keys "
+                             "with its BLS key while it has none");
             }
             if (!wallet.isSpendable(GetScriptForDestination(PKHash{mn_state.keyIDOwner}))) {
                 return Error(ProviderTxErrorCode::CONSENSUS_REJECTED,
@@ -1456,9 +1455,6 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
         break;
     case CProUpPqTx::AUTH_OPERATOR:
         payload.vchSig = request.operator_bls_key->Sign(::SerializeSigHash(payload)).ToByteVector();
-        if (pq.HasOperatorKey()) {
-            if (auto error{SignPqAuth(payload, payload.proTxHash, *request.operator_pq_key, payload.pqAuth)}) return *error;
-        }
         break;
     }
     SetTxPayload(tx, payload);
@@ -1473,6 +1469,12 @@ ProviderTxResult<ProviderTxSubmission> UpdatePq(node::NodeContext& node, Wallet&
                           "alone: name it "
                           "under \"operator\" with its proof of possession (protx pq_pop) to keep it",
                           pq.operatorKeyId.ToString()));
+        }
+        if (bootstrap && pq.HasBls24OperatorKey() && !sets(pqmn::Role::BLS24_OPERATOR)) {
+            submission->warnings.push_back(
+                strprintf("this removes the operator's key on BLS24-509 %s, which the operator registered with its BLS "
+                          "key alone: name it under \"operatorBls24\" with its proof of possession to keep it",
+                          pq.Bls24OperatorKeyId().ToString()));
         }
         if (payload.nAuth != CProUpPqTx::AUTH_OPERATOR) {
             if (!sets(pqmn::Role::OPERATOR) && (bootstrap || !pq.HasOperatorKey())) {

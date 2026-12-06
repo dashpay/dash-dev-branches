@@ -519,6 +519,12 @@ void CDeterministicMNList::AddMN(const CDeterministicMNCPtr& dmn, bool fBumpTota
         throw(std::runtime_error(strprintf("%s: Can't add a masternode %s with a duplicate operator lattice key %s",
                                            __func__, dmn->proTxHash.ToString(), pq_operator.ToString())));
     }
+    if (const uint256 bls24_key{dmn->pdmnState->pq.Bls24OperatorKeyId()};
+        !bls24_key.IsNull() && !AddUniqueProperty(*dmn, PqOperatorKeySlot{bls24_key})) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw(std::runtime_error(strprintf("%s: Can't add a masternode %s with a duplicate BLS24-509 operator key %s",
+                                           __func__, dmn->proTxHash.ToString(), bls24_key.ToString())));
+    }
 
     if (dmn->nType == MnType::Evo) {
         if (dmn->pdmnState->platformNodeID != uint160() && !AddUniqueProperty(*dmn, dmn->pdmnState->platformNodeID)) {
@@ -612,6 +618,12 @@ void CDeterministicMNList::UpdateMN(const CDeterministicMN& oldDmn, const std::s
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't update a masternode %s with a duplicate operator lattice key %s",
                                            __func__, oldDmn.proTxHash.ToString(), pdmnState->pq.operatorKeyId.ToString())));
+    }
+    if (!UpdateUniqueProperty(*dmn, PqOperatorKeySlot{oldState->pq.Bls24OperatorKeyId()},
+                              PqOperatorKeySlot{pdmnState->pq.Bls24OperatorKeyId()})) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw(std::runtime_error(strprintf("%s: Can't update a masternode %s with a duplicate BLS24-509 operator key %s",
+                                           __func__, oldDmn.proTxHash.ToString(), pdmnState->pq.Bls24OperatorKeyId().ToString())));
     }
     if (dmn->nType == MnType::Evo) {
         if (!UpdateUniqueProperty(*dmn, oldState->platformNodeID, pdmnState->platformNodeID)) {
@@ -717,6 +729,12 @@ void CDeterministicMNList::RemoveMN(const uint256& proTxHash)
         mnUniquePropertyMap = mnUniquePropertyMapSaved;
         throw(std::runtime_error(strprintf("%s: Can't delete a masternode %s with the operator lattice key %s",
                                            __func__, proTxHash.ToString(), pq_operator.ToString())));
+    }
+    if (const uint256 bls24_key{dmn->pdmnState->pq.Bls24OperatorKeyId()};
+        !bls24_key.IsNull() && !DeleteUniqueProperty(*dmn, PqOperatorKeySlot{bls24_key})) {
+        mnUniquePropertyMap = mnUniquePropertyMapSaved;
+        throw(std::runtime_error(strprintf("%s: Can't delete a masternode %s with the BLS24-509 operator key %s",
+                                           __func__, proTxHash.ToString(), bls24_key.ToString())));
     }
 
     if (dmn->nType == MnType::Evo) {
@@ -1732,7 +1750,7 @@ void CDeterministicMNManager::StorePqKeys(const CTransaction& tx)
     }
     if (keys == nullptr) return;
     for (const auto& key : *keys) {
-        if (!key.IsWellFormed()) continue;
+        if (!key.IsWellFormed() || key.GetRole() == pqmn::Role::BLS24_OPERATOR) continue;
         const uint256 key_id{key.GetKeyId()};
         // An identical entry may be there from another branch or another masternode
         if (!m_evoDb.Exists(std::make_pair(DB_PQ_KEY, key_id))) {

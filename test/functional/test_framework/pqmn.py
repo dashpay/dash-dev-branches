@@ -174,6 +174,28 @@ class PqKey:
         return PqKeyEntry(self.role, self.pubkey, pop)
 
 
+ROLE_BLS24_OPERATOR = 4
+
+
+class Bls24StandInKey:
+    """An operator key on BLS24-509 under the regtest stand-in for the curve (-pqmnbls24standin):
+    any 256 bytes that are not all zero, with a hash for its proof of possession"""
+
+    def __init__(self, seed):
+        self.pubkey = b"".join(sha256(bytes([seed, i])).digest() for i in range(8))
+        self.key_id = hash256(bytes([5]) + ser_string(self.pubkey))
+
+    @property
+    def key_id_hex(self):
+        return self.key_id[::-1].hex()
+
+    def entry(self, anchor_type, anchor):
+        """role 4 || key || proof of possession over m_pop; `anchor` as it is serialized"""
+        m_pop = pop_message(REGTEST_CHAIN_ID, ROLE_BLS24_OPERATOR, anchor_type, anchor, self.key_id)
+        pop = b"".join(sha256(bytes([1, half]) + self.pubkey + m_pop).digest() for half in (0, 1))
+        return PqKeyEntry(ROLE_BLS24_OPERATOR, self.pubkey, pop)
+
+
 class PqKeyEntry:
     def __init__(self, role, pubkey, pop):
         self.role = role
@@ -278,7 +300,7 @@ class PqMasternode:
     wallet: `collateral_wif` is all that an attacker who broke that key has.
     `bank` is a wallet with coins that belongs to nobody in particular."""
 
-    def __init__(self, test, bank, wallet, port, pq_keys=None):
+    def __init__(self, test, bank, wallet, port, pq_keys=None, owner_address=None, voting_address=None, bls=None):
         from .address import key_to_p2pkh
         from .key import ECKey
         from .wallet_util import bytes_to_wif
@@ -291,10 +313,10 @@ class PqMasternode:
         self.collateral_txid = bank.sendmany("", {self.collateral_address: 1000, self.fee_address: 5})
         test.bury_tx(test.nodes[0], self.collateral_txid)
         self.collateral_vout = next(o["n"] for o in wallet.getrawtransaction(self.collateral_txid, 1)["vout"] if o["value"] == 1000)
-        self.owner_address = wallet.getnewaddress()
-        self.voting_address = wallet.getnewaddress()
+        self.owner_address = owner_address or wallet.getnewaddress()
+        self.voting_address = voting_address or wallet.getnewaddress()
         self.payout_address = wallet.getnewaddress()
-        self.bls = wallet.bls("generate")
+        self.bls = bls or wallet.bls("generate")
         self.service = f"127.0.0.1:{port}"
         self.pro_tx_hash = register_external(wallet, self.collateral_txid, self.collateral_vout, self.collateral_wif, self.service,
                                              self.owner_address, self.bls["public"], self.voting_address, self.payout_address,
@@ -328,8 +350,10 @@ class PqMasternode:
         self.warnings = result["warnings"]
         return result["txid" if fee_address is None else "hex"]
 
-    def pq_register_operator(self, seed, current_seed="", fee_address=None):
-        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, current_seed,
+    def pq_register_operator(self, seed, bls24_key=None, fee_address=None):
+        """The operator's first keys, with its BLS key: the lattice key from `seed` ("" for none) and
+        the key on BLS24-509 `bls24_key` ({"publicKey", "pop"}, None for none)"""
+        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, bls24_key or {},
                                  fee_address or self.fee_address, fee_address is None)
 
     def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, consent, fee_address=None):

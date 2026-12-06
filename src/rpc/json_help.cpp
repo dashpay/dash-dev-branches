@@ -160,22 +160,24 @@ RPCResult CCbTx::GetJsonHelp(const std::string& key, bool optional)
 }
 
 // CDeterministicMN::ToJson() defined in rpc/evo.cpp
-//! `pq` in a masternode state or state diff: present once the masternode has a lattice key or a locked collateral
+//! `pq` in a masternode state or state diff: present once the masternode has a post-quantum key or a locked collateral
 static RPCResult PqStateHelp()
 {
     return {RPCResult::Type::OBJ,
             "pq",
             /*optional=*/true,
-            "Lattice (ML-DSA) keys and the predefined withdrawal address of the masternode",
+            "Lattice (ML-DSA) keys, the operator's key on BLS24-509 and the predefined withdrawal address of the masternode",
             {
                 {RPCResult::Type::STR_HEX, "ownerKeyId", /*optional=*/true, "Identifier of the ML-DSA-87 owner key"},
                 {RPCResult::Type::STR_HEX, "votingKeyId", /*optional=*/true, "Identifier of the ML-DSA-44 voting key"},
                 {RPCResult::Type::STR_HEX, "operatorKeyId", /*optional=*/true, "Identifier of the ML-DSA-65 operator key"},
                 {RPCResult::Type::NUM, "operatorKeyHeight", /*optional=*/true,
                  "The height of the block that set the operator key"},
+                {RPCResult::Type::STR_HEX, "pubKeyOperatorBls24", /*optional=*/true,
+                 "The operator's key on BLS24-509 (registered only: nothing signs with it yet)"},
                 {RPCResult::Type::NUM, "classicalAuthHeight",
-                 "The height of the last block in which the owner or the operator lattice key was set or removed "
-                 "without a lattice key of the masternode signing for it (-1: never)"},
+                 "The height of the last block in which the owner key or an operator key of the masternode was "
+                 "set or removed without a lattice key of the masternode signing for it (-1: never)"},
                 {RPCResult::Type::BOOL, "quorumExcluded", /*optional=*/true,
                  "Present and true from the selection height on while the masternode lacks a lattice key: it is "
                  "selected for no new quorum"},
@@ -194,7 +196,7 @@ static RPCResult PqKeyEntriesHelp(bool optional)
     {
         {RPCResult::Type::OBJ, "", "",
         {
-            {RPCResult::Type::STR, "role", "owner, voting or operator"},
+            {RPCResult::Type::STR, "role", "owner, voting, operator or operatorBls24"},
             {RPCResult::Type::STR_HEX, "keyId", /*optional=*/true, "Identifier of the key"},
             {RPCResult::Type::STR_HEX, "publicKey", /*optional=*/true, "The key"},
         }},

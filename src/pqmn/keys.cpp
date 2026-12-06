@@ -66,6 +66,8 @@ std::string_view RoleName(Role role)
         return "voting";
     case Role::OPERATOR:
         return "operator";
+    case Role::BLS24_OPERATOR:
+        return "operatorBls24";
     }
     return "unknown";
 }
@@ -75,6 +77,7 @@ std::optional<Role> RoleFromName(std::string_view name)
     if (name == "owner") return Role::OWNER;
     if (name == "voting") return Role::VOTING;
     if (name == "operator") return Role::OPERATOR;
+    if (name == "operatorBls24") return Role::BLS24_OPERATOR;
     return std::nullopt;
 }
 
@@ -87,17 +90,30 @@ Span<const uint8_t> RoleContext(Role role)
         return TextBytes(CONTEXT_VOTING);
     case Role::OPERATOR:
         return TextBytes(CONTEXT_OPERATOR);
+    case Role::BLS24_OPERATOR:
+        break;
     }
     return {};
 }
 
-uint256 KeyId(MlDsa algorithm, Span<const uint8_t> pubkey)
+namespace {
+uint256 KeyIdForAlgorithm(uint8_t algorithm_id, Span<const uint8_t> pubkey)
 {
     HashWriter hw{};
-    hw << static_cast<uint8_t>(algorithm);
+    hw << algorithm_id;
     WriteCompactSize(hw, pubkey.size());
     hw.write(AsBytes(pubkey));
     return hw.GetHash();
+}
+} // namespace
+
+uint256 KeyId(MlDsa algorithm, Span<const uint8_t> pubkey) { return KeyIdForAlgorithm(static_cast<uint8_t>(algorithm), pubkey); }
+
+std::optional<uint256> KeyId(Role role, Span<const uint8_t> pubkey)
+{
+    if (role == Role::BLS24_OPERATOR) return KeyIdForAlgorithm(BLS24_ALGORITHM_ID, pubkey);
+    if (const auto algorithm{RoleAlgorithm(role)}) return KeyId(*algorithm, pubkey);
+    return std::nullopt;
 }
 
 uint256 ChainId(const Consensus::Params& params)
@@ -188,7 +204,9 @@ bool CKeyEntry::IsWellFormed() const
 bool CKeyEntry::VerifyPop(const uint256& chain_id, Anchor anchor_type, const uint256& anchor) const
 {
     if (!IsWellFormed()) return false;
-    return Verify(GetRole(), pubKey, PopMessage(chain_id, GetRole(), anchor_type, anchor, GetKeyId()), pop);
+    const uint256 message{PopMessage(chain_id, GetRole(), anchor_type, anchor, GetKeyId())};
+    if (GetRole() == Role::BLS24_OPERATOR) return VerifyBls24OperatorKey(pubKey, pop, message);
+    return Verify(GetRole(), pubKey, message, pop);
 }
 
 bool AreKeyEntriesWellFormed(const std::vector<CKeyEntry>& keys)
@@ -245,6 +263,8 @@ const uint256& CMnState::KeyIdOf(Role role) const
         return votingKeyId;
     case Role::OPERATOR:
         return operatorKeyId;
+    case Role::BLS24_OPERATOR:
+        break;
     }
     return none;
 }
@@ -262,16 +282,23 @@ bool CMnState::SetKeyId(Role role, const uint256& key_id, int32_t height)
         operatorKeyId = key_id;
         operatorKeyHeight = height;
         return true;
+    case Role::BLS24_OPERATOR:
+        break;
     }
     return false;
+}
+
+uint256 CMnState::Bls24OperatorKeyId() const
+{
+    return HasBls24OperatorKey() ? KeyIdForAlgorithm(BLS24_ALGORITHM_ID, bls24OperatorKey) : uint256{};
 }
 
 std::string CMnState::ToString() const
 {
     return strprintf("pq(ownerKeyId=%s, votingKeyId=%s, operatorKeyId=%s, withdrawalScript=%s, classicalAuthHeight=%d, "
-                     "operatorKeyHeight=%d)",
+                     "operatorKeyHeight=%d, bls24OperatorKeyId=%s)",
                      ownerKeyId.ToString(), votingKeyId.ToString(), operatorKeyId.ToString(), HexStr(scriptLock),
-                     classicalAuthHeight, operatorKeyHeight);
+                     classicalAuthHeight, operatorKeyHeight, Bls24OperatorKeyId().ToString());
 }
 
 UniValue CMnState::ToJson() const
@@ -283,6 +310,7 @@ UniValue CMnState::ToJson() const
         obj.pushKV("operatorKeyId", operatorKeyId.ToString());
         obj.pushKV("operatorKeyHeight", operatorKeyHeight);
     }
+    if (HasBls24OperatorKey()) obj.pushKV("pubKeyOperatorBls24", HexStr(bls24OperatorKey));
     obj.pushKV("classicalAuthHeight", classicalAuthHeight);
     if (quorumExcluded) obj.pushKV("quorumExcluded", true);
     obj.pushKV("withdrawalAddressSet", IsLocked());
