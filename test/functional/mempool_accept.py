@@ -7,6 +7,7 @@
 from copy import deepcopy
 from decimal import Decimal
 import math
+import shutil
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.messages import (
@@ -451,6 +452,26 @@ class MempoolAcceptanceTest(BitcoinTestFramework):
             rawtxs=[known_tx.serialize().hex()],
         )
         assert_raises_rpc_error(-27, 'Transaction already in block chain', node.sendrawtransaction, known_tx.serialize().hex())
+
+        self.log.info('importmempool refuses them too, while loading mempool.dat at start-up does not')
+        import_tx = self.wallet.create_self_transfer()['tx']
+        import_tx.vout[0].scriptPubKey = key_to_p2pk_script(pubkey)
+        import_tx.rehash()
+        self.restart_node(0, extra_args=refusing_args + ['-allowcreatepubkeyoutputs=1'])
+        node.sendrawtransaction(import_tx.serialize().hex())
+        import_path = node.chain_path / 'import.dat'
+        shutil.copyfile(node.savemempool()['filename'], import_path)
+        self.restart_node(0, extra_args=refusing_args)
+        self.wait_until(lambda: node.getmempoolinfo()['loaded'])
+        assert import_tx.hash in node.getrawmempool()
+        self.restart_node(0, extra_args=refusing_args + ['-persistmempool=0'])
+        assert_equal(node.getrawmempool(), [])
+        with node.assert_debug_log(['0 succeeded, 0 failed, 0 expired, 0 already there, 0 waiting for initial broadcast, 1 refused']):
+            node.importmempool(import_path)
+        assert_equal(node.getrawmempool(), [])
+        self.restart_node(0, extra_args=refusing_args + ['-persistmempool=0', '-allowcreatepubkeyoutputs=1'])
+        node.importmempool(import_path)
+        assert_equal(node.getrawmempool(), [import_tx.hash])
 
 if __name__ == '__main__':
     MempoolAcceptanceTest().main()

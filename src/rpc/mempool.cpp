@@ -748,6 +748,7 @@ static RPCHelpMan importmempool()
     return RPCHelpMan{
         "importmempool",
         "Import a mempool.dat file and attempt to add its contents to the mempool.\n"
+        "Transactions that create P2PK or bare multisig outputs are not imported unless -allowcreatepubkeyoutputs=1.\n"
         "Warning: Importing untrusted files is dangerous, especially if metadata from the file is taken over.",
         {
             {"filepath", RPCArg::Type::STR, RPCArg::Optional::NO, "The mempool file"},
@@ -792,6 +793,7 @@ static RPCHelpMan importmempool()
                 .use_current_time = use_current_time.isNull() ? true : use_current_time.get_bool(),
                 .apply_fee_delta_priority = apply_fee_delta.isNull() ? false : apply_fee_delta.get_bool(),
                 .apply_unbroadcast_set = apply_unbroadcast.isNull() ? false : apply_unbroadcast.get_bool(),
+                .refuse = [&node](const CTransaction& tx) { return GetSubmitRefusal(node, tx).has_value(); },
             };
 
             if (!node::LoadMempool(mempool, load_path, chainstate, std::move(opts))) {
