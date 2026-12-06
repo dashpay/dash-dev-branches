@@ -28,10 +28,10 @@ namespace {
 
 struct ValidSignatures {
     std::vector<uint8_t> message;
-    shrincs::PubKey shrincs_pubkey;
+    shrincs::PubKey shrincs_pubkey{};
     std::vector<uint8_t> shrincs_stateful;
     std::vector<uint8_t> shrincs_stateless;
-    pqsig::SlhDsaPubKey slhdsa_pubkey;
+    pqsig::SlhDsaPubKey slhdsa_pubkey{};
     std::vector<uint8_t> slhdsa;
 };
 

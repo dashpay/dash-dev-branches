@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 
+from lint_ignore_dirs import SHARED_EXCLUDED_SUBTREES
+
 os.environ['LC_ALL'] = 'C'
 
 
@@ -93,6 +95,8 @@ def main():
 
     files_output = subprocess.check_output(['git', 'ls-files', '--'] + patterns, universal_newlines=True, encoding="utf8")
     files = [f.strip() for f in files_output.splitlines() if f.strip()]
+    # Vendored code is left as it is upstream
+    files = [f for f in files if not f.startswith(tuple(SHARED_EXCLUDED_SUBTREES))]
 
     always_enabled_regexp = '|'.join(ALWAYS_ENABLED_WARNINGS)
     suppressed_regexp = '|'.join(SUPPRESSED_WARNINGS)
