@@ -42,8 +42,7 @@ struct RetirementView final : instantsend::ForgetView {
     std::optional<int> chainlocked_height;
     //! The heights of the cycle blocks of the active chain from `retirement_height - grace` on, by hash
     Uint256HashMap<int> cycles;
-    //! (LockBinds reads nPQRetirementGrace alone)
-    Consensus::Params params;
+    int retirement_grace{0};
     uint256 signing_state;
 
     bool Forgotten(const instantsend::InstantSendLock& lock) const override
@@ -53,7 +52,7 @@ struct RetirementView final : instantsend::ForgetView {
     bool BindsNext(const instantsend::InstantSendLock& lock) const override
     {
         const auto it{cycles.find(lock.cycleHash)};
-        return LockBinds(state, lock.epoch, it != cycles.end() ? std::optional{it->second} : std::nullopt, params);
+        return LockBinds(state, lock.epoch, it != cycles.end() ? std::optional{it->second} : std::nullopt, retirement_grace);
     }
     bool EpochForgotten(uint32_t epoch) const override
     {
@@ -123,7 +122,7 @@ std::unique_ptr<const instantsend::ForgetView> RetirementLockRule::MakeView(cons
 {
     AssertLockHeld(::cs_main);
     auto view{std::make_unique<RetirementView>()};
-    view->params.nPQRetirementGrace = Chainman().GetConsensus().nPQRetirementGrace;
+    view->retirement_grace = Chainman().GetConsensus().nPQRetirementGrace;
     if (tip == nullptr) return view;
     try {
         view->state = GetPQRetirementState(tip, Chainman());
@@ -139,17 +138,22 @@ std::unique_ptr<const instantsend::ForgetView> RetirementLockRule::MakeView(cons
         view->chainlocked_height = best_chainlocked->nHeight;
     }
     const int dkg_interval{DkgInterval()};
-    const int first_cycle{std::max(0, *view->state.retirement_height - view->params.nPQRetirementGrace)};
+    const int first_cycle{std::max(0, *view->state.retirement_height - view->retirement_grace)};
     for (int h{(first_cycle + dkg_interval - 1) / dkg_interval * dkg_interval}; h <= tip->nHeight; h += dkg_interval) {
         view->cycles.emplace(tip->GetAncestor(h)->GetBlockHash(), h);
     }
     // What a masternode may sign changes with every block until the quorums of the newer cycles
-    // hold the rotation, two cycles past the retirement; then only with the ChainLock over it
+    // hold the rotation, two cycles past the retirement; then with the ChainLock over it, and once
+    // a cycle, for a quorum that formed only in a later one
     const bool chainlock_covers_retirement{LockForgotten(view->state, instantsend::EPOCH_DEVELOP, view->chainlocked_height)};
     const bool settled{tip->nHeight >= *view->state.retirement_height + 2 * dkg_interval};
     HashWriter hw{};
     hw << view->state.ecdsa_retired << chainlock_covers_retirement << settled;
-    if (!settled) hw << tip->GetBlockHash();
+    if (settled) {
+        hw << tip->nHeight / dkg_interval;
+    } else {
+        hw << tip->GetBlockHash();
+    }
     view->signing_state = hw.GetHash();
     return view;
 }

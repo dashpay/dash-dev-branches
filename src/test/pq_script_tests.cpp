@@ -1424,7 +1424,7 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
         for (const uint32_t epoch : {instantsend::EPOCH_DEVELOP, instantsend::EPOCH_ECDSA_RETIREMENT, instantsend::EventEpoch(5)}) {
             for (int height{-1}; height < static_cast<int>(chain.size()); ++height) {
                 const std::optional<int> at{height < 0 ? std::nullopt : std::optional{height}};
-                verdicts << pqsig::LockBinds(state, epoch, at, active) << pqsig::LockForgotten(state, epoch, at);
+                verdicts << pqsig::LockBinds(state, epoch, at, active.nPQRetirementGrace) << pqsig::LockForgotten(state, epoch, at);
             }
         }
     }
@@ -1623,7 +1623,7 @@ BOOST_AUTO_TEST_CASE(which_locks_bind_once_ecdsa_is_retired)
         }
         state.ecdsa_retired = row.retired;
         const auto at{[](int height) { return height < 0 ? std::nullopt : std::optional{height}; }};
-        BOOST_CHECK_EQUAL(pqsig::LockBinds(state, row.epoch, at(row.cycle), params), row.binds);
+        BOOST_CHECK_EQUAL(pqsig::LockBinds(state, row.epoch, at(row.cycle), params.nPQRetirementGrace), row.binds);
         BOOST_CHECK_EQUAL(pqsig::LockForgotten(state, row.epoch, at(row.chainlocked)), row.forgotten);
         if (!row.forgotten) continue;
         // A forgotten lock binds no block that a chain extending the ChainLock adds: ECDSA is
@@ -1631,7 +1631,7 @@ BOOST_AUTO_TEST_CASE(which_locks_bind_once_ecdsa_is_retired)
         pqsig::RetirementState later{state};
         later.ecdsa_retired = true;
         for (int cycle{-1}; cycle < 60; ++cycle) {
-            BOOST_CHECK(!pqsig::LockBinds(later, row.epoch, at(cycle), params));
+            BOOST_CHECK(!pqsig::LockBinds(later, row.epoch, at(cycle), params.nPQRetirementGrace));
         }
     }
 }

@@ -91,7 +91,7 @@ bool MasternodePayoutsAllowed(const RetirementState& state, int height, const Co
  * period, and its masternodes lock no transaction that the retirement makes invalid. Another rule
  * may ask more of a lock of its own epochs.
  */
-bool LockBinds(const RetirementState& state, uint32_t epoch, std::optional<int> cycle_height, const Consensus::Params& params);
+bool LockBinds(const RetirementState& state, uint32_t epoch, std::optional<int> cycle_height, int retirement_grace);
 
 /**
  * Whether a lock of an epoch is forgotten where `state` is the tip's and the best ChainLock in the

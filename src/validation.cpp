@@ -1764,7 +1764,7 @@ static bool ISLockBindsUnder(const instantsend::InstantSendLock& islock, const C
     if (!state.ecdsa_retired) return true;
     const CBlockIndex* const cycle{chainman.m_blockman.LookupBlockIndex(islock.cycleHash)};
     const bool in_chain{cycle != nullptr && pindexPrev->GetAncestor(cycle->nHeight) == cycle};
-    return pqsig::LockBinds(state, islock.epoch, in_chain ? std::optional{cycle->nHeight} : std::nullopt, chainman.GetConsensus());
+    return pqsig::LockBinds(state, islock.epoch, in_chain ? std::optional{cycle->nHeight} : std::nullopt, chainman.GetConsensus().nPQRetirementGrace);
 }
 
 PQOutputsState GetPQOutputsState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)

@@ -114,33 +114,34 @@ class PQRetiredLocksTest(DashTestFramework):
         return pay, other_hex
 
     def race(self, coin):
-        """Two spends of one coin, each sent to another masternode at the same moment"""
-        first, second = self.mninfo[0].get_node(self), self.mninfo[-1].get_node(self)
+        """Two spends of one coin sent at the same moment, the first to three masternodes and the
+        second to the fourth: the winner and the loser"""
+        masternodes = [mn.get_node(self) for mn in self.mninfo]
         spends = [tx_from_hex(self.spend_again(coin)), tx_from_hex(self.spend_again(coin, fee=Decimal("0.0002")))]
-        peers = [first.add_p2p_connection(P2PInterface()), second.add_p2p_connection(P2PInterface())]
-        for peer, spend in zip(peers, spends):
-            peer.send_message(msg_tx(spend))
+        # (the nodes that are no masternode have the first already: the race is the masternodes')
+        for n in self.others():
+            if n not in masternodes:
+                n.sendrawtransaction(spends[0].serialize().hex())
+        peers = [n.add_p2p_connection(P2PInterface()) for n in masternodes]
+        for i, peer in enumerate(peers):
+            peer.send_message(msg_tx(spends[1 if i == len(peers) - 1 else 0]))
         for peer in peers:
             peer.sync_with_ping()
-        first.disconnect_p2ps()
-        second.disconnect_p2ps()
+        for n in masternodes:
+            n.disconnect_p2ps()
         return [spend.rehash() for spend in spends]
 
-    def at_most_one_locked(self, pair):
-        """No node holds locks for both spends of a coin, and the nodes that hold one hold the same"""
-        # (first the time a lock takes: three of the four masternodes must vote for one spend, so
-        # votes split two and two lock neither)
-        try:
-            self.wait_until(lambda: any(self.has_lock(n, txid) for n in self.others() for txid in pair), timeout=15)
-        except AssertionError:
-            self.log.debug(f"neither of {pair} is locked")
+    def loser_never_locked(self, pair):
+        """No node holds a lock for the spend fewer masternodes saw first, of whichever epoch"""
+        assert not any(self.has_lock(n, pair[1]) for n in self.others())
 
-        def settled():
-            held = [tuple(self.has_lock(n, txid) for txid in pair) for n in self.others()]
-            assert all(not (a and b) for a, b in held), held
-            locked = {h for h in held if any(h)}
-            return len(locked) <= 1
-        self.wait_until(settled, timeout=60)
+    def one_locked(self, pair):
+        """The spend most masternodes saw first is locked on every node, the other on none"""
+        self.wait_until(lambda: all(self.has_lock(n, pair[0]) for n in self.others()), timeout=60)
+        self.loser_never_locked(pair)
+        # (and no miner takes it: the lock of a transaction in a ChainLocked block is put aside)
+        self.wait_until(lambda: pair[0] in self.nodes[0].getrawmempool())
+        self.nodes[0].prioritisetransaction(pair[0], -COIN)
 
     def refused_for_a_lock(self, tx_hex, n=None):
         """A block that spends what a lock names for another transaction is refused for the lock"""
@@ -221,15 +222,15 @@ class PQRetiredLocksTest(DashTestFramework):
         late_lock = node.getislocks([late_paid])[0]["hex"]
         assert not self.has_lock(late, late_paid)
 
-        self.log.info("Two spends of one coin, sent to two masternodes as the tripwire proof comes: at most one is locked, and the same everywhere")
+        self.log.info("Two spends of one coin, sent to different masternodes as the tripwire proof comes: the one most saw first is locked everywhere, the other nowhere")
         early_pair = self.race(coins[4])
         self.spend_tripwire()
+        self.one_locked(early_pair)
         self.mine()
         retirement = node.getpqinfo()["retirement_height"]
         assert_equal(retirement, node.getblockcount() + GRACE)
         for txid in (kept_out, swept, late_paid, ecdsa_only):
             assert self.cycle_height(txid) < retirement - GRACE
-        self.at_most_one_locked(early_pair)
 
         self.log.info("With the retirement foreseen, masternodes lock nothing on top of a lock that will bind nothing")
         spent = node.getrawtransaction(swept, True)["vout"][0]
@@ -242,11 +243,9 @@ class PQRetiredLocksTest(DashTestFramework):
         self.mine_cycle_quorum()
         assert_greater_than(retirement - 2, node.getblockcount())
         late_pair = self.race(coins[5])
-        self.at_most_one_locked(late_pair)
-        locked = [txid for txid in late_pair if self.has_lock(node, txid)]
-        if locked:
-            assert_equal(self.epoch_of(node, locked[0]), RETIREMENT_EPOCH)
-            assert self.cycle_height(locked[0]) >= retirement - GRACE
+        self.one_locked(late_pair)
+        assert_equal(self.epoch_of(node, late_pair[0]), RETIREMENT_EPOCH)
+        assert self.cycle_height(late_pair[0]) >= retirement - GRACE
 
         self.log.info("Below the retirement height every lock binds: a block that spends the coin of an older one otherwise is refused")
         self.mine(retirement - 2 - node.getblockcount())
@@ -331,9 +330,7 @@ class PQRetiredLocksTest(DashTestFramework):
             assert_equal(restarted.getrawtransaction(txid, True)["instantlock"], True)
         assert not self.has_lock(restarted, ecdsa_only)
         for pair in (early_pair, late_pair):
-            self.at_most_one_locked(pair)
-        # (the races locked something: they would pass without signing at all otherwise)
-        assert any(self.has_lock(node, txid) for txid in early_pair + late_pair)
+            self.loser_never_locked(pair)
 
         self.log.info("A node that holds a payment's older lock takes its newer lock beside it as it comes, before any ChainLock over the retirement")
         for height in range(late.getblockcount() + 1, node.getblockcount() + 1):
