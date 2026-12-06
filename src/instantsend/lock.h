@@ -62,11 +62,6 @@ struct InstantSendLock {
     {
         return Consensus::IsBls24LLMQ(type) ? BLS24_VERSION : CURRENT_VERSION;
     }
-    //! Version 1, or version 3 on a network with BLS24-509
-    [[nodiscard]] bool HasKnownVersion() const
-    {
-        return nVersion == CURRENT_VERSION || GetBLSScheme() == BLSScheme::Bls24;
-    }
 
     uint256 GetRequestId() const;
     bool TriviallyValid() const;

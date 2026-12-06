@@ -829,7 +829,7 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_3)
     BOOST_CHECK(std::equal(v3_bytes.begin() + 1, v3_bytes.begin() + without_sig, v1_bytes.begin() + 1));
     const auto read{Read<InstantSendLock>(v3_bytes)};
     BOOST_CHECK(read.sig.Get() == sig);
-    BOOST_CHECK(read.HasKnownVersion());
+    BOOST_CHECK(read.GetBLSScheme() == BLSScheme::Bls24);
     // The request a lock is signed for does not depend on its version
     BOOST_CHECK(Read<InstantSendLock>(v1_bytes).GetRequestId() == lock.GetRequestId());
 
@@ -847,9 +847,10 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_3)
     bad[0] = 3;
     BOOST_CHECK(!Reads<InstantSendLock>(bad));
 
-    // On a network without the curve version 3 is a version that is not known
+    // On a network without the curve version 3 is read with a signature of BLS12-381, as any version always was
     bls24::SetEnabled(false);
-    BOOST_CHECK(!lock.HasKnownVersion());
+    BOOST_CHECK(lock.GetBLSScheme() == BLSScheme::Basic);
+    BOOST_CHECK(!Reads<InstantSendLock>(v3_bytes));
     bls24::SetEnabled(true);
 
     // Which quorums sign locks, and which locks a node takes, around a switch at height 1000: the curve of the
