@@ -60,7 +60,7 @@ class PQDowngradeTest(BitcoinTestFramework):
         self.tripwire_key = ECKey()
         self.tripwire_key.generate()
         self.pq_args = [
-            f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
+            f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
             f"-pqretirementgrace={GRACE}",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
         ]

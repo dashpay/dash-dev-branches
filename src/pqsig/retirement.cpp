@@ -71,9 +71,9 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
     RetirementState state;
     if (pindexPrev == nullptr) return state;
 
-    state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ, versionbitscache);
+    state.pq_active = DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQAI2, versionbitscache);
     if (!state.pq_active) return state;
-    const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ)};
+    const int pq_height{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQAI2)};
 
     for (const CBlockIndex* marked : tripwire_blocks) {
         // A proof counts only in a block for which post-quantum outputs are active
@@ -82,18 +82,10 @@ RetirementState GetRetirementState(const CBlockIndex* pindexPrev, const Consensu
         if (!state.tripwire_height || marked->nHeight < *state.tripwire_height) state.tripwire_height = marked->nHeight;
     }
 
-    if (DeploymentActiveAfter(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN, versionbitscache)) {
-        const int since{versionbitscache.StateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN)};
-        state.lockdown_height = std::max(since, pq_height);
-    }
-    state.retirement_foreseen = state.tripwire_height.has_value() || state.lockdown_height.has_value() ||
-                                versionbitscache.State(pindexPrev, params, Consensus::DEPLOYMENT_PQ_LOCKDOWN) == ThresholdState::LOCKED_IN;
-
-    std::optional<int> start{state.tripwire_height};
-    if (state.lockdown_height && (!start || *state.lockdown_height < *start)) start = state.lockdown_height;
-    if (start) {
+    state.retirement_foreseen = state.tripwire_height.has_value();
+    if (state.tripwire_height) {
         assert(params.nPQRetirementGrace >= 1);
-        state.retirement_height = *start + params.nPQRetirementGrace;
+        state.retirement_height = *state.tripwire_height + params.nPQRetirementGrace;
         state.ecdsa_retired = pindexPrev->nHeight + 1 >= *state.retirement_height;
     }
     return state;
@@ -115,8 +107,8 @@ uint256 TripwireMarkParamsHash(const Consensus::Params& params)
 {
     HashWriter hasher{};
     hasher << std::string{"DashPQ/tripwire marks"} << PQ_RULES_REVISION << Span{TripwirePubKeyFor(params)};
-    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
-        const Consensus::BIP9Deployment& deployment{params.vDeployments[pos]};
+    {
+        const Consensus::BIP9Deployment& deployment{params.vDeployments[Consensus::DEPLOYMENT_PQAI2]};
         hasher << deployment.bit << deployment.nStartTime << deployment.nTimeout << deployment.min_activation_height
                << deployment.nWindowSize << deployment.nThresholdStart << deployment.nThresholdMin
                << deployment.nFalloffCoeff << deployment.useEHF;
@@ -163,10 +155,5 @@ static std::atomic<bool> g_tracks_tripwire{true};
 
 bool TracksTripwire() { return g_tracks_tripwire; }
 void SetTracksTripwire(bool tracks) { g_tracks_tripwire = tracks; }
-
-static std::atomic<bool> g_lockdown_signal{false};
-
-bool GetLockdownSignal() { return g_lockdown_signal; }
-void SetLockdownSignal(bool signal) { g_lockdown_signal = signal; }
 
 } // namespace pqsig

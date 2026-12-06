@@ -223,7 +223,6 @@ public:
      * PQOptions holds the post-quantum output settings a devnet or regtest can override.
      */
     struct PQOptions {
-        std::unordered_map<Consensus::DeploymentPos, VersionBitsParameters> version_bits_parameters{};
         std::optional<int> retirement_grace{};
         std::optional<int> masternode_payout_height{};
         std::optional<bool> masternode_payouts_with_retirement{};

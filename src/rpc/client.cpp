@@ -278,7 +278,6 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "keypoolrefill", 0, "newsize" },
     { "pqkeypoolrefill", 1, "count" },
     { "pqgetwalletinfo", 0, "verbose" },
-    { "setpqlockdownsignal", 0, "signal" },
     { "getrawmempool", 0, "verbose" },
     { "getrawmempool", 1, "mempool_sequence" },
     { "estimatesmartfee", 0, "conf_target" },

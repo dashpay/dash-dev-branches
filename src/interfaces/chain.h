@@ -316,7 +316,7 @@ public:
     struct PQState {
         //! Post-quantum outputs are active.
         bool active{false};
-        //! A tripwire proof or a miner lockdown has started the retirement of ECDSA.
+        //! A tripwire proof has started the retirement of ECDSA.
         bool retirement_scheduled{false};
         //! Spends that rest on ECDSA signatures alone are invalid.
         bool ecdsa_retired{false};

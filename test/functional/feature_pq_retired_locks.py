@@ -37,7 +37,7 @@ class PQRetiredLocksTest(DashTestFramework):
         self.tripwire_key = ECKey()
         self.tripwire_key.generate()
         pq_args = [
-            "-pqvbparams=pq:0:9999999999:0:10:8",
+            "-vbparams=pqai2:0:9999999999:0:10:8:8:5:0",
             f"-pqretirementgrace={GRACE}",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
             "-whitelist=127.0.0.1",

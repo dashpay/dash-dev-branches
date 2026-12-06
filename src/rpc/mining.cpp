@@ -871,9 +871,7 @@ static RPCHelpMan getblocktemplate()
     static CBlockIndex* pindexPrev;
     static int64_t time_start;
     static std::unique_ptr<CBlockTemplate> pblocktemplate;
-    // The template's version carries the lockdown bit only for a miner who asked
-    static bool lockdown_signal;
-    if (!pindexPrev || pindexPrev->GetBlockHash() != tip || lockdown_signal != pqsig::GetLockdownSignal() ||
+    if (!pindexPrev || pindexPrev->GetBlockHash() != tip ||
         (miner.getTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - time_start > 5))
     {
         // Clear pindexPrev so future calls make a new block, despite any failures from here on
@@ -894,7 +892,6 @@ static RPCHelpMan getblocktemplate()
 
         // Need to update only after we know createNewBlock succeeded
         pindexPrev = pindexPrevNew;
-        lockdown_signal = pqsig::GetLockdownSignal();
     }
     CHECK_NONFATAL(pindexPrev);
     CBlock* pblock = &pblocktemplate->block; // pointer for convenience
@@ -955,13 +952,6 @@ static RPCHelpMan getblocktemplate()
     for (int j = 0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
         Consensus::DeploymentPos pos = Consensus::DeploymentPos(j);
         ThresholdState state = chainman.m_versionbitscache.State(pindexPrev, consensusParams, pos);
-        if (pos == Consensus::DEPLOYMENT_PQ_LOCKDOWN && state == ThresholdState::STARTED && !pqsig::GetLockdownSignal()) {
-            // Signalling for the miner lockdown retires ECDSA-only spending. That is a decision
-            // and not a sign of readiness, so the bit is not offered to a miner who has not
-            // asked for it: software that sets every available bit would signal by accident.
-            pblock->nVersion &= ~chainman.m_versionbitscache.Mask(consensusParams, pos);
-            continue;
-        }
         switch (state) {
             case ThresholdState::DEFINED:
             case ThresholdState::FAILED:

@@ -844,7 +844,6 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-blockmaxsize=<n>", strprintf("Set maximum block size in bytes (default: %d)", DEFAULT_BLOCK_MAX_SIZE), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockmintxfee=<amt>", strprintf("Set lowest fee rate (in %s/kB) for transactions to be included in block creation. (default: %s)", CURRENCY_UNIT, FormatMoney(DEFAULT_BLOCK_MIN_TX_FEE)), ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-pqtestuntracked", "Do not record which blocks hold a post-quantum tripwire proof, as a version without that code does not (regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::DEBUG_TEST);
-    argsman.AddArg("-pqlockdownsignal", "Signal for the miner lockdown, which retires ECDSA-only spending, in blocks this node creates (default: 0). See setpqlockdownsignal.", ArgsManager::ALLOW_ANY, OptionsCategory::BLOCK_CREATION);
     argsman.AddArg("-blockversion=<n>", "Override block version to test forking scenarios", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::BLOCK_CREATION);
 
     argsman.AddArg("-rest", strprintf("Accept public REST requests (default: %u)", DEFAULT_REST_ENABLE), ArgsManager::ALLOW_ANY, OptionsCategory::RPC);
@@ -1533,7 +1532,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     ValidationCacheSizes validation_cache_sizes{};
     ApplyArgsManOptions(args, validation_cache_sizes);
-    pqsig::SetLockdownSignal(args.GetBoolArg("-pqlockdownsignal", false));
+    // The post-quantum chain parameters that a test or a rehearsal on a devnet sets; a network
+    // that others use takes them from its chain parameters alone
+    if (chainparams.GetChainType() != ChainType::REGTEST && chainparams.GetChainType() != ChainType::DEVNET) {
+        for (const char* arg : {"-pqretirementgrace", "-pqtesttripwirekey", "-pqmnpayoutheight", "-pqmnpayoutswithretirement"}) {
+            if (args.IsArgSet(arg)) return InitError(Untranslated(strprintf("%s is for devnet and regtest only", arg)));
+        }
+    }
     if (args.GetBoolArg("-pqtestuntracked", false)) {
         if (chainparams.GetChainType() != ChainType::REGTEST) {
             return InitError(Untranslated("-pqtestuntracked is for regtest only"));

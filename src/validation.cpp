@@ -3668,7 +3668,7 @@ bool ChainstateManager::DropStalePQTripwireMarks(bilingual_str& error)
     // ones it says nothing.
     static const std::string DB_PQ_MARK_PARAMS{"pqtripwiremarkparams"};
     const uint256 mark_params{pqsig::TripwireMarkParamsHash(GetConsensus())};
-    const bool scheduled{GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE};
+    const bool scheduled{GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE};
     uint256 stored_mark_params;
     if (m_blockman.m_block_tree_db->Read(DB_PQ_MARK_PARAMS, stored_mark_params)) {
         if (stored_mark_params == mark_params) return true;
@@ -3705,8 +3705,8 @@ bool ChainstateManager::DisconnectPQUntrackedBlocks(bilingual_str& error)
     const Consensus::Params& consensus{GetConsensus()};
     for (Chainstate* chainstate : GetAll()) {
         const CBlockIndex* const tip{chainstate->m_chain.Tip()};
-        if (tip == nullptr || !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_PQ)) continue;
-        const int pq_height{VersionBitsCacheFor(tip).StateSinceHeight(tip, consensus, Consensus::DEPLOYMENT_PQ)};
+        if (tip == nullptr || !DeploymentActiveAfter(tip, *this, Consensus::DEPLOYMENT_PQAI2)) continue;
+        const int pq_height{VersionBitsCacheFor(tip).StateSinceHeight(tip, consensus, Consensus::DEPLOYMENT_PQAI2)};
         int first{std::max(pq_height, 1)};
         while (first <= tip->nHeight && (chainstate->m_chain[first]->nStatus & BLOCK_PQ_CHECKED)) ++first;
         if (first > tip->nHeight) continue;
@@ -6589,18 +6589,6 @@ bool ChainstateManager::ActivateSnapshot(
         return false;
     }
 
-    {
-        // The retirement of ECDSA follows from marks that are made when blocks are connected.
-        // A snapshot does not carry them, so a chain state built from one would not know of a
-        // tripwire proof below its base.
-        LOCK(::cs_main);
-        const CBlockIndex* base{m_blockman.LookupBlockIndex(base_blockhash)};
-        if (base && GetPQRetirementState(base, *this).pq_active) {
-            LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
-            return false;
-        }
-    }
-
     int64_t current_coinsdb_cache_size{0};
     int64_t current_coinstip_cache_size{0};
 
@@ -7011,6 +6999,18 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
         if (!evo::DryRunEvoSnapshot(*evo_snapshot, *this, snapshot_chainstate.m_special_tx, snapshot_start_block,
                                     evo_error)) {
             LogPrintf("[snapshot] %s\n", evo_error.empty() ? "evo snapshot dry run failed" : evo_error);
+            return false;
+        }
+    }
+
+    {
+        // The retirement of ECDSA follows from marks that are made when blocks are connected.
+        // A snapshot does not carry them, so a chain state built from one would not know of a
+        // tripwire proof below its base. (Asked once the deployment state at the base can be
+        // read from the seeded section.)
+        LOCK(::cs_main);
+        if (GetPQRetirementState(snapshot_start_block, *this).pq_active) {
+            LogPrintf("[snapshot] refusing a snapshot of a chain on which post-quantum outputs are active: it does not carry the state of the post-quantum tripwire\n");
             return false;
         }
     }

@@ -232,10 +232,13 @@ BOOST_FIXTURE_TEST_SUITE(pq_script_tests, PQOutputsKnownSetup)
 BOOST_AUTO_TEST_CASE(unknown_without_a_schedule)
 {
     // On a chain whose rules do not schedule post-quantum outputs, the script is one of the many
-    // that mean nothing and the address is not one: mainnet, testnet and regtest as they are.
+    // that mean nothing and the address is not one: mainnet and testnet as they are. (Regtest
+    // can activate pqai2, and knows them.)
     const CScript spk{pqsig::ScriptForMerkleRoot(uint256::ONE)};
     const std::string address{EncodeDestination(PQMerkleRoot{uint256::ONE})};
-    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+    SelectParams(ChainType::REGTEST);
+    BOOST_CHECK(ArePQOutputsKnown());
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET}) {
         SelectParams(chain);
         BOOST_CHECK(!ArePQOutputsKnown());
         std::vector<valtype> solutions;
@@ -300,18 +303,12 @@ BOOST_AUTO_TEST_CASE(tripwire_key_derivation)
         const auto params = CreateChainParams(*m_node.args, chain);
         BOOST_CHECK(params->GetConsensus().pqTestTripwirePubKey.empty());
         BOOST_CHECK(pqsig::TripwirePubKeyFor(params->GetConsensus()) == key);
-        BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
-        BOOST_CHECK(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE);
-        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].bit, 18);
-        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].bit, 19);
+        // The outputs come with pqai2, which regtest can activate and the other networks cannot
+        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE, chain != ChainType::REGTEST);
+        BOOST_CHECK_EQUAL(params->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].bit, 17);
         BOOST_CHECK(params->GetConsensus().PQMasternodePayoutHeight == std::numeric_limits<int>::max());
         // Where Dash Platform runs, a retirement does not open post-quantum payouts by itself
         BOOST_CHECK_EQUAL(params->GetConsensus().fPQMasternodePayoutsWithRetirement, chain == ChainType::REGTEST);
-        // While the deployments are not scheduled, their bits are as unknown to the check of
-        // EHF signals as any bit that no deployment has
-        BOOST_CHECK(params->IsValidMNActivation(18, /*timePast=*/1700000000));
-        BOOST_CHECK(params->IsValidMNActivation(19, /*timePast=*/1700000000));
-        BOOST_CHECK(params->IsValidMNActivation(20, /*timePast=*/1700000000));
         BOOST_CHECK_GE(params->GetConsensus().nPQRetirementGrace, 1);
     }
     // A devnet opens them with a retirement unless it is told not to
@@ -380,8 +377,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
         return pqsig::TripwireMarkParamsHash(other) != hash;
     }};
     BOOST_CHECK(changed([](Consensus::Params& p) { p.pqTestTripwirePubKey = ToByteVector(MakeEcdsaKey(3).GetPubKey()); }));
-    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQ, Consensus::DEPLOYMENT_PQ_LOCKDOWN}) {
-        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nStartTime = 0; }));
+    for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQAI2}) {
+        BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nStartTime += 1; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nTimeout = 1; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].min_activation_height += 1; }));
         BOOST_CHECK(changed([pos](Consensus::Params& p) { p.vDeployments[pos].nWindowSize += 1; }));
@@ -403,11 +400,16 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 6);
-    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "92e81c748f3f3c6d0f0c88c0f2cd9e728d16bbec2acf627cdd180218eeaf21c8");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 7);
+    BOOST_CHECK_EQUAL(pqsig::TripwireMarkParamsHash(main_params->GetConsensus()).ToString(), "70d5cb4f605cf06283a04eca45201b972befa7e96059db467c012d1112e9d307");
 }
 
-BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, TestChain100Setup)
+//! A regtest chain on which pqai2 can never activate, as on mainnet and testnet today
+struct UnscheduledChain100Setup : TestChain100Setup {
+    UnscheduledChain100Setup() : TestChain100Setup{ChainType::REGTEST, {"-vbparams=pqai2:-2:0"}} {}
+};
+
+BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, UnscheduledChain100Setup)
 {
     // Where the outputs are not scheduled, the block index is what a version without this code
     // writes: no entry carries a bit of ours, and nothing is stored next to the entries
@@ -1213,6 +1215,7 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {4, "f1dc4b674c812314ff9b93ba5b134f23d3fc541e9802f43884bd17e4268a4458"},
     {5, "a7f7182feed82a3c83fa164adc2777a9cb77e3bc530e518b8c13c6ada8c3984a"},
     {6, "814658feae6c77b3556aca07ce8d5e032f61c07040c571494c0eb4f900aaffbb"},
+    {7, "b1bc46e23287150d29e0dd01f8ebd012540b9cf2290bd97d27ebfd03b74eda5d"},
 };
 // END PQ_RULES_DIGESTS
 
@@ -1220,19 +1223,17 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
 {
     HashWriter verdicts{};
     const auto note_state{[&](const pqsig::RetirementState& state) {
-        verdicts << state.pq_active << state.tripwire_height.value_or(-1) << state.lockdown_height.value_or(-1)
+        verdicts << state.pq_active << state.tripwire_height.value_or(-1)
                  << state.retirement_height.value_or(-1) << state.ecdsa_retired << state.retirement_foreseen;
     }};
 
     // The state of each block of a chain: with nothing scheduled, with post-quantum outputs
-    // active, with a proof of the tripwire in one block and in two, with one in a block of
-    // another branch, and with the lockdown active
+    // active, with a proof of the tripwire in one block and in two, and with one in a block of
+    // another branch
     const Consensus::Params regtest{CreateChainParams(*m_node.args, ChainType::REGTEST)->GetConsensus()};
     Consensus::Params active{regtest};
-    active.vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+    active.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
     active.nPQRetirementGrace = 4;
-    Consensus::Params locked_down{active};
-    locked_down.vDeployments[Consensus::DEPLOYMENT_PQ_LOCKDOWN].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
 
     std::vector<CBlockIndex> chain(14);
     for (size_t i = 0; i < chain.size(); ++i) {
@@ -1269,8 +1270,6 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     walk(active, {&chain[6]});
     walk(active, {&chain[9], &chain[6]});
     walk(active, {&other_branch});
-    walk(locked_down, {});
-    walk(locked_down, {&chain[1]});
     // Among them: nothing active, active with no retirement in sight, a grace period, and ECDSA retired
     const auto have{[&](bool pq_active, bool foreseen, bool retired) {
         return std::any_of(states.begin(), states.end(), [&](const pqsig::RetirementState& state) {

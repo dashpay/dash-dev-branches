@@ -21,7 +21,7 @@ from test_framework.util import assert_equal, assert_greater_than, assert_raises
 
 WINDOW = 10
 PQ_ARGS = [
-    f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
+    f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
     "-acceptnonstdtxn=0",
 ]
 
@@ -77,8 +77,9 @@ class PQOutputsTest(BitcoinTestFramework):
         assert_equal(info["ecdsa_retired"], False)
         assert_equal(info["tripwire"]["pubkey"], "02bc037283009246c426ddbaf5d310790b31e58da8e3af9a67f13c415249f9523d")
         assert_equal(info["tripwire"]["test_key"], False)
-        assert "pq" in node.getdeploymentinfo()["deployments"]
-        assert_equal(node.getdeploymentinfo()["pq_retirement"]["active"], False)
+        assert "pqai2" in node.getdeploymentinfo()["deployments"]
+        # What getdeploymentinfo says of the retirement it says once the outputs are active
+        assert "pq_retirement" not in node.getdeploymentinfo()
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.pqgetnewaddress)
 
         root = bytes(range(32))
@@ -131,10 +132,8 @@ class PQOutputsTest(BitcoinTestFramework):
             assert blocks <= 4 * WINDOW
         activation_height = node.getblockcount() + 1
         self.log.info(f"Active from height {activation_height}")
-        assert_equal(node.getdeploymentinfo()["deployments"]["pq"]["active"], True)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["active"], True)
         assert_equal(node.getdeploymentinfo()["pq_retirement"]["ecdsa_retired"], False)
-        # The lockdown deployment is not scheduled here, so it is not listed
-        assert "pq_lockdown" not in node.getdeploymentinfo()["deployments"]
         # The state can be asked for at any block
         before = node.getpqinfo(node.getblockhash(activation_height - 2))
         assert_equal(before["active"], False)
@@ -340,7 +339,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.connect_nodes(2, 0)
         self.sync_blocks()
         assert_equal(loose.getbestblockhash(), tip)
-        assert_equal(loose.getpqinfo(), node.getpqinfo() | {"lockdown_signal": False})
+        assert_equal(loose.getpqinfo(), node.getpqinfo())
 
 
 if __name__ == '__main__':

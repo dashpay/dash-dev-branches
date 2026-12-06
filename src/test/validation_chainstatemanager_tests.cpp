@@ -543,7 +543,7 @@ BOOST_FIXTURE_TEST_CASE(chainstatemanager_activate_snapshot, SnapshotTestSetup)
 struct PQSnapshotTestSetup : TestChain100Setup {
     PQSnapshotTestSetup() : TestChain100Setup{
                                 ChainType::REGTEST,
-                                {"-pqvbparams=pq:-1:9999999999:0:10:8"},
+                                {"-vbparams=pqai2:-1:9999999999:0:10:8:8:5:0"},
                                 /*coins_db_in_memory=*/false,
                                 /*block_tree_db_in_memory=*/false,
                                 /*dash_dbs_in_memory=*/false,

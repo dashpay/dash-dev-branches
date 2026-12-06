@@ -98,7 +98,7 @@ struct PQMeta {
 /** What the chain says about post-quantum outputs, as the wallet last heard it. */
 struct PQChainState {
     bool active{false};
-    //! A tripwire proof or a miner lockdown has started the retirement of ECDSA.
+    //! A tripwire proof has started the retirement of ECDSA.
     bool retirement_scheduled{false};
     //! The next block rejects spends that rest on ECDSA alone.
     bool ecdsa_retired{false};

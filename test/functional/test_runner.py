@@ -111,7 +111,7 @@ BASE_SCRIPTS = [
     'feature_protx_version.py',
     'feature_pq_outputs.py --descriptors',
     'feature_pq_retirement.py --descriptors',
-    'feature_pq_lockdown.py --descriptors',
+    'feature_pq_provider_txs.py --descriptors',
     'feature_pq_masternodes.py --descriptors',
     'feature_pq_instantsend.py --descriptors',
     'feature_pq_retired_locks.py --descriptors',

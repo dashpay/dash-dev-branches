@@ -40,7 +40,7 @@ class PQRetirementTest(BitcoinTestFramework):
         self.tripwire_key = ECKey()
         self.tripwire_key.generate()
         self.pq_args = [
-            f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
+            f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
             f"-pqretirementgrace={GRACE}",
             f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
         ]
@@ -159,7 +159,6 @@ class PQRetirementTest(BitcoinTestFramework):
         assert_equal(info["tripwire_height"], tripwire_height)
         assert_equal(info["retirement_height"], tripwire_height + GRACE)
         assert_equal(info["ecdsa_retired"], False)
-        assert "lockdown_height" not in info
         # From here they may, so that owners can move their payouts during the grace period
         # (feature_pq_instantsend.py has a masternode do it)
         assert_equal(info["masternode_payouts"], True)
@@ -508,7 +507,7 @@ class PQRetirementTest(BitcoinTestFramework):
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), rival_info["hash"])
         self.assert_same_state(self.nodes)
-        assert_equal(node.getpqinfo() | {"lockdown_signal": False}, rival_info)
+        assert_equal(node.getpqinfo(), rival_info)
         assert_equal(node.getpqinfo()["ecdsa_retired"], False)
         # Whatever came back into the mempools is valid on this chain: blocks can be made from it
         for miner in (node, legacy_node, fresh):

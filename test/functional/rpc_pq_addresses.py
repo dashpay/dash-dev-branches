@@ -30,7 +30,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
 WINDOW = 10
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0"]
 ROOT = bytes(range(32))
 PQ_SCRIPT = "5220" + ROOT.hex()
 # The address of ROOT on the test networks: a two-byte prefix and the Merkle root
@@ -45,7 +45,8 @@ class PQAddressRPCTest(BitcoinTestFramework):
         self.num_nodes = 3
         # Node 0 runs with no post-quantum option at all. Nodes 1 and 2 schedule the outputs,
         # node 2 with the indexes that take addresses.
-        self.extra_args = [[], PQ_ARGS, PQ_ARGS + ["-addressindex", "-spentindex", "-timestampindex", "-txindex", "-reindex"]]
+        # (the first node's chain can never activate pqai2: mainnet and testnet as they are)
+        self.extra_args = [["-vbparams=pqai2:-2:0"], PQ_ARGS, PQ_ARGS + ["-addressindex", "-spentindex", "-timestampindex", "-txindex", "-reindex"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -128,7 +129,7 @@ class PQAddressRPCTest(BitcoinTestFramework):
         dormant, active, indexed = self.nodes
 
         self.log.info("Without a schedule the node answers as it did before: no such address, no such script type")
-        assert "pq" not in dormant.getdeploymentinfo()["deployments"]
+        assert "pqai2" not in dormant.getdeploymentinfo()["deployments"]
         assert_equal(dormant.getpqinfo()["active"], False)
         results = self.every_address_rpc(dormant, PQ_ADDRESS)
         assert_equal(results["validateaddress"]["isvalid"], False)
