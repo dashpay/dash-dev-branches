@@ -15,6 +15,7 @@ devnet only.
 from decimal import Decimal
 
 from test_framework.blocktools import TIME_GENESIS_BLOCK
+from test_framework.messages import COIN
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
@@ -38,6 +39,8 @@ class PQProviderTxsTest(BitcoinTestFramework):
             f"-vbparams=ecdsa_freeze:{FREEZE_START}:9999999999:{FREEZE_HEIGHT}:{WINDOW}:8:8:5:0",
             f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}",
             "-pqmnpayoutswithfreeze=0",
+            # (shared masternodes come with v24, which miners activate here after the freeze)
+            f"-vbparams=v24:0:999999999999:{FREEZE_HEIGHT + 10}:10:8:6:5:0",
         ]
         self.extra_args = [self.pq_args, self.pq_args]
 
@@ -222,6 +225,23 @@ class PQProviderTxsTest(BitcoinTestFramework):
         assert_raises_rpc_error(-1, "bad-protx-bls-retired", node.protx, "update_service", pq_mn, ["127.0.0.1:20005"], pq_mn_bls["secret"], "", fee_source)
         assert_raises_rpc_error(-1, "bad-protx-bls-retired", node.protx, "revoke", pq_mn, pq_mn_bls["secret"], 1, fee_source)
         assert_equal(node.protx("info", pq_mn)["state"]["addresses"]["core_p2p"], ["127.0.0.1:20002"])
+
+        self.log.info("So is a shared registration, whose owners join by ECDSA signatures and alone could dissolve it")
+        while not node.getdeploymentinfo()["deployments"]["v24"]["active"]:
+            self.generate(node, 1)
+        shared_funds = node.pqgetnewaddress()
+        node.sendtoaddress(shared_funds, 1010)
+        self.generate(node, 1)
+        shared_coin = next(u for u in node.listunspent(1, 9999999, [shared_funds]))
+        funding = node.createrawtransaction([{"txid": shared_coin["txid"], "vout": shared_coin["vout"]}], {node.pqgetnewaddress(): Decimal("9.99")})
+        shares = [{"amount": 600 * COIN, "refundAddress": node.getnewaddress(), "ownerAddress": node.getnewaddress()},
+                  {"amount": 400 * COIN, "refundAddress": node.getnewaddress(), "ownerAddress": node.getnewaddress()}]
+        prepared = node.protx("shared_register_prepare", funding, shares, "127.0.0.1:20006", node.bls("generate")["public"],
+                              node.getnewaddress(), 0, 10, 50 * COIN)
+        combined = node.protx("shared_combine", prepared["tx"], node.protx("shared_sign", prepared["tx"])["signatures"])
+        shared_registration = node.signrawtransactionwithwallet(combined)
+        assert_equal(shared_registration["complete"], True)
+        assert_raises_rpc_error(-26, "bad-protx-ecdsa-retired", node.sendrawtransaction, shared_registration["hex"])
 
         self.log.info("A registration that brings its collateral still works, and a collateral can be taken back")
         new_funds = node.pqgetnewaddress()

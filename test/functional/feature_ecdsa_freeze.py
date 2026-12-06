@@ -163,6 +163,13 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
             coins[kind] = [c + (kind,) for c in self.fund([(script, LARGE)] * 4)]
         at_limit = [c + ("p2pkh",) for c in self.fund([(p2pkh, LIMIT)] * 3)]
         above = [c + ("p2pkh",) for c in self.fund([(p2pkh, LIMIT + 1)])]
+        # (for a payment of the wallet's that spends a large coin that rests on ECDSA, and a small post-quantum one)
+        held_addresses = {node.getnewaddress(): 150, node.pqgetnewaddress(): 50}
+        held_funding = node.sendmany("", held_addresses)
+        held_inputs = [{"txid": held_funding, "vout": o["n"]} for o in node.getrawtransaction(held_funding, True)["vout"]
+                       if o["scriptPubKey"].get("address") in held_addresses]
+        assert_equal(len(held_inputs), 2)
+        node.lockunspent(False, held_inputs)
         # (the hybrid coins are the wallet's: it signs them)
         hybrid_txids = [node.sendtoaddress(hybrid_address, Decimal(150)) for _ in range(2)]
         pq_address = node.pqgetnewaddress()
@@ -178,6 +185,14 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
         self.log.info("Before the lock-in a large payment that rests on ECDSA is locked")
         before = self.spend([coins["p2pkh"].pop()], [(self.sink(), LARGE - FEE)])
         self.wait_for_instantlock(node.sendrawtransaction(before.serialize().hex()))
+
+        self.log.info("A lock made before the lock-in binds as ever, also a payment that no block takes before the activation")
+        node.lockunspent(True, held_inputs)
+        held_txid = node.sendrawtransaction(node.signrawtransactionwithwallet(
+            node.createrawtransaction(held_inputs, {node.pqgetnewaddress(): Decimal("199.999")}))["hex"])
+        self.wait_for_instantlock(held_txid)
+        # (a miner that leaves it out)
+        node.prioritisetransaction(held_txid, -COIN)
 
         self.log.info("Miners lock the freeze in")
         self.bump_mocktime(FREEZE_START - self.mocktime, update_schedulers=False)
@@ -236,6 +251,12 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
             assert_equal(n.getpqinfo()["ecdsa_freeze"]["active"], True)
             assert frozen_txid not in n.getrawmempool()
             assert kept_txid in n.getrawmempool()
+
+        self.log.info("The wallet keeps a payment whose lock still binds its inputs, and does not offer them again")
+        assert held_txid not in node.getrawmempool()
+        assert self.has_lock(node, held_txid)
+        assert_equal(node.gettransaction(held_txid)["details"][0]["abandoned"], False)
+        assert all({"txid": u["txid"], "vout": u["vout"]} not in held_inputs for u in node.listunspent(0))
 
         self.log.info("The rule is per input, from more than 100 DASH, for each kind of script")
         boundary = node.getbestblockhash()

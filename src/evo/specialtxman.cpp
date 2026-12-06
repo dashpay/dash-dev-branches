@@ -1385,6 +1385,11 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         }
 
         if (opt_ptx->IsShared()) {
+            // The share owners join by ECDSA signatures alone, and only a dissolution, which they
+            // also sign so, spends the collateral: once ECDSA is frozen it would be trapped
+            if (rules.ecdsa_frozen) {
+                return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-ecdsa-retired");
+            }
             // Shared collateral must use exactly the template script; there is no destination to extract
             if (!IsSharedCollateralScript(tx.vout[opt_ptx->collateralOutpoint.n].scriptPubKey)) {
                 return state.Invalid(TxValidationResult::TX_BAD_SPECIAL, "bad-protx-shares-collateral-script");

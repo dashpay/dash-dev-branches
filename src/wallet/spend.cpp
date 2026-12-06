@@ -876,6 +876,22 @@ static void DiscourageFeeSniping(CMutableTransaction& tx, FastRandomContext& rng
     }
 }
 
+util::Result<void> RefuseOutputsTheFreezeFreezes(const CWallet& wallet, const CMutableTransaction& tx, int change_pos)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    if (!wallet.GetPQChainState().freeze_locked_in) return {};
+    for (size_t i = 0; i < tx.vout.size(); ++i) {
+        const CTxOut& txout{tx.vout[i]};
+        if (!pqsig::IsFreezeAmount(txout.nValue) || txout.scriptPubKey.IsPayToMerkleRoot() || txout.scriptPubKey.IsUnspendable()) continue;
+        return util::Error{strprintf(_("The ECDSA freeze is locked in: %s %s would go to an output whose spend rests on ECDSA alone%s, "
+                                       "which freezes it. Send at most %s to such an output, or use a post-quantum address."),
+                                     FormatMoney(txout.nValue), CURRENCY_UNIT,
+                                     static_cast<int>(i) == change_pos ? " (change)" : "",
+                                     FormatMoney(pqsig::ECDSA_FREEZE_MIN_EXCLUSIVE))};
+    }
+    return {};
+}
+
 static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         CWallet& wallet,
         const std::vector<CRecipient>& vecSend_in,
@@ -1239,18 +1255,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         return util::Error{error};
     }
 
-    // Once the ECDSA freeze is locked in, the wallet makes no output that it would freeze: one
-    // worth more than 100 DASH whose spend rests on ECDSA alone. Change included.
-    if (wallet.GetPQChainState().freeze_locked_in) {
-        for (size_t i = 0; i < txNew.vout.size(); ++i) {
-            const CTxOut& txout{txNew.vout[i]};
-            if (!pqsig::IsFreezeAmount(txout.nValue) || txout.scriptPubKey.IsPayToMerkleRoot() || txout.scriptPubKey.IsUnspendable()) continue;
-            return util::Error{strprintf(_("The ECDSA freeze is locked in: %s %s would go to an output whose spend rests on ECDSA alone%s, "
-                                           "which freezes it. Send at most %s to such an output, or use a post-quantum address."),
-                                         FormatMoney(txout.nValue), CURRENCY_UNIT,
-                                         static_cast<int>(i) == nChangePosInOut ? " (change)" : "",
-                                         FormatMoney(pqsig::ECDSA_FREEZE_MIN_EXCLUSIVE))};
-        }
+    if (auto refused{RefuseOutputsTheFreezeFreezes(wallet, txNew, nChangePosInOut)}; !refused) {
+        return util::Error{util::ErrorString(refused)};
     }
 
     if (opt_assetLockPayload) {

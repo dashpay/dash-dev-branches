@@ -308,8 +308,27 @@ BOOST_AUTO_TEST_CASE(pq_deployments_on_each_network)
         BOOST_CHECK_EQUAL(freeze.nTimeout, Consensus::BIP9Deployment::NO_TIMEOUT);
         BOOST_CHECK_EQUAL(freeze.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE, chain != ChainType::REGTEST);
         BOOST_CHECK(consensus.PQMasternodePayoutHeight == std::numeric_limits<int>::max());
-        // Where Dash Platform runs, the freeze does not open post-quantum payouts by itself
-        BOOST_CHECK_EQUAL(consensus.fPQMasternodePayoutsWithFreeze, chain == ChainType::REGTEST);
+        // The freeze opens post-quantum payouts on every network
+        BOOST_CHECK(consensus.fPQMasternodePayoutsWithFreeze);
+    }
+    // On no network can the freeze come while masternodes can only be paid, and withdraw their
+    // collateral, at outputs it freezes
+    const auto freeze_leaves_a_way_out{[](const Consensus::Params& consensus) {
+        return consensus.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE ||
+               consensus.fPQMasternodePayoutsWithFreeze || consensus.PQMasternodePayoutHeight != std::numeric_limits<int>::max();
+    }};
+    CChainParams::DevNetOptions any_devnet;
+    any_devnet.name = "pq";
+    std::vector<std::unique_ptr<const CChainParams>> networks;
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) networks.push_back(CreateChainParams(*m_node.args, chain));
+    networks.push_back(CChainParams::DevNet(any_devnet));
+    for (const auto& params : networks) {
+        BOOST_CHECK(freeze_leaves_a_way_out(params->GetConsensus()));
+        Consensus::Params scheduled_without{params->GetConsensus()};
+        scheduled_without.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = 0;
+        scheduled_without.fPQMasternodePayoutsWithFreeze = false;
+        scheduled_without.PQMasternodePayoutHeight = std::numeric_limits<int>::max();
+        BOOST_CHECK(!freeze_leaves_a_way_out(scheduled_without));
     }
     BOOST_CHECK_EQUAL(pqsig::ECDSA_FREEZE_MIN_EXCLUSIVE, 100 * COIN);
     BOOST_CHECK(!pqsig::IsFreezeAmount(100 * COIN));
@@ -321,6 +340,56 @@ BOOST_AUTO_TEST_CASE(pq_deployments_on_each_network)
     BOOST_CHECK_EQUAL(CChainParams::DevNet(devnet)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime, 0);
     devnet.pq.masternode_payouts_with_freeze = false;
     BOOST_CHECK(!CChainParams::DevNet(devnet)->GetConsensus().fPQMasternodePayoutsWithFreeze);
+}
+
+BOOST_AUTO_TEST_CASE(a_change_of_the_parameters_reaches_back_only_as_far_as_it_judges_otherwise)
+{
+    // A chain on which post-quantum outputs are active from the start, and every block signals the freeze
+    Consensus::Params base{CreateChainParams(*m_node.args, ChainType::REGTEST)->GetConsensus()};
+    base.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::ALWAYS_ACTIVE;
+    base.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+    // (counted from miners' version bits: this test has no masternodes to signal)
+    base.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].useEHF = false;
+    base.fPQMasternodePayoutsWithFreeze = false;
+    std::vector<CBlockIndex> blocks(40);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i].nHeight = static_cast<int>(i);
+        blocks[i].pprev = i > 0 ? &blocks[i - 1] : nullptr;
+        blocks[i].nVersion = VERSIONBITS_TOP_BITS | (1 << 18);
+    }
+    CChain chain;
+    chain.SetTip(blocks.back());
+    const int above_tip{chain.Height() + 1};
+    const auto from{[&](const std::function<void(Consensus::Params&)>& change, bool revision_changed = false) {
+        Consensus::Params other{base};
+        change(other);
+        return pqsig::FirstHeightJudgedOtherwise(chain, base, other, revision_changed);
+    }};
+
+    BOOST_CHECK_EQUAL(from([](Consensus::Params&) {}), above_tip);
+    // A payout height above the tip, or a start of the freeze still to come, judges no block otherwise
+    BOOST_CHECK_EQUAL(from([](Consensus::Params& p) { p.PQMasternodePayoutHeight = 1000; }), above_tip);
+    BOOST_CHECK_EQUAL(from([](Consensus::Params& p) { p.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE].nStartTime = 4'000'000'000; }), above_tip);
+    BOOST_CHECK_EQUAL(from([](Consensus::Params& p) { p.fPQMasternodePayoutsWithFreeze = true; }), above_tip);
+    // One within the chain reaches back to where it takes effect
+    BOOST_CHECK_EQUAL(from([](Consensus::Params& p) { p.PQMasternodePayoutHeight = 20; }), 20);
+    {
+        Consensus::Params freezing{base};
+        Consensus::BIP9Deployment& freeze{freezing.vDeployments[Consensus::DEPLOYMENT_ECDSA_FREEZE]};
+        freeze.nStartTime = 0;
+        freeze.nWindowSize = 10;
+        freeze.nThresholdStart = 8;
+        freeze.nThresholdMin = 8;
+        freeze.nFalloffCoeff = 5;
+        const int locked_in{pqsig::FirstHeightJudgedOtherwise(chain, base, freezing, false)};
+        BOOST_CHECK(locked_in > 1 && locked_in < above_tip);
+        VersionBitsCache cache;
+        BOOST_CHECK(pqsig::GetPQState(chain[locked_in - 1], freezing, cache).freeze_locked_in);
+        BOOST_CHECK(!pqsig::GetPQState(chain[locked_in - 2], freezing, cache).freeze_locked_in);
+    }
+    // Without the outputs, or under another revision of the rules, every block from the first is judged otherwise
+    BOOST_CHECK_EQUAL(from([](Consensus::Params& p) { p.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE; }), 1);
+    BOOST_CHECK_EQUAL(from([](Consensus::Params&) {}, /*revision_changed=*/true), 1);
 }
 
 BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
@@ -335,6 +404,10 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     const auto changed{[&](const std::function<void(Consensus::Params&)>& change) {
         Consensus::Params other{base};
         change(other);
+        // and what is kept of them is put back as it was
+        Consensus::Params restored{base};
+        pqsig::ApplyPQRulesParams(restored, pqsig::PQRulesParamsOf(other));
+        BOOST_CHECK(pqsig::PQRulesParamsHash(restored) == pqsig::PQRulesParamsHash(other));
         return pqsig::PQRulesParamsHash(other) != hash;
     }};
     for (const Consensus::DeploymentPos pos : {Consensus::DEPLOYMENT_PQAI2, Consensus::DEPLOYMENT_ECDSA_FREEZE}) {
@@ -359,8 +432,8 @@ BOOST_AUTO_TEST_CASE(what_the_block_index_records_of_the_rules)
     // The revision of the rules is in it: the hash of the parameters of the main network is
     // fixed here, so that whoever changes it sees that nodes will connect their blocks again
     const auto main_params = CreateChainParams(*m_node.args, ChainType::MAIN);
-    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 10);
-    BOOST_CHECK_EQUAL(pqsig::PQRulesParamsHash(main_params->GetConsensus()).ToString(), "effeb04b6dca7617dfbd40abc3f0a5bc3731e0b7ba5836de667e8971472bf28e");
+    BOOST_CHECK_EQUAL(pqsig::PQ_RULES_REVISION, 11);
+    BOOST_CHECK_EQUAL(pqsig::PQRulesParamsHash(main_params->GetConsensus()).ToString(), "e7ed191912c878a128f80893c2344deaf33839ada0c484c76c1fab5ca5b763bb");
 }
 
 //! A regtest chain on which pqai2 can never activate, as on mainnet and testnet today
@@ -1358,6 +1431,8 @@ const std::vector<std::pair<int32_t, std::string>> PQ_RULES_DIGESTS{
     {8, "7da2b7272ae8d5317d48bee08911176132748c84a97ddeb2dbe896a9530e745b"},
     {9, "41024f9c8c7656c1b50fdb5cc790dcb65d556864c4f49e143ad7f3fb5df506cc"},
     {10, "a746e55cd079dedd709da5ab4f9056f54547b0bc2c242a27b15533f65cf5ba98"},
+    // (the freeze refuses a shared registration too, which these cases do not reach)
+    {11, "a746e55cd079dedd709da5ab4f9056f54547b0bc2c242a27b15533f65cf5ba98"},
 };
 // END PQ_RULES_DIGESTS
 
