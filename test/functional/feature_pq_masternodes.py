@@ -5,7 +5,8 @@
 """Masternodes and the treasury around the ECDSA freeze.
 
 With post-quantum outputs active a proposal may name a post-quantum address,
-and a superblock pays it.
+and a superblock pays it; so may one whose collateral's change is at a
+post-quantum address.
 
 The freeze makes large coins that rest on ECDSA alone unspendable and
 refuses provider transactions that an ECDSA or BLS key alone authorises. It
@@ -137,6 +138,17 @@ class PQMasternodesTest(DashTestFramework):
         proposal = node.gobject("submit", "0", 1, proposal_time, prepared["hex"], prepared["collateralHash"])
         node.gobject("vote-many", proposal, "funding", "yes")
         self.wait_until(lambda: all(n.gobject("list").get(proposal, {}).get("YesCount") == self.mn_count for n in self.nodes))
+        return prepared["collateralHash"]
+
+    def superblock_pays(self, payee):
+        """Mine the next superblock, and the value it pays to `payee`"""
+        node = self.nodes[0]
+        superblock = self.mine_to_before_superblock()
+        self.mine()
+        assert_equal(node.getblockcount(), superblock)
+        script = node.getaddressinfo(payee)["scriptPubKey"]
+        coinbase = node.getblock(node.getbestblockhash(), 2)["tx"][0]
+        return sum(o["value"] for o in coinbase["vout"] if o["scriptPubKey"]["hex"] == script)
 
     def clone_contributions(self, cloners):
         """A DKG in which the given masternodes misbehave and are left out of the quorum."""
@@ -279,6 +291,12 @@ class PQMasternodesTest(DashTestFramework):
         self.clone_contributions(late_cloners)
         for mn in late_cloners:
             assert check_punished(node, mn)
+
+        self.log.info("A proposal is made and paid as before, its collateral's change at a post-quantum address")
+        late_payee = node.pqgetnewaddress()
+        collateral = node.getrawtransaction(self.propose("Proposal_after_freeze", amount, late_payee), True)
+        assert any(o["scriptPubKey"]["type"] == "pqmerkleroot" for o in collateral["vout"]), collateral["vout"]
+        assert_equal(self.superblock_pays(late_payee), amount)
 
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), node.getbestblockhash())

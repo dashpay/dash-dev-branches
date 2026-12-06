@@ -215,6 +215,14 @@ class PQAddressRPCTest(BitcoinTestFramework):
         # Now that wallet is told it can have none
         assert any("mnemonic" in warning for warning in active.loadwallet("no_mnemonic")["warnings"])
         active.unloadwallet("no_mnemonic")
+        # Addresses of a type are made ready ahead of their use, and the next one is handed out from them
+        before = active.pqgetwalletinfo()["types"]["shrincs"]
+        active.pqkeypoolrefill("shrincs", before["ready"] + 3)
+        assert_equal(active.pqgetwalletinfo()["types"]["shrincs"], {"handed_out": before["handed_out"], "ready": before["ready"] + 3})
+        handed_out = active.pqgetnewaddress()
+        after = active.pqgetwalletinfo(True)
+        assert_equal(after["types"]["shrincs"]["handed_out"], before["handed_out"] + 1)
+        assert next(a for a in after["addresses"] if a["address"] == handed_out)["index"] < before["ready"] + 3
         for node in (active, indexed):
             results = self.every_address_rpc(node, PQ_ADDRESS)
             self.sync_blocks([active, indexed])
