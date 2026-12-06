@@ -155,6 +155,7 @@ target_link_libraries(bitcoinkernel
   PUBLIC
     $<TARGET_NAME_IF_EXISTS:PkgConfig::libzstd>
     Boost::headers
+    bls24
     blst
     leveldb
     univalue

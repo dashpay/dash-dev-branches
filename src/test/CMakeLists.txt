@@ -197,6 +197,7 @@ target_link_libraries(test_bitcoin
   test_util
   bitcoin_cli
   bitcoin_node
+  bls24
   blst
   leveldb
   minisketch
@@ -214,6 +215,7 @@ if(ENABLE_IPC)
   target_link_libraries(bitcoin_ipc_test
     PRIVATE
       core_interface
+      bls24
       blst
       univalue
       Boost::headers
