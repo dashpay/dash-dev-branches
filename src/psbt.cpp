@@ -8,6 +8,7 @@
 #include <policy/settings.h>
 #include <psbt.h>
 #include <script/signingprovider.h>
+#include <script/solver.h>
 #include <tinyformat.h>
 #include <util/check.h>
 #include <util/strencodings.h>
@@ -211,7 +212,7 @@ bool PSBTInputSignedAndVerified(const PartiallySignedTransaction& psbt, unsigned
         return false;
     }
 
-    const unsigned int flags{utxo.scriptPubKey.IsPayToMerkleRoot() ? STANDARD_PQ_SCRIPT_VERIFY_FLAGS : STANDARD_SCRIPT_VERIFY_FLAGS};
+    const unsigned int flags{utxo.scriptPubKey.IsPayToMerkleRoot() && ArePQOutputsKnown() ? STANDARD_PQ_SCRIPT_VERIFY_FLAGS : STANDARD_SCRIPT_VERIFY_FLAGS};
     if (txdata) {
         return VerifyScript(input.final_script_sig, utxo.scriptPubKey, &input.final_script_witness, flags, MutableTransactionSignatureChecker{&(*psbt.tx), input_index, utxo.nValue, *txdata, MissingDataBehavior::FAIL});
     } else {

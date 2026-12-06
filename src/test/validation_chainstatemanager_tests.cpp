@@ -617,7 +617,7 @@ BOOST_FIXTURE_TEST_CASE(chainstatemanager_no_snapshot_while_a_signal_is_not_know
 {
     ChainstateManager& chainman = *Assert(m_node.chainman);
     {
-        ASSERT_DEBUG_LOG("whether post-quantum outputs are active at its base is not known");
+        ASSERT_DEBUG_LOG("whether post-quantum outputs are active at its base cannot be read");
         BOOST_CHECK(!LoadWithHeadersAlone());
     }
     BOOST_CHECK(!chainman.SnapshotBlockhash());

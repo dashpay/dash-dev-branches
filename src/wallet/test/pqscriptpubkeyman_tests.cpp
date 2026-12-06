@@ -91,6 +91,7 @@ struct TestWallet {
                   seed.assign(64, seed_byte);
                   return true;
               },
+              [] { return true; },
               /*coin_type=*/1, TEST_KEYPOOL}
     {
         man.SetSeedSearch([this](const std::function<bool(const SecureVector&)>& take) {
@@ -441,7 +442,6 @@ BOOST_AUTO_TEST_CASE(the_lattice_address_has_a_hash_based_leaf)
     BOOST_CHECK_EQUAL(lattice.SignatureSizes().size(), 1U);
     BOOST_CHECK_EQUAL(lattice.SignatureSizes().at(0), pqsig::MLDSA65_SIG_SIZE + 1);
     BOOST_CHECK_EQUAL(lattice.tx.vin[0].scriptWitness.stack.back().size(), 1U + 32U);
-    BOOST_CHECK(pqsig::HasPQSpendShape(lattice.tx.vin[0]));
     // Signed again it is another signature: the wallet signs with fresh randomness
     Spend again{w.man, dest};
     BOOST_CHECK(again.Verifies());

@@ -11,6 +11,8 @@
 #include <core_io.h>
 #include <crypto/common.h>
 #include <crypto/sha256.h>
+#include <evo/evodb.h>
+#include <evo/snapshot_types.h>
 #include <hash.h>
 #include <instantsend/instantsend.h>
 #include <instantsend/lock.h>
@@ -495,6 +497,46 @@ BOOST_FIXTURE_TEST_CASE(nothing_recorded_where_nothing_is_scheduled, Unscheduled
     BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(key, stored));
     BOOST_REQUIRE(chainman.DropStalePQTripwireMarks(error));
     BOOST_CHECK(!chainman.m_blockman.m_block_tree_db->Read(key, stored));
+}
+
+namespace {
+//! The signals of the deployment, as a chain state that does not hold them answers
+template <typename Error>
+struct MissingSignals final : AbstractEHFManager {
+    Signals GetSignalsStage(const CBlockIndex* const) override { throw Error{"no signals here"}; }
+};
+
+template <typename Error>
+void CheckUnknownWithoutSignals(const CBlockIndex* tip, ChainstateManager& chainman) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+{
+    MissingSignals<Error> missing;
+    // (the node's manager is back however the checks end)
+    const auto restore{[node_manager = AbstractEHFManager::getInstance().get()](void*) { AbstractEHFManager::SetInstance(node_manager); }};
+    AbstractEHFManager::SetInstance(&missing);
+    const std::unique_ptr<void, decltype(restore)> restored{&missing, restore};
+    bool thrown{false};
+    try {
+        GetPQRetirementState(tip, chainman);
+    } catch (const Error&) {
+        thrown = true;
+    }
+    BOOST_CHECK(thrown);
+    BOOST_CHECK(GetPQOutputsState(tip, chainman) == PQOutputsState::UNKNOWN);
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(the_state_of_the_outputs_where_the_evo_state_cannot_tell, TestChain100Setup)
+{
+    // A chain state that lacks the signals the deployment (an EHF start on regtest) is read from,
+    // as one loaded from a snapshot does below its base, cannot tell whether the outputs are
+    // active: it says so, and nothing is thrown at its caller
+    LOCK(::cs_main);
+    ChainstateManager& chainman{*m_node.chainman};
+    const CBlockIndex* const tip{chainman.ActiveChain().Tip()};
+    BOOST_CHECK(GetPQOutputsState(tip, chainman) == PQOutputsState::INACTIVE);
+    CheckUnknownWithoutSignals<BlockDataUnavailableError>(tip, chainman);
+    CheckUnknownWithoutSignals<EvoDbMissingStateError>(tip, chainman);
+    BOOST_CHECK(GetPQOutputsState(tip, chainman) == PQOutputsState::INACTIVE);
 }
 
 BOOST_AUTO_TEST_CASE(dip_test_vectors)
@@ -1999,7 +2041,10 @@ BOOST_FIXTURE_TEST_CASE(which_locks_bind_once_ecdsa_is_retired, TestingSetup)
     BOOST_CHECK(!isman.IsWaitingForTx(waiting_old->txid, binds_nothing));
     BOOST_CHECK(isman.IsWaitingForTx(waiting_new->txid, binds_nothing));
 
-    BOOST_CHECK_EQUAL(isman.RemoveUnminedLocks(binds_nothing), 2U);
+    const auto removed{isman.RemoveUnminedLocks(binds_nothing)};
+    BOOST_REQUIRE_EQUAL(removed.size(), 2U);
+    BOOST_CHECK(removed[0]->txid == old_lock->txid);
+    BOOST_CHECK(removed[1]->txid == waiting_old->txid);
     BOOST_CHECK(!isman.IsLocked(old_lock->txid));
     BOOST_CHECK(!isman.IsLocked(child_of_old->txid));
     BOOST_CHECK(isman.IsLocked(new_lock->txid));

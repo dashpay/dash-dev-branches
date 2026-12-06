@@ -102,6 +102,7 @@ RPCHelpMan pqkeypoolrefill()
     EnsureWalletIsUnlocked(*pwallet);
     bilingual_str error;
     PQScriptPubKeyMan& man{EnsurePQScriptPubKeyMan(*pwallet)};
+    pwallet->RefreshPQChainState();
     // (no key is made, and so none is named to the node, where there is nothing to pay to it)
     if (!pwallet->GetPQChainState().active) {
         throw JSONRPCError(RPC_WALLET_ERROR, "Post-quantum outputs are not active on this chain");
@@ -125,7 +126,7 @@ RPCHelpMan pqgetwalletinfo()
         RPCResult{
             RPCResult::Type::OBJ, "", "",
             {
-                {RPCResult::Type::BOOL, "supported", "Whether this wallet can have post-quantum addresses"},
+                {RPCResult::Type::BOOL, "supported", "Whether this wallet can have post-quantum addresses: it has some, or holds its mnemonic (see warnings)"},
                 {RPCResult::Type::BOOL, "active", /*optional=*/true, "Whether post-quantum outputs are active on the chain"},
                 {RPCResult::Type::BOOL, "retirement_scheduled", /*optional=*/true, "Whether the retirement of ECDSA has been started"},
                 {RPCResult::Type::BOOL, "ecdsa_retired", /*optional=*/true, "Whether spends that rest on ECDSA alone are invalid"},
@@ -162,7 +163,8 @@ RPCHelpMan pqgetwalletinfo()
     LOCK(pwallet->cs_wallet);
     UniValue result(UniValue::VOBJ);
     PQScriptPubKeyMan* man{pwallet->GetPQScriptPubKeyMan()};
-    result.pushKV("supported", man != nullptr);
+    // (a wallet that holds no mnemonic can have post-quantum addresses only if it has them already)
+    result.pushKV("supported", man != nullptr && (man->RecordedSchemeNumber() || pwallet->HoldsMnemonicSeed()));
     if (!man) return result;
 
     pwallet->RefreshPQChainState();

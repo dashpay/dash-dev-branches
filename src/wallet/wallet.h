@@ -1347,6 +1347,8 @@ public:
     //! Whether change should go to a post-quantum address: always once the retirement of ECDSA
     //! is scheduled, as change to an ECDSA address could be frozen by the time it confirms.
     bool WantsPQChange() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    //! Whether the mnemonic seed of the wallet's root key has words to give once the wallet is unlocked
+    bool HoldsMnemonicSeed() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Returns all unique ScriptPubKeyMans in m_internal_spk_managers and m_external_spk_managers
     std::set<ScriptPubKeyMan*> GetActiveScriptPubKeyMans() const;

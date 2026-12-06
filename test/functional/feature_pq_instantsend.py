@@ -24,6 +24,7 @@ import time
 from decimal import Decimal
 
 from test_framework.asset_locks import AssetLocksMixin
+from test_framework.authproxy import JSONRPCException
 from test_framework.key import ECKey
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut, hash256, msg_tx, tx_from_hex
 from test_framework.p2p import P2PInterface
@@ -380,11 +381,14 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             peer.peer_disconnect()
         # A quorum signs for an input once. The coin that was in a locked payment is spent without
         # a lock, and is in a block when it has waited like any payment without one; a coin of a
-        # payment that never had a lock is locked as ever.
+        # payment that never had a lock is locked as ever, by a quorum from before the retirement
+        # here: the nodes hold its lock, which binds no block from now on, and count it as none.
         again = self.pay([late_mixed_pq_coin], receiver_address, 1)
+        self.bump_mocktime(30)
         self.sync_mempools()
-        self.wait_for_instantlock(again)
-        assert_equal([n.getrawtransaction(respent, True)["instantlock"] for n in holders], [False] * 3)
+        self.wait_until(lambda: all(n.getislocks([again])[0] != "None" for n in holders))
+        for txid in (again, respent):
+            assert_equal([n.getrawtransaction(txid, True)["instantlock"] for n in holders], [False] * 3)
 
         self.log.info("A wallet that was not there finds out when it is loaded, and has its post-quantum coins back")
         self.nodes[1].loadwallet("away")
@@ -418,7 +422,9 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         sent = restored.send(outputs={receiver_address: 1}, options={"inputs": [untouched], "add_inputs": False})
         assert sent["complete"]
         self.sync_mempools()
-        self.wait_for_instantlock(sent["txid"])
+        # (locked by a quorum from before the retirement, as everything here: held, counted as none)
+        self.bump_mocktime(30)
+        self.wait_until(lambda: all(n.getislocks([sent["txid"]])[0] != "None" for n in holders))
         self.generate(node, 1)
         assert_equal(restored.gettransaction(sent["txid"])["confirmations"], 1)
         self.nodes[1].unloadwallet("restored")
@@ -442,12 +448,17 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         for n in self.nodes:
             n.invalidateblock(fork)
         assert_equal(node.getpqinfo()["ecdsa_retired"], False)
-        # What the blocks held is back in the mempools: mixed's lock went when the block for which
-        # ECDSA was retired took respent. The old locks that a node still holds bind again below
-        # the retirement: early and early_child keep theirs and are left to the network, as every
-        # locked payment is. The wallet takes up again what it had put aside for the retirement
-        # and has no lock on this chain.
-        self.wait_until(lambda: respent in node.getrawmempool() and again in node.getrawmempool())
+        # What the blocks held is back in the mempools, but for what conflicts with a lock: the old
+        # locks that a node still holds bind again below the retirement. Mixed's lock keeps respent
+        # out, and away_locked's keeps returned out; early and early_child keep theirs and are left
+        # to the network, as every locked payment is. The wallet takes up again what it had put
+        # aside for the retirement and has no lock on this chain.
+        self.wait_until(lambda: again in node.getrawmempool())
+        returned_hex = receiver.gettransaction(returned)["hex"]
+        for n in self.nodes:
+            for raw_tx in (respend, returned_hex):
+                assert tx_from_hex(raw_tx).rehash() not in n.getrawmempool()
+                assert_equal(n.testmempoolaccept([raw_tx])[0]["reject-reason"], "tx-txlock-conflict")
         revived = (late, child)
         self.wait_until(lambda: all(txid in node.getrawmempool() for txid in revived))
         for txid in revived:
@@ -457,16 +468,29 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
             for n in self.nodes:
                 assert n.getislocks([txid])[0] != "None"
         self.bump_mocktime(10 * 60 + 1)
-        self.generate(node, before - node.getblockcount() + 1)
+        # (the wallets that sent respent and returned may send them again once past the retirement)
+        self.generate(node, before - node.getblockcount() + 1, sync_fun=self.sync_blocks)
         assert_equal(node.getpqinfo()["ecdsa_retired"], True)
         # A miner took them before the chain retired ECDSA anew
         for txid in revived:
             assert node.gettransaction(txid)["confirmations"] > 0
+        # The locks that kept them out bind nothing again, and the coins are spent again. (A peer
+        # that had them is not told of them again, as on develop: each node is given them.)
+        for n in self.nodes:
+            for raw_tx in (respend, returned_hex):
+                try:
+                    n.sendrawtransaction(raw_tx)
+                except JSONRPCException as e:
+                    assert_equal(e.error["message"], "Transaction already in block chain")
+        self.bump_mocktime(10 * 60 + 1)
+        self.sync_mempools()
+        self.generate(node, 1)
         for n in self.nodes:
             assert_equal(n.getbestblockhash(), node.getbestblockhash())
             assert_equal(n.getpqinfo(), node.getpqinfo())
             assert_equal([t["status"] for t in n.getchaintips() if t["status"] not in ("active", "invalid", "headers-only", "valid-fork", "valid-headers")], [])
         assert node.gettransaction(respent)["confirmations"] > 0
+        assert receiver.gettransaction(returned)["confirmations"] > 0
         # The payment that had the lock is now one that conflicts with what a block holds
         assert node.gettransaction(mixed)["confirmations"] < 0
 

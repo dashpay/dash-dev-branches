@@ -40,7 +40,7 @@ CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFeeIn)
     if (txout.scriptPubKey.IsUnspendable())
         return 0;
 
-    const size_t spend_size{txout.scriptPubKey.IsPayToMerkleRoot() ? PQ_DUST_SPEND_SIZE : 148u};
+    const size_t spend_size{txout.scriptPubKey.IsPayToMerkleRoot() && ArePQOutputsKnown() ? PQ_DUST_SPEND_SIZE : 148u};
     size_t nSize = GetSerializeSize(txout) + spend_size;
     return dustRelayFeeIn.GetFee(nSize);
 }

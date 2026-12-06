@@ -3065,6 +3065,13 @@ bool DescriptorScriptPubKeyMan::GetDescriptorString(std::string& out, const bool
     return m_wallet_descriptor.descriptor->ToNormalizedString(provider, out, &m_wallet_descriptor.cache);
 }
 
+bool DescriptorScriptPubKeyMan::HoldsMnemonic() const
+{
+    LOCK(cs_desc_man);
+    return std::any_of(m_mnemonics.begin(), m_mnemonics.end(), [](const auto& entry) { return !entry.second.first.empty(); }) ||
+           std::any_of(m_crypted_mnemonics.begin(), m_crypted_mnemonics.end(), [](const auto& entry) { return !entry.second.first.empty(); });
+}
+
 bool DescriptorScriptPubKeyMan::GetMnemonicString(SecureString& mnemonic_out, SecureString& mnemonic_passphrase_out) const
 {
     LOCK(cs_desc_man);

@@ -116,16 +116,6 @@ std::optional<ScriptTree> BuildScriptTree(const std::vector<CScript>& leaf_scrip
     return tree;
 }
 
-bool HasPQSpendShape(const CTxIn& txin)
-{
-    if (!txin.scriptSig.IsWitnessCommitment() || txin.scriptWitness.stack.size() < 2) return false;
-    const std::vector<unsigned char>& last{txin.scriptWitness.stack.back()};
-    if (last.size() < PQ_CONTROL_BASE_SIZE) return false;
-    if ((last.size() - PQ_CONTROL_BASE_SIZE) % PQ_CONTROL_NODE_SIZE != 0) return false;
-    if ((last.size() - PQ_CONTROL_BASE_SIZE) / PQ_CONTROL_NODE_SIZE > PQ_CONTROL_MAX_NODE_COUNT) return false;
-    return (last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1;
-}
-
 CScript ScriptForMerkleRoot(const uint256& root)
 {
     return CScript() << OP_2 << std::vector<unsigned char>(root.begin(), root.end());
