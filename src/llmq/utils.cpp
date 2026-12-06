@@ -191,7 +191,8 @@ std::vector<MasternodeScore> CalculateScoresForQuorum(const CDeterministicMNList
     std::vector<MasternodeScore> scores;
     scores.reserve(mn_list.GetCounts().total());
 
-    mn_list.ForEachMNShared(/*onlyValid=*/true, [&](const auto& dmn) {
+    mn_list.ForEachMNShared(/*onlyValid=*/false, [&](const auto& dmn) {
+        if (!dmn->pdmnState->IsQuorumSelectable()) return;
         if (dmn->pdmnState->confirmedHash.IsNull()) {
             // we only take confirmed MNs into account to avoid hash grinding on the ProRegTxHash to sneak MNs into a
             // future quorums
@@ -413,7 +414,7 @@ std::vector<QuorumMembers> BuildNewQuorumQuarterMembers(const Consensus::LLMQPar
     size_t quorumSize = static_cast<size_t>(llmqParams.size);
     auto quarterSize{quorumSize / 4};
 
-    if (allMns.GetCounts().enabled() < quarterSize) {
+    if (allMns.GetCounts().selectable() < quarterSize) {
         return quarterQuorumMembers;
     }
 

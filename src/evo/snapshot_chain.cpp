@@ -863,7 +863,7 @@ bool ValidateEvoSnapshotAgainstChain(const EvoSnapshot& snapshot, const Chainsta
             // few masternodes, so later cycles read without one, and a base
             // that needs such a cycle is unsupported. This catches the first
             // no-store path only; the pin covers the other (no member added).
-            if (historical->second.GetCounts().enabled() < static_cast<size_t>(params.size / 4)) {
+            if (historical->second.GetCounts().selectable() < static_cast<size_t>(params.size / 4)) {
                 return fail("evo rotation quarter carried for a cycle the ordinary computation leaves without one");
             }
         }

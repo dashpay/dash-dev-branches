@@ -169,9 +169,12 @@ public:
         size_t m_valid_evo{0};
         size_t m_valid_mn{0};
         size_t m_valid_weighted{0};
+        //! Those that quorums may draw (CDeterministicMNState::IsQuorumSelectable)
+        size_t m_selectable{0};
 
         [[nodiscard]] size_t total() const { return m_total_mn + m_total_evo; }
         [[nodiscard]] size_t enabled() const { return m_valid_mn + m_valid_evo; }
+        [[nodiscard]] size_t selectable() const { return m_selectable; }
     };
 
 private:
@@ -325,6 +328,7 @@ public:
             if (is_valid) {
                 ret.m_valid_weighted += weight;
             }
+            if (dmn->pdmnState->IsQuorumSelectable()) ret.m_selectable++;
             ret.m_total_weighted += weight;
         }
         return ret;
