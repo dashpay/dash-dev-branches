@@ -1421,7 +1421,7 @@ BOOST_FIXTURE_TEST_CASE(the_revision_of_the_rules_follows_the_rules, PQOutputsKn
     // until a ChainLock says otherwise
     // of either epoch, and which are forgotten by the height of the best ChainLock
     for (const pqsig::RetirementState& state : states) {
-        for (const uint32_t epoch : {instantsend::EPOCH_DEVELOP, instantsend::EPOCH_ECDSA_RETIREMENT, instantsend::EventEpoch(5)}) {
+        for (const uint32_t epoch : {instantsend::EPOCH_DEVELOP, instantsend::EPOCH_ECDSA_RETIREMENT, uint32_t{0x80000005}}) {
             for (int height{-1}; height < static_cast<int>(chain.size()); ++height) {
                 const std::optional<int> at{height < 0 ? std::nullopt : std::optional{height}};
                 verdicts << pqsig::LockBinds(state, epoch, at, active.nPQRetirementGrace) << pqsig::LockForgotten(state, epoch, at);
@@ -1575,7 +1575,7 @@ BOOST_AUTO_TEST_CASE(which_locks_bind_once_ecdsa_is_retired)
     params.nPQRetirementGrace = 10;
     constexpr uint32_t OLD{instantsend::EPOCH_DEVELOP}, NEW{instantsend::EPOCH_ECDSA_RETIREMENT};
     // (an epoch another rule gives, such as one opened by an event at height 5)
-    constexpr uint32_t EVENT{instantsend::EventEpoch(5)};
+    constexpr uint32_t EVENT{0x80000005};
     struct Row {
         bool foreseen;
         bool retired;

@@ -37,7 +37,7 @@ public:
     bool Admits(uint32_t epoch) const override;
     bool Binds(const instantsend::InstantSendLock& lock, const CBlockIndex* pindexPrev) const override
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
-    std::vector<instantsend::EpochCandidate> SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const override
+    std::optional<std::vector<instantsend::EpochCandidate>> SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const override
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool QuorumMaySign(uint32_t epoch, const llmq::CQuorum& quorum, const CBlockIndex* tip) const override
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);

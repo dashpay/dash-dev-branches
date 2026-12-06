@@ -630,6 +630,7 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
     if (epochs) std::ranges::copy_if(m_isman.Rules().LiveEpochs(), std::back_inserter(listed_epochs), [&](uint32_t e) { return e != epoch; });
     std::vector<uint256> quorum_hashes(inputs.size());
     std::vector<bool> own_vote_new(inputs.size(), false);
+    std::vector<bool> member(inputs.size(), false);
     LOCK(cs_vote);
 
     size_t alreadyVotedCount = 0;
@@ -674,6 +675,7 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
                 return false;
             }
             quorum_hashes[i] = quorum->m_quorum_base_block_index->GetBlockHash();
+            member[i] = m_shareman.IsValidMember(*quorum);
         }
 
         // don't even try the actual signing if any input is conflicting
@@ -698,13 +700,15 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
         WITH_LOCK(cs_input_requests, inputRequestIds.emplace(id));
         LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: trying to vote on input %s with id %s. fRetroactive=%d\n",
                  __func__, tx.GetHash().ToString(), outpoint.ToStringShort(), id.ToString(), fRetroactive);
-        // (recorded before the vote is cast, so that no vote goes unrecorded; removed if none was)
-        if (epochs) m_isman.WriteOwnInputVote(outpoint, OwnInputVote{epoch, tx.GetHash(), GetTime<std::chrono::seconds>().count()});
+        // (recorded before a member casts the vote, so that no vote goes unrecorded; removed if none was)
+        const bool record{epochs && member[i] && own_vote_new[i]};
+        const OwnInputVote own_vote{epoch, tx.GetHash(), GetTime<std::chrono::seconds>().count()};
+        if (record) m_isman.WriteOwnInputVote(outpoint, own_vote);
         if (m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum_hashes[i], fRetroactive)) {
             LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: voted on input %s with id %s\n", __func__,
                      tx.GetHash().ToString(), outpoint.ToStringShort(), id.ToString());
-        } else if (epochs && own_vote_new[i]) {
-            m_isman.EraseOwnInputVote(outpoint, epoch);
+        } else if (record) {
+            m_isman.EraseOwnInputVote(outpoint, own_vote);
         }
     }
 

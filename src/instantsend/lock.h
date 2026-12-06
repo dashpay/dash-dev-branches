@@ -9,13 +9,16 @@
 #include <consensus/consensus.h>
 #include <serialize.h>
 #include <uint256.h>
+#include <util/check.h>
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 class CBlockIndex;
 class COutPoint;
+class DataStream;
 class CTransaction;
 
 namespace instantsend {
@@ -26,15 +29,30 @@ namespace instantsend {
  * meet those of another. The numbers are consensus-visible and partitioned:
  *  - 0: develop's locks;
  *  - 1 to 0x7fffffff: fixed epochs, each owned by one rule (EPOCH_ECDSA_RETIREMENT);
- *  - 0x80000000 | h: per-event epochs, h (< 2^31) the height of the block whose event opened it.
+ *  - bit 31 set: per-event epochs (EventEpoch). Bits 30-29 name the rule that owns the epoch (0 is
+ *    reserved), bit 28 is the era the lock was signed in (LockRules::Era), and bits 27-0 are the
+ *    rule's own.
  * Whether a lock of an epoch other than 0 is accepted, and whether it binds a block, is decided
  * by the rules registered with the InstantSend manager (instantsend/epochs.h).
  */
 constexpr uint32_t EPOCH_DEVELOP{0};
 constexpr uint32_t EPOCH_ECDSA_RETIREMENT{1};
-constexpr uint32_t EPOCH_EVENT_FLAG{0x80000000};
-constexpr uint32_t EventEpoch(uint32_t height) { return EPOCH_EVENT_FLAG | height; }
+constexpr uint32_t EPOCH_EVENT_FLAG{uint32_t{1} << 31};
+constexpr uint32_t EPOCH_ERA_FLAG{uint32_t{1} << 28};
+constexpr uint32_t EPOCH_EVENT_VALUE_MASK{EPOCH_ERA_FLAG - 1};
+constexpr int EPOCH_EVENT_RULE_SHIFT{29};
+//! The rule ids of per-event epochs (bits 30-29)
+constexpr uint8_t EVENT_RULE_COLLATERAL{1};
+//! (a rule id outside 1-3, or a value wider than 28 bits, is a bug of the rule: it would name another rule's epoch)
+constexpr uint32_t EventEpoch(uint8_t rule_id, bool era, uint32_t value)
+{
+    if (!std::is_constant_evaluated()) Assume(rule_id >= 1 && rule_id <= 3 && value <= EPOCH_EVENT_VALUE_MASK);
+    return EPOCH_EVENT_FLAG | (uint32_t{rule_id & 3U} << EPOCH_EVENT_RULE_SHIFT) | (era ? EPOCH_ERA_FLAG : 0) |
+           (value & EPOCH_EVENT_VALUE_MASK);
+}
 constexpr bool IsEventEpoch(uint32_t epoch) { return (epoch & EPOCH_EVENT_FLAG) != 0; }
+constexpr uint8_t EventEpochRule(uint32_t epoch) { return (epoch >> EPOCH_EVENT_RULE_SHIFT) & 3; }
+constexpr bool EventEpochEra(uint32_t epoch) { return (epoch & EPOCH_ERA_FLAG) != 0; }
 
 struct InstantSendLock {
     static constexpr uint8_t CURRENT_VERSION{1};
@@ -83,6 +101,15 @@ struct InstantSendLock {
     uint256 GetRequestId() const;
     bool TriviallyValid() const;
 };
+
+/**
+ * Reads a lock that a peer sent. Where no rule can give locks epochs (`epochs` false) every
+ * version is read as develop reads it, with version 1's layout, and one other than 1 is then
+ * dropped as an unknown version. Where one can, a version 2 lock carries its epoch, and one too
+ * short or otherwise unreadable is no lock (false) rather than a parse error; a version 1 lock
+ * that cannot be read fails as on develop.
+ */
+bool UnserializeNetworkLock(DataStream& s, InstantSendLock& lock, bool epochs);
 
 /** The request id of an input in a lock of this epoch */
 uint256 GenInputLockRequestId(const COutPoint& outpoint, uint32_t epoch = EPOCH_DEVELOP);

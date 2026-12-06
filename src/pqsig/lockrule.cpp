@@ -73,19 +73,19 @@ bool RetirementLockRule::Binds(const instantsend::InstantSendLock& lock, const C
     return pindexPrev == nullptr || ISLockBindsBlockAfter(lock, pindexPrev, Chainman());
 }
 
-std::vector<instantsend::EpochCandidate> RetirementLockRule::SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const
+std::optional<std::vector<instantsend::EpochCandidate>> RetirementLockRule::SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const
 {
     AssertLockHeld(::cs_main);
-    if (tip == nullptr) return {};
+    if (tip == nullptr) return std::nullopt;
     RetirementState state;
     try {
         state = GetPQRetirementState(tip, Chainman());
     } catch (const evo::LocalStateError&) {
-        return {};
+        return std::nullopt;
     } catch (const EvoDbMissingStateError&) {
-        return {};
+        return std::nullopt;
     }
-    if (!state.tripwire_height) return {};
+    if (!state.tripwire_height) return std::nullopt;
     // A quorum of a cycle that began at or after the proof binds every block from here on
     const int proof_height{*state.tripwire_height};
     const int dkg_interval{DkgInterval()};
