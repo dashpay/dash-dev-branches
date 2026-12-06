@@ -13,9 +13,8 @@ namespace bls24 {
  * payload of the curve by its version or its size ask the same question and read such a payload
  * as they did before the curve existed.
  *
- * The answer is that of the chain parameters: whether they have quorum types on the curve
- * (Consensus::Params::HasBls24Quorums). It is set where parameters become those of the process,
- * in SelectParams() and by a ChainstateManager for the parameters it is given.
+ * Nothing in the node sets it yet: the code that puts the curve in a network's rules sets it where
+ * the parameters become those of the process.
  */
 [[nodiscard]] bool Enabled();
 void SetEnabled(bool enabled);

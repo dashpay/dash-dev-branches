@@ -279,18 +279,20 @@ std::vector<uint256> IdsOf(Span<CBLSId> ids)
 
 bool BLS24Decode(std::shared_ptr<const bls24::G2>& out, Span<const uint8_t> bytes)
 {
-    auto point{std::make_shared<bls24::G2>()};
     out.reset();
-    if (!bls24::Enabled() || !point->Decode(bytes) || point->IsInfinity()) return false;
+    if (!bls24::Enabled()) return false;
+    auto point{std::make_shared<bls24::G2>()};
+    if (!point->Decode(bytes) || point->IsInfinity()) return false;
     out = std::move(point);
     return true;
 }
 
 bool BLS24Decode(std::shared_ptr<const bls24::G1>& out, Span<const uint8_t> bytes)
 {
-    auto point{std::make_shared<bls24::G1>()};
     out.reset();
-    if (!bls24::Enabled() || !point->Decode(bytes) || point->IsInfinity()) return false;
+    if (!bls24::Enabled()) return false;
+    auto point{std::make_shared<bls24::G1>()};
+    if (!point->Decode(bytes) || point->IsInfinity()) return false;
     out = std::move(point);
     return true;
 }
@@ -658,6 +660,11 @@ std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublic
                                                            Span<const CBLSSecretKey> shares, Span<const Weight> weights)
 {
     if (vvec.empty() || ids.empty() || ids.size() != shares.size() || ids.size() != weights.size()) return std::nullopt;
+    // A weight of zero lets any share pass; a random weight is zero with probability 2^-128
+    const auto is_zero{[](const Weight& weight) {
+        return std::all_of(weight.begin(), weight.end(), [](uint8_t b) { return b == 0; });
+    }};
+    if (std::any_of(weights.begin(), weights.end(), is_zero)) return std::nullopt;
     auto data{std::make_shared<Data>()};
     data->points.reserve(vvec.size() + 1);
     for (const CBLSPublicKey& coefficient : vvec) {

@@ -1565,6 +1565,11 @@ BOOST_AUTO_TEST_CASE(revealed_shares_in_one_equation)
     }
     const auto check{CBLSRevealedShares::Make(*vvec, ids, shares, weights)};
     BOOST_REQUIRE(check);
+    // A weight of zero would let any share pass, so none is taken
+    std::vector<CBLSRevealedShares::Weight> with_zero{weights};
+    with_zero[1].fill(0);
+    BOOST_CHECK(!CBLSRevealedShares::Make(*vvec, ids, shares, with_zero));
+    BOOST_CHECK(!CBLSRevealedShares::Make(*vvec, Span{ids}.first(1), Span{shares}.first(1), Span{with_zero}.subspan(1, 1)));
     BOOST_CHECK_EQUAL(check->Points(), THRESHOLD + 1);
     for (const size_t cut : {size_t{1}, THRESHOLD / 3, THRESHOLD}) {
         BOOST_CHECK(CBLSRevealedShares::Holds(std::array{check->SumOf(0, cut), check->SumOf(cut, THRESHOLD + 1)}));
