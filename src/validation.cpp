@@ -418,8 +418,6 @@ WitnessRule GetWitnessRule(const CBlockIndex* pindexPrev, const ChainstateManage
             return state_after(prev);
         } catch (const EvoDbMissingStateError&) {
         } catch (const BlockDataUnavailableError&) {
-        } catch (const evo::LocalStateError&) {
-            // (what a snapshot chain state lacks below its base: no std::exception)
         }
         return std::nullopt;
     };
