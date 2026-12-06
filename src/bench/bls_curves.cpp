@@ -204,9 +204,13 @@ void DkgVerifyJustification(benchmark::Bench& bench, BLSCurve curve, size_t size
         ids.push_back(quorum.ids[i]);
         shares.push_back(quorum.Share(i));
     }
+    std::vector<CBLSRevealedShares::Weight> weights(ids.size());
+    for (CBLSRevealedShares::Weight& weight : weights) {
+        GetRandBytes(weight);
+    }
     bench.minEpochIterations(1).run([&] {
         if (curve == BLSCurve::Bls24_509) {
-            const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares)};
+            const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares, weights)};
             assert(check);
             const bool ok{CBLSRevealedShares::Holds(std::array{check->SumOf(0, check->Points())})};
             assert(ok);
@@ -246,8 +250,12 @@ void DkgVerifyJustification10InTwoParts(benchmark::Bench& bench, BLSCurve curve,
         ids.push_back(quorum.ids[i]);
         shares.push_back(quorum.Share(i));
     }
+    std::vector<CBLSRevealedShares::Weight> weights(ids.size());
+    for (CBLSRevealedShares::Weight& weight : weights) {
+        GetRandBytes(weight);
+    }
     bench.minEpochIterations(1).run([&] {
-        const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares)};
+        const auto check{CBLSRevealedShares::Make(quorum.verification_vector, ids, shares, weights)};
         assert(check);
         const size_t half{check->Points() / 2};
         const bool ok{CBLSRevealedShares::Holds(std::array{check->SumOf(0, half), check->SumOf(half, check->Points())})};

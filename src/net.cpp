@@ -14,7 +14,7 @@
 #include <addrdb.h>
 #include <addrman.h>
 #include <banman.h>
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <clientversion.h>
 #include <common/args.h>
 #include <common/netif.h>

@@ -10,15 +10,24 @@
 #include <consensus/validation.h>
 #include <tinyformat.h>
 
-std::vector<uint8_t> CProUpBls24Tx::PossessionContext(const uint256& proTxHash)
+uint256 CProUpBls24Tx::PossessionMessage(const uint256& chain, const uint256& proTxHash, const CBLSPublicKey& key)
+{
+    constexpr uint8_t ALGORITHM_BLS24{0x05};
+    constexpr uint8_t ROLE_OPERATOR{0x04};
+    constexpr uint8_t ANCHOR_PROTX{0x01};
+    const uint256 key_id{(HashWriter{} << ALGORITHM_BLS24 << key.ToByteVector(BLSScheme::Bls24)).GetHash()};
+    return (HashWriter{} << std::string{"DashPQMN/pop/v1"} << chain << ROLE_OPERATOR << ANCHOR_PROTX << proTxHash
+                         << key_id)
+        .GetHash();
+}
+
+uint256 CProUpBls24Tx::PossessionMessage(const uint256& proTxHash, const CBLSPublicKey& key)
 {
     const auto& consensus{Params().GetConsensus()};
     // A devnet is named by the block after the genesis block that all devnets share
     const uint256& chain{consensus.hashDevnetGenesisBlock.IsNull() ? consensus.hashGenesisBlock
                                                                    : consensus.hashDevnetGenesisBlock};
-    std::vector<uint8_t> context(proTxHash.begin(), proTxHash.end());
-    context.insert(context.end(), chain.begin(), chain.end());
-    return context;
+    return PossessionMessage(chain, proTxHash, key);
 }
 
 std::string CProUpBls24Tx::ToString() const
@@ -50,7 +59,7 @@ bool CProUpBls24Tx::IsTriviallyValid(TxValidationState& state, bool check_sigs) 
     if (!pubKeyOperatorBls24.IsValid() || !pubKeyOperatorBls24.IsBls24()) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-key");
     }
-    if (check_sigs && !possession.VerifyPossession(pubKeyOperatorBls24, PossessionContext(proTxHash))) {
+    if (check_sigs && !possession.VerifyPossession(pubKeyOperatorBls24, PossessionMessage(proTxHash, pubKeyOperatorBls24))) {
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-possession");
     }
     return true;

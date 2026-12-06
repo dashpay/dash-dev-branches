@@ -7,7 +7,7 @@
 #define BITCOIN_PRIMITIVES_TRANSACTION_H
 
 #include <attributes.h>
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <consensus/amount.h>
 #include <crypto/common.h>
 #include <script/script.h>

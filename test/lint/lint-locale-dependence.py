@@ -60,7 +60,7 @@ REGEXP_EXTERNAL_DEPENDENCIES_EXCLUSIONS = [
     "src/minisketch/",
     "src/tinyformat.h",
     "src/blst/",
-    "src/relic/",
+    "src/bls24/",
     "src/immer/"
 ]
 

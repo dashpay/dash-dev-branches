@@ -6,7 +6,7 @@
 #define BITCOIN_LLMQ_PARAMS_H
 
 #include <bls/scheme.h>
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 
 #include <algorithm>
 #include <array>

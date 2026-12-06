@@ -9,6 +9,7 @@
 #include <bls/bls_ies.h>
 #include <bls/bls_worker.h>
 #include <bls24/fr.h>
+#include <crypto/sha256.h>
 #include <random.h>
 #include <streams.h>
 #include <test/data/bls24_vectors.json.h>
@@ -44,6 +45,14 @@ Secret RandomSecret(FastRandomContext& rng)
         secret[0] &= 0x01;
     } while (!bls24::IsSecretScalar(secret.data()));
     return secret;
+}
+
+//! What the reference's known answers prove possession over: SHA-256("dash bls24 test m_pop")
+uint256 TestMPop()
+{
+    uint256 out;
+    CSHA256().Write(UCharCast("dash bls24 test m_pop"), 21).Finalize(out.begin());
+    return out;
 }
 
 SigBytes Encoded(const bls24::G1& point)
@@ -105,7 +114,6 @@ struct Quorum {
             verification_vector.push_back(bls24::PublicKeyOf(coefficients.back().data()));
         }
         std::vector<const uint8_t*> pointers;
-        pointers.reserve(coefficients.size());
         for (const Secret& coefficient : coefficients) {
             pointers.push_back(coefficient.data());
         }
@@ -120,7 +128,6 @@ struct Quorum {
     bls24::G2 PublicKeyShare(size_t member) const
     {
         std::vector<const bls24::G2*> pointers;
-        pointers.reserve(verification_vector.size());
         for (const bls24::G2& coefficient : verification_vector) {
             pointers.push_back(&coefficient);
         }
@@ -140,7 +147,6 @@ void CheckRecovery(const Quorum& quorum, const std::vector<size_t>& signers, con
         ids.push_back(quorum.ids[member]);
     }
     std::vector<const bls24::G1*> pointers;
-    pointers.reserve(shares.size());
     for (const bls24::G1& share : shares) {
         pointers.push_back(&share);
     }
@@ -178,7 +184,7 @@ void CheckQuorumShape(size_t size, size_t threshold, size_t shares_to_verify)
     CheckRecovery(quorum, {members.begin(), members.begin() + threshold - 1}, hash, false);
 }
 
-// Known answers from contrib/bls24/reference.py, an implementation of the curve, of RFC 9380's
+// Known answers from src/bls24/reference/reference.py, an implementation of the curve, of RFC 9380's
 // hash_to_curve and of the encodings that shares no code with RELIC or with src/bls24.
 struct HashToCurveVector {
     const char* message;
@@ -269,62 +275,62 @@ const KeyVector KEY_VECTORS[]{
     {
         "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         "00000001",
-        "a927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
-        "854ef3dc869fc9d41939ff7a1a3b90bb11382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea0627"
-        "7c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f122dbc587bbf831b166c137a1d87a5b3"
-        "236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e75"
-        "0eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
-        "e4744d30aa22dd5c826606f4770590b2",
+        "aeff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
+        "e4744d30aa22dd5c826606f4770590b2122dbc587bbf831b166c137a1d87a5b3236f3a14022bbf90ca7ed890d3fd516e"
+        "5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e7511382fdd19d128c8c8c5cee368ef3897"
+        "d40035d21bc430b57262479dc3ea06277c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f"
+        "0927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
+        "854ef3dc869fc9d41939ff7a1a3b90bb",
         "9f648f5d813a2e9a7b6dc583745e9f3807abda5c244fb5d08f2bc3f01265a62a",
         "91e28804c2ebe0526337db423c922fc1640205975ec5dabf1d3060c19f3a0dbfff4bb837e6e26f116f022c6cc0890e45"
         "70b25c96837c0b777e688380e6b4a85c",
-        "afe55578cc756c04dc93001883f53cf81c9e862de9f483e0425bd774ed0559992fce64d52e812ca47eabd28c48a0ad91"
-        "ed2f9beeff096886d62e68892a07701a",
+        "aafbf5a3cd2fe32e289f071e79ec3350ae31771f79fae17a2c90e8c89169de6ba2b454d779debd0f617a0fa0b462f2bb"
+        "8bfbd33139341e3006cf3c1d977ea9b6",
     },
     {
         "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         "00000002",
-        "83460e5d16846ca302ac2c5f6d144aafebea2ec1d31d2b2c1f6f1cba510374ee3c0d0c4c3fedfa96a8653292c577c414"
-        "ca6d01c494424bdc28a177d619ed492100b6a4af688ba0f47b91a562d840a649a986e64d510373cfc574a31615607cd2"
-        "5564b3fe8cbc89fe2c2ff3eb2c3113e1a6931d4d5866fc6fc3a396ae7e26607c05d4610c38570afdac7021b49efe2982"
-        "71ab7d6b990241aa7145c3bcee27395fe35d59cf156df880fbf59f171b203bc1c6a319891e8204a24553e1bb8d35ac34"
-        "001e22ffbc2a0b8ff2730c9fb270478a10fb72d318b902dff000d15180e9dbc225c335fe765cd2c30d2f030a88307507"
-        "87caf9b5803c943dc15a617dc9b0cd70",
+        "801e22ffbc2a0b8ff2730c9fb270478a10fb72d318b902dff000d15180e9dbc225c335fe765cd2c30d2f030a88307507"
+        "87caf9b5803c943dc15a617dc9b0cd7005d4610c38570afdac7021b49efe298271ab7d6b990241aa7145c3bcee27395f"
+        "e35d59cf156df880fbf59f171b203bc1c6a319891e8204a24553e1bb8d35ac3400b6a4af688ba0f47b91a562d840a649"
+        "a986e64d510373cfc574a31615607cd25564b3fe8cbc89fe2c2ff3eb2c3113e1a6931d4d5866fc6fc3a396ae7e26607c"
+        "03460e5d16846ca302ac2c5f6d144aafebea2ec1d31d2b2c1f6f1cba510374ee3c0d0c4c3fedfa96a8653292c577c414"
+        "ca6d01c494424bdc28a177d619ed4921",
         "e7827fb319218c003ecb205296027022034fe43768dd96fb13eca7defa8f44af",
         "86e31cfbdcd15dd70b00ef9c32ab4fd7261232df3efad5a7dd181c2785e1cac05863a3a5ecc878d5c305f9ed51e170a8"
         "37a744f4d79a07df7935e344232d7246",
-        "a64739cfe2b57f67d02481d72acc8814a57ab35e3ad03014e9beff054865cbf8eefdf87091f1079cb895d84d7d05cd6c"
-        "3d8245a891bddfcdf250ec87611b116d",
+        "90219039ea5eb7f9d184ec7493b8c5018b90135c21054277e0ba61a8225f1ea94fc1e05554478a1286c13d4b477cc285"
+        "f9892e4754536b2a5c220c3d8985e0ee",
     },
     {
         "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998"
         "457fe000",
-        "8927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
-        "854ef3dc869fc9d41939ff7a1a3b90bb11382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea0627"
-        "7c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f122dbc587bbf831b166c137a1d87a5b3"
-        "236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e75"
-        "0eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
-        "e4744d30aa22dd5c826606f4770590b2",
+        "8eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
+        "e4744d30aa22dd5c826606f4770590b2122dbc587bbf831b166c137a1d87a5b3236f3a14022bbf90ca7ed890d3fd516e"
+        "5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e7511382fdd19d128c8c8c5cee368ef3897"
+        "d40035d21bc430b57262479dc3ea06277c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f"
+        "0927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
+        "854ef3dc869fc9d41939ff7a1a3b90bb",
         "1d7011af453e61dbdb19bc8561012c1826fa5e1e1213021a34def7a5ad004309",
         "8a9c771ac649bbf676af1ae84a364b44989470d14c5be90d9ecbfee3b8fc35f8379975847ba878825cb2f9372823d3ac"
         "d3281b80d6538c5b5dfdadbd85fc009a",
-        "928429c581694fb66b09aa58530accac77f83823c2bacc760852534e8cae242cd7f78c67f09befdb08877560fb9e41f6"
-        "5cc46f802f24c545815ee04f46a6521a",
+        "8afbf5a3cd2fe32e289f071e79ec3350ae31771f79fae17a2c90e8c89169de6ba2b454d779debd0f617a0fa0b462f2bb"
+        "8bfbd33139341e3006cf3c1d977ea9b6",
     },
     {
         "00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328"
         "f7a9e613",
-        "b294b105be9bc19c2cfefc76552a1b6edde50a0ce111f0aa70a1608516a8a63933e4e6aca988bde5ff93c14a88bbb1a0"
-        "08231ddc1077fdf85e89e7b0115e1d8413b767779b46a874a0c01c64d4762575dbdb0c2e8b8149cb8d3b0b1b8605d1f2"
-        "645271a75a130b565cd5ef05c51807702b3f07a2042a149c61add5fc6c3ebe3f06ed184b5af9057ae4d09911ad07e60b"
-        "6a0af8db046643e2698cb9c4ac15662e12540f40d25f1872b94632684649f4c938eddaad3ac341fded8b61637de3a6c5"
-        "0d6702972dbb60a941fda39b9e22b26da648c748501e8ac6860ace5bc6ceb97bd8eb8a1f898eb87cc638e62d92d8af40"
-        "f37f05724c2d2d8d0b21f70d07cb35ef",
+        "ad6702972dbb60a941fda39b9e22b26da648c748501e8ac6860ace5bc6ceb97bd8eb8a1f898eb87cc638e62d92d8af40"
+        "f37f05724c2d2d8d0b21f70d07cb35ef06ed184b5af9057ae4d09911ad07e60b6a0af8db046643e2698cb9c4ac15662e"
+        "12540f40d25f1872b94632684649f4c938eddaad3ac341fded8b61637de3a6c513b767779b46a874a0c01c64d4762575"
+        "dbdb0c2e8b8149cb8d3b0b1b8605d1f2645271a75a130b565cd5ef05c51807702b3f07a2042a149c61add5fc6c3ebe3f"
+        "1294b105be9bc19c2cfefc76552a1b6edde50a0ce111f0aa70a1608516a8a63933e4e6aca988bde5ff93c14a88bbb1a0"
+        "08231ddc1077fdf85e89e7b0115e1d84",
         "63764a44fe2a5397484cd96d9dc8c1fea0414ff6646068f4a62976798b6a3d27",
         "ac8aca9d3566af0075fd271fff76a0cf943513a8ca6ab8e0aed0390997e5d3eafc0d8b29b25f370b0730a3c5d0fa47f7"
         "05bc266b91cf5254921795c846dc3158",
-        "90361f0b8ebddef55851210d77d96e4d7a080d597db07a1be0ba8fc1f396cf9ca2e5fee2582240bb491e84fbaca834fd"
-        "0b6c256f0692535b2fb7f6df515725d8",
+        "8d2a454591000af6abc2581ea3c347c364478c3dc34e407494dad0965d2501da50374a5de822f6095e23ee30e6159b15"
+        "4ec33dbcb84c51bba89161f7b0d61720",
     },
 };
 
@@ -332,12 +338,12 @@ const char* const G1_GENERATOR{
     "918f08cec4c82dcaa9c240b50ec60aaff53da181abb24f4f1bb96c09c696da1ffb1794746cf9a0582e5ed2ecb5689c3d"
     "57a6140ee29d099619c455279c82e2d3"};
 const char* const G2_GENERATOR{
-    "a927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
-    "854ef3dc869fc9d41939ff7a1a3b90bb11382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea0627"
-    "7c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f122dbc587bbf831b166c137a1d87a5b3"
-    "236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e75"
-    "0eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
-    "e4744d30aa22dd5c826606f4770590b2"};
+    "aeff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
+    "e4744d30aa22dd5c826606f4770590b2122dbc587bbf831b166c137a1d87a5b3236f3a14022bbf90ca7ed890d3fd516e"
+    "5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e7511382fdd19d128c8c8c5cee368ef3897"
+    "d40035d21bc430b57262479dc3ea06277c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f"
+    "0927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
+    "854ef3dc869fc9d41939ff7a1a3b90bb"};
 } // namespace
 
 //! The curve is off on a network that has not configured it, as regtest has not by default
@@ -371,8 +377,8 @@ BOOST_AUTO_TEST_CASE(reference_vectors)
 
         const bls24::G2 pk{bls24::PublicKeyOf(secret.data())};
         const bls24::G1 sig{bls24::Sign(secret.data(), hash)};
-        // The reference signs the key alone: no context
-        const bls24::G1 proof{bls24::ProvePossession(secret.data(), {})};
+        // The reference proves possession over m_pop = SHA-256("dash bls24 test m_pop")
+        const bls24::G1 proof{bls24::ProvePossession(secret.data(), TestMPop())};
         BOOST_CHECK_EQUAL(HexStr(Encoded(pk)), vector.public_key);
         BOOST_CHECK_EQUAL(HexStr(Encoded(sig)), vector.signature);
         BOOST_CHECK_EQUAL(HexStr(Encoded(proof)), vector.possession);
@@ -385,7 +391,7 @@ BOOST_AUTO_TEST_CASE(reference_vectors)
         BOOST_REQUIRE(decoded_proof.Decode(ParseHex(vector.possession)));
         BOOST_CHECK(decoded_pk == pk);
         BOOST_CHECK(bls24::Verify(decoded_pk, hash, decoded_sig));
-        BOOST_CHECK(bls24::VerifyPossession(decoded_pk, decoded_proof, {}));
+        BOOST_CHECK(bls24::VerifyPossession(decoded_pk, decoded_proof, TestMPop()));
     }
 
     // The generators are the public key and, against the generator of G2, the key of secret one
@@ -399,8 +405,9 @@ BOOST_AUTO_TEST_CASE(reference_vectors)
 
 BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_rejection)
 {
-    // src/test/data/bls24_vectors.json is written by contrib/bls24/reference.py --json, which verifies with a pairing of
-    // its own and decodes with a decoder of its own: what it accepts and rejects is what this code accepts and rejects
+    // src/bls24/vectors/bls24_vectors.json is written by src/bls24/reference/reference.py --json, which verifies
+    // with a pairing of its own and decodes with a decoder of its own: what it accepts and rejects is what this code
+    // accepts and rejects
     const UniValue all{read_json(json_tests::bls24_vectors)};
     BOOST_REQUIRE_EQUAL(all.size(), 1U);
     const UniValue& vectors{all[0]};
@@ -460,7 +467,6 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
             refused_shares.push_back(g1(refused["signature_shares"][i]));
         }
         std::vector<const bls24::G1*> refused_pointers;
-        refused_pointers.reserve(refused_shares.size());
         for (const bls24::G1& share : refused_shares) {
             refused_pointers.push_back(&share);
         }
@@ -530,7 +536,7 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_verification_recovery_aggregation_and_
 
 BOOST_AUTO_TEST_CASE(reference_vectors_of_proofs_keys_signs_and_encrypted_shares)
 {
-    // More of what contrib/bls24/reference.py --json writes: what an implementation in another language needs to
+    // More of what src/bls24/reference/reference.py --json writes: what an implementation in another language needs to
     // get right beside signatures. Each is the script's own computation; this code produced none of it.
     const UniValue all{read_json(json_tests::bls24_vectors)};
     const UniValue& vectors{all[0]};
@@ -545,18 +551,18 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_proofs_keys_signs_and_encrypted_shares
         return point;
     };
 
-    // A proof of possession, and what is none: another key's, another context's, a signature, the other root
+    // A proof of possession, and what is none: another key's, another chain's, a signature, the other root
     BOOST_REQUIRE_EQUAL(vectors["possession"].size(), 8U);
     for (const UniValue& vector : vectors["possession"].getValues()) {
-        BOOST_CHECK_MESSAGE(bls24::VerifyPossession(g2(vector["public_key"]), g1(vector["proof"]),
-                                                    ParseHex(vector["context"].get_str())) == vector["valid"].get_bool(),
+        const uint256 m_pop{ParseHex(vector["m_pop"].get_str())};
+        BOOST_CHECK_MESSAGE(bls24::VerifyPossession(g2(vector["public_key"]), g1(vector["proof"]), m_pop) ==
+                                vector["valid"].get_bool(),
                             vector["case"].get_str());
     }
 
     // A key and its negative, each with a proof of possession: their sum is no key, and nothing verifies under it
     const UniValue& cancelling{vectors["aggregate_cancelling"]};
     const uint256 message{ParseHex(cancelling["message"].get_str())};
-    const std::vector<uint8_t> context{ParseHex(cancelling["context"].get_str())};
     std::vector<CBLSPublicKey> keys;
     CBLSSignature sum_of_signatures;
     bls24::G2 key_sum;
@@ -565,8 +571,9 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_proofs_keys_signs_and_encrypted_shares
         const CBLSSecretKey secret{ParseHex(cancelling["secrets"][i].get_str()), BLSCurve::Bls24_509};
         BOOST_REQUIRE(secret.IsValid());
         BOOST_CHECK_EQUAL(secret.GetPublicKey().ToString(), cancelling["public_keys"][i].get_str());
-        BOOST_CHECK_EQUAL(secret.ProvePossession(context).ToString(), cancelling["proofs"][i].get_str());
-        BOOST_CHECK(bls24::VerifyPossession(g2(cancelling["public_keys"][i]), g1(cancelling["proofs"][i]), context));
+        const uint256 m_pop{ParseHex(cancelling["m_pops"][i].get_str())};
+        BOOST_CHECK_EQUAL(secret.ProvePossession(m_pop).ToString(), cancelling["proofs"][i].get_str());
+        BOOST_CHECK(bls24::VerifyPossession(g2(cancelling["public_keys"][i]), g1(cancelling["proofs"][i]), m_pop));
         BOOST_CHECK_EQUAL(secret.Sign(message).ToString(), cancelling["signatures"][i].get_str());
         keys.push_back(secret.GetPublicKey());
         key_sum.Add(g2(cancelling["public_keys"][i]));
@@ -866,7 +873,6 @@ BOOST_AUTO_TEST_CASE(aggregate_of_distinct_messages)
         aggregate.Add(bls24::Sign(secret.data(), hashes.back()));
     }
     std::vector<const bls24::G2*> pointers;
-    pointers.reserve(pks.size());
     for (const bls24::G2& pk : pks) pointers.push_back(&pk);
 
     BOOST_CHECK(bls24::VerifyAggregated(pointers, hashes, aggregate));
@@ -922,13 +928,13 @@ BOOST_AUTO_TEST_CASE(aggregate_of_one_message)
     bls24::G2 with_rogue{pk_sum};
     with_rogue.Add(rogue);
     BOOST_CHECK(bls24::Verify(with_rogue, hash, bls24::Sign(own.data(), hash)));
-    const std::vector<uint8_t> context{rng.randbytes(64)};
+    const uint256 m_pop{rng.rand256()};
     BOOST_CHECK(
-        bls24::VerifyPossession(bls24::PublicKeyOf(own.data()), bls24::ProvePossession(own.data(), context), context));
-    BOOST_CHECK(!bls24::VerifyPossession(rogue, bls24::ProvePossession(own.data(), context), context));
+        bls24::VerifyPossession(bls24::PublicKeyOf(own.data()), bls24::ProvePossession(own.data(), m_pop), m_pop));
+    BOOST_CHECK(!bls24::VerifyPossession(rogue, bls24::ProvePossession(own.data(), m_pop), m_pop));
     // Nor is the proof of another key's owner of any use for it, or a signature a proof
-    BOOST_CHECK(!bls24::VerifyPossession(rogue, bls24::ProvePossession(secrets[0].data(), context), context));
-    BOOST_CHECK(!bls24::VerifyPossession(pks[0], bls24::Sign(secrets[0].data(), hash), context));
+    BOOST_CHECK(!bls24::VerifyPossession(rogue, bls24::ProvePossession(secrets[0].data(), m_pop), m_pop));
+    BOOST_CHECK(!bls24::VerifyPossession(pks[0], bls24::Sign(secrets[0].data(), m_pop), m_pop));
 
     // A weighted sum is what the multiplications one by one give
     std::vector<const bls24::G2*> pk_pointers;
@@ -972,7 +978,7 @@ BOOST_AUTO_TEST_CASE(threshold_recovery_at_dash_quorum_shapes)
 
 BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
 {
-    // What is derived around keys and signatures, against contrib/bls24/reference.py, which shares
+    // What is derived around keys and signatures, against src/bls24/reference/reference.py, which shares
     // no code with what is tested here: the number a member id is, shares, the key a DKG share is
     // encrypted with and a proof of possession with its context.
     const auto id_of = [](const char* hex) {
@@ -1022,7 +1028,6 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
         verification_vector.push_back(bls24::PublicKeyOf(coefficient.data()));
     }
     std::vector<const bls24::G2*> vvec_pointers;
-    vvec_pointers.reserve(verification_vector.size());
     for (const bls24::G2& coefficient : verification_vector) vvec_pointers.push_back(&coefficient);
     struct ShareVector {
         const char* id;
@@ -1033,30 +1038,30 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
         {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
          "0025950bcce786cab9b853428f22e236f2342fac796d6b612ee7060e4cd395d9b616c210512e555a99813dc8d01d4e38"
          "c95391f9",
-         "ad2fa3c7df411f28141bd7fcd29b6dca010913c41f6e405f5697b10184e2dbc3d4087858e0cd4386d8214af380d3094f"
-         "9b5a0246e0d07a6b55b256c149ed475b102a17664159986f7afcfa40e4bd15cefb88e49397ecd25023270b235bb302c0"
-         "403f01efdfcb02b27c9adb5bee56ca50cea4ee048592069aa30cdba66d1ac46a0169d67fa6246af33a354462dbbd6667"
-         "eb61f6c8fa6dd68cbb88273e0feb5d0e4a8c257d33278b9e64a45c4f6a5394cd89f8baf6aae1bd8140cf24fc41a7f595"
-         "0ae823f65864002c166a0e6b10247945b6db8bb2e871c69f1169eb5ea49ae4620a355b5eb699e496f76d7e7ba20467c3"
-         "b54fb7f90e1714b23608943336813014"},
+         "aae823f65864002c166a0e6b10247945b6db8bb2e871c69f1169eb5ea49ae4620a355b5eb699e496f76d7e7ba20467c3"
+         "b54fb7f90e1714b236089433368130140169d67fa6246af33a354462dbbd6667eb61f6c8fa6dd68cbb88273e0feb5d0e"
+         "4a8c257d33278b9e64a45c4f6a5394cd89f8baf6aae1bd8140cf24fc41a7f595102a17664159986f7afcfa40e4bd15ce"
+         "fb88e49397ecd25023270b235bb302c0403f01efdfcb02b27c9adb5bee56ca50cea4ee048592069aa30cdba66d1ac46a"
+         "0d2fa3c7df411f28141bd7fcd29b6dca010913c41f6e405f5697b10184e2dbc3d4087858e0cd4386d8214af380d3094f"
+         "9b5a0246e0d07a6b55b256c149ed475b"},
         {"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
          "0097161c903b3b017200b19b104030d0f983c49a6ca39e50926d657d788ce87832736d8105f257a4cc86c0ff991fa8a1"
          "410ec786",
-         "8c8a4bd60443c4cd5f8f6ae47e000ac67fc2a171826db74eccc43708210e7468d8845629f211c0d1ce1e9558db2df358"
-         "78252f1eb386aa5c98d018e78d6b39b70098220c4ecbdaf858319efa53fcc8339151bd2915b0d05fab2cf4fa4f18ec38"
-         "a9847fbf271878f90a6302acf8577f2dc66277f90bb5d3be8b220ccbf7f8729610cd9a37d6819d02a9156d382c0be5e5"
-         "e4b5827cdda890a47040c02be6a3840b39d0b9dff58935b86333f984b50da7384d16884816d33994cfd67cf215705e03"
-         "1139c4750485fd68c57512420bedbaf384ea5cfc68ecf3467f232b6ebfdcd4b594b0f61862e898b8c26ac612a2e5ea16"
-         "4681945e0749115404b793b7e8c01f83"},
+         "9139c4750485fd68c57512420bedbaf384ea5cfc68ecf3467f232b6ebfdcd4b594b0f61862e898b8c26ac612a2e5ea16"
+         "4681945e0749115404b793b7e8c01f8310cd9a37d6819d02a9156d382c0be5e5e4b5827cdda890a47040c02be6a3840b"
+         "39d0b9dff58935b86333f984b50da7384d16884816d33994cfd67cf215705e030098220c4ecbdaf858319efa53fcc833"
+         "9151bd2915b0d05fab2cf4fa4f18ec38a9847fbf271878f90a6302acf8577f2dc66277f90bb5d3be8b220ccbf7f87296"
+         "0c8a4bd60443c4cd5f8f6ae47e000ac67fc2a171826db74eccc43708210e7468d8845629f211c0d1ce1e9558db2df358"
+         "78252f1eb386aa5c98d018e78d6b39b7"},
         {"2df7baffd5a27c3109e22f3d5bbb1a180ee7de72044fff47bc7776e1ee6de59c",
          "0086540b27279541b70aa86ed8f93afdab03d89662a134c013b86a099c16f9a19a2f8ba76c3602ac39aca84e4dea5267"
          "507c586d",
-         "b3483fd0e72fffe944d2c313c4a41b9e84ff5247501486c85a257702dbf9d81cc32e68a590cdc8b13e3f59f06c84fd87"
-         "7f6c87aa7a21feccf32ea0a730aebd710944354bc81870c5eb41978f9143976b2c1735c13a9f3c3b4eb35b0e8b62dd0e"
-         "ea8f62f995a4669370d2f5a19a975dc76d6006a8ae7a5076d1964a18c78b8f8b14c227a1505d18805434f84b010dc25d"
-         "a16b17ed92084b76790ba6931448c47d04bac83c1a734c4cbf7eaf9ac653f4ef095de627713a3fc8f1f5642b14210374"
-         "0d6d60184d343c143f1300d03120860ba8edeea84c473876258915820657c24f3f96a9a843fc663fc65b5b8397fd8e4c"
-         "3e786b06581ae882beda483599ce16e5"},
+         "ad6d60184d343c143f1300d03120860ba8edeea84c473876258915820657c24f3f96a9a843fc663fc65b5b8397fd8e4c"
+         "3e786b06581ae882beda483599ce16e514c227a1505d18805434f84b010dc25da16b17ed92084b76790ba6931448c47d"
+         "04bac83c1a734c4cbf7eaf9ac653f4ef095de627713a3fc8f1f5642b142103740944354bc81870c5eb41978f9143976b"
+         "2c1735c13a9f3c3b4eb35b0e8b62dd0eea8f62f995a4669370d2f5a19a975dc76d6006a8ae7a5076d1964a18c78b8f8b"
+         "13483fd0e72fffe944d2c313c4a41b9e84ff5247501486c85a257702dbf9d81cc32e68a590cdc8b13e3f59f06c84fd87"
+         "7f6c87aa7a21feccf32ea0a730aebd71"},
     };
     for (const ShareVector& vector : share_vectors) {
         Secret share;
@@ -1076,22 +1081,22 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
     const EncryptionVector encryption_vectors[]{
         {"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
          "00000002",
-         "b294b105be9bc19c2cfefc76552a1b6edde50a0ce111f0aa70a1608516a8a63933e4e6aca988bde5ff93c14a88bbb1a0"
-         "08231ddc1077fdf85e89e7b0115e1d8413b767779b46a874a0c01c64d4762575dbdb0c2e8b8149cb8d3b0b1b8605d1f2"
-         "645271a75a130b565cd5ef05c51807702b3f07a2042a149c61add5fc6c3ebe3f06ed184b5af9057ae4d09911ad07e60b"
-         "6a0af8db046643e2698cb9c4ac15662e12540f40d25f1872b94632684649f4c938eddaad3ac341fded8b61637de3a6c5"
-         "0d6702972dbb60a941fda39b9e22b26da648c748501e8ac6860ace5bc6ceb97bd8eb8a1f898eb87cc638e62d92d8af40"
-         "f37f05724c2d2d8d0b21f70d07cb35ef",
-         "287a5c581d586afa4f28578da81b63bb061467fd670fcd71d90753a9b357c949"},
+         "ad6702972dbb60a941fda39b9e22b26da648c748501e8ac6860ace5bc6ceb97bd8eb8a1f898eb87cc638e62d92d8af40"
+         "f37f05724c2d2d8d0b21f70d07cb35ef06ed184b5af9057ae4d09911ad07e60b6a0af8db046643e2698cb9c4ac15662e"
+         "12540f40d25f1872b94632684649f4c938eddaad3ac341fded8b61637de3a6c513b767779b46a874a0c01c64d4762575"
+         "dbdb0c2e8b8149cb8d3b0b1b8605d1f2645271a75a130b565cd5ef05c51807702b3f07a2042a149c61add5fc6c3ebe3f"
+         "1294b105be9bc19c2cfefc76552a1b6edde50a0ce111f0aa70a1608516a8a63933e4e6aca988bde5ff93c14a88bbb1a0"
+         "08231ddc1077fdf85e89e7b0115e1d84",
+         "bc9e371e7a846b5a2cc41548acece7d0bf3687ef806f72d0d85522c6576253d2"},
         {"00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328"
          "f7a9e613",
-         "8927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
-         "854ef3dc869fc9d41939ff7a1a3b90bb11382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea0627"
-         "7c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f122dbc587bbf831b166c137a1d87a5b3"
-         "236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e75"
-         "0eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
-         "e4744d30aa22dd5c826606f4770590b2",
-         "f6af52f925e21e5e5e9ab232108083758c61d7314cf4f0dd8755c5488ca62608"},
+         "8eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230"
+         "e4744d30aa22dd5c826606f4770590b2122dbc587bbf831b166c137a1d87a5b3236f3a14022bbf90ca7ed890d3fd516e"
+         "5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e7511382fdd19d128c8c8c5cee368ef3897"
+         "d40035d21bc430b57262479dc3ea06277c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f"
+         "0927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1"
+         "854ef3dc869fc9d41939ff7a1a3b90bb",
+         "af72c7651f340775b8d72c76b0353fb29c36cb023d42875fb4294e7f3d575129"},
     };
     for (const EncryptionVector& vector : encryption_vectors) {
         CBLSSecretKey secret;
@@ -1112,32 +1117,30 @@ BOOST_AUTO_TEST_CASE(derived_values_reference_vectors)
         BOOST_CHECK(key == (HashWriter{} << std::string{"BLS24-IES"} << Span{encoding}).GetSHA256());
     }
 
-    // The proof of possession of an operator key: secret, context (masternode, then chain), proof
+    // The proof of possession of an operator key: secret, m_pop (of a registration), proof
     struct PossessionVector {
         const char* secret;
-        const char* context;
+        const char* m_pop;
         const char* proof;
     };
     const PossessionVector possession_vectors[]{
         {"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
          "00000002",
-         "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f"
-         "909192939495969798999a9b9c9d9e9f",
-         "805dae842bbb864570c68a6088aa24cedc1d6a10f08f18907cf90fa2b72b002c4ae2806eac44a1153e62b7fb5d256eb3"
-         "eca832a2dc66ca70b94fdd53d64be006"},
+         "c0e1d2f4c85be2832d8d39557485fbb17d690362440327fb9c4ed2e6f210b5c6",
+         "9023e1f380366efbc9b91f08a1d5e344ab4bf38c690d4e1c838e5817e679aa042db83dabba9bcca1b4c94ff607182111"
+         "6291fb28bbb0f0fead28e7b41e92b062"},
         {"00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328"
          "f7a9e613",
-         "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f808182838485868788898a8b8c8d8e8f"
-         "909192939495969798999a9b9c9d9e9f",
-         "a1fa2c9e30b71c284b5ad453477cee4d44d0794d20272b81d2c6dceab56df88488bf29f83f2a3faa4f5a43a5bf5056e0"
-         "6fa80da1fa8c25c472f70221e97e662e"},
+         "ed5054714505a8b3b5e294b371854804cee36ac7c153fb986eab942eeb5bc7c6",
+         "adcd62761a6cc6749f1ac97a8b4cd665b841b413470b41b628f7c466e269cd5da50e9922d075593e718626f83207cb00"
+         "afa3438aa829984edf88c72e56dda5d8"},
     };
     for (const PossessionVector& vector : possession_vectors) {
         const Secret secret{secret_of(vector.secret)};
-        const auto context{ParseHex(vector.context)};
-        const bls24::G1 proof{bls24::ProvePossession(secret.data(), context)};
+        const uint256 m_pop{id_of(vector.m_pop)};
+        const bls24::G1 proof{bls24::ProvePossession(secret.data(), m_pop)};
         BOOST_CHECK_EQUAL(HexStr(Encoded(proof)), vector.proof);
-        BOOST_CHECK(bls24::VerifyPossession(bls24::PublicKeyOf(secret.data()), proof, context));
+        BOOST_CHECK(bls24::VerifyPossession(bls24::PublicKeyOf(secret.data()), proof, m_pop));
     }
 }
 
@@ -1189,7 +1192,6 @@ BOOST_AUTO_TEST_CASE(secret_arithmetic_at_the_edges)
             keys.push_back(bls24::PublicKeyOf(edges[i].data()));
         }
         std::vector<const bls24::G2*> vvec;
-        vvec.reserve(keys.size());
         for (const bls24::G2& key : keys) vvec.push_back(&key);
         for (const uint256& id : {id_one, id_max, id_random}) {
             Secret share;
@@ -1290,10 +1292,8 @@ BOOST_AUTO_TEST_CASE(no_share_for_id_zero)
     FastRandomContext rng{uint256{32}};
     Quorum quorum{rng, 3, 2};
     std::vector<const uint8_t*> coefficients;
-    coefficients.reserve(quorum.coefficients.size());
     for (const Secret& coefficient : quorum.coefficients) coefficients.push_back(coefficient.data());
     std::vector<const bls24::G2*> vvec;
-    vvec.reserve(quorum.verification_vector.size());
     for (const bls24::G2& coefficient : quorum.verification_vector) vvec.push_back(&coefficient);
 
     Secret share;
@@ -1353,7 +1353,6 @@ BOOST_AUTO_TEST_CASE(weighted_sum_of_many_points)
             expected.Add(multiple);
         }
         std::vector<const bls24::G2*> pointers;
-        pointers.reserve(points.size());
         for (const bls24::G2& point : points) pointers.push_back(&point);
         const bls24::G2 sum{bls24::WeightedSum(Span<const bls24::G2* const>{pointers}, factors)};
         BOOST_CHECK_MESSAGE(sum == expected, "sum of " << count << " points");
@@ -1391,24 +1390,61 @@ BOOST_AUTO_TEST_CASE(proof_of_possession)
     FastRandomContext rng{uint256{8}};
     const Secret secret{RandomSecret(rng)}, other{RandomSecret(rng)};
     const bls24::G2 pk{bls24::PublicKeyOf(secret.data())};
-    const std::vector<uint8_t> context{rng.randbytes(64)};
-    const bls24::G1 proof{bls24::ProvePossession(secret.data(), context)};
-    BOOST_CHECK(bls24::VerifyPossession(pk, proof, context));
-    BOOST_CHECK(!bls24::VerifyPossession(bls24::PublicKeyOf(other.data()), proof, context));
-    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::ProvePossession(other.data(), context), context));
-    BOOST_CHECK(!bls24::VerifyPossession(bls24::G2{}, bls24::G1{}, context));
+    const uint256 m_pop{rng.rand256()};
+    const bls24::G1 proof{bls24::ProvePossession(secret.data(), m_pop)};
+    BOOST_CHECK(bls24::VerifyPossession(pk, proof, m_pop));
+    BOOST_CHECK(!bls24::VerifyPossession(bls24::PublicKeyOf(other.data()), proof, m_pop));
+    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::ProvePossession(other.data(), m_pop), m_pop));
+    BOOST_CHECK(!bls24::VerifyPossession(bls24::G2{}, bls24::G1{}, m_pop));
 
-    // A proof is for what it was made for: not for another context, a shorter one or none
-    std::vector<uint8_t> other_context{context};
-    other_context[40] ^= 1;
-    BOOST_CHECK(!bls24::VerifyPossession(pk, proof, other_context));
-    BOOST_CHECK(!bls24::VerifyPossession(pk, proof, Span{context}.first(32)));
-    BOOST_CHECK(!bls24::VerifyPossession(pk, proof, {}));
-    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::ProvePossession(secret.data(), {}), context));
+    // A proof is for what it was made for: not for an m_pop that differs in any byte
+    for (size_t i{0}; i < m_pop.size(); i += 7) {
+        uint256 other_m_pop{m_pop};
+        other_m_pop.data()[i] ^= 1;
+        BOOST_CHECK(!bls24::VerifyPossession(pk, proof, other_m_pop));
+    }
+    // and a proof over m_pop is no signature of m_pop, nor a signature a proof
+    BOOST_CHECK(!bls24::Verify(pk, m_pop, proof));
+    BOOST_CHECK(!bls24::VerifyPossession(pk, bls24::Sign(secret.data(), m_pop), m_pop));
 
     // A proof is no signature of the key's bytes as a message, and the other way round
     const uint256 hash{rng.rand256()};
     BOOST_CHECK(!(bls24::HashToG1(hash, bls24::SIG_DST) == bls24::HashToG1(hash, bls24::POP_DST)));
+}
+
+BOOST_AUTO_TEST_CASE(key_registration_does_not_wait_for_the_quorum_switch)
+{
+    // A masternode registers its key on the curve before any quorum is on it: the check of the key and
+    // its proof of possession takes the library's types, which decode whether the switch is on or not
+    const auto registers{[](Span<const uint8_t> pubkey, Span<const uint8_t> pop, const uint256& m_pop) {
+        bls24::G2 pk;
+        bls24::G1 proof;
+        return pk.Decode(pubkey) && !pk.IsInfinity() && proof.Decode(pop) && bls24::VerifyPossession(pk, proof, m_pop);
+    }};
+    FastRandomContext rng{uint256{10}};
+    const Secret secret{RandomSecret(rng)};
+    const uint256 m_pop{rng.rand256()}, other_m_pop{rng.rand256()};
+    const KeyBytes pubkey{Encoded(bls24::PublicKeyOf(secret.data()))};
+    const SigBytes pop{Encoded(bls24::ProvePossession(secret.data(), m_pop))};
+
+    bls24::SetEnabled(false);
+    BOOST_CHECK(registers(pubkey, pop, m_pop));
+    BOOST_CHECK(!registers(pubkey, pop, other_m_pop));
+    BOOST_CHECK(!registers(pubkey, Encoded(bls24::Sign(secret.data(), m_pop)), m_pop));
+    KeyBytes not_a_key{pubkey};
+    not_a_key[KeyBytes{}.size() - 1] ^= 1;
+    BOOST_CHECK(!registers(not_a_key, pop, m_pop));
+    BOOST_CHECK(!registers(Encoded(bls24::G2{}), Encoded(bls24::G1{}), m_pop));
+    BOOST_CHECK(!registers(Span{pubkey}.first(pubkey.size() - 1), pop, m_pop));
+
+    // Core's own objects are what waits for the switch: they read no key of the curve while it is off
+    CBLSPublicKey wrapped;
+    wrapped.SetBytes(pubkey, BLSScheme::Bls24);
+    BOOST_CHECK(!wrapped.IsValid());
+    bls24::SetEnabled(true);
+    wrapped.SetBytes(pubkey, BLSScheme::Bls24);
+    BOOST_CHECK(wrapped.IsValid());
+    BOOST_CHECK(registers(pubkey, pop, m_pop));
 }
 
 BOOST_AUTO_TEST_CASE(worker_cache_replaced_while_its_shares_are_queued)
@@ -1558,8 +1594,17 @@ BOOST_AUTO_TEST_CASE(revealed_shares_in_one_equation)
     worker.Stop();
 
     // The sum in parts, wherever it is cut, and the generator's part alone
-    const auto check{CBLSRevealedShares::Make(*vvec, ids, shares)};
+    std::vector<CBLSRevealedShares::Weight> weights(ids.size());
+    for (CBLSRevealedShares::Weight& weight : weights) {
+        GetRandBytes(weight);
+    }
+    const auto check{CBLSRevealedShares::Make(*vvec, ids, shares, weights)};
     BOOST_REQUIRE(check);
+    // A weight of zero would let any share pass, so none is taken
+    std::vector<CBLSRevealedShares::Weight> with_zero{weights};
+    with_zero[1].fill(0);
+    BOOST_CHECK(!CBLSRevealedShares::Make(*vvec, ids, shares, with_zero));
+    BOOST_CHECK(!CBLSRevealedShares::Make(*vvec, Span{ids}.first(1), Span{shares}.first(1), Span{with_zero}.subspan(1, 1)));
     BOOST_CHECK_EQUAL(check->Points(), THRESHOLD + 1);
     for (const size_t cut : {size_t{1}, THRESHOLD / 3, THRESHOLD}) {
         BOOST_CHECK(CBLSRevealedShares::Holds(std::array{check->SumOf(0, cut), check->SumOf(cut, THRESHOLD + 1)}));
@@ -1618,7 +1663,7 @@ BOOST_AUTO_TEST_CASE(every_thread_can_use_the_curve)
         [&] {
             CBLSSecretKey fresh;
             fresh.MakeNewKey(BLSCurve::Bls24_509);
-            return fresh.IsValid() && fresh.ProvePossession({}).VerifyPossession(fresh.GetPublicKey(), {});
+            return fresh.IsValid() && fresh.ProvePossession(uint256::ONE).VerifyPossession(fresh.GetPublicKey(), uint256::ONE);
         },
         [&] { return bls24::IsSecretScalar(secret.data()); },
     };
@@ -1650,7 +1695,6 @@ BOOST_AUTO_TEST_CASE(the_largest_quorum_fits_a_small_stack)
         if (i != 0) verification_vector.back().Mul(coefficients[i].data());
         factors.push_back(RandomSecret(rng));
     }
-    vector_pointers.reserve(verification_vector.size());
     for (const bls24::G2& point : verification_vector) {
         vector_pointers.push_back(&point);
     }
@@ -1662,7 +1706,6 @@ BOOST_AUTO_TEST_CASE(the_largest_quorum_fits_a_small_stack)
         shares.push_back(bls24::Sign(coefficients[i].data(), hash));
         ids.push_back(Id(i));
     }
-    share_pointers.reserve(shares.size());
     for (const bls24::G1& share : shares) {
         share_pointers.push_back(&share);
     }
@@ -1975,13 +2018,13 @@ BOOST_AUTO_TEST_CASE(wrapper_operator_key_operations)
     BOOST_CHECK(!shared1.DHKeyExchange(sks[0], sk381.GetPublicKey()));
 
     // A proof of possession is for the key that made it, and is no signature of a message
-    const std::vector<uint8_t> context{1, 2, 3};
-    const CBLSSignature proof{sks[0].ProvePossession(context)};
-    BOOST_CHECK(proof.VerifyPossession(pks[0], context));
-    BOOST_CHECK(!proof.VerifyPossession(pks[0], {}));
-    BOOST_CHECK(!proof.VerifyPossession(pks[1], context));
-    BOOST_CHECK(!sigs[0].VerifyPossession(pks[0], context));
-    BOOST_CHECK(!sk381.ProvePossession(context).IsValid());
+    const uint256 m_pop{uint256::ONE};
+    const CBLSSignature proof{sks[0].ProvePossession(m_pop)};
+    BOOST_CHECK(proof.VerifyPossession(pks[0], m_pop));
+    BOOST_CHECK(!proof.VerifyPossession(pks[0], uint256::ZERO));
+    BOOST_CHECK(!proof.VerifyPossession(pks[1], m_pop));
+    BOOST_CHECK(!sigs[0].VerifyPossession(pks[0], m_pop));
+    BOOST_CHECK(!sk381.ProvePossession(m_pop).IsValid());
 }
 
 BOOST_AUTO_TEST_CASE(batch_verifier_keeps_the_curves_apart)

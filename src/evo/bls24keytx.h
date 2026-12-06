@@ -66,9 +66,11 @@ public:
     CBLSPublicKey pubKeyOperatorBls24;
     //! CBLSSecretKey::ProvePossession() of the new key for this masternode on this chain
     CBLSSignature possession;
-    //! What the proof of possession signs after the key: the masternode and the chain, so that
-    //! the proof made for one registration is not one for another
-    [[nodiscard]] static std::vector<uint8_t> PossessionContext(const uint256& proTxHash);
+    //! The m_pop of the wire-format freeze (4.3, anchor type 1): the key named for this masternode on this chain,
+    //! so that the proof made for one registration is not one for another
+    [[nodiscard]] static uint256 PossessionMessage(const uint256& chain, const uint256& proTxHash,
+                                                   const CBLSPublicKey& key);
+    [[nodiscard]] static uint256 PossessionMessage(const uint256& proTxHash, const CBLSPublicKey& key);
     uint256 inputsHash; // replay protection
     //! The signature of whoever authorises the key over the fields above, in its own encoding
     std::vector<unsigned char> vchSig;

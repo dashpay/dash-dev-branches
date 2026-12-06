@@ -584,8 +584,16 @@ FUZZ_TARGET(bls24_revealed_shares, .init = initialize_bls24)
     std::vector<ScalarBytes> sorted{coefficients};
     std::sort(sorted.begin(), sorted.end());
     const bool distinct{std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()};
+    // The factors come from the input, so that a run is repeated from it. Only one share is wrong, so any factor
+    // but zero, which is refused, finds it.
+    std::vector<CBLSRevealedShares::Weight> weights(member_ids.size());
+    for (CBLSRevealedShares::Weight& weight : weights) {
+        const std::vector<uint8_t> bytes{provider.ConsumeBytes<uint8_t>(weight.size())};
+        std::copy(bytes.begin(), bytes.end(), weight.begin());
+        if (std::ranges::all_of(weight, [](uint8_t b) { return b == 0; })) weight.back() = 1;
+    }
     const auto in_parts = [&](const std::vector<CBLSSecretKey>& of) {
-        const auto check{CBLSRevealedShares::Make(*vvec, member_ids, of)};
+        const auto check{CBLSRevealedShares::Make(*vvec, member_ids, of, weights)};
         assert(check.has_value());
         const size_t all{check->Points()};
         assert(all == threshold + 1);

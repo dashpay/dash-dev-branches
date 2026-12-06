@@ -4,7 +4,7 @@
 
 #include <governance/net_governance.h>
 
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <chainparams.h>
 #include <common/bloom.h>
 #include <evo/deterministicmns.h>

@@ -6,7 +6,7 @@
 #define DASH_CRYPTO_BLS_H
 
 #include <bls/scheme.h>
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <util/check.h>
 #include <hash.h>
 #include <serialize.h>
@@ -463,9 +463,9 @@ public:
     [[nodiscard]] CBLSSignature Sign(const uint256& hash) const;
 
     [[nodiscard]] BLSCurve GetCurve() const { return NativeScheme(); }
-    //! A signature of the key's own public key, in a domain apart from that of messages. Only
-    //! for a key on BLS24-509.
-    [[nodiscard]] CBLSSignature ProvePossession(Span<const uint8_t> context) const;
+    //! The proof of possession of the key: a signature of the 32-byte m_pop in a domain apart from that of messages.
+    //! m_pop names the key and what it is registered for. Only for a key on BLS24-509.
+    [[nodiscard]] CBLSSignature ProvePossession(const uint256& m_pop) const;
 };
 
 static_assert(!BLSSetBytesTakesScheme<CBLSSecretKey>);
@@ -497,8 +497,8 @@ public:
 
 /**
  * Shares of one polynomial that its dealer has revealed, checked against the dealer's verification vector in one
- * equation (bls24::RevealedSharesFactors). Each share gets a random factor of 128 bits that is drawn here and
- * told to nobody: shares that are all values of the polynomial pass whatever the factors, so that no two nodes
+ * equation (bls24::RevealedSharesFactors). Each share gets a factor of 128 bits that the caller draws at random and
+ * tells nobody: shares that are all values of the polynomial pass whatever the factors, so that no two nodes
  * differ about them, and a set with one that is not passes with a probability of at most 2^-128. The work is
  * one sum of as many points as the vector has and one more, however many shares there are, and it can be done
  * in parts side by side. Only for objects of BLS24-509.
@@ -507,13 +507,13 @@ class CBLSRevealedShares
 {
 public:
     using Sum = std::shared_ptr<const bls24::G2>;
+    //! The factor of one share, big-endian: random, and secret until the check is done
+    using Weight = std::array<uint8_t, 16>;
 
-#ifndef BUILD_BITCOIN_INTERNAL
-    //! No value unless the vector, the ids and the shares are valid objects of BLS24-509 and there is a share
-    //! for every id
+    //! No value unless the vector, the ids and the shares are valid objects of BLS24-509 and there is a share and a
+    //! weight for every id. With one share the weight may be one: the equation is then the share's own.
     static std::optional<CBLSRevealedShares> Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
-                                                  Span<const CBLSSecretKey> shares);
-#endif
+                                                  Span<const CBLSSecretKey> shares, Span<const Weight> weights);
 
     [[nodiscard]] size_t Points() const;
     //! The sum of the points from begin up to end, each times its factor
@@ -605,8 +605,7 @@ public:
     //! Whether this is the sum of the signatures of one message under each of these keys of BLS24-509, which
     //! AggregateInsecure() makes: one check against the sum of the keys, whatever their number. It proves that
     //! every key signed only where each key is known to be possessed by whoever registered it, which a proof of
-    // type17
-    //! possession says (CProUpBls24Tx): a key that can be chosen freely can be the negation of the others' sum.
+    //! possession says: a key that can be chosen freely can be the negation of the others' sum.
     //! A key given twice counts twice. False for keys or a signature of BLS12-381, whose keys come with no proof.
     [[nodiscard]] bool VerifyAggregatedOfPossessedKeys(Span<CBLSPublicKey> pks, const uint256& hash) const;
 
@@ -614,7 +613,7 @@ public:
 
     [[nodiscard]] BLSCurve GetCurve() const { return BLSCurveOf(NativeScheme()); }
     //! Whether this is what CBLSSecretKey::ProvePossession() of the key's secret returns
-    [[nodiscard]] bool VerifyPossession(const CBLSPublicKey& pubKey, Span<const uint8_t> context) const;
+    [[nodiscard]] bool VerifyPossession(const CBLSPublicKey& pubKey, const uint256& m_pop) const;
 };
 
 /**

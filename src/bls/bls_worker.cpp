@@ -763,7 +763,16 @@ bool CBLSWorker::VerifyRevealedShares(Span<const CBLSId> forIds, const BLSVerifi
                                       Span<const CBLSSecretKey> skShares)
 {
     if (vvec == nullptr || !VerifyVerificationVector(*vvec)) return false;
-    const auto check{CBLSRevealedShares::Make(*vvec, forIds, skShares)};
+    // A random factor for each share, which nobody else knows; one share needs none
+    std::vector<CBLSRevealedShares::Weight> weights(forIds.size());
+    if (weights.size() == 1) {
+        weights[0].back() = 1;
+    } else {
+        for (CBLSRevealedShares::Weight& weight : weights) {
+            GetRandBytes(weight);
+        }
+    }
+    const auto check{CBLSRevealedShares::Make(*vvec, forIds, skShares, weights)};
     if (!check) return false;
 
     const size_t points{check->Points()};

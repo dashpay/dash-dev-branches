@@ -12,7 +12,7 @@
 
 #include <arith_uint256.h>
 #include <bls/bls.h>
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <chain.h>
 #include <chainparams.h>
 #include <checkqueue.h>

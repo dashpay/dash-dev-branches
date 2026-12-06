@@ -279,8 +279,9 @@ std::vector<uint256> IdsOf(Span<CBLSId> ids)
 
 bool BLS24Decode(std::shared_ptr<const bls24::G2>& out, Span<const uint8_t> bytes)
 {
-    auto point{std::make_shared<bls24::G2>()};
     out.reset();
+    if (!bls24::Enabled()) return false;
+    auto point{std::make_shared<bls24::G2>()};
     if (!point->Decode(bytes) || point->IsInfinity()) return false;
     out = std::move(point);
     return true;
@@ -288,8 +289,9 @@ bool BLS24Decode(std::shared_ptr<const bls24::G2>& out, Span<const uint8_t> byte
 
 bool BLS24Decode(std::shared_ptr<const bls24::G1>& out, Span<const uint8_t> bytes)
 {
-    auto point{std::make_shared<bls24::G1>()};
     out.reset();
+    if (!bls24::Enabled()) return false;
+    auto point{std::make_shared<bls24::G1>()};
     if (!point->Decode(bytes) || point->IsInfinity()) return false;
     out = std::move(point);
     return true;
@@ -525,13 +527,13 @@ CBLSSignature CBLSSecretKey::Sign(const uint256& hash) const
     return sigRet;
 }
 
-CBLSSignature CBLSSecretKey::ProvePossession(Span<const uint8_t> context) const
+CBLSSignature CBLSSecretKey::ProvePossession(const uint256& m_pop) const
 {
     if (!IsValid() || !IsBls24()) {
         return {};
     }
     CBLSSignature proof;
-    proof.bls24 = std::make_shared<const bls24::G1>(bls24::ProvePossession(bls24.data(), context));
+    proof.bls24 = std::make_shared<const bls24::G1>(bls24::ProvePossession(bls24.data(), m_pop));
     proof.fValid = true;
     return proof;
 }
@@ -654,12 +656,15 @@ struct CBLSRevealedShares::Data {
     std::vector<bls24::Scalar> factors;
 };
 
-#ifndef BUILD_BITCOIN_INTERNAL
-// Draws random factors: like MakeNewKey(), not part of the consensus library
 std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublicKey> vvec, Span<const CBLSId> ids,
-                                                           Span<const CBLSSecretKey> shares)
+                                                           Span<const CBLSSecretKey> shares, Span<const Weight> weights)
 {
-    if (vvec.empty() || ids.empty() || ids.size() != shares.size()) return std::nullopt;
+    if (vvec.empty() || ids.empty() || ids.size() != shares.size() || ids.size() != weights.size()) return std::nullopt;
+    // A weight of zero lets any share pass; a random weight is zero with probability 2^-128
+    const auto is_zero{[](const Weight& weight) {
+        return std::all_of(weight.begin(), weight.end(), [](uint8_t b) { return b == 0; });
+    }};
+    if (std::any_of(weights.begin(), weights.end(), is_zero)) return std::nullopt;
     auto data{std::make_shared<Data>()};
     data->points.reserve(vvec.size() + 1);
     for (const CBLSPublicKey& coefficient : vvec) {
@@ -667,31 +672,25 @@ std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublic
         data->points.push_back(coefficient.bls24);
     }
     std::vector<uint256> id_numbers;
-    std::vector<bls24::Scalar> share_numbers, weights;
+    std::vector<bls24::Scalar> share_numbers, factors;
     id_numbers.reserve(ids.size());
     share_numbers.reserve(ids.size());
-    weights.reserve(ids.size());
+    factors.reserve(ids.size());
     for (size_t i{0}; i < ids.size(); i++) {
         if (!ids[i].IsValid() || !shares[i].IsValid() || !shares[i].IsBls24()) return std::nullopt;
         id_numbers.emplace_back(ids[i].ToBytes());
         std::copy(shares[i].bls24.begin(), shares[i].bls24.end(), share_numbers.emplace_back().begin());
-        bls24::Scalar& weight{weights.emplace_back()};
-        weight.fill(0);
-        if (ids.size() == 1) {
-            // One share needs no factor: the equation is the share's own
-            weight.back() = 1;
-        } else {
-            GetRandBytes(Span{weight}.last(16));
-        }
+        bls24::Scalar& factor{factors.emplace_back()};
+        factor.fill(0);
+        std::copy(weights[i].begin(), weights[i].end(), factor.end() - weights[i].size());
     }
-    if (!bls24::RevealedSharesFactors(data->factors, vvec.size(), id_numbers, share_numbers, weights))
+    if (!bls24::RevealedSharesFactors(data->factors, vvec.size(), id_numbers, share_numbers, factors))
         return std::nullopt;
     data->points.push_back(std::make_shared<const bls24::G2>(bls24::GeneratorOfG2()));
     CBLSRevealedShares check;
     check.m_data = std::move(data);
     return check;
 }
-#endif // BUILD_BITCOIN_INTERNAL
 
 size_t CBLSRevealedShares::Points() const { return m_data->points.size(); }
 
@@ -1002,10 +1001,10 @@ bool CBLSSignature::Recover(Span<CBLSSignature> sigs, Span<CBLSId> ids)
     return true;
 }
 
-bool CBLSSignature::VerifyPossession(const CBLSPublicKey& pubKey, Span<const uint8_t> context) const
+bool CBLSSignature::VerifyPossession(const CBLSPublicKey& pubKey, const uint256& m_pop) const
 {
     if (!IsValid() || !pubKey.IsValid() || !IsBls24() || !pubKey.IsBls24()) {
         return false;
     }
-    return bls24::VerifyPossession(*pubKey.bls24, *bls24, context);
+    return bls24::VerifyPossession(*pubKey.bls24, *bls24, m_pop);
 }

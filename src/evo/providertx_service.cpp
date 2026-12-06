@@ -1166,7 +1166,8 @@ ProviderTxResult<ProviderTxSubmission> UpdateBls24Key(node::NodeContext& node, W
     payload.proTxHash = request.pro_tx_hash;
     payload.pubKeyOperatorBls24 = request.bls24_key.GetPublicKey();
     // type17
-    payload.possession = request.bls24_key.ProvePossession(CProUpBls24Tx::PossessionContext(payload.proTxHash));
+    payload.possession = request.bls24_key.ProvePossession(
+        CProUpBls24Tx::PossessionMessage(payload.proTxHash, payload.pubKeyOperatorBls24));
     if (!request.operator_key.IsValid()) {
         payload.auth = CProUpBls24Tx::Auth::OWNER; // type17
         if (dmn->pdmnState->IsShared()) {

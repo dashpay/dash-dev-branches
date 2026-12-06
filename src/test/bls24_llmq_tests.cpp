@@ -996,8 +996,8 @@ BOOST_AUTO_TEST_CASE(asset_unlock_version_3)
 
 BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
 {
-    // What a quorum on BLS24-509 signs and how the signed objects are written, as contrib/bls24/reference.py builds
-    // them byte by byte (src/test/data/bls24_vectors.json, "messages"): this code's own objects serialise to those
+    // What a quorum on BLS24-509 signs and how the signed objects are written, as src/bls24/reference/reference.py builds
+    // them byte by byte (src/bls24/vectors/bls24_vectors.json, "messages"): this code's own objects serialise to those
     // bytes, hash to those hashes and verify those signatures.
     const UniValue all{read_json(json_tests::bls24_vectors)};
     const UniValue& vectors{all[0]["messages"]};
@@ -1106,8 +1106,12 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
         cbtx.bls24SwitchHeight = vector["bls24_switch_height"].getInt<uint32_t>();
         const bool with_chainlock{vector["best_cl_scheme"].getInt<int>() == CCbTx::CL_SCHEME_BLS24_509};
         if (with_chainlock) cbtx.bestCLSignature.Set(signature_of(vector["best_cl_proof"]));
-        BOOST_CHECK_EQUAL(HexStr(Bytes(cbtx)), vector["serialised"].get_str());
-        const CCbTx read{Read<CCbTx>(ParseHex(vector["serialised"].get_str()))};
+        // The library's vectors still number this payload 5, the version it had before lane 9's fields took that
+        // number; what follows the two bytes of the version is the same
+        std::string serialised{vector["serialised"].get_str()};
+        if (serialised.starts_with("0500")) serialised.replace(0, 4, "0600");
+        BOOST_CHECK_EQUAL(HexStr(Bytes(cbtx)), serialised);
+        const CCbTx read{Read<CCbTx>(ParseHex(serialised))};
         BOOST_CHECK_EQUAL(read.bestCLSignature.Get().IsValid(), with_chainlock);
         BOOST_CHECK_EQUAL(read.bls24SwitchHeight, cbtx.bls24SwitchHeight);
         BOOST_CHECK_EQUAL(read.creditPoolBalance, cbtx.creditPoolBalance);
@@ -1254,7 +1258,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
     CProUpBls24Tx ptx; // type17
     ptx.proTxHash = InsecureRand256();
     ptx.pubKeyOperatorBls24 = key.GetPublicKey();
-    ptx.possession = key.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash)); // type17
+    ptx.possession = key.ProvePossession(CProUpBls24Tx::PossessionMessage(ptx.proTxHash, key.GetPublicKey())); // type17
     ptx.inputsHash = InsecureRand256();
     const size_t without_sig{2 + 32 + 1 + PK + SIG + 32};
 
@@ -1301,7 +1305,7 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
 
     // The proof of possession of another key, and a signature that is none
     bad = ptx;
-    bad.possession = NewKey().ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash)); // type17
+    bad.possession = NewKey().ProvePossession(CProUpBls24Tx::PossessionMessage(ptx.proTxHash, ptx.pubKeyOperatorBls24)); // type17
     state = TxValidationState{};
     BOOST_CHECK(!bad.IsTriviallyValid(state, true));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
@@ -1329,40 +1333,49 @@ BOOST_AUTO_TEST_CASE(operator_key_transaction)
         bad = ptx;
         bad.pubKeyOperatorBls24 = rogue;
         for (const CBLSSecretKey& prover : {own, other, key}) {
-            bad.possession = prover.ProvePossession(CProUpBls24Tx::PossessionContext(ptx.proTxHash)); // type17
+            bad.possession = prover.ProvePossession(CProUpBls24Tx::PossessionMessage(ptx.proTxHash, rogue)); // type17
             state = TxValidationState{};
             BOOST_CHECK(!bad.IsTriviallyValid(state, true));
             BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
         }
         bad = ptx;
     }
-    // The proof this key made for another masternode, for another chain, and for nothing in particular
-    for (const auto& context : {CProUpBls24Tx::PossessionContext(InsecureRand256()), // type17
-                                [&] {
-                                    auto other_chain{CProUpBls24Tx::PossessionContext(ptx.proTxHash)}; // type17
-                                    other_chain.back() ^= 1;
-                                    return other_chain;
-                                }(),
-                                std::vector<uint8_t>{}}) {
-        bad.possession = key.ProvePossession(context);
+    // The proof this key made for another masternode, for another chain, for another key and for nothing in particular
+    const CBLSPublicKey pk{key.GetPublicKey()};
+    const uint256 chain{Params().GenesisBlock().GetHash()};
+    uint256 other_chain{chain};
+    *other_chain.begin() ^= 1;
+    for (const uint256& m_pop : {CProUpBls24Tx::PossessionMessage(InsecureRand256(), pk),                // type17
+                                 CProUpBls24Tx::PossessionMessage(other_chain, ptx.proTxHash, pk),       // type17
+                                 CProUpBls24Tx::PossessionMessage(ptx.proTxHash, NewKey().GetPublicKey()), // type17
+                                 uint256{}}) {
+        bad.possession = key.ProvePossession(m_pop);
         state = TxValidationState{};
         BOOST_CHECK(!bad.IsTriviallyValid(state, true));
         BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-protx-bls24-possession");
     }
-    // It is the hash of the masternode and then the genesis block of the chain
-    const auto context{CProUpBls24Tx::PossessionContext(ptx.proTxHash)}; // type17
-    BOOST_REQUIRE_EQUAL(context.size(), 64U);
-    BOOST_CHECK(std::equal(ptx.proTxHash.begin(), ptx.proTxHash.end(), context.begin()));
-    const uint256 genesis{Params().GenesisBlock().GetHash()};
-    BOOST_CHECK(std::equal(genesis.begin(), genesis.end(), context.begin() + 32));
+    // It is the m_pop of the wire-format freeze (4.3) with anchor type 1, the proTxHash, on this chain's genesis block
+    const uint256 m_pop{CProUpBls24Tx::PossessionMessage(ptx.proTxHash, pk)}; // type17
+    BOOST_CHECK_EQUAL(m_pop, CProUpBls24Tx::PossessionMessage(chain, ptx.proTxHash, pk)); // type17
+    {
+        CBLSPublicKey vector_key;
+        vector_key.SetBytes(ParseHex("801e22ffbc2a0b8ff2730c9fb270478a10fb72d318b902dff000d15180e9dbc225c335fe765cd2c30d2f030a8830750787caf9b5803c943dc15a617dc9b0cd7005d4610c38570afdac7021b49efe298271ab7d6b990241aa7145c3bcee27395fe35d59cf156df880fbf59f171b203bc1c6a319891e8204a24553e1bb8d35ac3400b6a4af688ba0f47b91a562d840a649a986e64d510373cfc574a31615607cd25564b3fe8cbc89fe2c2ff3eb2c3113e1a6931d4d5866fc6fc3a396ae7e26607c03460e5d16846ca302ac2c5f6d144aafebea2ec1d31d2b2c1f6f1cba510374ee3c0d0c4c3fedfa96a8653292c577c414ca6d01c494424bdc28a177d619ed4921"),
+                            BLSScheme::Bls24);
+        BOOST_REQUIRE(vector_key.IsValid());
+        const uint256 vector_chain{ParseHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")};
+        const uint256 vector_protx{ParseHex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")};
+        // signatures/prove_possession/00 of src/bls24/vectors/signatures.json
+        const uint256 vector_m_pop{CProUpBls24Tx::PossessionMessage(vector_chain, vector_protx, vector_key)}; // type17
+        BOOST_CHECK_EQUAL(HexStr(vector_m_pop), "c0e1d2f4c85be2832d8d39557485fbb17d690362440327fb9c4ed2e6f210b5c6");
+        CBLSSignature vector_proof;
+        vector_proof.SetBytes(ParseHex("9023e1f380366efbc9b91f08a1d5e344ab4bf38c690d4e1c838e5817e679aa042db83dabba9bcca1b4c94ff6071821116291fb28bbb0f0fead28e7b41e92b062"),
+                              BLSScheme::Bls24);
+        BOOST_CHECK(vector_proof.VerifyPossession(vector_key, vector_m_pop));
+    }
     BOOST_CHECK(bad.IsTriviallyValid(state, /*check_sigs=*/false));
-    // A signature of the key is no proof: of the hash of the key, or of the very bytes that the proof signs,
-    // hashed as a message is. A proof is mapped to the curve under a tag of its own.
-    for (const uint256& signed_hash : {::SerializeHash(key.GetPublicKey()), [&] {
-                                           std::vector<uint8_t> message{key.GetPublicKey().ToByteVector(BLSScheme::Bls24)};
-                                           message.insert(message.end(), context.begin(), context.end());
-                                           return Hash(message);
-                                       }()}) {
+    // A signature of the key is no proof: of the hash of the key, or of the very m_pop that the proof signs.
+    // A proof is mapped to the curve under a tag of its own.
+    for (const uint256& signed_hash : {::SerializeHash(pk), m_pop}) {
         bad.possession = key.Sign(signed_hash);
         state = TxValidationState{};
         BOOST_CHECK(!bad.IsTriviallyValid(state, true));

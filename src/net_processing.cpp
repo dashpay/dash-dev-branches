@@ -9,7 +9,7 @@
 #include <banman.h>
 #include <blockencodings.h>
 #include <blockfilter.h>
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <chainparams.h>
 #include <common/args.h>
 #include <consensus/amount.h>

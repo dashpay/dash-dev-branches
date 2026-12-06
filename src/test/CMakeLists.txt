@@ -184,12 +184,22 @@ target_json_data_sources(test_bitcoin
 )
 target_json_data_sources(test_bitcoin
   data/bip39_vectors.json
-  data/bls24_vectors.json
   data/proposals_invalid.json
   data/proposals_valid.json
   data/trivially_invalid.json
   data/trivially_valid.json
 )
+# The vectors of BLS24-509 come with the library. They are embedded as
+# <test/data/bls24_vectors.json.h>, as a file of this directory would be.
+set(bls24_vectors_json ${PROJECT_SOURCE_DIR}/src/bls24/vectors/bls24_vectors.json)
+set(bls24_vectors_header ${CMAKE_CURRENT_BINARY_DIR}/data/bls24_vectors.json.h)
+add_custom_command(
+  OUTPUT ${bls24_vectors_header}
+  COMMAND ${CMAKE_COMMAND} -DJSON_SOURCE_PATH=${bls24_vectors_json} -DHEADER_PATH=${bls24_vectors_header} -P ${PROJECT_SOURCE_DIR}/cmake/script/GenerateHeaderFromJson.cmake
+  DEPENDS ${bls24_vectors_json} ${PROJECT_SOURCE_DIR}/cmake/script/GenerateHeaderFromJson.cmake
+  VERBATIM
+)
+target_sources(test_bitcoin PRIVATE ${bls24_vectors_header})
 target_raw_data_sources(test_bitcoin NAMESPACE test::data
   data/asmap.raw
   data/bls_reference_vectors.txt
@@ -200,6 +210,7 @@ target_link_libraries(test_bitcoin
   test_util
   bitcoin_cli
   bitcoin_node
+  bls24
   blst
   leveldb
   minisketch
@@ -217,6 +228,7 @@ if(ENABLE_IPC)
   target_link_libraries(bitcoin_ipc_test
     PRIVATE
       core_interface
+      bls24
       blst
       univalue
       Boost::headers

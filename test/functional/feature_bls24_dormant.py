@@ -496,9 +496,9 @@ class Bls24DormantTest(DashTestFramework):
         return result
 
     def reference(self):
-        """contrib/bls24/reference.py as a module"""
+        """src/bls24/reference/reference.py as a module"""
         if getattr(self, "reference_module", None) is None:
-            path = os.path.join(self.config["environment"]["SRCDIR"], "contrib", "bls24", "reference.py")
+            path = os.path.join(self.config["environment"]["SRCDIR"], "src", "bls24", "reference", "reference.py")
             spec = importlib.util.spec_from_file_location("bls24_reference", path)
             self.reference_module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.reference_module)

@@ -5,7 +5,7 @@
 #ifndef BITCOIN_GOVERNANCE_VOTE_H
 #define BITCOIN_GOVERNANCE_VOTE_H
 
-#include <bls24/enabled.h>
+#include <bls/bls24_enabled.h>
 #include <hash.h>
 #include <primitives/transaction.h>
 #include <serialize.h>
