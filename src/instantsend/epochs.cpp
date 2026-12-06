@@ -54,11 +54,27 @@ LockRules::DisregardLock LockRules::BindsNothingAfter(const CBlockIndex* pindexP
 
 std::vector<EpochCandidate> LockRules::SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const
 {
+    std::vector<std::shared_ptr<const LockEpochRule>> rules;
     for (const auto& r : GetRules()) {
-        if (!r.rule->CanGiveEpochs()) continue;
-        if (auto candidates{r.rule->SignEpochs(tx, tip)}; !candidates.empty()) return candidates;
+        if (r.rule->CanGiveEpochs()) rules.push_back(r.rule);
     }
-    return {EpochCandidate{EPOCH_DEVELOP, {}}};
+    std::vector<EpochCandidate> candidates;
+    for (const auto& rule : rules) {
+        if (candidates = rule->SignEpochs(tx, tip); !candidates.empty()) break;
+    }
+    if (candidates.empty()) candidates.push_back({EPOCH_DEVELOP, {}});
+    if (rules.empty()) return candidates;
+    // (asked when a quorum is selected, with cs_main held then: the tip is that of this call)
+    for (auto& candidate : candidates) {
+        candidate.quorum_ok = [rules, tip, epoch = candidate.epoch, own = std::move(candidate.quorum_ok)](const llmq::CQuorum& quorum) {
+            if (own && !own(quorum)) return false;
+            LOCK(::cs_main);
+            return std::ranges::all_of(rules, [&](const auto& rule) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+                return rule->QuorumMaySign(epoch, quorum, tip);
+            });
+        };
+    }
+    return candidates;
 }
 
 bool LockRules::Refresh(const CBlockIndex* tip, const CBlockIndex* best_chainlocked)

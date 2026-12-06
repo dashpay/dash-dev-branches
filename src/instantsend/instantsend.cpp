@@ -413,16 +413,9 @@ bool CInstantSendManager::HasTxForLock(const uint256& islockHash) const
 
 void CInstantSendManager::RemoveConflictingLock(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
-    const int tipHeight = GetTipHeight();
-    if (m_rules.EpochsPossible()) {
-        // A lock goes by its own standing only: one that builds on it may bind on its own inputs
-        LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: Removing ISLOCK\n", __func__,
-                  islock.txid.ToString(), islockHash.ToString());
-        db.RemoveInstantSendLockAlone(islockHash, islock, tipHeight);
-        return;
-    }
     LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: Removing ISLOCK and its chained children\n", __func__,
               islock.txid.ToString(), islockHash.ToString());
+    const int tipHeight = GetTipHeight();
 
     auto removedIslocks = db.RemoveChainedInstantSendLocks(islockHash, islock, tipHeight);
     for (const auto& h : removedIslocks) {

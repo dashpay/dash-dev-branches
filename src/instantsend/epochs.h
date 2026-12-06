@@ -33,8 +33,12 @@ class CQuorum;
  * Every stored lock that binds a block binds it, of whichever epoch: two locks of two epochs for
  * two transactions that spend one input keep both out of the blocks they bind. Masternodes sign
  * no such pair: at a tip they sign an input under one epoch, and none votes on an input in one
- * epoch while it holds a vote on it in another whose votes count. A lock is removed by its own
- * standing only, never with one it builds on.
+ * epoch while it holds a vote on it in another whose votes count.
+ *
+ * A forgotten lock is deleted by itself, never with the locks that build on it: those bind by
+ * their own standing. A lock that a ChainLocked block overrides goes with every lock that builds
+ * on it, of every epoch, as on develop: the ChainLock decides that for every node that holds it,
+ * and none of those transactions can be mined on its chain.
  *
  * A wallet keeps a transaction it once saw locked as locked (CWallet::IsTxLockedByInstantSend):
  * a rule under which a lock can stop binding has the wallet look again.
@@ -99,6 +103,16 @@ public:
     {
         return {};
     }
+    /**
+     * Whether, when the next block is built on tip, a quorum may sign a lock of this epoch, of
+     * whichever rule: what this rule asks of every lock it lets bind. A candidate of any rule is
+     * signed only by a quorum every rule lets sign it.
+     */
+    virtual bool QuorumMaySign(uint32_t epoch, const llmq::CQuorum& quorum, const CBlockIndex* tip) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+    {
+        return true;
+    }
 };
 
 /** The registered rules, and their views at the last tip and ChainLock */
@@ -124,7 +138,7 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_mutex);
     /** The locks that bind nothing in the block built on pindexPrev, or an empty function where every lock binds (cs_main held while it is called) */
     DisregardLock BindsNothingAfter(const CBlockIndex* pindexPrev) const EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_mutex);
-    /** The candidates of the first rule that has a say, else epoch 0 signed by any quorum */
+    /** The candidates of the first rule that has a say, else epoch 0, each signed only by a quorum every rule lets sign it */
     std::vector<EpochCandidate> SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main, !m_mutex);
 

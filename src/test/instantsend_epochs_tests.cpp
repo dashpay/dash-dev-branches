@@ -257,9 +257,9 @@ BOOST_FIXTURE_TEST_CASE(locks_of_two_epochs_are_stored_side_by_side_whatever_cam
         BOOST_CHECK(isman.GetConflictingLock(tx_b, disregard) == nullptr);
     }
 
-    // A lock goes by its own standing only: one that builds on it stays, and so do the index
-    // entries another lock of its epoch took over from it (the indexes of epoch 7, which no cache
-    // hides)
+    // A lock that a ChainLocked block overrides goes with every lock that builds on it, as on
+    // develop, but not with the index entries another lock of its epoch took over from it (the
+    // indexes of epoch 7, which no cache hides)
     const auto parent{MakeLock(GetRandHash(), {COutPoint{GetRandHash(), 0}}, TEST_EPOCH)};
     const auto child{MakeLock(GetRandHash(), {COutPoint{parent->txid, 0}}, TEST_EPOCH)};
     const auto successor{MakeLock(GetRandHash(), parent->inputs, TEST_EPOCH)};
@@ -268,9 +268,15 @@ BOOST_FIXTURE_TEST_CASE(locks_of_two_epochs_are_stored_side_by_side_whatever_cam
     }
     isman.RemoveConflictingLock(::SerializeHash(*parent), *parent);
     BOOST_CHECK(!isman.IsLocked(parent->txid));
-    BOOST_CHECK(isman.CountsAsLocked(child->txid));
+    BOOST_CHECK(!isman.IsLocked(child->txid));
     BOOST_CHECK(isman.GetConflictingLock(Spending(parent->inputs[0])) == successor);
     BOOST_CHECK(isman.CountsAsLocked(successor->txid));
+    // A forgotten lock goes by itself: one of another epoch that builds on it binds by its own standing
+    const auto old_parent{MakeLock(GetRandHash(), {COutPoint{GetRandHash(), 0}}, instantsend::EPOCH_DEVELOP)};
+    const auto new_child{MakeLock(GetRandHash(), {COutPoint{old_parent->txid, 0}}, TEST_EPOCH)};
+    for (const auto& lock : {old_parent, new_child}) {
+        isman.WriteNewISLock(::SerializeHash(*lock), lock, std::nullopt);
+    }
 
     // Below the height both bind; above it only epoch 7
     const CTransaction spend{Spending(input)};
@@ -306,16 +312,17 @@ BOOST_FIXTURE_TEST_CASE(locks_of_two_epochs_are_stored_side_by_side_whatever_cam
     BOOST_CHECK(!isman.PreVerifyIsLock(::SerializeHash(*another_new), another_new, 1));
     BOOST_CHECK(isman.PreVerifyIsLock(::SerializeHash(*another_old), another_old, 1));
     BOOST_CHECK(isman.Rules().LiveEpochs() == std::vector<uint32_t>{TEST_EPOCH});
-    // (both orders' locks of epoch 0, and lock_a)
+    // (both orders' locks of epoch 0, lock_a and old_parent)
     const auto removed{isman.RemoveForgottenLocks(tip->nHeight)};
-    BOOST_REQUIRE_EQUAL(removed.size(), 3U);
+    BOOST_REQUIRE_EQUAL(removed.size(), 4U);
     BOOST_CHECK(std::ranges::all_of(removed, [](const auto& lock) { return lock->epoch == instantsend::EPOCH_DEVELOP; }));
     BOOST_CHECK(std::ranges::any_of(removed, [&](const auto& lock) { return ::SerializeHash(*lock) == ::SerializeHash(*old_lock); }));
     BOOST_CHECK(isman.AlreadyHave(CInv{MSG_ISDLOCK, ::SerializeHash(*old_lock)}));
     BOOST_CHECK(isman.IsLocked(paid));
     BOOST_CHECK(::SerializeHash(*isman.GetInstantSendLockByTxid(paid)) == ::SerializeHash(*relock));
     BOOST_CHECK(isman.RemoveForgottenLocks(tip->nHeight).empty());
-    BOOST_CHECK(isman.CountsAsLocked(child->txid));
+    BOOST_CHECK(!isman.IsLocked(old_parent->txid));
+    BOOST_CHECK(isman.CountsAsLocked(new_child->txid));
     BOOST_CHECK(isman.CountsAsLocked(lock_b->txid));
     BOOST_CHECK(isman.GetConflictingLock(tx_b) == nullptr);
 }
