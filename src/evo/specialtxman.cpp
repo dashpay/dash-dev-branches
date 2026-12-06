@@ -62,11 +62,6 @@ CSpecialTxProcessor::~CSpecialTxProcessor() = default;
 // EvoDB.
 static const std::string DB_BASE_COINBASE{"cb_S"};
 
-//! The coinbase payload extensions in force under `rules`
-static uint8_t CbTxExtensions(const SpecialTxRules& rules)
-{
-    return rules.adaptive_blocksize ? CCbTx::EXT_BLOCK_SIZE_STATE : uint8_t{0};
-}
 
 CoinbaseChainlock CSpecialTxProcessor::GetCoinbaseChainlock(const CBlockIndex* pindex) const
 {
@@ -110,7 +105,7 @@ std::optional<CSpecialTxProcessor::BlockSizeCommitment> CSpecialTxProcessor::Get
     const auto from_coinbase = [&](const CTransaction& coinbase) {
         const auto cbtx{DecodeCbTxPayload(coinbase)};
         // A connected block has a payload that can be read. One that cannot is of another layout
-        // (a chain made by a build with other extensions) or damage: not a block without a state.
+        // (a chain made by another build) or damage: not a block without a state.
         if (!cbtx && coinbase.IsSpecialTxVersion() && coinbase.nType == TRANSACTION_COINBASE) {
             throw BlockDataReadError(
                 strprintf("coinbase payload of block %s cannot be read", pindex->GetBlockHash().ToString()));
@@ -172,8 +167,7 @@ std::optional<uint64_t> CSpecialTxProcessor::CheckBlockSize(const CBlock& block,
         return std::nullopt;
     }
     if (!cbtx->HasBlockSizeState()) {
-        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,
-                      cbtx->nVersion < CCbTx::Version::EXTENSIONS ? "bad-cbtx-version" : "bad-cbtx-extensions");
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-cbtx-version");
         return std::nullopt;
     }
     if (Consensus::BlockSizeState{cbtx->blockSizeControl, cbtx->blockSizeBuffer} != *expected) {
@@ -430,7 +424,7 @@ bool CSpecialTxProcessor::CheckSpecialTxInner(const CChain* chain, const CTransa
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-invalid");
             }
             if (const auto opt_cbTx = GetTxPayload<CCbTx>(tx)) {
-                return CheckCbTx(*opt_cbTx, pindexPrev, rules.v24, CbTxExtensions(rules), state);
+                return CheckCbTx(*opt_cbTx, pindexPrev, rules.v24, rules.adaptive_blocksize, state);
             } else {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-payload");
             }
@@ -1072,7 +1066,7 @@ bool CSpecialTxProcessor::ProcessSpecialTxsInBlock(Chainstate& chainstate, const
             }
             if (opt_cbTx = GetTxPayload<CCbTx>(*tx); opt_cbTx) {
                 TxValidationState tx_state;
-                if (!CheckCbTx(*opt_cbTx, pindex->pprev, rules.v24, CbTxExtensions(rules), tx_state)) {
+                if (!CheckCbTx(*opt_cbTx, pindex->pprev, rules.v24, rules.adaptive_blocksize, tx_state)) {
                     assert(tx_state.GetResult() == TxValidationResult::TX_CONSENSUS ||
                            tx_state.GetResult() == TxValidationResult::TX_BAD_SPECIAL);
                     return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, tx_state.GetRejectReason(),

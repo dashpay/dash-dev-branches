@@ -42,7 +42,8 @@ ARGS = [
     "-testactivationheight=v20@2",
     "-vbparams=v24:0:999999999999:0:10:8:6:5:0",
     # The limit reaches the ceiling with the second full block
-    f"-adaptiveblocksize={ACTIVATION_HEIGHT}:{CEILING}:1:1",
+    f"-vbparams=pqai:0:999999999999:{ACTIVATION_HEIGHT}:10:8:6:5:0",
+    f"-adaptiveblocksizeparams={CEILING}:1:1",
     "-whitelist=noban@127.0.0.1",
 ]
 

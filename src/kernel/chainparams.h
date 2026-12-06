@@ -205,11 +205,11 @@ public:
     };
 
     /**
-     * AdaptiveBlockSizeOptions holds the devnet and regtest configuration of the adaptive block size limit
+     * AdaptiveBlockSizeOptions holds the regtest-only rates and ceiling of the adaptive block size
+     * limit, so that a test can move the limit in a few blocks. The rules come into force with
+     * DEPLOYMENT_PQAI on every chain.
      */
     struct AdaptiveBlockSizeOptions {
-        //! Height from which the rules are in force
-        int activation_height;
         std::optional<uint64_t> ceiling_bytes{};
         std::optional<uint64_t> gamma_reciprocal{};
         std::optional<uint64_t> theta_reciprocal{};
@@ -235,7 +235,6 @@ public:
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
-        std::optional<AdaptiveBlockSizeOptions> adaptive_blocksize{};
     };
 
     /**

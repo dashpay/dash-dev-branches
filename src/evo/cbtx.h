@@ -12,7 +12,6 @@
 
 #include <univalue.h>
 
-#include <ios>
 #include <optional>
 #include <string>
 
@@ -41,7 +40,7 @@ public:
         MERKLE_ROOT_QUORUMS = 2,
         CLSIG_AND_BALANCE = 3,
         MERKLE_ROOT_ASSETUNLOCKS = 4,
-        EXTENSIONS = 5,
+        BLOCK_SIZE_STATE = 5,
         UNKNOWN,
     };
 
@@ -57,32 +56,18 @@ public:
      *  (block order; null when there are none). Their txids exclude the quorum signing info, so
      *  the block's merkle root does not commit to it; this root restores that commitment. */
     uint256 merkleRootAssetUnlocks;
-    /** Extensions of a version EXTENSIONS payload. After the version 4 fields comes one byte, a
-     *  mask with one bit for each extension the payload carries, and then the fields of those
-     *  extensions in ascending order of their bits. A deployment owns a bit; the mask of a block
-     *  has to be exactly the set of extensions in force for it, and the version is EXTENSIONS
-     *  exactly when that set is not empty. A payload with a bit this build does not know cannot
-     *  be parsed: the length of what follows the mask is unknown. */
-    static constexpr uint8_t EXT_CLSIG_SCHEME{1 << 0};     //!< reserved: the scheme of the ChainLock signature
-    static constexpr uint8_t EXT_P384_CHAINLOCK{1 << 1};   //!< reserved: a P-384 ChainLock
-    static constexpr uint8_t EXT_BLOCK_SIZE_STATE{1 << 2}; //!< the adaptive block size state
-    static constexpr uint8_t KNOWN_EXTENSIONS{EXT_BLOCK_SIZE_STATE};
-    uint8_t extensions{0};
-    /** EXT_BLOCK_SIZE_STATE: the Consensus::BlockSizeState the block is mined under, and the
-     *  serialized size of its transactions other than the coinbase: what the state of the next
-     *  block follows from. */
+    /** Version 5: the Consensus::BlockSizeState the block is mined under, and the serialized size
+     *  of its transactions other than the coinbase: what the state of the next block follows from.
+     *  They come right after the version 4 fields; later fields come after them. */
     uint64_t blockSizeControl{0};
     uint64_t blockSizeBuffer{0};
     uint32_t blockSizeCounted{0};
 
-    /** Whether version EXTENSIONS exists on the selected chain: whether any extension can come
-     *  into force on it. Where none can, the version is unknown and a payload of it is read as
-     *  one of the last known version, as it always was. */
-    [[nodiscard]] static bool ExtensionsExist();
-    [[nodiscard]] bool HasBlockSizeState() const
-    {
-        return nVersion >= Version::EXTENSIONS && (extensions & EXT_BLOCK_SIZE_STATE) != 0;
-    }
+    /** Whether version BLOCK_SIZE_STATE exists on the selected chain: whether DEPLOYMENT_PQAI can
+     *  activate on it. Where it cannot, the version is unknown and a payload of it is read as one
+     *  of the last known version, as it always was. */
+    [[nodiscard]] static bool BlockSizeFieldsExist();
+    [[nodiscard]] bool HasBlockSizeState() const { return nVersion >= Version::BLOCK_SIZE_STATE; }
 
     SERIALIZE_METHODS(CCbTx, obj)
     {
@@ -96,14 +81,8 @@ public:
                 READWRITE(obj.creditPoolBalance);
                 if (obj.nVersion >= Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     READWRITE(obj.merkleRootAssetUnlocks);
-                    if (obj.nVersion >= Version::EXTENSIONS && ExtensionsExist()) {
-                        READWRITE(obj.extensions);
-                        if ((obj.extensions & ~KNOWN_EXTENSIONS) != 0) {
-                            throw std::ios_base::failure("unknown coinbase payload extension");
-                        }
-                        if ((obj.extensions & EXT_BLOCK_SIZE_STATE) != 0) {
-                            READWRITE(obj.blockSizeControl, obj.blockSizeBuffer, obj.blockSizeCounted);
-                        }
+                    if (obj.nVersion >= Version::BLOCK_SIZE_STATE && BlockSizeFieldsExist()) {
+                        READWRITE(obj.blockSizeControl, obj.blockSizeBuffer, obj.blockSizeCounted);
                     }
                 }
             }
@@ -118,10 +97,9 @@ public:
 };
 template<> struct is_serializable_enum<CCbTx::Version> : std::true_type {};
 
-inline bool CCbTx::ExtensionsExist() { return Params().GetConsensus().AdaptiveBlockSizeCanActivate(); }
+inline bool CCbTx::BlockSizeFieldsExist() { return Params().GetConsensus().AdaptiveBlockSizeCanActivate(); }
 
-/** `extensions_in_force` is the set of CCbTx extensions the block after pindexPrev has to carry. */
-bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, uint8_t extensions_in_force,
+bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_active, bool is_adaptive_blocksize_active,
                TxValidationState& state);
 
 bool CalcCbTxMerkleRootQuorums(const CBlock& block, const CBlockIndex* pindexPrev,

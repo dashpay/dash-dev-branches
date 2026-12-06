@@ -2740,7 +2740,7 @@ BOOST_FIXTURE_TEST_CASE(base_coinbase_serves_the_base_chainlock, CreditWindowSet
     BOOST_CHECK(normal.special_tx->GetCoinbaseChainlock(above).status != CoinbaseChainlock::Status::UNAVAILABLE);
 }
 
-//! A chain on which the adaptive block size rules are in force from height 150, ten blocks
+//! A chain on which DEPLOYMENT_PQAI, and so the adaptive block size rules, is in force from height 150, ten blocks
 //! after v24, grown until what the coinbases around height 155 say is no longer remembered
 //! (the newest 64 to 128 are).
 struct BlockSizeSnapshotSetup : public TestChainSetup {
@@ -2749,7 +2749,7 @@ struct BlockSizeSnapshotSetup : public TestChainSetup {
                        ChainType::REGTEST,
                        {"-dip3params=109:120", "-testactivationheight=v19@130", "-testactivationheight=v20@130",
                         "-testactivationheight=mn_rr@141", "-vbparams=v24:0:9999999999:140:1:1:1:5:0",
-                        "-adaptiveblocksize=150:8000000:20:20"}}
+                        "-vbparams=pqai:1598888070:9999999999:150:1:1:1:5:0", "-adaptiveblocksizeparams=8000000:20:20"}}
     {
         mineBlocks(170);
     }

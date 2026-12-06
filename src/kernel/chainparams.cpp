@@ -121,7 +121,6 @@ static CBlock FindDevNetGenesisBlock(const CBlock &prevBlock, const std::string&
 static Consensus::AdaptiveBlockSizeParams ApplyAdaptiveBlockSizeOptions(Consensus::AdaptiveBlockSizeParams params,
                                                                         const CChainParams::AdaptiveBlockSizeOptions& opts)
 {
-    params.activation_height = opts.activation_height;
     if (opts.ceiling_bytes) {
         // One past the largest ceiling stands for every larger value, which IsValid() refuses
         params.ceiling = std::min(*opts.ceiling_bytes, Consensus::AdaptiveBlockSizeParams::MAX_CEILING_BYTES + 1)
@@ -134,7 +133,7 @@ static Consensus::AdaptiveBlockSizeParams ApplyAdaptiveBlockSizeOptions(Consensu
 
 bool CChainParams::AdaptiveBlockSizeOptions::IsValid() const
 {
-    return activation_height >= 1 && ApplyAdaptiveBlockSizeOptions({}, *this).IsValid();
+    return ApplyAdaptiveBlockSizeOptions({}, *this).IsValid();
 }
 
 void CChainParams::UpdateAdaptiveBlockSize(const std::optional<AdaptiveBlockSizeOptions>& opts)
@@ -266,10 +265,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
         // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
         // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
@@ -501,10 +496,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
         // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
         // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
@@ -709,10 +700,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
         // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
         // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
@@ -798,7 +785,6 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
-        UpdateAdaptiveBlockSize(opts.adaptive_blocksize);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1030,14 +1016,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit = 23;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nWindowSize = 250;
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nThresholdMin = 250 / 5 * 3;       // 60% of window size
-        consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
         // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;

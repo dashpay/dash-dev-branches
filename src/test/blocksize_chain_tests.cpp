@@ -39,15 +39,17 @@ namespace {
 
 constexpr int ACTIVATION_HEIGHT{150};
 
-//! The chain of TestChainV24SignalBeforeV19Setup with the adaptive block size rules in force from
-//! height 150, ten blocks after v24, with rates that move the limit within a few blocks.
+//! The chain of TestChainV24SignalBeforeV19Setup with DEPLOYMENT_PQAI, and so the adaptive block size
+//! rules, in force from height 150, ten blocks after v24, with rates that move the limit within a few blocks.
+//! Miners signal pqai only after the 124 blocks whose hashes are checkpointed: its start time is the median
+//! time past of block 124 (mock time + 118), one second after that of block 123.
 struct AdaptiveBlockSizeSetup : public TestChainSetup {
     AdaptiveBlockSizeSetup() :
         TestChainSetup{124,
                        ChainType::REGTEST,
                        {"-dip3params=109:120", "-testactivationheight=v19@130", "-testactivationheight=v20@130",
                         "-testactivationheight=mn_rr@141", "-vbparams=v24:0:9999999999:140:1:1:1:5:0",
-                        "-adaptiveblocksize=150:8000000:20:20"}},
+                        "-vbparams=pqai:1598888070:9999999999:150:1:1:1:5:0", "-adaptiveblocksizeparams=8000000:20:20"}},
         m_script{GetScriptForRawPubKey(coinbaseKey.GetPubKey())},
         m_params{m_node.chainman->GetConsensus().adaptive_blocksize}
     {
@@ -189,7 +191,7 @@ struct AdaptiveBlockSizeSetup : public TestChainSetup {
             uint64_t counted{0};
             for (size_t i{1}; i < block.vtx.size(); ++i) counted += ::GetSerializeSize(*block.vtx[i]);
             const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
-            BOOST_REQUIRE(cbtx && cbtx->nVersion == CCbTx::Version::EXTENSIONS && cbtx->extensions == CCbTx::EXT_BLOCK_SIZE_STATE);
+            BOOST_REQUIRE(cbtx && cbtx->nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
             BOOST_REQUIRE(state == (BlockSizeState{cbtx->blockSizeControl, cbtx->blockSizeBuffer}));
             BOOST_REQUIRE_EQUAL(cbtx->blockSizeCounted, counted);
             BOOST_REQUIRE_LE(::GetSerializeSize(block), BlockSizeLimit(state));
@@ -234,7 +236,7 @@ BOOST_FIXTURE_TEST_SUITE(blocksize_chain_tests, AdaptiveBlockSizeSetup)
 BOOST_AUTO_TEST_CASE(activation)
 {
     BOOST_CHECK(Chainman().GetConsensus().AdaptiveBlockSizeCanActivate());
-    BOOST_CHECK(CCbTx::ExtensionsExist());
+    BOOST_CHECK(CCbTx::BlockSizeFieldsExist());
     BOOST_CHECK_EQUAL(Chainman().GetConsensus().MaxBlockSizeCeiling(), 8'000'000U);
     BOOST_CHECK_EQUAL(MaxProtocolMessageLength(Chainman().GetConsensus().MaxBlockSizeCeiling()), 9'048'576U);
 
@@ -248,8 +250,7 @@ BOOST_AUTO_TEST_CASE(activation)
     BOOST_CHECK(GetTxPayload<CCbTx>(*block.vtx[0])->nVersion == CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS);
     CBlock early{block};
     SetCbTx(early, [&](CCbTx& cbtx) {
-        cbtx.nVersion = CCbTx::Version::EXTENSIONS;
-        cbtx.extensions = CCbTx::EXT_BLOCK_SIZE_STATE;
+        cbtx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
         cbtx.blockSizeControl = m_params.control_floor;
         cbtx.blockSizeBuffer = m_params.buffer_floor;
     });
@@ -276,8 +277,7 @@ BOOST_AUTO_TEST_CASE(activation)
     {
         const auto cbtx{GetTxPayload<CCbTx>(*block.vtx[0])};
         BOOST_REQUIRE(cbtx.has_value());
-        BOOST_CHECK(cbtx->nVersion == CCbTx::Version::EXTENSIONS);
-        BOOST_CHECK_EQUAL(cbtx->extensions, CCbTx::EXT_BLOCK_SIZE_STATE);
+        BOOST_CHECK(cbtx->nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
         BOOST_CHECK_EQUAL(cbtx->blockSizeControl, m_params.control_floor);
         BOOST_CHECK_EQUAL(cbtx->blockSizeBuffer, m_params.buffer_floor);
         BOOST_CHECK_EQUAL(cbtx->blockSizeCounted, 0U);
@@ -328,7 +328,6 @@ BOOST_AUTO_TEST_CASE(commitment_and_limits)
              {"bad-cbtx-blocksize-state", [&](CCbTx& cbtx) { cbtx.blockSizeControl = m_params.control_floor; cbtx.blockSizeBuffer = m_params.buffer_floor; }},
              {"bad-cbtx-blocksize-counted", [](CCbTx& cbtx) { cbtx.blockSizeCounted = 1; }},
              {"bad-cbtx-version", [](CCbTx& cbtx) { cbtx.nVersion = CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS; }},
-             {"bad-cbtx-extensions", [](CCbTx& cbtx) { cbtx.extensions = 0; }},
          }) {
         CBlock block{valid};
         SetCbTx(block, change);
@@ -391,13 +390,10 @@ BOOST_AUTO_TEST_CASE(commitment_and_limits)
     BOOST_CHECK(Recomputed(Tip()) == *StateAfter(Tip()));
 }
 
-//! A version 5 payload with each of the 256 values of its mask: which can be read, and what the
-//! consensus check says of those that can
-BOOST_AUTO_TEST_CASE(payload_extensions)
+//! A version 5 payload is version 4's fields and then the 20 bytes of the state, nothing else
+BOOST_AUTO_TEST_CASE(payload_version5)
 {
-    BOOST_REQUIRE(CCbTx::ExtensionsExist());
-    BOOST_CHECK_EQUAL(CCbTx::KNOWN_EXTENSIONS, CCbTx::EXT_BLOCK_SIZE_STATE);
-    BOOST_CHECK_EQUAL(CCbTx::EXT_BLOCK_SIZE_STATE, 4);
+    BOOST_REQUIRE(CCbTx::BlockSizeFieldsExist());
     MineTo(ACTIVATION_HEIGHT - 2);
     const CBlockIndex* prev{Tip()};
 
@@ -406,62 +402,57 @@ BOOST_AUTO_TEST_CASE(payload_extensions)
     version4.nHeight = prev->nHeight + 1;
     DataStream stream{};
     stream << version4;
-    std::vector<unsigned char> head{UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()};
-    head[0] = 5;
-    const std::vector<unsigned char> state_fields(20, 0x2a);
+    const std::vector<unsigned char> head{UCharCast(stream.data()), UCharCast(stream.data()) + stream.size()};
+    // blockSizeControl 0x0102030405060708, blockSizeBuffer 0x1112131415161718, blockSizeCounted 0x21222324
+    const std::vector<unsigned char> state_fields{0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+                                                  0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11,
+                                                  0x24, 0x23, 0x22, 0x21};
 
-    const auto decode = [](const std::vector<unsigned char>& payload) {
+    const auto payload = [&](uint8_t version, size_t extra_bytes, bool short_by_one = false) {
+        std::vector<unsigned char> bytes{head};
+        bytes[0] = version;
+        bytes.insert(bytes.end(), state_fields.begin(), state_fields.end() - (short_by_one ? 1 : 0));
+        bytes.insert(bytes.end(), extra_bytes, 0x00);
+        return bytes;
+    };
+    const auto decode = [](const std::vector<unsigned char>& bytes) {
         CMutableTransaction tx;
         tx.nVersion = 3;
         tx.nType = TRANSACTION_COINBASE;
         tx.vin.emplace_back(COutPoint{});
-        tx.vExtraPayload = payload;
+        tx.vExtraPayload = bytes;
         return DecodeCbTxPayload(CTransaction{tx});
     };
-    const auto with = [&](uint8_t mask, size_t fields) {
-        std::vector<unsigned char> payload{head};
-        payload.push_back(mask);
-        for (size_t i{0}; i < fields; ++i) payload.insert(payload.end(), state_fields.begin(), state_fields.end());
-        return payload;
-    };
-    const auto check = [&](const CCbTx& cbtx, uint8_t in_force) {
+    const auto check = [&](const CCbTx& cbtx, bool in_force) {
         TxValidationState state;
         return CheckCbTx(cbtx, prev, /*is_v24_active=*/true, in_force, state) ? std::string{} : state.GetRejectReason();
     };
 
-    BOOST_CHECK_EQUAL(check(version4, 0), "");
-    BOOST_CHECK_EQUAL(check(version4, CCbTx::EXT_BLOCK_SIZE_STATE), "bad-cbtx-version");
-    for (int value{0}; value < 256; ++value) {
-        const auto mask{static_cast<uint8_t>(value)};
-        const bool known{(mask & ~CCbTx::KNOWN_EXTENSIONS) == 0};
-        const size_t fields{(mask & CCbTx::EXT_BLOCK_SIZE_STATE) != 0 ? size_t{1} : size_t{0}};
-        if (!known) {
-            // The length of what follows an unknown bit is unknown: no payload with one is read
-            for (size_t n{0}; n < 4; ++n) BOOST_CHECK_MESSAGE(!decode(with(mask, n)).has_value(), value);
-            continue;
-        }
-        const auto cbtx{decode(with(mask, fields))};
-        BOOST_REQUIRE_MESSAGE(cbtx.has_value(), value);
-        BOOST_CHECK(cbtx->nVersion == CCbTx::Version::EXTENSIONS);
-        BOOST_CHECK_EQUAL(cbtx->extensions, mask);
-        BOOST_CHECK_EQUAL(cbtx->HasBlockSizeState(), fields == 1);
-        if (fields == 1) BOOST_CHECK_EQUAL(cbtx->blockSizeCounted, 0x2a2a2a2aU);
-        DataStream written{};
-        written << *cbtx;
-        BOOST_CHECK(std::ranges::equal(MakeUCharSpan(written), with(mask, fields)));
-        // Neither fewer nor more bytes than the mask says
-        BOOST_CHECK(!decode(with(mask, fields + 1)).has_value());
-        if (fields == 1) BOOST_CHECK(!decode(with(mask, 0)).has_value());
+    const auto cbtx{decode(payload(5, 0))};
+    BOOST_REQUIRE(cbtx.has_value());
+    BOOST_CHECK(cbtx->nVersion == CCbTx::Version::BLOCK_SIZE_STATE);
+    BOOST_CHECK(cbtx->HasBlockSizeState());
+    BOOST_CHECK_EQUAL(cbtx->blockSizeControl, 0x0102030405060708U);
+    BOOST_CHECK_EQUAL(cbtx->blockSizeBuffer, 0x1112131415161718U);
+    BOOST_CHECK_EQUAL(cbtx->blockSizeCounted, 0x21222324U);
+    BOOST_CHECK_EQUAL(cbtx->merkleRootAssetUnlocks, version4.merkleRootAssetUnlocks);
+    DataStream written{};
+    written << *cbtx;
+    BOOST_CHECK(std::ranges::equal(MakeUCharSpan(written), payload(5, 0)));
+    BOOST_CHECK_EQUAL(written.size(), stream.size() + 20);
+    // Neither fewer nor more bytes
+    BOOST_CHECK(!decode(payload(5, 1)).has_value());
+    BOOST_CHECK(!decode(payload(5, 0, /*short_by_one=*/true)).has_value());
 
-        // The version is 5 exactly when an extension is in force, and then the mask is the set in force
-        BOOST_CHECK_EQUAL(check(*cbtx, 0), "bad-cbtx-version");
-        BOOST_CHECK_EQUAL(check(*cbtx, CCbTx::EXT_BLOCK_SIZE_STATE), mask == CCbTx::EXT_BLOCK_SIZE_STATE ? "" : "bad-cbtx-extensions");
-    }
+    // Version 5 exactly when the rules are in force
+    BOOST_CHECK_EQUAL(check(version4, false), "");
+    BOOST_CHECK_EQUAL(check(version4, true), "bad-cbtx-version");
+    BOOST_CHECK_EQUAL(check(*cbtx, false), "bad-cbtx-version");
+    BOOST_CHECK_EQUAL(check(*cbtx, true), "");
     // A version above 5 is unknown
-    head[0] = 6;
-    const auto version6{decode(with(CCbTx::EXT_BLOCK_SIZE_STATE, 1))};
+    const auto version6{decode(payload(6, 0))};
     BOOST_REQUIRE(version6.has_value());
-    BOOST_CHECK_EQUAL(check(*version6, CCbTx::EXT_BLOCK_SIZE_STATE), "bad-cbtx-version");
+    BOOST_CHECK_EQUAL(check(*version6, true), "bad-cbtx-version");
 }
 
 BOOST_AUTO_TEST_CASE(ceiling)

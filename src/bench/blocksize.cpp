@@ -60,7 +60,7 @@ void ValidatePaymentBlock(benchmark::Bench& bench, size_t block_size, Run run)
     const auto setup{MakeNoLogFileContext<PaymentChainSetup>(ChainType::REGTEST,
         {"-dip3params=109:120", "-testactivationheight=v19@130", "-testactivationheight=v20@130",
          "-testactivationheight=mn_rr@141", "-vbparams=v24:0:9999999999:140:1:1:1:5:0",
-         "-adaptiveblocksize=150:8000000:1:1",
+         "-vbparams=pqai:1598888070:9999999999:150:1:1:1:5:0", "-adaptiveblocksizeparams=8000000:1:1",
          // The consistency check after every accepted transaction would be most of SETUP_SEEN
          "-checkmempool=0"})};
     ChainstateManager& chainman{*setup->m_node.chainman};

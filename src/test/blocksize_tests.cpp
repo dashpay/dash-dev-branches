@@ -248,15 +248,13 @@ BOOST_AUTO_TEST_CASE(parameter_validity)
     }
 
     using Options = CChainParams::AdaptiveBlockSizeOptions;
-    BOOST_CHECK((Options{.activation_height = 1}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = 0}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = -1}).IsValid());
-    BOOST_CHECK((Options{.activation_height = 5, .ceiling_bytes = 32'000'000, .gamma_reciprocal = 1, .theta_reciprocal = 1}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = 5, .ceiling_bytes = 32'000'001}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = 5, .ceiling_bytes = std::numeric_limits<uint64_t>::max()}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = 5, .ceiling_bytes = 1'999'999}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = 5, .gamma_reciprocal = 0}).IsValid());
-    BOOST_CHECK(!(Options{.activation_height = 5, .theta_reciprocal = 0}).IsValid());
+    BOOST_CHECK((Options{}).IsValid());
+    BOOST_CHECK((Options{.ceiling_bytes = 32'000'000, .gamma_reciprocal = 1, .theta_reciprocal = 1}).IsValid());
+    BOOST_CHECK(!(Options{.ceiling_bytes = 32'000'001}).IsValid());
+    BOOST_CHECK(!(Options{.ceiling_bytes = std::numeric_limits<uint64_t>::max()}).IsValid());
+    BOOST_CHECK(!(Options{.ceiling_bytes = 1'999'999}).IsValid());
+    BOOST_CHECK(!(Options{.gamma_reciprocal = 0}).IsValid());
+    BOOST_CHECK(!(Options{.theta_reciprocal = 0}).IsValid());
 }
 
 //! A transport takes no message above 3 MiB until it is told to, which the peer manager does when
@@ -281,29 +279,26 @@ BOOST_AUTO_TEST_CASE(message_limit_before_and_after_the_handshake)
     BOOST_CHECK(!accepts(raised + 1, raised));
 }
 
-//! Where the deployment cannot activate, every bound is the constant it was
+//! The rules come with DEPLOYMENT_PQAI. Where it cannot activate (mainnet and testnet), every
+//! bound is the constant it was; where it can (devnets and regtest), the bounds are the ceiling's.
 BOOST_AUTO_TEST_CASE(dormant_chains)
 {
-    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST}) {
+    for (const ChainType chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::REGTEST, ChainType::DEVNET}) {
         const auto chain_params{CreateChainParams(*m_node.args, chain)};
         const Consensus::Params& consensus{chain_params->GetConsensus()};
-        BOOST_CHECK(!consensus.AdaptiveBlockSizeCanActivate());
-        BOOST_CHECK_EQUAL(consensus.MaxBlockSizeCeiling(), MaxBlockSize());
-        BOOST_CHECK_EQUAL(Consensus::BlockSigOpsLimit(consensus.MaxBlockSizeCeiling()), MaxBlockSigOps());
-        BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].bit, 23);
-        BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime,
-                          Consensus::BIP9Deployment::NEVER_ACTIVE);
-        // A masternode signal for the bit is as valid as it was while no deployment had the bit
-        BOOST_CHECK(chain_params->IsValidMNActivation(23, /*timePast=*/1'800'000'000));
-        BOOST_CHECK_EQUAL(MaxProtocolMessageLength(consensus.MaxBlockSizeCeiling()), MAX_PROTOCOL_MESSAGE_LENGTH);
+        const bool dormant{chain == ChainType::MAIN || chain == ChainType::TESTNET};
+        BOOST_CHECK_EQUAL(consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE, dormant);
+        BOOST_CHECK_EQUAL(consensus.AdaptiveBlockSizeCanActivate(), !dormant);
+        BOOST_CHECK_EQUAL(consensus.MaxBlockSizeCeiling(), dormant ? MaxBlockSize() : 8'000'000U);
+        BOOST_CHECK_EQUAL(Consensus::BlockSigOpsLimit(consensus.MaxBlockSizeCeiling()), dormant ? MaxBlockSigOps() : 160'000U);
+        BOOST_CHECK_EQUAL(MaxProtocolMessageLength(consensus.MaxBlockSizeCeiling()), dormant ? MAX_PROTOCOL_MESSAGE_LENGTH : 9'048'576U);
     }
-    BOOST_CHECK(!CCbTx::ExtensionsExist());
+    BOOST_CHECK(!CCbTx::BlockSizeFieldsExist());
 
     // A payload of version 5 is one of an unknown version: its known fields are read and what
     // follows them is left over, as before the version existed
     CCbTx cbtx;
-    cbtx.nVersion = CCbTx::Version::EXTENSIONS;
-    cbtx.extensions = CCbTx::EXT_BLOCK_SIZE_STATE;
+    cbtx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
     cbtx.blockSizeControl = 1;
     DataStream stream{};
     stream << cbtx;
@@ -312,8 +307,8 @@ BOOST_AUTO_TEST_CASE(dormant_chains)
     stream_v4 << cbtx;
     BOOST_CHECK_EQUAL(stream.size(), stream_v4.size());
     TxValidationState state;
-    cbtx.nVersion = CCbTx::Version::EXTENSIONS;
-    BOOST_CHECK(!CheckCbTx(cbtx, /*pindexPrev=*/nullptr, /*is_v24_active=*/true, /*extensions_in_force=*/0, state));
+    cbtx.nVersion = CCbTx::Version::BLOCK_SIZE_STATE;
+    BOOST_CHECK(!CheckCbTx(cbtx, /*pindexPrev=*/nullptr, /*is_v24_active=*/true, /*is_adaptive_blocksize_active=*/false, state));
     BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-cbtx-version");
 }
 

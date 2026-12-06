@@ -46,7 +46,6 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
     DEPLOYMENT_V24,         // Deployment of doubling withdrawal limit, extended addresses
     DEPLOYMENT_EVO_SHARES,  // Deployment of EvoNode shared collateral and multiple owner payouts
-    DEPLOYMENT_ADAPTIVE_BLOCKSIZE, // Deployment of the block size limit that follows demand
     DEPLOYMENT_RELAY_FEE,   // The default minimum relay fee rises in the block that has this deployment's EHF signal; activation changes nothing
     DEPLOYMENT_PQAI,        // Deployment of post-quantum / post-AI hardening
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
@@ -212,12 +211,11 @@ struct Params {
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
 
     AdaptiveBlockSizeParams adaptive_blocksize;
-    //! Whether DEPLOYMENT_ADAPTIVE_BLOCKSIZE can ever be active on this chain. Where it cannot,
-    //! every bound is the constant it has always been.
+    //! Whether the adaptive block size rules can ever be in force on this chain: whether
+    //! DEPLOYMENT_PQAI can activate. Where it cannot, every bound is the constant it has always been.
     [[nodiscard]] bool AdaptiveBlockSizeCanActivate() const
     {
-        return adaptive_blocksize.activation_height != AdaptiveBlockSizeParams::NEVER ||
-               vDeployments[DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime != BIP9Deployment::NEVER_ACTIVE;
+        return vDeployments[DEPLOYMENT_PQAI].nStartTime != BIP9Deployment::NEVER_ACTIVE;
     }
     //! Largest serialized block that any rule of this chain can accept
     [[nodiscard]] uint64_t MaxBlockSizeCeiling() const

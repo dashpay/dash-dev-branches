@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""Test the block size limit that follows demand (deployment adaptive_blocksize).
+"""Test the block size limit that follows demand (deployment pqai).
 
 The limit is driven from the floor to the ceiling with real transactions through the mempool and
 the miner, and falls back to the floor. On the way, blocks larger than every bound that assumed
@@ -15,6 +15,7 @@ environment variable DEVELOP_DASHD) runs beside the others until the activation 
 from contextlib import nullcontext
 from decimal import Decimal
 import os
+import re
 
 from test_framework.blocksize import AdaptiveBlockSize, block_from_template, pad_tx_to, split_sizes
 from test_framework.messages import (
@@ -33,8 +34,8 @@ from test_framework.messages import (
 from test_framework.p2p import MAGIC_BYTES, P2PDataStore, P2PInterface
 from test_framework.script import CScript, OP_CHECKSIG
 from test_framework.test_framework import BitcoinTestFramework
+from test_framework.test_node import ErrorMatch
 from test_framework.authproxy import JSONRPCException
-from test_framework.messages import CBTX_EXT_BLOCK_SIZE_STATE
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 from test_framework.wallet import MiniWallet, MiniWalletMode
 
@@ -59,7 +60,10 @@ COMMON_ARGS = [
     "-debug=cmpctblock",
     "-whitelist=noban@127.0.0.1",
 ]
-ADAPTIVE_ARGS = COMMON_ARGS + [f"-adaptiveblocksize={ACTIVATION_HEIGHT}:{CEILING}:{RATE}:{RATE}"]
+ADAPTIVE_ARGS = COMMON_ARGS + [
+    f"-vbparams=pqai:0:999999999999:{ACTIVATION_HEIGHT}:10:8:6:5:0",
+    f"-adaptiveblocksizeparams={CEILING}:{RATE}:{RATE}",
+]
 
 
 class CompactBlockPeer(P2PInterface):
@@ -213,7 +217,6 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         block = node.getblock(blockhash, 1)
         cbtx = block["cbTx"]
         assert_equal(cbtx["version"], 5)
-        assert_equal(cbtx["extensions"], CBTX_EXT_BLOCK_SIZE_STATE)
         assert_equal((cbtx["blockSizeControl"], cbtx["blockSizeBuffer"]), self.state)
         if own_counted is not None:
             assert own_counted <= cbtx["blockSizeCounted"] <= own_counted + 2000
@@ -248,7 +251,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         self.generate(self.wallet, ACTIVATION_HEIGHT - 5 - 105, sync_fun=self.no_op)
         self.sync_blocks(self.nodes[:2] + ([self.nodes[3]] if self.have_develop else []))
         assert_equal(node.getdeploymentinfo()["deployments"]["v24"]["active"], True)
-        assert "adaptive_blocksize" not in node.getdeploymentinfo()["deployments"]
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], False)
 
         self.log.info("Before activation: today's limit, no state in the coinbase, and develop follows")
         self.check_state(node, active=False)
@@ -325,6 +328,7 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
             self.connect_nodes(3, 0)
         self.mine_from_mempool(FLOOR - FILL_MARGIN)
         assert_equal(node.getblockcount(), ACTIVATION_HEIGHT)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai"]["active"], True)
         assert_greater_than(self.check_state(node), FLOOR + 400000)
         self.check_state(peer)
 
@@ -389,6 +393,13 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
             assert_equal(self.check_state(peer), CEILING)
         self.connect_nodes(1, 0)
 
+        self.log.info("The regtest-only parameters take exactly a ceiling and two reciprocals the algorithm can run with")
+        for value in ("8000000:10", "8000000:10:10:10", "1999999:10:10", "8000000:0:10", "8000000:10:x"):
+            self.nodes[2].assert_start_raises_init_error(
+                extra_args=COMMON_ARGS + [f"-adaptiveblocksizeparams={value}"],
+                expected_msg=re.escape(f"Invalid -adaptiveblocksizeparams=<ceiling>:<gammareciprocal>:<thetareciprocal> ({value})"),
+                match=ErrorMatch.PARTIAL_REGEX)
+
         self.log.info("A node that joins late syncs through the activation and the largest blocks")
         self.start_node(2)
         late = self.nodes[2]
@@ -424,13 +435,13 @@ class AdaptiveBlockSizeTest(BitcoinTestFramework):
         self.refused_on_arrival(node, peers, block, "bad-blk-length")
         self.return_coins(txs)
         for field, delta, reason in (("blockSizeControl", 1, "bad-cbtx-blocksize-state"), ("blockSizeBuffer", -1, "bad-cbtx-blocksize-state"),
-                                     ("blockSizeCounted", 1, "bad-cbtx-blocksize-counted"),
-                                     # The mask is the set of extensions in force, and a bit nobody knows cannot be read
-                                     ("extensions", -CBTX_EXT_BLOCK_SIZE_STATE, "bad-cbtx-extensions"),
-                                     ("extensions", 1, "bad-cbtx-payload"), ("extensions", 2, "bad-cbtx-payload"),
-                                     ("extensions", 8, "bad-cbtx-payload"), ("extensions", 128, "bad-cbtx-payload")):
+                                     ("blockSizeCounted", 1, "bad-cbtx-blocksize-counted"), ("nVersion", 1, "bad-cbtx-version")):
             block = block_from_template(node, [], change_cbtx=lambda cbtx: setattr(cbtx, field, getattr(cbtx, field) + delta))
             assert_equal(node.submitblock(block.serialize().hex()), reason)
+        # The 20 bytes of the state end the payload: neither fewer nor more
+        for change_payload in (lambda payload: payload[:-1], lambda payload: payload + b"\x00"):
+            block = block_from_template(node, [], change_payload=change_payload)
+            assert_equal(node.submitblock(block.serialize().hex()), "bad-cbtx-payload")
 
         self.log.info("Signature operations follow the limit")
         sigops_limit = limit // 50

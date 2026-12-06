@@ -22,10 +22,6 @@ const struct VBDeploymentInfo VersionBitsDeploymentInfo[Consensus::MAX_VERSION_B
         /*.gbt_force =*/true,
     },
     {
-        /*.name =*/"adaptive_blocksize",
-        /*.gbt_force =*/true,
-    },
-    {
         /*.name =*/"relay_fee",
         /*.gbt_force =*/true,
     },

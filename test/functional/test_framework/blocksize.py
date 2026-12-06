@@ -98,7 +98,7 @@ def pad_tx_to(tx, size, *, compressible=True):
     return tx
 
 
-def block_from_template(node, txs, *, change_cbtx=None):
+def block_from_template(node, txs, *, change_cbtx=None, change_payload=None):
     """A solved block on node's tip that holds `txs` after its block template's transactions.
 
     With an empty mempool the template holds only what the block must hold, such as quorum
@@ -117,6 +117,8 @@ def block_from_template(node, txs, *, change_cbtx=None):
     if change_cbtx:
         change_cbtx(cbtx)
     coinbase.vExtraPayload = cbtx.serialize()
+    if change_payload:
+        coinbase.vExtraPayload = change_payload(coinbase.vExtraPayload)
     coinbase.rehash()
     block = create_block(tmpl=tmpl, coinbase=coinbase, txlist=tmpl_txs + txs)
     block.solve()

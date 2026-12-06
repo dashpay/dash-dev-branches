@@ -3,7 +3,6 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <chainparams.h>
-#include <common/args.h>
 #include <consensus/blocksize.h>
 #include <consensus/validation.h>
 #include <evo/cbtx.h>
@@ -70,16 +69,15 @@ FUZZ_TARGET(blocksize)
     }
 }
 
-void initialize_cbtx_extensions()
+void initialize_cbtx_payload()
 {
-    // Version 5 of the coinbase payload exists only on a chain where an extension can come into force
-    gArgs.ForceSetArg("-adaptiveblocksize", "1");
+    // Version 5 of the coinbase payload exists only where DEPLOYMENT_PQAI can activate, as on regtest
     SelectParams(ChainType::REGTEST);
 }
 
-FUZZ_TARGET(cbtx_extensions, .init = initialize_cbtx_extensions)
+FUZZ_TARGET(cbtx_payload, .init = initialize_cbtx_payload)
 {
-    assert(CCbTx::ExtensionsExist());
+    assert(CCbTx::BlockSizeFieldsExist());
     DataStream stream{buffer};
     CCbTx cbtx;
     try {
@@ -93,16 +91,14 @@ FUZZ_TARGET(cbtx_extensions, .init = initialize_cbtx_extensions)
     const size_t read{buffer.size() - stream.size()};
     assert(written.size() == read);
     assert(std::equal(written.begin(), written.end(), MakeByteSpan(buffer).begin()));
-    if (cbtx.nVersion >= CCbTx::Version::EXTENSIONS) {
-        assert((cbtx.extensions & ~CCbTx::KNOWN_EXTENSIONS) == 0);
-    } else {
-        assert(cbtx.extensions == 0 && !cbtx.HasBlockSizeState());
+    if (!cbtx.HasBlockSizeState()) {
+        assert(cbtx.blockSizeControl == 0 && cbtx.blockSizeBuffer == 0 && cbtx.blockSizeCounted == 0);
     }
     (void)cbtx.ToString();
 
     FuzzedDataProvider provider(buffer.data(), buffer.size());
     TxValidationState state;
-    const uint8_t in_force{provider.ConsumeIntegral<uint8_t>()};
+    const bool in_force{provider.ConsumeBool()};
     if (CheckCbTx(cbtx, /*pindexPrev=*/nullptr, provider.ConsumeBool(), in_force, state)) {
         assert(cbtx.nVersion != CCbTx::Version::INVALID && cbtx.nVersion < CCbTx::Version::UNKNOWN);
     }

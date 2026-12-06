@@ -15,7 +15,6 @@ namespace Consensus {
  * ceiling on the sum of the two state values.
  */
 struct AdaptiveBlockSizeParams {
-    static constexpr int NEVER{-1};
     static constexpr unsigned int FRAC_BITS{8};
     static constexpr uint64_t ZETA_DENOMINATOR{128};
     //! A block may hold limit / SIGOPS_DIVISOR signature operations, as MaxBlockSigOps() has it
@@ -25,9 +24,6 @@ struct AdaptiveBlockSizeParams {
     //! What a full block does not count: the miner stops this far short of the limit
     static constexpr uint64_t FULL_BLOCK_MARGIN{2'000};
 
-    //! Devnet and regtest only: the height from which the rules are in force whatever the
-    //! version bit says, or NEVER
-    int activation_height{NEVER};
     //! Initial and lowest value of the control state
     uint64_t control_floor{uint64_t{1'000'000} << FRAC_BITS};
     //! Initial and lowest value of the buffer state

@@ -4743,12 +4743,6 @@ static uint64_t BlockSizeLimitOnArrival(const CBlockIndex* pindexPrev, const Cha
     const uint64_t limit_of_today{MaxBlockSize(dip0001_active)};
     if (!consensus.AdaptiveBlockSizeCanActivate()) return limit_of_today;
 
-    // A height alone decides it where version bits cannot: below it no branch has the rules
-    const bool by_height_alone{consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime ==
-                               Consensus::BIP9Deployment::NEVER_ACTIVE};
-    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
-    if (by_height_alone && height < consensus.adaptive_blocksize.activation_height) return limit_of_today;
-
     // Neither the genesis block nor the base of a snapshot is marked as connected
     if (pindexPrev != nullptr && (pindexPrev->IsValid(BLOCK_VALID_SCRIPTS) || pindexPrev == chainman.ActiveChain().Tip())) {
         if (!AdaptiveBlockSizeInForce(pindexPrev, chainman)) return limit_of_today;
@@ -7308,12 +7302,9 @@ bool AdaptiveBlockSizeInForce(const CBlockIndex* pindexPrev, const ChainstateMan
 {
     const Consensus::Params& consensus{chainman.GetConsensus()};
     if (!consensus.AdaptiveBlockSizeCanActivate()) return false;
-    const int activation_height{consensus.adaptive_blocksize.activation_height};
-    const int height{pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1};
-    const bool active{(activation_height != Consensus::AdaptiveBlockSizeParams::NEVER && height >= activation_height) ||
-                      DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE)};
     // The state travels in the fields after those of coinbase payload version 4
-    return active && DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V20) &&
+    return DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI) &&
+           DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V20) &&
            DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24);
 }
 
