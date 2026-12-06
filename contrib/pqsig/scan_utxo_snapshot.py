@@ -42,8 +42,9 @@ Before you run it:
 
 The result is one line for each such output and then a summary, "N outputs
 ... among M coins at block <hash>". M is `gettxoutsetinfo`'s `txouts` at
-that block. A file that is cut short or longer than it says ends with an
-error and without a list: what was read of it is not a result.
+that block. The evo section that follows the coins is not read. A file that
+is cut short, or that has anything but that section after its coins, ends
+with an error and without a list: what was read of it is not a result.
 """
 
 import argparse
@@ -96,6 +97,9 @@ def decompress_amount(x):
 SPECIAL_SCRIPT_SIZES = (20, 20, 32, 32, 32, 32)
 
 MEMORY_FILESYSTEMS = ("tmpfs", "ramfs", "devtmpfs")
+
+# The start of the evo section that follows the last coin (evo::EVO_SNAPSHOT_MARKER, little-endian)
+EVO_SECTION_MARKER = (0x004f564548534144).to_bytes(8, "little")
 
 
 def filesystem_of(path):
@@ -176,8 +180,12 @@ def scan(path, expect_coins=None):
             except Malformed:
                 sys.exit(f"ERROR: {path} is cut short: it announces {count} coins and ends in coin {done + 1}. "
                          f"Nothing of it is a result ({len(matches)} matching outputs were read before the end).")
-            if f.read(1):
-                sys.exit(f"ERROR: {path} is longer than the {count} coins it announces. Nothing of it is a result.")
+            # What follows the coins is the evo section that dumptxoutset appends, which begins
+            # with its marker, or nothing (a file of a version without that section)
+            rest = f.read(len(EVO_SECTION_MARKER))
+            if rest and rest != EVO_SECTION_MARKER:
+                sys.exit(f"ERROR: {path} is longer than the {count} coins it announces, and what follows them is no evo "
+                         "section. Nothing of it is a result.")
     except Malformed:
         sys.exit(f"ERROR: {path} is too short to be a snapshot.")
     except OSError as e:

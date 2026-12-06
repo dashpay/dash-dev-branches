@@ -230,13 +230,17 @@ class PQAddressRPCTest(BitcoinTestFramework):
         assert_equal(lines[found], f"{found} outputs with an OP_2 <32 bytes> script, {scan['total_amount']:.8f} in all, among {coins} coins at block {base}")
         # The file does not say which network it is of: the operator is given the block to compare
         assert f"SCANNED: a snapshot made at block {base}; its newest coin is of height {indexed.getblockcount()}." in lines[found + 1:]
-        # A file that is cut short, or longer than it says, is an error and gives no list
+        # The evo section after the coins is not read, and a file without it is scanned alike
         whole = snapshot.read_bytes()
+        coins_only = whole[:whole.index((0x004f564548534144).to_bytes(8, "little"))]
         damaged = indexed.datadir_path / "utxo-damaged.dat"
-        for content, message in ((whole[:-5], f"is cut short: it announces {coins} coins and ends in coin {coins}"),
-                                 (whole[:len(whole) // 2], "is cut short"),
+        damaged.write_bytes(coins_only)
+        assert_equal(subprocess.run([sys.executable, scanner, str(damaged)], check=True, capture_output=True, text=True).stdout.splitlines(), lines)
+        # A file that is cut short, or has more than that section after its coins, is an error and gives no list
+        for content, message in ((coins_only[:-5], f"is cut short: it announces {coins} coins and ends in coin {coins}"),
+                                 (coins_only[:len(coins_only) // 2], "is cut short"),
                                  (whole[:20], "is too short to be a snapshot"),
-                                 (whole + b"\x00", f"is longer than the {coins} coins it announces")):
+                                 (coins_only + b"\x00", f"is longer than the {coins} coins it announces, and what follows them is no evo section")):
             damaged.write_bytes(content)
             result = subprocess.run([sys.executable, scanner, str(damaged)], capture_output=True, text=True)
             assert_equal((result.returncode, result.stdout), (1, ""))
