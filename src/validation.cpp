@@ -3831,7 +3831,7 @@ bool Chainstate::ActivateBestChainStep(BlockValidationState& state, CBlockIndex*
         MaybeUpdateMempoolForReorg(disconnectpool, true);
     }
     const CBlockIndex* tip{m_chain.Tip()};
-    if (m_mempool && tip != pindexOldTip && DeploymentActiveAfter(tip, m_chainman, Consensus::DEPLOYMENT_EHF_ACTIVE_QUORUM)) {
+    if (m_mempool && tip != pindexOldTip && DeploymentActiveAfter(tip, m_chainman, Consensus::DEPLOYMENT_PQAI)) {
         // A signal whose quorum stopped being recent would make every template that picks it invalid
         const SpecialTxRules rules{GetSpecialTxRules(tip, m_chainman)};
         m_mempool->removeInvalidMNHFSignals([&](const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
@@ -7257,6 +7257,7 @@ SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const Chainstate
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),
         .ipv4_optional = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_IPV4_OPTIONAL),
+        .ehf_recent_quorum = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI),
         .bls_scheme = BLSSchemeAfter(pindexPrev, chainman.GetConsensus()),
     };
 }

@@ -77,10 +77,10 @@ void CEHFSignalsHandler::trySignEHFSignal(int bit, const CBlockIndex* const pind
     if (!llmq_params_opt.has_value()) {
         return;
     }
-    // Once ehf_active_quorum is in force a signal is valid only while its quorum is among the keepOldConnections
+    // Once DEPLOYMENT_PQAI is active a signal is valid only while its quorum is among the keepOldConnections
     // newest; a signal that missed that deadline is signed again.
     CRecoveredSig stored;
-    const bool stale{DeploymentActiveAfter(pindex, Params().GetConsensus(), Consensus::DEPLOYMENT_EHF_ACTIVE_QUORUM) &&
+    const bool stale{DeploymentActiveAfter(pindex, m_chainman, Consensus::DEPLOYMENT_PQAI) &&
                      sigman.GetRecoveredSigById(llmqType, requestId, stored) &&
                      std::ranges::none_of(qman.ScanQuorums(llmqType, pindex, llmq_params_opt->keepOldConnections),
                                           [&](const auto& q) { return q->qc->quorumHash == stored.getQuorumHash(); })};

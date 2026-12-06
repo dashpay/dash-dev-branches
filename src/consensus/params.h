@@ -37,9 +37,8 @@ enum BuriedDeployment : int16_t {
     DEPLOYMENT_MN_RR,
     DEPLOYMENT_WITHDRAWALS,
     DEPLOYMENT_IPV4_OPTIONAL, // Masternodes may operate without IPv4
-    DEPLOYMENT_EHF_ACTIVE_QUORUM, // EHF signals only from a recent quorum
 };
-constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_EHF_ACTIVE_QUORUM; }
+constexpr bool ValidDeployment(BuriedDeployment dep) { return dep <= DEPLOYMENT_IPV4_OPTIONAL; }
 
 enum DeploymentPos : uint16_t {
     DEPLOYMENT_TESTDUMMY,
@@ -161,10 +160,6 @@ struct Params {
      *  don't depend on it, so a first entry that can't use the standard port (such as I2P, which uses port 0)
      *  stays invalid there. */
     int IPv4OptionalHeight;
-    /** Block height from which an EHF signal must be signed by one of the keepOldConnections newest quorums of
-     *  llmqTypeMnhf mined at or below the parent of the block that includes it. std::numeric_limits<int>::max()
-     *  while not scheduled. */
-    int EHFActiveQuorumHeight;
     /** Don't warn about unknown BIP 9 activations below this height.
      * This prevents us from warning about the CSV and DIP activations. */
     int MinBIP9WarningHeight;
@@ -248,8 +243,6 @@ struct Params {
             return WithdrawalsHeight;
         case DEPLOYMENT_IPV4_OPTIONAL:
             return IPv4OptionalHeight;
-        case DEPLOYMENT_EHF_ACTIVE_QUORUM:
-            return EHFActiveQuorumHeight;
         } // no default case, so the compiler can warn about missing cases
         return std::numeric_limits<int>::max();
     }

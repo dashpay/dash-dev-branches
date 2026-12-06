@@ -67,8 +67,6 @@ std::string DeploymentName(Consensus::BuriedDeployment dep)
         return "withdrawals";
     case Consensus::DEPLOYMENT_IPV4_OPTIONAL:
         return "ipv4_optional";
-    case Consensus::DEPLOYMENT_EHF_ACTIVE_QUORUM:
-        return "ehf_active_quorum";
     } // no default case, so the compiler can warn about missing cases
     return "";
 }
@@ -101,8 +99,6 @@ std::optional<Consensus::BuriedDeployment> GetBuriedDeployment(const std::string
         return Consensus::BuriedDeployment::DEPLOYMENT_MN_RR;
     } else if (name == "ipv4_optional") {
         return Consensus::BuriedDeployment::DEPLOYMENT_IPV4_OPTIONAL;
-    } else if (name == "ehf_active_quorum") {
-        return Consensus::BuriedDeployment::DEPLOYMENT_EHF_ACTIVE_QUORUM;
     }
     return std::nullopt;
 }

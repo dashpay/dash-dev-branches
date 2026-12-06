@@ -30,8 +30,9 @@ class MnehfTest(DashTestFramework):
         self.add_wallet_options(parser)
 
     def set_test_params(self):
-        # testdummy starts as NEVER_ACTIVE, run_test opens its signalling window later
-        extra_args = [["-vbparams=testdummy:-2:999999999999:0:4:4:4:5:1", "-persistmempool=0"]] * 2
+        # testdummy and pqai start as NEVER_ACTIVE, run_test opens their signalling windows later
+        extra_args = [["-vbparams=testdummy:-2:999999999999:0:4:4:4:5:1", "-persistmempool=0",
+                       "-vbparams=pqai:-2:999999999999:0:4:4:4:5:1"]] * 2
         # One masternode is enough: the EHF signal only needs a recovered signature of any quorum
         self.set_dash_test_params(2, 1, extra_args=extra_args)
         self.set_dash_llmq_test_params(1, 1)
@@ -248,9 +249,9 @@ class MnehfTest(DashTestFramework):
         self.generate(self.nodes[1], 4, sync_fun=self.sync_blocks)
         self.check_fork('active')
 
-        self.test_ehf_active_quorum()
+        self.test_pqai_recent_quorum()
 
-    def test_ehf_active_quorum(self):
+    def test_pqai_recent_quorum(self):
         node = self.nodes[0]
         _, pubkey = generate_keypair()
         early = self.create_mnehf(25, pubkey)
@@ -259,25 +260,43 @@ class MnehfTest(DashTestFramework):
         for _ in range(3):
             self.mine_quorum_single_member()
 
-        activation = node.getblockcount() + 2
-        self.log.info(f"Schedule ehf_active_quorum at height {activation}")
+        self.log.info("Open pqai's signalling window; its own EHF signal is signed and mined before the rule applies")
         for args in self.extra_args:
-            args.append(f"-testactivationheight=ehf_active_quorum@{activation}")
+            args[:] = [a for a in args if not a.startswith("-vbparams=pqai:")] + ["-vbparams=pqai:0:999999999999:0:4:4:4:5:1"]
         self.restart_all_nodes()
-
-        self.log.info("Before activation a signal of a quorum that is no longer recent is mined")
-        assert not node.getdeploymentinfo()['deployments']['ehf_active_quorum']['active']
+        mn_node = self.mninfo[0].get_node(self)
+        # The masternode signs on start-up or on a new tip; empty blocks give it new tips without mining the signal
+        for _ in range(10):
+            try:
+                self.wait_until(lambda: len(self.ehf_signals_in_mempool(mn_node, 16)) == 1, timeout=5)
+                break
+            except AssertionError:
+                self.generateblock(node, "raw(51)", [])
+        pqai_signal = self.ehf_signals_in_mempool(mn_node, 16)[0]
+        if pqai_signal not in node.getrawmempool():
+            node.sendrawtransaction(hexstring=mn_node.getrawtransaction(pqai_signal), maxfeerate=0)
         early_txid = self.send_tx(early)
         late_txid = self.send_tx(late)
+        self.generateblock(node, "raw(51)", [pqai_signal])
+
+        def pqai():
+            return get_bip9_details(node, 'pqai')
+
+        self.log.info("Before activation a signal of a quorum that is no longer recent is mined")
         early_block = self.generateblock(node, "raw(51)", [early_txid])['hash']
         assert early_txid in node.getblock(early_block)['tx']
-        assert node.getdeploymentinfo()['deployments']['ehf_active_quorum']['active']
+        # pqai's window is 4 blocks: defined, started, locked_in, active
+        for _ in range(16):
+            if pqai()['status_next'] == 'active':
+                break
+            assert late_txid in node.getrawmempool()
+            self.generateblock(node, "raw(51)", [])
+        assert_equal(pqai()['status_next'], 'active')
 
-        self.log.info("The block that puts the rule in force removes such a signal from the mempool")
+        self.log.info("The block after which the rule is in force removes such a signal from the mempool")
         assert late_txid not in node.getrawmempool()
 
         self.log.info("From activation the same kind of signal is refused, in the mempool and in a block")
-        assert_equal(node.getblockcount() + 1, activation)
         assert_raises_rpc_error(-26, "bad-mnhf-inactive-quorum", self.send_tx, late)
         assert_raises_rpc_error(-25, "bad-mnhf-inactive-quorum", self.generateblock, node, "raw(51)", [late.serialize().hex()])
 
