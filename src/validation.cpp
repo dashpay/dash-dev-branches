@@ -5211,8 +5211,10 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         // https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2019-February/016697.html.  Because CheckBlock() is
         // not very expensive, the anti-DoS benefits of caching failure (of a definitely-invalid block) are not substantial.
         const CBlockIndex* prev_index{m_blockman.LookupBlockIndex(block->hashPrevBlock)};
+        // A block whose parent is not known is refused for that further on, without a score
         bool ret = CheckBlock(*block, state, GetConsensus(), true, true, nullptr,
-                              PqmnMayBeActiveAfter(prev_index, *this));
+                              prev_index != nullptr ? PqmnMayBeActiveAfter(prev_index, *this)
+                                                    : !block->hashPrevBlock.IsNull() && GetConsensus().PqmnCanActivate());
         if (ret) {
             // Store to disk
             ret = AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block);
