@@ -131,3 +131,5 @@ src/bench/pq_sig.cpp
 src/test/fuzz/pq.cpp
 src/wallet/test/fuzz/pqscriptpubkeyman.cpp
 src/wallet/test/pqscriptpubkeyman_tests.cpp
+src/wallet/hardenedtree.*
+src/wallet/test/hardenedtree_tests.cpp

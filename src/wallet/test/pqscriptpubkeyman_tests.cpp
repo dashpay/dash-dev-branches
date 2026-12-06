@@ -4,7 +4,6 @@
 
 #include <addresstype.h>
 #include <coins.h>
-#include <crypto/hmac_sha512.h>
 #include <hash.h>
 #include <key.h>
 #include <policy/policy.h>
@@ -19,7 +18,7 @@
 #include <test/util/setup_common.h>
 #include <util/string.h>
 #include <util/translation.h>
-#include <wallet/platformkeys.h>
+#include <wallet/hardenedtree.h>
 #include <wallet/pqscriptpubkeyman.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
@@ -43,16 +42,6 @@ namespace wallet {
 namespace {
 
 constexpr unsigned int TEST_KEYPOOL{2};
-
-/** The branch of a master key that the seed of a test wallet makes: all the earlier derivation took of the wallet. */
-platformkeys::ExtKey256 TestBranch(uint8_t seed_byte, const platformkeys::Path& path)
-{
-    platformkeys::ExtKey256 out;
-    const uint256 secret{(HashWriter{} << std::string{"test branch"} << seed_byte << static_cast<uint64_t>(path.size())).GetSHA256()};
-    out.key.Set(secret.begin(), secret.end(), /*fCompressedIn=*/true);
-    out.chaincode = (HashWriter{} << std::string{"test chain code"} << seed_byte).GetSHA256();
-    return out;
-}
 
 /** What a key manager asks its wallet, of a wallet that is locked when the test says so. */
 struct LockableStorage final : WalletStorage {
@@ -98,34 +87,19 @@ struct TestWallet {
                   seed.assign(64, seed_byte);
                   return true;
               },
-              [this](const platformkeys::Path& path, platformkeys::ExtKey256& out) {
-                  if (!unlocked) return false;
-                  out = TestBranch(seed_byte, path);
-                  return out.key.IsValid();
-              },
               /*coin_type=*/1, TEST_KEYPOOL}
     {
-        man.SetSeedSearch(
-            [this](const std::function<bool(const SecureVector&)>& take) {
-                if (!unlocked) return false;
-                std::vector<uint8_t> seeds{seed_byte};
-                seeds.insert(seeds.end(), inactive_seeds.begin(), inactive_seeds.end());
-                for (const uint8_t byte : seeds) {
-                    SecureVector seed;
-                    seed.assign(64, byte);
-                    if (take(seed)) return true;
-                }
-                return false;
-            },
-            [this](const platformkeys::Path& path, const std::function<bool(const platformkeys::ExtKey256&)>& take) {
-                if (!unlocked) return false;
-                std::vector<uint8_t> seeds{seed_byte};
-                seeds.insert(seeds.end(), inactive_seeds.begin(), inactive_seeds.end());
-                for (const uint8_t byte : seeds) {
-                    if (take(TestBranch(byte, path))) return true;
-                }
-                return false;
-            });
+        man.SetSeedSearch([this](const std::function<bool(const SecureVector&)>& take) {
+            if (!unlocked) return false;
+            std::vector<uint8_t> seeds{seed_byte};
+            seeds.insert(seeds.end(), inactive_seeds.begin(), inactive_seeds.end());
+            for (const uint8_t byte : seeds) {
+                SecureVector seed;
+                seed.assign(64, byte);
+                if (take(seed)) return true;
+            }
+            return false;
+        });
         LoadRecords(records);
         man.FinishLoad();
         if (commit) man.CommitLoad();
@@ -269,6 +243,61 @@ BOOST_AUTO_TEST_CASE(addresses_derive_from_the_seed_alone)
         // A wallet on another seed has nothing to sign with
         BOOST_CHECK(!Spend(other_seed.man, first).complete);
     }
+
+    // Each key of the first address of a type is the one of the hardened tree at
+    // m/9'/coin'/64'/0'/shape'/0'/key type'/0', expanded into the seed of its key generation
+    const auto leaf_seed{[](PQAddressType shape, uint32_t key_type, std::string_view tag, std::string_view expansion) {
+        SecureVector seed(64, 1);
+        wallet::hardened::Node node{wallet::hardened::Node::Master(seed)};
+        for (const uint32_t level : {9u, /*coin_type=*/1u, 64u, 0u, uint32_t{static_cast<uint8_t>(shape)}, 0u, key_type, 0u}) {
+            node = node.Child(level);
+        }
+        std::array<unsigned char, 32> key;
+        wallet::hardened::LeafKey(node, tag, key);
+        std::array<unsigned char, 48> out{};
+        if (expansion.empty()) {
+            std::copy(key.begin(), key.end(), out.begin());
+        } else {
+            wallet::hardened::HkdfSha256(key, expansion, out);
+        }
+        return out;
+    }};
+    const auto record_of{[&a](PQAddressType type) {
+        PQKeyRecord record;
+        BOOST_REQUIRE(a.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(type), uint32_t{0})), record));
+        return record;
+    }};
+    for (const PQAddressType type : {PQAddressType::SLHDSA, PQAddressType::SHRINCS_SLHDSA}) {
+        pqsig::SlhDsaSecKey sk;
+        pqsig::SlhDsaPubKey pk;
+        BOOST_REQUIRE(pqsig::SlhDsaKeyGen(leaf_seed(type, 8, "Dash hardened SLH_DSA_SHA2_128S", "SLH-DSA-SHA2-128s"), sk, pk));
+        BOOST_CHECK(record_of(type).slhdsa == pqsig::TypedSlhDsaPubKey(pk));
+    }
+    for (const PQAddressType type : {PQAddressType::SHRINCS, PQAddressType::HYBRID, PQAddressType::FALLBACK, PQAddressType::SHRINCS_SLHDSA}) {
+        shrincs::SecKey sk;
+        shrincs::PubKey pk;
+        BOOST_REQUIRE(shrincs::KeyGen(leaf_seed(type, 10, "Dash hardened SHRINCS", "SHRINCS"), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, sk, pk));
+        BOOST_CHECK(record_of(type).shrincs == pqsig::TypedShrincsPubKey(pk));
+    }
+    for (const PQAddressType type : {PQAddressType::HYBRID, PQAddressType::FALLBACK}) {
+        const auto secret{leaf_seed(type, 0, "Dash hardened ECDSA_SECP256K1", "")};
+        CKey key;
+        key.Set(secret.begin(), secret.begin() + 32, /*fCompressedIn=*/true);
+        BOOST_REQUIRE(key.IsValid());
+        BOOST_CHECK(record_of(type).ecdsa == pqsig::TypedEcdsaPubKey(key.GetPubKey()));
+    }
+    // No key is in the addresses of two types
+    std::set<pqsig::TypedPubKey> keys;
+    size_t key_count{0};
+    for (const PQAddressType type : PQ_ADDRESS_TYPES) {
+        const PQKeyRecord record{record_of(type)};
+        for (const auto* typed : {&record.shrincs, &record.slhdsa, &record.ecdsa}) {
+            if (typed->empty()) continue;
+            keys.insert(*typed);
+            ++key_count;
+        }
+    }
+    BOOST_CHECK_EQUAL(keys.size(), key_count);
 
     // Records that belong to one seed are refused with another
     TestWallet moved{m_node.chain.get(), 2};
@@ -554,162 +583,46 @@ BOOST_AUTO_TEST_CASE(the_seed_of_the_keys_is_found_in_a_descriptor_that_is_not_a
 }
 
 namespace {
-/** The records of a wallet whose one SHRINCS address was made by the earlier derivation, written out here as that version had it. */
-MockableData RecordsOfEarlierScheme(uint8_t seed_byte, std::optional<uint8_t> scheme, CTxDestination& address)
+/** The records with the scheme number of PQ_META replaced, or without one */
+MockableData WithSchemeNumber(MockableData records, std::optional<uint8_t> number, const uint256& seed_id)
 {
-    using platformkeys::PathElement;
-    const platformkeys::Path path{PathElement::Hardened(platformkeys::FEATURE_PURPOSE), PathElement::Hardened(1), PathElement::Hardened(64), PathElement::Hardened(0)};
-    const platformkeys::ExtKey256 branch{TestBranch(seed_byte, path)};
-    const std::string tag{"DashPQ/key"};
-    const unsigned char tail[6]{static_cast<uint8_t>(PQAddressType::SHRINCS), 0, 0, 0, 0, /*role=*/1};
-    std::array<unsigned char, 64> secret;
-    CHMAC_SHA512(UCharCast(branch.key.begin()), branch.key.size())
-        .Write(UCharCast(tag.data()), tag.size())
-        .Write(branch.chaincode.begin(), branch.chaincode.size())
-        .Write(tail, sizeof(tail))
-        .Finalize(secret.data());
-    shrincs::SecKey sk;
-    shrincs::PubKey pk;
-    BOOST_REQUIRE(shrincs::KeyGen(Span{secret}.first(shrincs::SEED_SIZE), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, sk, pk));
-    PQKeyRecord record;
-    record.shrincs = pqsig::TypedShrincsPubKey(pk);
-    record.create_time = 1;
-    const auto tree{pqsig::BuildScriptTree({pqsig::AllOfLeafScript({record.shrincs})})};
-    BOOST_REQUIRE(tree);
-    BOOST_REQUIRE(ExtractDestination(pqsig::ScriptForMerkleRoot(tree->root), address));
-
-    const CPubKey branch_pubkey{branch.key.GetPubKey()};
-    const uint256 seed_id{(HashWriter{} << std::string{"DashPQ/seedid"} << Span{branch_pubkey}).GetSHA256()};
-    MockableData records;
-    const auto put{[&records](const DataStream& key, const DataStream& value) {
-        records[SerializeData{key.begin(), key.end()}] = SerializeData{value.begin(), value.end()};
-    }};
-    const std::pair<uint8_t, uint32_t> id{static_cast<uint8_t>(PQAddressType::SHRINCS), 0};
-    {
-        DataStream key, value;
-        key << std::make_pair(DBKeys::PQ_KEY, id);
-        value << record;
-        put(key, value);
-    }
-    {
-        DataStream key, value;
-        key << std::make_pair(DBKeys::PQ_NEXT_INDEX, id.first);
-        value << uint32_t{1};
-        put(key, value);
-    }
-    {
-        DataStream key, value;
-        key << DBKeys::PQ_META;
-        value << seed_id;
-        if (scheme) value << *scheme;
-        put(key, value);
-    }
+    DataStream key, value;
+    key << DBKeys::PQ_META;
+    value << seed_id;
+    if (number) value << *number;
+    records[SerializeData{key.begin(), key.end()}] = SerializeData{value.begin(), value.end()};
     return records;
 }
 } // namespace
 
-BOOST_AUTO_TEST_CASE(an_earlier_derivation_is_signed_for_and_makes_no_address)
+BOOST_AUTO_TEST_CASE(records_of_another_derivation_are_not_signed_for)
 {
-    // Wallets of the first devnets derived their keys under the BIP 32 master key. Their
-    // records say nothing about that: the version that wrote them had one derivation.
-    CTxDestination address;
-    const MockableData records{RecordsOfEarlierScheme(41, std::nullopt, address)};
-    TestWallet w{m_node.chain.get(), 41, records};
-    BOOST_REQUIRE_EQUAL(w.man.IsMine(address), ISMINE_SPENDABLE);
-    BOOST_CHECK(w.man.KeyScheme() == PQKeyScheme::BIP32_BRANCH);
-    // It says so, once, and writes down which derivation the records are of
-    const auto warnings{w.man.Warnings()};
-    BOOST_REQUIRE(!warnings.empty());
-    BOOST_CHECK(warnings.front().find("earlier derivation") != std::string::npos);
-    BOOST_REQUIRE(w.Stored<PQMeta>(DBKeys::PQ_META));
-    BOOST_CHECK_EQUAL(w.Stored<PQMeta>(DBKeys::PQ_META)->scheme, static_cast<uint8_t>(PQKeyScheme::BIP32_BRANCH));
-
-    // The coins at its addresses can be moved
-    const Spend spend{w.man, address, 1};
-    BOOST_REQUIRE(spend.complete);
-    BOOST_CHECK(spend.Verifies());
-
-    // No address is handed out: not a new one, and not one that was ready
-    for (const PQAddressType type : PQ_ADDRESS_TYPES) {
-        const auto fresh{w.man.GetNewPQDestination(type)};
-        BOOST_REQUIRE(!fresh);
-        BOOST_CHECK(util::ErrorString(fresh).original.find("earlier derivation") != std::string::npos);
-        BOOST_CHECK(!w.man.PeekPQDestination(type));
-    }
-    BOOST_CHECK(!w.man.TopUp());
-    BOOST_CHECK_EQUAL(w.man.ListAddresses().size(), 1U);
-
-    // Opened again, locked, the wallet knows its scheme from the record
-    TestWallet locked{m_node.chain.get(), 41, w.Records(), /*commit=*/false};
-    locked.unlocked = false;
-    locked.man.CommitLoad();
-    BOOST_CHECK(locked.man.KeyScheme() == PQKeyScheme::BIP32_BRANCH);
-    BOOST_CHECK(!locked.man.GetNewPQDestination(PQAddressType::SHRINCS));
-
-    // While a wallet with records of that version is locked, the scheme is not known, and
-    // nothing is handed out either
-    TestWallet unknown{m_node.chain.get(), 41, records, /*commit=*/false};
-    unknown.unlocked = false;
-    unknown.man.CommitLoad();
-    BOOST_CHECK(!unknown.man.KeyScheme());
-    BOOST_CHECK(!unknown.man.GetNewPQDestination(PQAddressType::SHRINCS));
-    unknown.unlocked = true;
-    BOOST_CHECK(unknown.man.KeyScheme() == PQKeyScheme::BIP32_BRANCH);
-
-    // The master key of the records is found under a descriptor that is not active any more,
-    // and a wallet that is not locked and holds no such key does not ask to be unlocked
-    TestWallet moved{m_node.chain.get(), 43, records, /*commit=*/false};
-    moved.inactive_seeds = {41};
-    moved.man.CommitLoad();
-    BOOST_CHECK(moved.man.KeyScheme() == PQKeyScheme::BIP32_BRANCH);
-    BOOST_CHECK(Spend(moved.man, address, 1).complete);
-    BOOST_CHECK(!moved.man.CannotSignReason());
-    TestWallet gone{m_node.chain.get(), 43, records, /*commit=*/false};
-    gone.man.CommitLoad();
-    bilingual_str why_gone;
-    BOOST_CHECK(!gone.man.MayMakeAddresses(why_gone));
-    BOOST_CHECK(why_gone.original.find("unlock") == std::string::npos);
-    BOOST_CHECK(why_gone.original.find("belong to another seed") != std::string::npos);
-    BOOST_REQUIRE(gone.man.CannotSignReason());
-
-    // A wallet of this version records its scheme with its first key, and one whose records
-    // came without a number and are of the current derivation gets the number written
     TestWallet current{m_node.chain.get(), 42};
     const CTxDestination made{current.NewAddress(PQAddressType::SHRINCS)};
-    BOOST_CHECK_EQUAL(current.Stored<PQMeta>(DBKeys::PQ_META)->scheme, static_cast<uint8_t>(PQ_KEY_SCHEME_CURRENT));
-    MockableData unnumbered{current.Records()};
-    {
-        DataStream key, value;
-        key << DBKeys::PQ_META;
-        value << current.Stored<PQMeta>(DBKeys::PQ_META)->seed_id;
-        unnumbered[SerializeData{key.begin(), key.end()}] = SerializeData{value.begin(), value.end()};
-    }
-    TestWallet upgraded{m_node.chain.get(), 42, unnumbered};
-    BOOST_CHECK(upgraded.man.KeyScheme() == PQ_KEY_SCHEME_CURRENT);
-    BOOST_CHECK_EQUAL(upgraded.Stored<PQMeta>(DBKeys::PQ_META)->scheme, static_cast<uint8_t>(PQ_KEY_SCHEME_CURRENT));
-    BOOST_CHECK(upgraded.man.Warnings().empty());
-    BOOST_CHECK(Spend(upgraded.man, made, 2).Verifies());
-    BOOST_CHECK(upgraded.man.GetNewPQDestination(PQAddressType::SHRINCS));
+    BOOST_REQUIRE(current.Stored<PQMeta>(DBKeys::PQ_META));
+    const PQMeta meta{*current.Stored<PQMeta>(DBKeys::PQ_META)};
+    BOOST_CHECK_EQUAL(meta.scheme, static_cast<uint8_t>(PQ_KEY_SCHEME_CURRENT));
+    BOOST_CHECK(Spend(current.man, made, 1).Verifies());
 
-    // The records of a later version, whose derivation this one does not know: nothing is
-    // handed out and nothing is signed, and the wallet says which version to use
-    CTxDestination later_address;
-    TestWallet later{m_node.chain.get(), 41, RecordsOfEarlierScheme(41, uint8_t{9}, later_address)};
-    BOOST_CHECK(later.man.KeyScheme() == PQKeyScheme::UNKNOWN);
-    BOOST_CHECK(!later.man.GetNewPQDestination(PQAddressType::SHRINCS));
-    BOOST_CHECK(!later.man.TopUp());
-    BOOST_CHECK(!Spend(later.man, later_address, 3).complete);
-    BOOST_REQUIRE(!later.man.Warnings().empty());
-    BOOST_CHECK(later.man.Warnings().front().find("does not know") != std::string::npos);
-    BOOST_CHECK_EQUAL(later.Stored<PQMeta>(DBKeys::PQ_META)->scheme, 9);
-    // The coins at its addresses are the wallet's, and are not spendable by this version: it
-    // says the number it found and why
-    BOOST_CHECK_EQUAL(later.man.IsMine(later_address), ISMINE_SPENDABLE);
-    BOOST_REQUIRE(later.man.RecordedSchemeNumber());
-    BOOST_CHECK_EQUAL(*later.man.RecordedSchemeNumber(), 9);
-    BOOST_REQUIRE(later.man.CannotSignReason());
-    BOOST_CHECK(later.man.CannotSignReason()->find("(9)") != std::string::npos);
-    BOOST_CHECK(!upgraded.man.CannotSignReason());
+    // The earlier derivations of this branch, which wrote no number, 1 or 2, and one of a later
+    // version: the coins are the wallet's, and nothing is signed or handed out
+    for (const std::optional<uint8_t> number : {std::optional<uint8_t>{}, std::optional<uint8_t>{1}, std::optional<uint8_t>{2}, std::optional<uint8_t>{9}}) {
+        TestWallet other{m_node.chain.get(), 42, WithSchemeNumber(current.Records(), number, meta.seed_id)};
+        BOOST_CHECK(other.man.KeyScheme() == PQKeyScheme::UNKNOWN);
+        BOOST_CHECK_EQUAL(other.man.IsMine(made), ISMINE_SPENDABLE);
+        BOOST_CHECK(!Spend(other.man, made, 2).complete);
+        for (const PQAddressType type : PQ_ADDRESS_TYPES) {
+            BOOST_CHECK(!other.man.GetNewPQDestination(type));
+        }
+        // (the records hold no slhdsa address, so one would have to be made)
+        bilingual_str why_not;
+        BOOST_CHECK(!other.man.TopUpType(PQAddressType::SLHDSA, 1, why_not));
+        BOOST_CHECK(why_not.original.find("does not derive by") != std::string::npos);
+        BOOST_REQUIRE(!other.man.Warnings().empty());
+        BOOST_CHECK(other.man.Warnings().front().find("does not derive by") != std::string::npos);
+        BOOST_REQUIRE(other.man.CannotSignReason());
+        BOOST_CHECK(other.man.CannotSignReason()->find(strprintf("(%u)", number.value_or(0))) != std::string::npos);
+    }
 }
 
 BOOST_AUTO_TEST_SUITE_END()

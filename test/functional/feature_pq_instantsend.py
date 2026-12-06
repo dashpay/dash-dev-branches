@@ -411,6 +411,9 @@ class PQInstantSendTest(AssetLocksMixin, DashTestFramework):
         for txid in revived:
             assert_equal(node.gettransaction(txid)["details"][0]["abandoned"], False)
         assert mixed not in node.getrawmempool() and late_mixed not in node.getrawmempool()
+        for txid in (early, early_child):
+            for n in self.nodes:
+                assert n.getislocks([txid])[0] != "None"
         self.bump_mocktime(10 * 60 + 1)
         self.generate(node, before - node.getblockcount() + 1)
         assert_equal(node.getpqinfo()["ecdsa_retired"], True)

@@ -149,7 +149,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.assert_block_rejected(loose, anyone.serialize().hex())
 
         self.log.info("Fund and spend an output of each address type")
-        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback")}
+        addresses = {t: node.pqgetnewaddress("", t) for t in ("shrincs", "slhdsa", "hybrid", "fallback", "shrincs-slhdsa")}
         for address in addresses.values():
             assert address.startswith("dsrt1z")
             assert_equal(len(address), 64)
@@ -176,6 +176,7 @@ class PQOutputsTest(BitcoinTestFramework):
             "slhdsa": (1, SLHDSA_SIG + 1),
             "hybrid": (2, SHRINCS_STATELESS_SIG + 1),
             "fallback": (1, 73),  # the ECDSA leaf, while ECDSA is not being retired
+            "shrincs-slhdsa": (1, SHRINCS_STATELESS_SIG + 1),  # the SHRINCS leaf
         }
         spends = {}
         for t, (txid, vout) in utxos.items():
@@ -186,10 +187,10 @@ class PQOutputsTest(BitcoinTestFramework):
             assert_equal(len(elements), count + 2)
             if t == "fallback":
                 assert max(len(e) for e in elements[:count]) <= largest
-                assert_equal(len(elements[-1]), 33)  # control block with one sibling
             else:
                 assert_equal(max(len(e) for e in elements[:count]), largest)
-                assert_equal(len(elements[-1]), 1)
+            # two leaves: a control block with one sibling
+            assert_equal(len(elements[-1]), 33 if t in ("fallback", "shrincs-slhdsa") else 1)
             assert_equal(elements[-1][0], 0xd1)
             accept = node.testmempoolaccept([tx_hex])[0]
             assert_equal(accept["allowed"], True)

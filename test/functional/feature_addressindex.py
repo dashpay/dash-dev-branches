@@ -543,7 +543,7 @@ class AddressIndexTest(BitcoinTestFramework):
         self.log.info("An address of each type is paid")
         self.wallet.send_to(from_node=node0, scriptPubKey=address_to_scriptpubkey(payer.getnewaddress()), amount=400 * COIN)
         mine()
-        types = ("shrincs", "slhdsa", "hybrid", "fallback")
+        types = ("shrincs", "slhdsa", "hybrid", "fallback", "shrincs-slhdsa")
         addresses = {t: wallet.pqgetnewaddress("", t) for t in types}
         scripts = {t: node0.validateaddress(addresses[t])["scriptPubKey"] for t in types}
         legacy = wallet.getnewaddress()

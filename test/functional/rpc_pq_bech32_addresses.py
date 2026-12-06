@@ -171,7 +171,7 @@ class PQBech32AddressTest(BitcoinTestFramework):
         assert_equal(decode_segwit_address(HRP, PQ_ADDRESS), (2, list(ROOT)))
 
         self.log.info("The wallet hands out addresses of this form for every kind of post-quantum output")
-        own = {kind: node.pqgetnewaddress(kind, kind) for kind in ("shrincs", "slhdsa", "hybrid", "fallback")}
+        own = {kind: node.pqgetnewaddress(kind, kind) for kind in ("shrincs", "slhdsa", "hybrid", "fallback", "shrincs-slhdsa")}
         for kind, address in own.items():
             assert address.startswith(HRP + "1z") and address == address.lower(), address
             assert_equal(len(address), 64)

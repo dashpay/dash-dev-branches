@@ -18,6 +18,7 @@ add_library(bitcoin_wallet STATIC EXCLUDE_FROM_ALL
   dump.cpp
   external_signer_scriptpubkeyman.cpp
   fees.cpp
+  hardenedtree.cpp
   hdchain.cpp
   interfaces.cpp
   load.cpp

@@ -12,7 +12,7 @@
 #include <support/allocators/secure.h>
 #include <sync.h>
 #include <uint256.h>
-#include <wallet/platformkeys.h>
+#include <wallet/hardenedtree.h>
 #include <wallet/scriptpubkeyman.h>
 
 #include <array>
@@ -31,9 +31,11 @@ enum class PQAddressType : uint8_t {
     SLHDSA = 2,   //!< one leaf: an SLH-DSA-SHA2-128s key
     HYBRID = 3,   //!< one leaf: an ECDSA key and a SHRINCS key, both of which must sign
     FALLBACK = 4, //!< two leaves: an ECDSA key alone, or a SHRINCS key alone
+    SHRINCS_SLHDSA = 5, //!< two leaves: a SHRINCS key alone, or an SLH-DSA-SHA2-128s key alone
 };
-inline constexpr std::array<PQAddressType, 4> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
-                                                                PQAddressType::HYBRID, PQAddressType::FALLBACK};
+inline constexpr std::array<PQAddressType, 5> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
+                                                                PQAddressType::HYBRID, PQAddressType::FALLBACK,
+                                                                PQAddressType::SHRINCS_SLHDSA};
 
 std::optional<PQAddressType> ParsePQAddressType(const std::string& name);
 std::string FormatPQAddressType(PQAddressType type);
@@ -59,21 +61,16 @@ struct PQKeyRecord {
 /**
  * How the keys of a wallet derive from its seed. A scheme that was in a version that others
  * ran is never removed from here: its keys can be signed with for as long as coins may be at
- * their addresses. New addresses are made by the current scheme only, and only in a wallet
- * whose addresses are all of that scheme.
+ * their addresses. The derivations numbered 0 to 2 before this one ran on regtest and devnets
+ * only, and are not kept.
  */
 enum class PQKeyScheme : uint8_t {
-    //! A record of a version that wrote no number: one of the two below, told apart by the
-    //! identifier of the seed once the seed can be read.
+    //! A number this version does not derive by
     UNKNOWN = 0,
-    //! HMAC-SHA512 under the BIP 32 key at m/9'/coin'/64'/0'. A wallet file holds the public
-    //! half of the BIP 32 master key unencrypted, so these keys are no safer than that key.
-    //! For signing only.
-    BIP32_BRANCH = 1,
-    //! HMAC-SHA512 under a root that is itself an HMAC-SHA512 of the BIP 39 seed and the coin type.
-    BIP39_SEED = 2,
+    //! The Dash hardened tree of key-wallet (wallet/hardenedtree.h)
+    HARDENED_TREE = 3,
 };
-inline constexpr PQKeyScheme PQ_KEY_SCHEME_CURRENT{PQKeyScheme::BIP39_SEED};
+inline constexpr PQKeyScheme PQ_KEY_SCHEME_CURRENT{PQKeyScheme::HARDENED_TREE};
 
 struct PQMeta {
     //! Identifies the seed the records belong to, as the scheme names it.
@@ -126,32 +123,28 @@ class PQScriptPubKeyMan : public ScriptPubKeyMan
 public:
     /** Gives the 64 bytes of the BIP39 seed, or false while the wallet is locked or if it holds no mnemonic. */
     using SeedFn = std::function<bool(SecureVector&)>;
-    /** Gives the BIP 32 key at a hardened path under the wallet's master key, for the keys of PQKeyScheme::BIP32_BRANCH. */
-    using LegacyBranchFn = std::function<bool(const platformkeys::Path&, platformkeys::ExtKey256&)>;
     /**
      * Shows take the BIP39 seed of each descriptor of the wallet that holds its words, whether
      * the descriptor is active or not, until take says that it is the one. False if none was.
      */
     using SeedSearchFn = std::function<bool(const std::function<bool(const SecureVector&)>& take)>;
-    /** The same for the BIP 32 key at a hardened path under each master key in the wallet. */
-    using LegacyBranchSearchFn = std::function<bool(const platformkeys::Path&, const std::function<bool(const platformkeys::ExtKey256&)>& take)>;
     using KeyId = std::pair<PQAddressType, uint32_t>;
 
-    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, LegacyBranchFn legacy_branch, uint32_t coin_type,
-                      unsigned int keypool_size);
+    PQScriptPubKeyMan(WalletStorage& storage, RecursiveMutex& wallet_mutex, SeedFn seed, uint32_t coin_type, unsigned int keypool_size);
 
     /**
      * The seed of the keys this wallet has is the one its records name, wherever in the wallet
      * it is: a wallet whose active descriptors were replaced by those of another seed
-     * (importdescriptors) still holds the words its post-quantum keys were made from. seed and
-     * legacy_branch of the constructor give the active seed, which is where the keys of a
-     * wallet without records come from; these go through every descriptor.
+     * (importdescriptors) still holds the words its post-quantum keys were made from. seed of
+     * the constructor gives the active seed, which is where the keys of a wallet without
+     * records come from; this goes through every descriptor.
      */
-    void SetSeedSearch(SeedSearchFn seeds, LegacyBranchSearchFn legacy_branches);
+    void SetSeedSearch(SeedSearchFn seeds);
     /**
      * Why this version cannot sign for the coins at this wallet's post-quantum addresses, or
      * nullopt if it can, or cannot tell (a locked wallet whose seed has not been read yet):
-     * their derivation scheme is of a later version, or the wallet does not hold their seed.
+     * their derivation scheme is not one this version derives by, or the wallet does not hold
+     * their seed.
      * Such coins are not spendable, and are not chosen for a payment.
      */
     std::optional<std::string> CannotSignReason() const;
@@ -178,13 +171,8 @@ public:
      * records. Nullopt if that seed cannot be read.
      */
     std::optional<uint256> SeedId() const;
-    static std::optional<uint256> ComputeSeedId(const SeedFn& seed, uint32_t coin_type);
-    /**
-     * The scheme the records of this wallet were made by: the current one for a wallet without
-     * records, nullopt for records of a version that wrote no number while the seed cannot be
-     * read (a locked wallet), UNKNOWN for a number this version does not know.
-     */
-    std::optional<PQKeyScheme> KeyScheme() const;
+    /** The scheme the records of this wallet were made by: the current one for a wallet without records. */
+    PQKeyScheme KeyScheme() const;
     /** Whether this wallet may make and hand out addresses: its records are of the current scheme. Says why not. */
     bool MayMakeAddresses(bilingual_str& error) const;
 
@@ -240,14 +228,10 @@ private:
 
     RecursiveMutex& m_wallet_mutex;
     const SeedFn m_seed;
-    const LegacyBranchFn m_legacy_branch;
     SeedSearchFn m_seed_search;
-    LegacyBranchSearchFn m_legacy_branch_search;
-    //! The 64 bytes the keys of PQKeyScheme::BIP39_SEED derive from: of the seed the records
-    //! name, or of the active seed for a wallet without records
-    bool OwnRoot(std::array<unsigned char, 64>& root) const;
-    //! The branch the keys of PQKeyScheme::BIP32_BRANCH derive from, under the master key the records name
-    bool OwnLegacyBranch(platformkeys::ExtKey256& branch) const;
+    //! The master node of the hardened tree of the seed the records name, or of the active
+    //! seed for a wallet without records
+    std::optional<hardened::Node> OwnMaster() const;
     //! What CannotSignReason() found last: nullopt if it has not been asked since the sources changed
     struct CannotSign {
         bool locked;
@@ -264,16 +248,17 @@ private:
     std::map<CKeyID, KeyId> m_ecdsa_keys;
     std::optional<PQMeta> m_meta;
     PQChainState m_chain_state;
-    //! The scheme of the records, once it is known (KeyScheme)
-    mutable std::optional<PQKeyScheme> m_scheme;
-    //! Whether the user was told that this wallet's addresses are of an earlier scheme
+    //! Whether the user was told that this wallet makes no addresses
     bool m_scheme_warned{false};
     bool m_load_committed{false};
 
-    /** The 64 bytes all keys of one address derive from for the given role, or nullopt without the seed. */
+    /**
+     * The key-generation seed of the key of one address in the given role (48 bytes of SHRINCS
+     * and SLH-DSA, 32 of a secp256k1 key, at the front), or nullopt without the seed.
+     */
     std::optional<std::array<unsigned char, 64>> DeriveSecret(PQAddressType type, uint32_t index, uint8_t role, uint256* seed_id = nullptr) const;
     bool EnsureMeta(bilingual_str& error);
-    /** Write down the scheme of records that have no number, once it is known, and tell the user if it is an earlier one. */
+    /** Tell the user once in a session if this wallet makes no addresses. */
     void RecordScheme();
     bool GenerateKey(WalletBatch& batch, PQAddressType type, uint32_t index, bilingual_str& error);
     bool BuildEntry(Entry& entry, PQAddressType type) const;
