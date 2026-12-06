@@ -10,6 +10,8 @@
 
 namespace pqmn {
 
+static_assert(BLS24_PUBKEY_SIZE == bls24::G2_SIZE && BLS24_SIG_SIZE == bls24::G1_SIZE);
+
 bool VerifyBls24OperatorKey(Span<const uint8_t> pubkey, Span<const uint8_t> pop, const uint256& m_pop)
 {
     if (pubkey.size() != BLS24_PUBKEY_SIZE || pop.size() != BLS24_SIG_SIZE) return false;
