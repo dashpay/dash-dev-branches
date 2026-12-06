@@ -319,7 +319,9 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     if (!m_is_manager.IsInstantSendEnabled()) return;
 
     auto islock = std::make_shared<instantsend::InstantSendLock>();
-    vRecv >> *islock;
+    // (read as develop reads it where no rule gives locks epochs; where one does, a version 2 lock
+    // that cannot be read is dropped, as a lock of an unknown version is: not scored)
+    if (!instantsend::UnserializeNetworkLock(vRecv, *islock, m_is_manager.Rules().EpochsPossible())) return;
 
     const NodeId from = pfrom.GetId();
 
