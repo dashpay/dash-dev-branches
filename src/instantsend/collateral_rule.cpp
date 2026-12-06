@@ -172,16 +172,18 @@ public:
         nothing_after(final_block, view->m_nothing_after_final, /*with_above=*/false);
         nothing_after(tip, view->m_nothing_after_tip, /*with_above=*/true);
 
-        // An epoch is live while a collateral of it, listed at the final block or the tip or ended
-        // above the final block, may have a lock that binds after the final block
-        const auto note = [&](const COutPoint& collateral) {
-            if (!view->m_nothing_after_final.contains(collateral)) view->m_live.insert(CollateralEpoch(collateral));
-        };
-        for (const CBlockIndex* pindex : {final_block, tip}) {
-            if (pindex == nullptr) continue;
-            dmnman.GetListForBlock(pindex).ForEachMN(/*onlyValid=*/false, [&](const auto& dmn) { note(dmn.collateralOutpoint); });
+        // An epoch is live while a collateral of it may have a lock that binds after the final block:
+        // every collateral listed at a block from the final block to the tip (one spent above the
+        // final block was listed at the block before), with or without an address. (With no final
+        // block yet, from as deep as a block's transactions are read.)
+        const int lowest{final_block != nullptr ? final_block->nHeight : std::max(0, tip->nHeight - MAX_UNSETTLED_BLOCKS_READ)};
+        for (const CBlockIndex* pindex{tip}; pindex != nullptr && pindex->nHeight >= lowest; pindex = pindex->pprev) {
+            dmnman.GetListForBlock(pindex).ForEachMN(/*onlyValid=*/false, [&](const auto& dmn) {
+                if (!view->m_nothing_after_final.contains(dmn.collateralOutpoint)) {
+                    view->m_live.insert(CollateralEpoch(dmn.collateralOutpoint));
+                }
+            });
         }
-        for (const auto& collateral : view->m_ended_above_final) note(collateral);
         return view;
     }
 };
