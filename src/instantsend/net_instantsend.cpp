@@ -447,6 +447,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     auto minedHeight = GetBlockHeight(m_is_manager, m_chainman.ActiveChainstate(), hashBlock);
     // A block that is not in the chain does not make its transaction a mined one
     if (minedHeight && !in_chain && outputs_active) minedHeight.reset();
+    bool left_mempool{false};
     if (found_transaction) {
         // Let's see if the TX that was locked by this islock is already mined in a ChainLocked block. If yes,
         // we can simply ignore the islock, as the ChainLock implies locking of all TXs in that chain
@@ -457,8 +458,15 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
                      __func__, islock->txid.ToString(), hash.ToString(), hashBlock.ToString(), from);
             return;
         }
-        // The record of what the transaction rests on is written with the lock, in one write
-        m_is_manager.WriteNewISLock(hash, islock, minedHeight, outputs_active ? RestsOnEcdsaAlone(*tx, in_mempool) : std::nullopt);
+        // (asked before the mempool is locked: the answer may take cs_main and run the scripts)
+        const auto rests_on_ecdsa_alone{outputs_active ? RestsOnEcdsaAlone(*tx, in_mempool) : std::nullopt};
+        {
+            LOCK(m_mempool.cs);
+            m_mempool.PinInstantSendLocked(islock->txid);
+            // The record of what the transaction rests on is written with the lock, in one write
+            m_is_manager.WriteNewISLock(hash, islock, minedHeight, rests_on_ecdsa_alone);
+            left_mempool = hashBlock.IsNull() && !m_mempool.exists(islock->txid);
+        }
         if (ecdsa_retired && !in_mempool && !in_chain &&
             m_is_manager.IsVoidAtEcdsaRetirement(*islock, [&](const COutPoint& outpoint) { return ChainOutputAtTip(outpoint, islock.get()); })) {
             // Its transaction is in no mempool and in no block of the chain, and by the rule
@@ -470,6 +478,9 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         }
     } else {
         m_is_manager.AddPendingISLock(hash, islock, from);
+        // The transaction may have arrived since it was looked up, too early to find this lock.
+        // The lock then comes back through here, this time with its transaction.
+        if (const auto arrived{m_mempool.get(islock->txid)}; arrived && m_is_manager.AttachISLockToTx(arrived)) return;
     }
 
     // This will also add children TXs to pendingRetryTxs
@@ -496,8 +507,8 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         m_peer_manager->PeerRelayInvFiltered(inv, *tx);
     } else {
         m_peer_manager->PeerRelayInvFiltered(inv, islock->txid);
-        m_peer_manager->PeerAskPeersForTransaction(islock->txid);
     }
+    if (!found_transaction || left_mempool) m_peer_manager->PeerAskPeersForTransaction(islock->txid);
 }
 
 void NetInstantSend::WorkThreadMain()
@@ -714,6 +725,10 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         // The new tip may have moved a pending withdrawal into its height window or freed
         // enough of the credit pool limit for every pending withdrawal to fit
         m_is_manager.RetryUnminedAssetUnlocks();
+        // Locked transactions it mined leave the mempool, so the feerate asked for a lock may fall
+        if (m_signer && m_signer->LockFeeFloorFell()) {
+            m_signer->RetryTxsPayingLockFee(m_is_manager.GetUnminedNonLockedTxs());
+        }
     }
     m_is_manager.WriteBlockISLocks(pblock, pindex);
     // What binds nothing is not kept, with a record or without: a lock that is reported is one

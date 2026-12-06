@@ -749,7 +749,7 @@ static void SetOptionsInputWeights(const UniValue& inputs, UniValue& options)
             sizes.push_back(input);
         }
     }
-    options.pushKV("input_sizes", sizes);
+    options.pushKV("input_sizes", std::move(sizes));
 }
 
 RPCHelpMan fundrawtransaction()
@@ -1183,7 +1183,7 @@ RPCHelpMan sendall()
                 if (recipient.isStr()) {
                     UniValue rkvp(UniValue::VOBJ);
                     rkvp.pushKV(recipient.get_str(), 0);
-                    recipient_key_value_pairs.push_back(rkvp);
+                    recipient_key_value_pairs.push_back(std::move(rkvp));
                     addresses_without_amount.insert(recipient.get_str());
                 } else {
                     recipient_key_value_pairs.push_back(recipient);
