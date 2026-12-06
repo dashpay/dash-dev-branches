@@ -72,6 +72,9 @@ struct Params;
 namespace llmq {
 class CInstantSendManager;
 } // namespace llmq
+namespace instantsend {
+struct InstantSendLock;
+} // namespace instantsend
 namespace node {
 class SnapshotMetadata;
 } // namespace node
@@ -1425,8 +1428,9 @@ pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 enum class PQOutputsState { INACTIVE, ACTIVE, UNKNOWN };
 /**
- * Whether post-quantum outputs are active for the block built on pindexPrev; UNKNOWN where this
- * node's Evo state lacks what the deployment is read from (below the base of a snapshot).
+ * Whether post-quantum outputs are active for the block built on pindexPrev; UNKNOWN only where
+ * this node's Evo state lacks what the deployment is read from (below the base of a snapshot) and
+ * neither the headers nor the state after a connected block below decide it.
  */
 PQOutputsState GetPQOutputsState(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
@@ -1448,11 +1452,11 @@ enum class WitnessRule {
 WitnessRule GetWitnessRule(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
-/** Whether an InstantSend lock binds the block built on pindexPrev (pqsig::LockBinds), by the block that begins the cycle of its quorum. */
-bool ISLockBindsBlockAfter(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+/** Whether an InstantSend lock binds the block built on pindexPrev (pqsig::LockBinds), by its epoch and the block that begins the cycle of its quorum. */
+bool ISLockBindsBlockAfter(const instantsend::InstantSendLock& islock, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 /** Whether, with a retirement foreseen after pindexPrev, the lock will bind once ECDSA is retired; true while none is foreseen. */
-bool ISLockBindsOnceRetired(const uint256& cycle_hash, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
+bool ISLockBindsOnceRetired(const instantsend::InstantSendLock& islock, const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
     EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
 template<typename DEP>

@@ -19,8 +19,27 @@ class COutPoint;
 class CTransaction;
 
 namespace instantsend {
+/**
+ * Lock epochs. A lock of epoch 0 is develop's (ISDLOCK version 1). A lock of any other epoch is
+ * version 2 and carries its epoch, and every request id of it (its inputs' and its own) includes
+ * the epoch: votes, recovered signatures, signing sessions and the lock indexes of one epoch never
+ * meet those of another. The numbers are consensus-visible and partitioned:
+ *  - 0: develop's locks;
+ *  - 1 to 0x7fffffff: fixed epochs, each owned by one rule (EPOCH_ECDSA_RETIREMENT);
+ *  - 0x80000000 | h: per-event epochs, h (< 2^31) the height of the block whose event opened it.
+ * Whether a lock of an epoch other than 0 is accepted, and whether it binds a block, is decided
+ * by the rules registered with the InstantSend manager (instantsend/epochs.h).
+ */
+constexpr uint32_t EPOCH_DEVELOP{0};
+constexpr uint32_t EPOCH_ECDSA_RETIREMENT{1};
+constexpr uint32_t EPOCH_EVENT_FLAG{0x80000000};
+constexpr uint32_t EventEpoch(uint32_t height) { return EPOCH_EVENT_FLAG | height; }
+constexpr bool IsEventEpoch(uint32_t epoch) { return (epoch & EPOCH_EVENT_FLAG) != 0; }
+
 struct InstantSendLock {
     static constexpr uint8_t CURRENT_VERSION{1};
+    //! The version of a lock of an epoch other than 0
+    static constexpr uint8_t EPOCH_VERSION{2};
     // An islock pins the same outpoints as the locked transaction's inputs, so it can
     // never carry more inputs than a consensus-valid transaction. Such a transaction must
     // fit in a block (MaxBlockSize()) and each transaction input (CTxIn) serializes to at
@@ -36,6 +55,8 @@ struct InstantSendLock {
     uint256 txid;
     uint256 cycleHash;
     CBLSLazySignature sig;
+    //! Serialized in version 2 only (after the cycleHash); 0 in any other
+    uint32_t epoch{EPOCH_DEVELOP};
 
     InstantSendLock() = default;
 
@@ -45,14 +66,26 @@ struct InstantSendLock {
         READWRITE(obj.inputs);
         READWRITE(obj.txid);
         READWRITE(obj.cycleHash);
+        if (obj.nVersion == EPOCH_VERSION) {
+            READWRITE(obj.epoch);
+        } else {
+            SER_READ(obj, obj.epoch = EPOCH_DEVELOP);
+        }
         READWRITE(obj.sig);
+    }
+
+    //! Version 1 with epoch 0, or version 2 with another epoch
+    bool HasKnownVersion() const
+    {
+        return (nVersion == CURRENT_VERSION && epoch == EPOCH_DEVELOP) || (nVersion == EPOCH_VERSION && epoch != EPOCH_DEVELOP);
     }
 
     uint256 GetRequestId() const;
     bool TriviallyValid() const;
 };
 
-uint256 GenInputLockRequestId(const COutPoint& outpoint);
+/** The request id of an input in a lock of this epoch */
+uint256 GenInputLockRequestId(const COutPoint& outpoint, uint32_t epoch = EPOCH_DEVELOP);
 
 /** The cycleHash of a lock signed by the quorum with this base block: the hash of the first block of its DKG cycle. */
 uint256 GetCycleHash(const CBlockIndex& quorum_base, int dkg_interval);

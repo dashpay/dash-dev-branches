@@ -10,6 +10,8 @@
 #include <spork.h>
 #include <stats/client.h>
 
+#include <algorithm>
+
 using node::fImporting;
 using node::fReindex;
 
@@ -21,6 +23,29 @@ CInstantSendManager::CInstantSendManager(CSporkManager& sporkman, const util::Db
 }
 
 CInstantSendManager::~CInstantSendManager() = default;
+
+void CInstantSendManager::EpochRulesChanged()
+{
+    db.SetEpochs(m_rules.EpochsPossible());
+}
+
+std::vector<instantsend::InstantSendLockPtr> CInstantSendManager::RemoveForgottenLocks(int tipHeight)
+{
+    std::vector<instantsend::InstantSendLockPtr> removed;
+    if (!m_rules.EpochsPossible()) return removed;
+    for (const auto& [hash, islock] : db.GetAllInstantSendLocks()) {
+        if (!m_rules.Forgotten(*islock)) continue;
+        db.RemoveInstantSendLockAlone(hash, *islock, tipHeight);
+        removed.push_back(islock);
+    }
+    LOCK(cs_pendingLocks);
+    std::erase_if(pendingNoTxInstantSendLocks, [&](const auto& waiting) {
+        if (!m_rules.Forgotten(*waiting.second.islock)) return false;
+        removed.push_back(waiting.second.islock);
+        return true;
+    });
+    return removed;
+}
 
 bool ShouldReportISLockTiming() { return g_stats_client->active() || LogAcceptDebug(BCLog::INSTANTSEND); }
 
@@ -91,25 +116,24 @@ instantsend::PendingState CInstantSendManager::FetchPendingLocks()
     return ret;
 }
 
-bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from,
-                                          const DisregardLock& pass_over, bool* passed_over) const
+bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const
 {
-    if (passed_over) *passed_over = false;
     if (db.KnownInstantSendLock(hash)) {
         return false;
     }
 
-    if (const auto sameTxIsLock = db.GetInstantSendLockByTxid(islock->txid)) {
+    // Locks of different epochs are stored side by side, whatever came first: only one of the
+    // same epoch is in the way. A forgotten lock is in nobody's way.
+    const auto in_the_way = [&](const instantsend::InstantSendLockPtr& stored) {
+        return stored->epoch == islock->epoch && !m_rules.Forgotten(*stored);
+    };
+    if (std::ranges::any_of(db.GetInstantSendLocksByTxid(islock->txid), in_the_way)) {
         // can happen, nothing to do
         return false;
     }
     for (const auto& in : islock->inputs) {
-        const auto sameOutpointIsLock = db.GetInstantSendLockByInput(in);
-        if (sameOutpointIsLock != nullptr && pass_over && pass_over(*sameOutpointIsLock)) {
-            if (passed_over) *passed_over = true;
-            continue;
-        }
-        if (sameOutpointIsLock != nullptr) {
+        for (const auto& sameOutpointIsLock : db.GetInstantSendLocksByInput(in)) {
+            if (!in_the_way(sameOutpointIsLock)) continue;
             // The lock we hold stays until a ChainLock decides between the two
             LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: conflicting outpoint in islock. input=%s, other islock=%s, peer=%d\n", __func__,
                       islock->txid.ToString(), hash.ToString(), in.ToStringShort(), ::SerializeHash(*sameOutpointIsLock).ToString(), from);
@@ -117,12 +141,6 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
         }
     }
     return true;
-}
-
-void CInstantSendManager::RequeueISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
-{
-    LOCK(cs_pendingLocks);
-    pendingInstantSendLocks.try_emplace(hash, instantsend::PendingISLockFromPeer{from, islock});
 }
 
 void CInstantSendManager::WriteNewISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock,
@@ -176,19 +194,24 @@ void CInstantSendManager::RemoveBlockISLocks(const std::shared_ptr<const CBlock>
 instantsend::InstantSendLockPtr CInstantSendManager::AttachISLockToTx(const CTransactionRef& tx)
 {
     LOCK(cs_pendingLocks);
-    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end(); ++it) {
-        if (it->second.islock->txid != tx->GetHash()) continue;
+    // (one per epoch at most)
+    instantsend::InstantSendLockPtr first;
+    for (auto it = pendingNoTxInstantSendLocks.begin(); it != pendingNoTxInstantSendLocks.end();) {
+        if (it->second.islock->txid != tx->GetHash()) {
+            ++it;
+            continue;
+        }
 
         // we received an islock earlier, let's put it back into pending and verify/lock
         LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s\n", __func__,
                  tx->GetHash().ToString(), it->first.ToString());
-        auto islock = it->second.islock;
+        if (!first) first = it->second.islock;
         // A copy that a peer sent meanwhile may already be queued.
         pendingInstantSendLocks.try_emplace(it->first, it->second).first->second.verified = true;
-        pendingNoTxInstantSendLocks.erase(it);
-        return islock;
+        it = pendingNoTxInstantSendLocks.erase(it);
+        if (!m_rules.EpochsPossible()) break;
     }
-    return nullptr;
+    return first;
 }
 
 void CInstantSendManager::AddNonLockedTx(const CTransactionRef& tx, const CBlockIndex* pindexMined)
@@ -287,6 +310,16 @@ std::vector<CTransactionRef> CInstantSendManager::GetUnminedNonLockedTxs() const
     LOCK(cs_nonLocked);
     for (const auto& [_, info] : nonLockedTxs) {
         if (info.tx && !info.pindexMined) txns.push_back(info.tx);
+    }
+    return txns;
+}
+
+std::vector<CTransactionRef> CInstantSendManager::GetMinedNonLockedTxs() const
+{
+    std::vector<CTransactionRef> txns;
+    LOCK(cs_nonLocked);
+    for (const auto& [_, info] : nonLockedTxs) {
+        if (info.tx && info.pindexMined) txns.push_back(info.tx);
     }
     return txns;
 }
@@ -409,6 +442,8 @@ bool CInstantSendManager::GetInstantSendLockByHash(const uint256& hash, instants
     }
 
     auto islock = db.GetInstantSendLockByHash(hash);
+    // (a forgotten lock is not served while it waits to be deleted)
+    if (islock && m_rules.Forgotten(*islock)) return false;
     if (!islock) {
         LOCK(cs_pendingLocks);
         // A lock that is queued for its first verification is not served: it may turn out to be invalid.
@@ -434,7 +469,23 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetInstantSendLockByTxid(co
         return nullptr;
     }
 
-    return db.GetInstantSendLockByTxid(txid);
+    if (!m_rules.EpochsPossible()) return db.GetInstantSendLockByTxid(txid);
+    // The one that binds the next block, else any that is not forgotten
+    instantsend::InstantSendLockPtr found;
+    for (auto& islock : db.GetInstantSendLocksByTxid(txid)) {
+        if (m_rules.Forgotten(*islock)) continue;
+        if (m_rules.BindsNext(*islock)) return islock;
+        if (!found) found = std::move(islock);
+    }
+    return found;
+}
+
+std::vector<instantsend::InstantSendLockPtr> CInstantSendManager::GetInstantSendLocksByTxid(const uint256& txid) const
+{
+    if (!IsInstantSendEnabled()) return {};
+    auto locks{db.GetInstantSendLocksByTxid(txid)};
+    std::erase_if(locks, [&](const auto& islock) { return m_rules.Forgotten(*islock); });
+    return locks;
 }
 
 bool CInstantSendManager::IsLocked(const uint256& txHash) const
@@ -443,24 +494,15 @@ bool CInstantSendManager::IsLocked(const uint256& txHash) const
         return false;
     }
 
-    return db.KnownInstantSendLock(db.GetInstantSendLockHashByTxid(txHash));
+    if (db.KnownInstantSendLock(db.GetInstantSendLockHashByTxid(txHash))) return true;
+    return m_rules.EpochsPossible() && GetInstantSendLockByTxid(txHash) != nullptr;
 }
 
 bool CInstantSendManager::CountsAsLocked(const uint256& txHash) const
 {
-    return IsLocked(txHash) && WITH_LOCK(cs_bind_nothing, return m_locks_that_bind_nothing.count(txHash) == 0);
-}
-
-void CInstantSendManager::SetLocksThatBindNothing(Uint256HashSet txids)
-{
-    LOCK(cs_bind_nothing);
-    m_locks_that_bind_nothing = std::move(txids);
-}
-
-void CInstantSendManager::AddLockThatBindsNothing(const uint256& txid)
-{
-    LOCK(cs_bind_nothing);
-    m_locks_that_bind_nothing.insert(txid);
+    if (!m_rules.EpochsPossible()) return IsLocked(txHash);
+    const auto islock{GetInstantSendLockByTxid(txHash)};
+    return islock && m_rules.BindsNext(*islock);
 }
 
 bool CInstantSendManager::IsWaitingForTx(const uint256& txHash, const DisregardLock& disregard) const
@@ -472,7 +514,8 @@ bool CInstantSendManager::IsWaitingForTx(const uint256& txHash, const DisregardL
     LOCK(cs_pendingLocks);
     auto it = pendingNoTxInstantSendLocks.begin();
     while (it != pendingNoTxInstantSendLocks.end()) {
-        if (it->second.islock->txid == txHash && !(disregard && disregard(*it->second.islock))) {
+        if (it->second.islock->txid == txHash && !m_rules.Forgotten(*it->second.islock) &&
+            !(disregard && disregard(*it->second.islock))) {
             LogPrint(BCLog::INSTANTSEND, "CInstantSendManager::%s -- txid=%s, islock=%s\n", __func__, txHash.ToString(),
                      it->first.ToString());
             return true;
@@ -489,12 +532,22 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(const CT
     }
 
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
-        auto otherIsLock = db.GetInstantSendLockByInput(outpoint);
-        if (!otherIsLock) {
+        if (!m_rules.EpochsPossible()) {
+            auto otherIsLock = db.GetInstantSendLockByInput(outpoint);
+            if (!otherIsLock) {
+                continue;
+            }
+
+            if (otherIsLock->txid != tx.GetHash() && !(disregard && disregard(*otherIsLock))) {
+                return otherIsLock;
+            }
             continue;
         }
-
-        if (otherIsLock->txid != tx.GetHash() && !(disregard && disregard(*otherIsLock))) {
+        // Every lock of another transaction on the input that binds is a conflict, of whichever epoch
+        for (auto& otherIsLock : db.GetInstantSendLocksByInput(outpoint)) {
+            if (otherIsLock->txid == tx.GetHash() || m_rules.Forgotten(*otherIsLock) || (disregard && disregard(*otherIsLock))) {
+                continue;
+            }
             return otherIsLock;
         }
     }
@@ -509,32 +562,13 @@ std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSend
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
 
-std::vector<instantsend::InstantSendLockPtr> CInstantSendManager::RemoveUnminedLocks(const DisregardLock& binds_nothing)
-{
-    std::vector<instantsend::InstantSendLockPtr> removed;
-    for (const auto& islock : db.UnminedLocks()) {
-        if (!binds_nothing(*islock)) continue;
-        // It may have gone with a lock that was removed before it in this loop
-        const uint256 hash{db.GetInstantSendLockHashByTxid(islock->txid)};
-        if (hash.IsNull()) continue;
-        RemoveConflictingLock(hash, *islock);
-        removed.push_back(islock);
-    }
-    LOCK(cs_pendingLocks);
-    std::erase_if(pendingNoTxInstantSendLocks, [&](const auto& waiting) {
-        if (!binds_nothing(*waiting.second.islock)) return false;
-        removed.push_back(waiting.second.islock);
-        return true;
-    });
-    return removed;
-}
-
 void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx)
 {
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
-        const auto islock = db.GetInstantSendLockByInput(outpoint);
-        if (islock && islock->txid != tx.GetHash()) {
-            RemoveConflictingLock(::SerializeHash(*islock), *islock);
+        for (const auto& islock : db.GetInstantSendLocksByInput(outpoint)) {
+            if (islock->txid != tx.GetHash()) {
+                RemoveConflictingLock(::SerializeHash(*islock), *islock);
+            }
         }
     }
 }

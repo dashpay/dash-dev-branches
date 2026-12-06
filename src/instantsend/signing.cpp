@@ -24,6 +24,7 @@
 #include <txmempool.h>
 #include <util/check.h>
 #include <util/helpers.h>
+#include <util/time.h>
 #include <validation.h>
 
 #include <algorithm>
@@ -39,6 +40,14 @@ CTransactionRef GetTransaction(const CBlockIndex* const block_index, const CTxMe
 using node::GetTransaction;
 
 namespace instantsend {
+const OwnInputVote* OwnVoteBarring(const std::vector<OwnInputVote>& own, const uint256& txid, uint32_t epoch, const LockRules& rules)
+{
+    for (const auto& vote : own) {
+        if (vote.txid != txid && vote.epoch != epoch && rules.EpochLive(vote.epoch)) return &vote;
+    }
+    return nullptr;
+}
+
 bool HasInstantSendEvidence(const llmq::CInstantSendManager& isman, const llmq::CSigningManager& sigman,
                             const Consensus::Params& params, const CTransaction& tx)
 {
@@ -47,8 +56,11 @@ bool HasInstantSendEvidence(const llmq::CInstantSendManager& isman, const llmq::
     if (isman.IsLocked(txid) || isman.IsWaitingForTx(txid)) return true;
     const auto llmq_type{params.llmqTypeDIP0024InstantSend};
     if (llmq_type == Consensus::LLMQType::LLMQ_NONE || !HasLockInputs(tx)) return false;
+    const auto epochs{isman.Rules().LiveEpochs()};
     return std::ranges::any_of(GetLockInputs(tx), [&](const COutPoint& outpoint) {
-        return sigman.HasRecoveredSig(llmq_type, GenInputLockRequestId(outpoint), txid);
+        return std::ranges::any_of(epochs, [&](uint32_t epoch) {
+            return sigman.HasRecoveredSig(llmq_type, GenInputLockRequestId(outpoint, epoch), txid);
+        });
     });
 }
 
@@ -86,6 +98,66 @@ void InstantSendSigner::ClearInputsFromQueue(const Uint256HashSet& ids)
     for (const auto& id : ids) {
         inputRequestIds.erase(id);
     }
+}
+
+void InstantSendSigner::ClearInputsOfTx(const CTransaction& tx)
+{
+    const bool epochs_possible{m_isman.Rules().EpochsPossible()};
+    const auto epochs{epochs_possible ? m_isman.Rules().LiveEpochs() : std::vector<uint32_t>{EPOCH_DEVELOP}};
+    const auto inputs{GetLockInputs(tx)};
+    std::vector<std::vector<OwnInputVote>> own(inputs.size());
+    if (epochs_possible) {
+        for (size_t i{0}; i < inputs.size(); ++i) own[i] = m_isman.GetOwnInputVotes(inputs[i]);
+    }
+    LOCK(cs_input_requests);
+    for (size_t i{0}; i < inputs.size(); ++i) {
+        for (const uint32_t epoch : epochs) {
+            inputRequestIds.erase(GenInputLockRequestId(inputs[i], epoch));
+        }
+        // (and the epochs this masternode voted on it in, which a rule may not list)
+        for (const auto& vote : own[i]) inputRequestIds.erase(GenInputLockRequestId(inputs[i], vote.epoch));
+    }
+}
+
+std::optional<EpochCandidate> InstantSendSigner::ChooseEpoch(const CTransaction& tx) const
+{
+    const auto candidates{WITH_LOCK(::cs_main, return m_isman.Rules().SignEpochs(tx, m_chainman.ActiveChain().Tip()))};
+    for (const auto& candidate : candidates) {
+        InstantSendLock probe;
+        probe.inputs = GetLockInputs(tx);
+        probe.epoch = candidate.epoch;
+        if (QuorumFor(probe.GetRequestId(), candidate) == nullptr) continue;
+        if (std::ranges::all_of(probe.inputs, [&](const COutPoint& outpoint) {
+                return QuorumFor(GenInputLockRequestId(outpoint, candidate.epoch), candidate) != nullptr;
+            })) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<EpochCandidate> InstantSendSigner::RecoveredEpochOf(const CTransaction& tx) const
+{
+    const auto llmqType = Params().GetConsensus().llmqTypeDIP0024InstantSend;
+    const auto inputs{GetLockInputs(tx)};
+    for (const auto& candidate : WITH_LOCK(::cs_main, return m_isman.Rules().SignEpochs(tx, m_chainman.ActiveChain().Tip()))) {
+        if (std::ranges::all_of(inputs, [&](const COutPoint& outpoint) {
+                return m_sigman.HasRecoveredSig(llmqType, GenInputLockRequestId(outpoint, candidate.epoch), tx.GetHash());
+            })) {
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
+llmq::CQuorumCPtr InstantSendSigner::QuorumFor(const uint256& id, const EpochCandidate& candidate) const
+{
+    const auto& llmq_params_opt = Params().GetLLMQ(Params().GetConsensus().llmqTypeDIP0024InstantSend);
+    assert(llmq_params_opt);
+    const CChain& active_chain = *WITH_LOCK(::cs_main, return &m_chainman.ActiveChain());
+    auto quorum{llmq::SelectQuorumForSigning(llmq_params_opt.value(), active_chain, m_qman, id)};
+    if (quorum == nullptr || (candidate.quorum_ok && !candidate.quorum_ok(*quorum))) return nullptr;
+    return quorum;
 }
 
 void InstantSendSigner::ClearLockFromQueue(const InstantSendLockPtr& islock)
@@ -135,8 +207,9 @@ void InstantSendSigner::HandleNewInputLockRecoveredSig(const llmq::CRecoveredSig
     }
 
     if (LogAcceptDebug(BCLog::INSTANTSEND)) {
+        const auto epochs{m_isman.Rules().LiveEpochs()};
         for (const auto& outpoint : GetLockInputs(*tx)) {
-            if (GenInputLockRequestId(outpoint) == recoveredSig.getId()) {
+            if (std::ranges::any_of(epochs, [&](uint32_t epoch) { return GenInputLockRequestId(outpoint, epoch) == recoveredSig.getId(); })) {
                 LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: got recovered sig for input %s\n", __func__,
                          txid.ToString(), outpoint.ToStringShort());
                 break;
@@ -147,7 +220,7 @@ void InstantSendSigner::HandleNewInputLockRecoveredSig(const llmq::CRecoveredSig
     TrySignInstantSendLock(*tx);
 }
 
-void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs)
+void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs, bool retroactive)
 {
     if (!m_isman.IsInstantSendEnabled()) {
         return;
@@ -160,7 +233,7 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
                 // we're already in the middle of locking this one
                 continue;
             }
-            if (m_isman.IsLocked(tx->GetHash())) {
+            if (m_isman.CountsAsLocked(tx->GetHash())) {
                 continue;
             }
             if (m_isman.GetConflictingLock(*tx) != nullptr) {
@@ -178,7 +251,7 @@ void InstantSendSigner::ProcessPendingRetryLockTxs(const std::vector<CTransactio
             LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: retrying to lock\n", __func__, tx->GetHash().ToString());
         }
 
-        ProcessTx(*tx, false, Params().GetConsensus());
+        ProcessTx(*tx, retroactive, Params().GetConsensus());
         retryCount++;
     }
 
@@ -201,10 +274,12 @@ bool InstantSendSigner::ParentLockBindsOnceRetired(const uint256& parent) const
     if (!pqsig::IsInstantSendCutoffAtTip()) return true;
     // With a retirement foreseen, a lock that binds nothing once ECDSA is retired lets a block
     // from then on spend what it names otherwise, and the child with it
-    const auto lock{m_isman.GetInstantSendLockByTxid(parent)};
-    if (lock == nullptr) return false;
+    const auto locks{m_isman.GetInstantSendLocksByTxid(parent)};
     LOCK(::cs_main);
-    return ISLockBindsOnceRetired(lock->cycleHash, m_chainman.ActiveChain().Tip(), m_chainman);
+    const CBlockIndex* const tip{m_chainman.ActiveChain().Tip()};
+    return std::ranges::any_of(locks, [&](const auto& lock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        return ISLockBindsOnceRetired(*lock, tip, m_chainman);
+    });
 }
 
 bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const
@@ -304,7 +379,7 @@ bool InstantSendSigner::CheckCanLock(const COutPoint& outpoint, bool printDebug,
 {
     int nInstantSendConfirmationsRequired = params.nInstantSendConfirmationsRequired;
 
-    if (m_isman.IsLocked(outpoint.hash) && ParentLockBindsOnceRetired(outpoint.hash)) {
+    if (m_isman.CountsAsLocked(outpoint.hash) && ParentLockBindsOnceRetired(outpoint.hash)) {
         // if prevout was ix locked, allow locking of descendants (no matter if prevout is in mempool or already mined)
         return true;
     }
@@ -541,9 +616,26 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
     std::vector<uint256> ids;
     ids.reserve(inputs.size());
 
+    // Where locks have epochs, the transaction is signed under one, by quorums the rules let sign
+    // it, and this masternode votes on no input in it while it holds a vote on that input in
+    // another epoch whose votes count. The check and the votes are one step.
+    const bool epochs{m_isman.Rules().EpochsPossible()};
+    const auto choice{epochs ? ChooseEpoch(tx) : EpochCandidate{}};
+    if (!choice) {
+        LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: no quorum may sign it now\n", __func__, tx.GetHash().ToString());
+        return false;
+    }
+    const uint32_t epoch{choice->epoch};
+    std::vector<uint32_t> listed_epochs;
+    if (epochs) std::ranges::copy_if(m_isman.Rules().LiveEpochs(), std::back_inserter(listed_epochs), [&](uint32_t e) { return e != epoch; });
+    std::vector<uint256> quorum_hashes(inputs.size());
+    std::vector<bool> own_vote_new(inputs.size(), false);
+    LOCK(cs_vote);
+
     size_t alreadyVotedCount = 0;
-    for (const auto& outpoint : inputs) {
-        auto id = GenInputLockRequestId(outpoint);
+    for (const auto i : util::irange(inputs.size())) {
+        const auto& outpoint = inputs[i];
+        auto id = GenInputLockRequestId(outpoint, epoch);
         ids.emplace_back(id);
 
         uint256 otherTxHash;
@@ -554,6 +646,34 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
                 return false;
             }
             alreadyVotedCount++;
+        }
+        if (epochs) {
+            // The epochs a view lists, by the votes themselves (votes cast before this node kept
+            // its own index count as well), and every other, by that index
+            for (const uint32_t other : listed_epochs) {
+                if (m_sigman.GetVoteForId(params.llmqTypeDIP0024InstantSend, GenInputLockRequestId(outpoint, other), otherTxHash) &&
+                    otherTxHash != tx.GetHash()) {
+                    LogPrintf("%s -- txid=%s: input %s is conflicting with a vote of epoch %u for tx %s\n", __func__,
+                              tx.GetHash().ToString(), outpoint.ToStringShort(), other, otherTxHash.ToString());
+                    return false;
+                }
+            }
+            const auto own{m_isman.GetOwnInputVotes(outpoint)};
+            if (const auto* barring{OwnVoteBarring(own, tx.GetHash(), epoch, m_isman.Rules())}) {
+                LogPrintf("%s -- txid=%s: input %s is conflicting with a vote of epoch %u for tx %s\n", __func__,
+                          tx.GetHash().ToString(), outpoint.ToStringShort(), barring->epoch, barring->txid.ToString());
+                return false;
+            }
+            own_vote_new[i] = std::ranges::none_of(own, [&](const auto& vote) { return vote.epoch == epoch; });
+        }
+        if (epochs) {
+            const auto quorum{QuorumFor(id, *choice)};
+            if (quorum == nullptr) {
+                LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: no quorum may sign input %s now\n", __func__,
+                         tx.GetHash().ToString(), outpoint.ToStringShort());
+                return false;
+            }
+            quorum_hashes[i] = quorum->m_quorum_base_block_index->GetBlockHash();
         }
 
         // don't even try the actual signing if any input is conflicting
@@ -578,9 +698,13 @@ bool InstantSendSigner::TrySignInputLocks(const CTransaction& tx, bool fRetroact
         WITH_LOCK(cs_input_requests, inputRequestIds.emplace(id));
         LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: trying to vote on input %s with id %s. fRetroactive=%d\n",
                  __func__, tx.GetHash().ToString(), outpoint.ToStringShort(), id.ToString(), fRetroactive);
-        if (m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), {}, fRetroactive)) {
+        // (recorded before the vote is cast, so that no vote goes unrecorded; removed if none was)
+        if (epochs) m_isman.WriteOwnInputVote(outpoint, OwnInputVote{epoch, tx.GetHash(), GetTime<std::chrono::seconds>().count()});
+        if (m_shareman.AsyncSignIfMember(llmqType, id, tx.GetHash(), quorum_hashes[i], fRetroactive)) {
             LogPrint(BCLog::INSTANTSEND, "%s -- txid=%s: voted on input %s with id %s\n", __func__,
                      tx.GetHash().ToString(), outpoint.ToStringShort(), id.ToString());
+        } else if (epochs && own_vote_new[i]) {
+            m_isman.EraseOwnInputVote(outpoint, epoch);
         }
     }
 
@@ -597,10 +721,21 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
     islock.txid = tx.GetHash();
     islock.inputs = GetLockInputs(tx);
 
-    for (const auto& outpoint : islock.inputs) {
-        auto id = GenInputLockRequestId(outpoint);
-        if (!m_sigman.HasRecoveredSig(llmqType, id, tx.GetHash())) {
-            return;
+    // Where locks have epochs, the lock is of the epoch its inputs were signed under, and is
+    // signed by a quorum that the candidate of that epoch lets sign it now
+    EpochCandidate candidate;
+    if (m_isman.Rules().EpochsPossible()) {
+        const auto recovered{RecoveredEpochOf(tx)};
+        if (!recovered) return;
+        candidate = *recovered;
+        islock.epoch = candidate.epoch;
+        if (islock.epoch != EPOCH_DEVELOP) islock.nVersion = InstantSendLock::EPOCH_VERSION;
+    } else {
+        for (const auto& outpoint : islock.inputs) {
+            auto id = GenInputLockRequestId(outpoint);
+            if (!m_sigman.HasRecoveredSig(llmqType, id, tx.GetHash())) {
+                return;
+            }
         }
     }
 
@@ -613,10 +748,7 @@ void InstantSendSigner::TrySignInstantSendLock(const CTransaction& tx)
 
     auto id = islock.GetRequestId();
 
-    const auto& llmq_params_opt = Params().GetLLMQ(llmqType);
-    assert(llmq_params_opt);
-    const CChain& active_chain = *WITH_LOCK(::cs_main, return &m_chainman.ActiveChain());
-    const auto quorum = llmq::SelectQuorumForSigning(llmq_params_opt.value(), active_chain, m_qman, id);
+    const auto quorum{QuorumFor(id, candidate)};
 
     if (!quorum) {
         LogPrint(BCLog::INSTANTSEND, "%s -- failed to select quorum. islock id=%s, txid=%s\n", __func__, id.ToString(),

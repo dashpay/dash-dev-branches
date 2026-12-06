@@ -373,6 +373,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   kernel/disconnected_transactions.cpp
   kernel/mempool_removal_reason.cpp
   instantsend/db.cpp
+  instantsend/epochs.cpp
   instantsend/instantsend.cpp
   instantsend/lock.cpp
   instantsend/net_instantsend.cpp
@@ -441,6 +442,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   policy/packages.cpp
   policy/settings.cpp
   pow.cpp
+  pqsig/lockrule.cpp
   pqsig/retirement.cpp
   rest.cpp
   rpc/blockchain.cpp
