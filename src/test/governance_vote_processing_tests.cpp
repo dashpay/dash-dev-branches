@@ -132,7 +132,7 @@ struct GovernanceVoteSetup : public TestChainSetup {
                                                                            /*n_cache_size=*/0, /*f_memory=*/true);
         BOOST_REQUIRE(m_node.gov_collateral_index->Init());
         BOOST_REQUIRE(m_node.gov_collateral_index->StartBackgroundSync());
-        IndexWaitSynced(*m_node.gov_collateral_index);
+        IndexWaitSynced(*m_node.gov_collateral_index, *Assert(m_node.shutdown));
 
         utxos = BuildSimpleUtxoMap(m_coinbase_txns);
 
@@ -154,7 +154,7 @@ struct GovernanceVoteSetup : public TestChainSetup {
         BOOST_REQUIRE(m_node.mn_sync->IsSynced());
 
         m_node.govman = std::make_unique<CGovernanceManager>(m_args.GetDataDirNet(), *m_node.mn_metaman,
-                                                             *m_node.chainman, *m_node.sbman, *m_node.chainman->ActiveEvo().dmnman,
+                                                             *m_node.chainman, *m_node.sbman,
                                                              *m_node.mn_sync, m_node.gov_collateral_index.get());
         BOOST_REQUIRE(m_node.govman->LoadCache(/*load_cache=*/false));
         vote_notifications = std::make_shared<GovernanceVoteNotifications>();
@@ -198,7 +198,7 @@ struct GovernanceVoteSetup : public TestChainSetup {
         BOOST_REQUIRE_EQUAL(tip->GetBlockHash(), block.GetHash());
         m_node.chainman->ActiveEvo().dmnman->UpdatedBlockTip(tip);
         SetMockTime(GetTime() + 1);
-        IndexWaitSynced(*m_node.gov_collateral_index);
+        IndexWaitSynced(*m_node.gov_collateral_index, *Assert(m_node.shutdown));
     }
 
     void MineBlocks(int num_blocks)

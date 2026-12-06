@@ -106,7 +106,6 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../script/script_error.cpp
   ../script/sigcache.cpp
   ../script/solver.cpp
-  ../shutdown.cpp
   ../streams.cpp
   ../spork.cpp
   ../support/cleanse.cpp
@@ -120,6 +119,7 @@ add_library(bitcoinkernel STATIC EXCLUDE_FROM_ALL
   ../util/chaintype.cpp
   ../util/check.cpp
   ../util/exception.cpp
+  ../util/feefrac.cpp
   ../util/fs.cpp
   ../util/fs_helpers.cpp
   ../util/hasher.cpp

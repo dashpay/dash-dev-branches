@@ -17,6 +17,7 @@ import pdb
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,9 @@ from . import coverage
 from .key import ECKey
 from .messages import (
     COIN,
+    CMnEhf,
     CProRegTx,
+    CTransaction,
     CTxOut,
     hash256,
     msg_isdlock,
@@ -60,10 +63,13 @@ from .util import (
     set_node_times,
     satoshi_round,
     softfork_active,
-    wait_until_helper,
+    wait_until_helper_internal,
     get_chain_folder,
     write_config,
 )
+
+
+SPORK_KEY = "cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"
 
 
 class TestStatus(Enum):
@@ -732,7 +738,14 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
     def wait_for_node_exit(self, i, timeout):
         self.nodes[i].process.wait(timeout)
 
-    def connect_nodes(self, a, b, *, peer_advertises_v2=None):
+    def connect_nodes(self, a, b, *, peer_advertises_v2=None, wait_for_connect: bool = True):
+        """
+        Kwargs:
+            wait_for_connect: if True, block until the nodes are verified as connected. You might
+                want to disable this when using -stopatheight with one of the connected nodes,
+                since there will be a race between the actual connection and performing
+                the assertions before one node shuts down.
+        """
         # A node cannot connect to itself, bail out early
         if (a == b):
             return
@@ -750,6 +763,9 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
             # skip the optional third argument if it matches the default, for
             # compatibility with older clients
             from_connection.addnode(ip_port, "onetry")
+
+        if not wait_for_connect:
+            return
 
         # Use subversion as peer id. Test nodes have their node number appended to the user agent string
         from_connection_subver = from_connection.getnetworkinfo()['subversion']
@@ -955,7 +971,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
             node.mocktime = self.mocktime
 
     def wait_until(self, test_function, timeout=60, lock=None, sleep=0.05, do_assert=True):
-        return wait_until_helper(test_function, timeout=timeout, lock=lock, timeout_factor=self.options.timeout_factor, sleep=sleep, do_assert=do_assert)
+        return wait_until_helper_internal(test_function, timeout=timeout, lock=lock, timeout_factor=self.options.timeout_factor, sleep=sleep, do_assert=do_assert)
 
     # Private helper methods. These should not be accessed by the subclass test scripts.
 
@@ -1611,16 +1627,16 @@ class DashTestFramework(BitcoinTestFramework):
             self.append_dip3_config(self.nodes[i].datadir_path)
         if old_num_nodes == 0:
             # controller node is the only node that has an extra option allowing it to submit sporks
-            append_config(self.nodes[0].datadir_path, ["sporkkey=cP4EKFyJsHT39LDqgdcB43Y3YXjNyjb5Fuas1GQSeAtjnZWmZEQK"])
+            append_config(self.nodes[0].datadir_path, [f"sporkkey={SPORK_KEY}"])
 
-    def connect_nodes(self, a, b, *, peer_advertises_v2=None):
+    def connect_nodes(self, a, b, *, peer_advertises_v2=None, wait_for_connect=True):
         if a == b:
             # the controller node is a masternode itself
             return
         for mn2 in self.mninfo: # type: MasternodeInfo
             if mn2.nodeIdx is not None:
                 mn2.get_node(self).setmnthreadactive(False)
-        super().connect_nodes(a, b, peer_advertises_v2=peer_advertises_v2)
+        super().connect_nodes(a, b, peer_advertises_v2=peer_advertises_v2, wait_for_connect=wait_for_connect)
         for mn2 in self.mninfo: # type: MasternodeInfo
             if mn2.nodeIdx is not None:
                 mn2.get_node(self).setmnthreadactive(True)
@@ -1658,6 +1674,8 @@ class DashTestFramework(BitcoinTestFramework):
         self.llmq_size = 3
         self.llmq_threshold = 2
         self.llmq_size_dip0024 = 4
+        # minimum number of distinct members for a rotating DKG to run
+        self.llmq_min_size_dip0024 = self.llmq_size_dip0024
 
         # This is nRequestTimeout in dash-q-recovery thread
         self.quorum_data_thread_request_timeout_seconds = 10
@@ -1747,10 +1765,14 @@ class DashTestFramework(BitcoinTestFramework):
             # nothing to do
             return None
 
+        self.dynamically_start_masternode(mn_idx, created_mn_info)
+        return created_mn_info
+
+    def dynamically_start_masternode(self, mn_idx, created_mn_info: MasternodeInfo, extra_args=None):
         self.dynamically_initialize_datadir(mn_idx)
         node_info = self.add_dynamically_node(self.extra_args[0])
 
-        args = ['-masternodeblsprivkey=%s' % created_mn_info.keyOperator] + node_info.extra_args
+        args = ['-masternodeblsprivkey=%s' % created_mn_info.keyOperator] + node_info.extra_args + (extra_args or [])
         self.start_node(mn_idx, args)
 
         for mn_info in self.mninfo: # type: MasternodeInfo
@@ -1763,7 +1785,6 @@ class DashTestFramework(BitcoinTestFramework):
         force_finish_mnsync(self.nodes[mn_idx])
 
         self.log.info("Successfully started and synced proTx:"+str(created_mn_info.proTxHash))
-        return created_mn_info
 
     def bury_tx(self, node: TestNode, txid: Optional[str], sync_fun=None):
         assert txid is not None
@@ -2366,7 +2387,7 @@ class DashTestFramework(BitcoinTestFramework):
                 # one that enters late has missed the messages sent so far, so every member has to be
                 # in before the DKG moves on. A DKG with fewer members than the type's minimum size
                 # never starts.
-                min_size = {"llmq_test_dip0024": self.llmq_size_dip0024, "llmq_test_v17": 2}.get(llmq_type, self.llmq_threshold)
+                min_size = {"llmq_test_dip0024": self.llmq_min_size_dip0024, "llmq_test_v17": 2}.get(llmq_type, self.llmq_threshold)
                 if len(type_members) >= min_size and len(statuses.get(llmq_type, [])) < len(type_members & online):
                     return False
             if check_received_messages is not None:
@@ -2479,12 +2500,14 @@ class DashTestFramework(BitcoinTestFramework):
                                if d["llmqType"] == llmq_type]
                 for mn in self.mninfo}
 
-    def verify_upcoming_dkg_predictions(self, predictions, quorum_info):
+    def verify_upcoming_dkg_predictions(self, predictions, quorum_info, require_known=False):
         # 'quorum info' lists members in member-index order
         members = [m["proTxHash"] for m in quorum_info["members"]]
         work_height = quorum_info["height"] - quorum_info["quorumIndex"] - 8
         for proTxHash, entries in predictions.items():
             [entry] = [d for d in entries if d["quorumHeight"] == quorum_info["height"]]
+            if require_known:
+                assert entry["known"], entry
             if not entry["known"]:
                 # no prediction was possible (e.g. pre-v20); the RPC must tell why
                 assert "reason" in entry
@@ -2493,7 +2516,7 @@ class DashTestFramework(BitcoinTestFramework):
             assert_equal(entry["workBlockHash"], self.nodes[0].getblockhash(work_height))
             assert_equal(entry["isMember"], proTxHash in members)
 
-    def mine_quorum(self, llmq_type_name="llmq_test", llmq_type=100, expected_connections=None, expected_members=None, expected_contributions=None, expected_complaints=0, expected_justifications=0, expected_commitments=None, mninfos_online=None, mninfos_valid=None, skip_maturity=False):
+    def mine_quorum(self, llmq_type_name="llmq_test", llmq_type=100, expected_connections=None, expected_members=None, expected_contributions=None, expected_complaints=0, expected_justifications=0, expected_commitments=None, mninfos_online=None, mninfos_valid=None, skip_maturity=False, require_known_predictions=False):
         spork21_active = self.nodes[0].spork('show')['SPORK_21_QUORUM_ALL_CONNECTED'] <= 1
         spork23_active = self.nodes[0].spork('show')['SPORK_23_QUORUM_POSE'] <= 1
 
@@ -2587,7 +2610,7 @@ class DashTestFramework(BitcoinTestFramework):
         assert_equal(q, new_quorum)
         quorum_info = self.nodes[0].quorum("info", llmq_type, new_quorum)
         if predictions is not None:
-            self.verify_upcoming_dkg_predictions(predictions, quorum_info)
+            self.verify_upcoming_dkg_predictions(predictions, quorum_info, require_known_predictions)
 
         if not skip_maturity:
             self.wait_for_offset_quorum_commitments(q, mninfos_online)
@@ -2663,7 +2686,7 @@ class DashTestFramework(BitcoinTestFramework):
 
         return (set(new_quorums_list) - set(quorums)).pop()
 
-    def mine_cycle_quorum(self):
+    def mine_cycle_quorum(self, require_known_predictions=False):
         spork21_active = self.nodes[0].spork('show')['SPORK_21_QUORUM_ALL_CONNECTED'] <= 1
         spork23_active = self.nodes[0].spork('show')['SPORK_23_QUORUM_POSE'] <= 1
 
@@ -2792,9 +2815,9 @@ class DashTestFramework(BitcoinTestFramework):
         quorum_info_0 = self.nodes[0].quorum("info", llmq_type, q_0)
         quorum_info_1 = self.nodes[0].quorum("info", llmq_type, q_1)
         if predictions is not None:
-            self.verify_upcoming_dkg_predictions(predictions, quorum_info_0)
-            self.verify_upcoming_dkg_predictions(predictions, quorum_info_1)
-        self.verify_upcoming_dkg_predictions(predictions_mid_cycle, quorum_info_1)
+            self.verify_upcoming_dkg_predictions(predictions, quorum_info_0, require_known_predictions)
+            self.verify_upcoming_dkg_predictions(predictions, quorum_info_1, require_known_predictions)
+        self.verify_upcoming_dkg_predictions(predictions_mid_cycle, quorum_info_1, require_known_predictions)
         # Mine 8 (SIGN_HEIGHT_OFFSET) more blocks to make sure that the new quorum gets eligible for signing sessions
         self.generate(self.nodes[0], 8, sync_fun=lambda: self.sync_blocks(nodes))
 
@@ -2824,6 +2847,37 @@ class DashTestFramework(BitcoinTestFramework):
                     return False
             return True
         self.wait_until(check_recovered_sig, timeout=timeout)
+
+    def create_mnehf(self, versionBit, quorumHash=None):
+        """An MnEhf signal transaction for versionBit, signed by an LLMQ_TEST quorum (by default the selected one)."""
+        # request ID = sha256("mnhf", versionBit)
+        request_id_buf = ser_string(b"mnhf") + struct.pack("<Q", versionBit)
+        request_id = hash256(request_id_buf)[::-1].hex()
+
+        if quorumHash is None:
+            quorumHash = self.mninfo[0].get_node(self).quorum("selectquorum", 100, request_id)["quorumHash"]
+        mnehf_payload = CMnEhf(
+            version = 1,
+            versionBit = versionBit,
+            quorumHash = int(quorumHash, 16),
+            quorumSig = b'\00' * 96)
+
+        mnehf_tx = CTransaction()
+        mnehf_tx.vin = []
+        mnehf_tx.vout = []
+        mnehf_tx.nVersion = 3
+        mnehf_tx.nType = 7 # mnehf signal
+        mnehf_tx.vExtraPayload = mnehf_payload.serialize()
+
+        mnehf_tx.calc_sha256()
+        msgHash = format(mnehf_tx.sha256, '064x')
+
+        self.log.info(f"Signing request_id: {request_id} msgHash: {msgHash} quorum: {quorumHash}")
+        recsig = self.get_recovered_sig(request_id, msgHash)
+
+        mnehf_payload.quorumSig = bytearray.fromhex(recsig["sig"])
+        mnehf_tx.vExtraPayload = mnehf_payload.serialize()
+        return mnehf_tx
 
     def get_recovered_sig(self, rec_sig_id, rec_sig_msg_hash, llmq_type=100, use_platformsign=False):
         # Note: recsigs aren't relayed to regular nodes by default,

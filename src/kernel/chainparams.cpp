@@ -240,8 +240,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
-        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1797292800;     // Tuesday, December 15, 2026 0:00:00
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = 1860451200;       // Friday, December 15, 2028 0:00:00
@@ -381,8 +379,8 @@ public:
             }
         };
 
-        m_assumeutxo_data = MapAssumeutxo{
-         // TODO to be specified in a future patch.
+        m_assumeutxo_data = {
+            // TODO to be specified in a future patch.
         };
 
         // getchaintxstats 17280 000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f
@@ -471,8 +469,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
-        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1796601600;     // Monday, December 7, 2026 0:00:00
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -546,6 +542,20 @@ public:
         consensus.llmqTypeDIP0024InstantSend = Consensus::LLMQType::LLMQ_60_75;
         consensus.llmqTypePlatform = Consensus::LLMQType::LLMQ_25_67;
         consensus.llmqTypeMnhf = Consensus::LLMQType::LLMQ_50_60;
+        consensus.llmqLegacyRotationCycles = {
+            uint256S("0x000000c2b743330194753dd04612d315c6d6fa82bb2dd8133390d322665652a8"), // 838368
+            uint256S("0x0000019b49d8472cf7a61eebcde5b3ae76899fda0eb6977b4c4b89e83a61c5d6"), // 901152
+            uint256S("0x0000002ebb49b371fc4048530d4a86120ad7df05494f4f6796486794e074cbb0"), // 901440
+            uint256S("0x0000006bf3f118e89b51caabdf52ffbf25307fa3de29dbaaf4fd8885767b4a9b"), // 901728
+            uint256S("0x000000c62c4ec85e413a688ab555063cdb20f286b93f2ea30baa57a3ead62c32"), // 902016
+            uint256S("0x00000032576582b5908013c96bbccbeecb29266aaa65db56ef2a7a3f52d2e7f1"), // 902304
+            uint256S("0x0000008725d64d01965d95ae510dfcc74f00cfec09ac152e0b2e0eb2899b4e41"), // 902592
+            uint256S("0x00000130a955271036c1661e1892549d22b0089c03619446066cda443dd44dc8"), // 902880
+            uint256S("0x00000273417c2fdb13dcf3c35fcab3ace02605c67bd7b6c37df4f75038c357fc"), // 903168
+            uint256S("0x0000007dba91b5abb6003250d435f1e84e28999fa46486f67fb47e5a91eebca3"), // 1366560
+            uint256S("0x000000bbf499d2303e41488c13296197a01647d7e1712e64390c8bbbf7e70906"), // 1366848
+            uint256S("0x0000017466c3129af87638058f3abc27096061a8b06d0894095ad7b640f46c79"), // 1367136
+        };
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -586,7 +596,7 @@ public:
             }
         };
 
-        m_assumeutxo_data = MapAssumeutxo{
+        m_assumeutxo_data = {
             // TODO to be specified in a future patch.
         };
 
@@ -675,8 +685,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
-        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1751328000;    // July 1, 2025
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
@@ -991,10 +999,8 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_EVO_SHARES].useEHF = true;
 
-        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
-        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
-        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE; // tests open the window with -vbparams
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 250;
         consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
@@ -1060,24 +1066,31 @@ public:
             }
         };
 
-        m_assumeutxo_data = MapAssumeutxo{
+        m_assumeutxo_data = {
             {
-                110,
-                {AssumeutxoHash{uint256S("0xffb210087e1ed14526c0c08a3ec3a7c8e288079eaa68acb87d3d4d9fd746079f")}, EvoSnapshotHash{uint256{}}, 110},
+                .height = 110,
+                .hash_serialized = AssumeutxoHash{uint256S("0xffb210087e1ed14526c0c08a3ec3a7c8e288079eaa68acb87d3d4d9fd746079f")},
+                .evo_hash = EvoSnapshotHash{uint256{}},
+                .nChainTx = 111,
+                .blockhash = uint256S("0x729bcb1479ff9f4968439f0276bd76bcb2de0f0720b7a16f383321f6a41cb238")
             },
             {
-                200,
-                {AssumeutxoHash{uint256S("0x16e00a64db4fa48dd989dce86d8677f41797d52044e5fc86021aa88cc22b665b")}, EvoSnapshotHash{uint256{}}, 200},
+                // For use by test/functional/feature_assumeutxo.py
+                .height = 299,
+                .hash_serialized = AssumeutxoHash{uint256S("0xd7f46f9830ea11f1bfc565b08f63b66f09e1403b54c988ede40461cf0846fcba")},
+                .evo_hash = EvoSnapshotHash{uint256S("0x766c595e3e3ca858bf816573b70ce2bb6ae1997556173f3fe5c5bb72cb50c637")},
+                .nChainTx = 300,
+                .blockhash = uint256S("0x64ce3ab60754c7974ea472221fa9c7a04f2d193ba480d1ef61b5d12216b14760")
             },
         };
-        for (const auto& [height, data] : opts.assumeutxo_data) {
-            const bool duplicate_block{std::ranges::any_of(m_assumeutxo_data, [&](const auto& entry) {
-                return entry.second.blockhash == data.blockhash;
-            })};
-            if (duplicate_block || !m_assumeutxo_data.emplace(height, data).second) {
-                throw std::runtime_error(strprintf("Duplicate height or block hash in -assumeutxodata (%d:%s)", height,
-                                                   data.blockhash.ToString()));
+        for (const auto& data : opts.assumeutxo_data) {
+            if (std::ranges::any_of(m_assumeutxo_data, [&](const auto& entry) {
+                    return entry.height == data.height || entry.blockhash == data.blockhash;
+                })) {
+                throw std::runtime_error(strprintf("Duplicate height or block hash in -assumeutxodata (%d:%s)",
+                                                   data.height, data.blockhash.ToString()));
             }
+            m_assumeutxo_data.push_back(data);
         }
 
         chainTxData = ChainTxData{
@@ -1117,6 +1130,7 @@ public:
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST);
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_INSTANTSEND);
         UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_PLATFORM);
+        UpdateLLMQTestParameters(opts, Consensus::LLMQType::LLMQ_TEST_DIP0024);
         UpdateLLMQInstantSendDIP0024(opts);
         // V20 features for CbTx (credit pool, CL) have no meaning without masternodes
         assert(consensus.V20Height >= consensus.DIP0003Height);
@@ -1237,7 +1251,7 @@ private:
      */
     void UpdateLLMQTestParameters(const RegTestOptions& opts, const Consensus::LLMQType llmqType)
     {
-        assert(llmqType == Consensus::LLMQType::LLMQ_TEST || llmqType == Consensus::LLMQType::LLMQ_TEST_INSTANTSEND || llmqType == Consensus::LLMQType::LLMQ_TEST_PLATFORM);
+        assert(llmqType == Consensus::LLMQType::LLMQ_TEST || llmqType == Consensus::LLMQType::LLMQ_TEST_INSTANTSEND || llmqType == Consensus::LLMQType::LLMQ_TEST_PLATFORM || llmqType == Consensus::LLMQType::LLMQ_TEST_DIP0024);
 
         const auto it = opts.llmq_test_parameters.find(llmqType);
         if (it == opts.llmq_test_parameters.end()) return;
