@@ -167,9 +167,6 @@ public:
     [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
     bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
-
-    /** Return a canonical hash of the deterministic MN list derived at a block. */
-    uint256 GetDeterministicMNListHash(gsl::not_null<const CBlockIndex*> pindex) const;
     /** The ChainLock certified by `pindex`'s coinbase. At the base of a snapshot
      *  chainstate it comes from the carried coinbase. Without the block's data a
      *  snapshot chainstate answers UNAVAILABLE; one validated from genesis keeps

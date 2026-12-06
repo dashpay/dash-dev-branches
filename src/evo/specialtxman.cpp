@@ -1169,11 +1169,6 @@ bool CSpecialTxProcessor::SpendsLockedCollateral(const CTransaction& tx, gsl::no
     return ::SpendsLockedCollateral(tx, m_dmnman.GetListForBlock(pindexPrev));
 }
 
-uint256 CSpecialTxProcessor::GetDeterministicMNListHash(gsl::not_null<const CBlockIndex*> pindex) const
-{
-    return SerializeHash(m_dmnman.GetListForBlock(pindex));
-}
-
 void CSpecialTxProcessor::UpdatedMNListTip(gsl::not_null<const CBlockIndex*> pindex) { m_dmnman.UpdatedBlockTip(pindex); }
 
 void CSpecialTxProcessor::RebuildMNHFSignals(const CBlockIndex* pindex) { m_mnhfman->RebuildSignals(pindex); }

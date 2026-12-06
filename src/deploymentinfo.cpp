@@ -22,6 +22,18 @@ const struct VBDeploymentInfo VersionBitsDeploymentInfo[Consensus::MAX_VERSION_B
         /*.gbt_force =*/true,
     },
     {
+        /*.name =*/"relay_fee",
+        /*.gbt_force =*/true,
+    },
+    {
+        /*.name =*/"pqai",
+        /*.gbt_force =*/true,
+    },
+    {
+        /*.name =*/"pqai2",
+        /*.gbt_force =*/true,
+    },
+    {
         /*.name =*/"pqmn",
         /*.gbt_force =*/true,
     },
