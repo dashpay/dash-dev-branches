@@ -5,6 +5,8 @@
 """The operator's key on BLS24-509, role 4 of a key entry: who sets it, that it is one masternode's,
 and that the owner's decisions remove what the operator's BLS12-381 key set."""
 
+from test_framework.address import address_to_scriptpubkey
+from test_framework.messages import COIN, CProRegTx, CTxOut, tx_from_hex
 from test_framework.script import hash160
 from test_framework.pqmn import (
     pqai_args,
@@ -16,11 +18,13 @@ from test_framework.pqmn import (
     ROLE_BLS24_OPERATOR,
     ROLE_OPERATOR,
     ROLE_OWNER,
+    TX_TYPE_PROREG,
     assert_rejected,
     block_with,
     fund_fee_addresses,
     hash_to_bytes,
     registration_anchor,
+    ser_proregtx_pq_section,
     setup_wallets,
 )
 from test_framework.test_framework import DashTestFramework
@@ -132,6 +136,51 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
                                   {"operatorBls24": bls24_d.entry(node, ANCHOR_REGISTRATION, registration).to_json()},
                                   owner_address=owner_address, voting_address=voting_address, bls=operator_bls)
         assert_equal(self.operator_keys(registered), (None, bls24_d.pubkey.hex()))
+
+        self.proofs_come_last(bank, mn)
+
+    def registration_with_proof(self, bank, coin, operator_pubkey, port, broken_proof, sign=True):
+        """A registration of a new collateral with a key on BLS24-509 and its proof, which may be broken"""
+        owner, voting, payout, collateral, change = (bank.getnewaddress() for _ in range(5))
+        key_id_owner = hash160(bytes.fromhex(bank.getaddressinfo(owner)["pubkey"]))
+        key_id_voting = hash160(bytes.fromhex(bank.getaddressinfo(voting)["pubkey"]))
+        entry = PqKey(self.nodes[0], ROLE_BLS24_OPERATOR).entry(
+            self.nodes[0], ANCHOR_REGISTRATION, registration_anchor(key_id_owner, operator_pubkey, key_id_voting))
+        tx = tx_from_hex(bank.createrawtransaction([{"txid": coin["txid"], "vout": coin["vout"]}], {collateral: 1000}))
+        tx.vout.append(CTxOut(int(coin["amount"] * COIN) - 1000 * COIN - 100000, address_to_scriptpubkey(change)))
+        payload = CProRegTx(collateralIndex=0, port=port, keyIDOwner=key_id_owner, pubKeyOperator=operator_pubkey,
+                            keyIDVoting=key_id_voting, scriptPayout=address_to_scriptpubkey(payout))
+        payload.set_inputs_hash(tx)
+        tx.nVersion = 3
+        tx.nType = TX_TYPE_PROREG
+        section = ser_proregtx_pq_section([entry])
+        if broken_proof:
+            section = section[:-3] + bytes([section[-3] ^ 1]) + section[-2:]
+        tx.vExtraPayload = payload.serialize() + section
+        if not sign:
+            return tx.serialize().hex()
+        signed = bank.signrawtransactionwithwallet(tx.serialize().hex())
+        assert signed["complete"]
+        return signed["hex"]
+
+    def proofs_come_last(self, bank, listed):
+        self.log.info("A proof of possession is checked last: a registration that fails another check, or whose inputs "
+                      "are not signed, is refused for that, and its proof is not looked at")
+        node = self.nodes[0]
+        address = bank.getnewaddress()
+        funding = bank.sendtoaddress(address, 1001.1)
+        self.bury(funding)
+        out = next(o for o in node.getrawtransaction(funding, 1)["vout"] if o["scriptPubKey"].get("address") == address)
+        coin = {"txid": funding, "vout": out["n"], "amount": out["value"]}
+        taken_operator = bytes.fromhex(listed.bls["public"])
+        free_operator = bytes.fromhex(bank.bls("generate")["public"])
+        for raw, reason in (
+            (self.registration_with_proof(bank, coin, taken_operator, 26001, broken_proof=True), "bad-protx-dup-key"),
+            (self.registration_with_proof(bank, coin, free_operator, 26002, broken_proof=True, sign=False),
+             "mandatory-script-verify-flag-failed"),
+            (self.registration_with_proof(bank, coin, free_operator, 26003, broken_proof=True), "bad-protx-pq-pop"),
+        ):
+            assert node.testmempoolaccept([raw])[0]["reject-reason"].startswith(reason)
 
     @staticmethod
     def key_id(wallet, address):
