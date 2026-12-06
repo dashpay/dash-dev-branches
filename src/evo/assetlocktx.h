@@ -212,7 +212,7 @@ public:
 bool CheckAssetLockTx(const CTransaction& tx, TxValidationState& state, bool is_v24_active);
 //! bls24_signing says whether the quorums on BLS24-509 sign in the block the withdrawal is checked
 //! for, which decides the Platform quorum type that must have signed it and the payload version.
-//! bls24_active says whether the bls24 deployment is active for that block: until it is, a payload
+//! bls24_active says whether pqai2 is active for that block: until it is, a payload
 //! of the version that came with the curve is refused as a node without the curve refuses it.
 bool CheckAssetUnlockTx(const node::BlockManager& blockman, const llmq::CQuorumManager& qman, const CTransaction& tx,
                         gsl::not_null<const CBlockIndex*> pindexPrev, const std::optional<CRangesSet>& indexes,

@@ -56,7 +56,7 @@ bool IsQuorumRotationEnabled(const Consensus::LLMQParams& llmqParams, gsl::not_n
 std::vector<Consensus::LLMQType> GetEnabledQuorumTypes(const ChainstateManager& chainman,
                                                        gsl::not_null<const CBlockIndex*> pindex);
 
-/** How far the bls24 deployment has come for the block after pindexPrev. */
+/** How far pqai2 has come for the block after pindexPrev. */
 struct Bls24State {
     //! The deployment is active: quorums on BLS24-509 run their DKGs and operators register keys
     bool enabled{false};

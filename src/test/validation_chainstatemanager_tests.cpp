@@ -548,10 +548,10 @@ struct Bls24SnapshotTestSetup : TestChain100Setup {
     }
 };
 struct Bls24AboveSnapshotBaseSetup : Bls24SnapshotTestSetup {
-    Bls24AboveSnapshotBaseSetup() : Bls24SnapshotTestSetup{"-bls24activationheight=112"} {}
+    Bls24AboveSnapshotBaseSetup() : Bls24SnapshotTestSetup{"-testactivationheight=pqai2@112"} {}
 };
 struct Bls24AtSnapshotBaseSetup : Bls24SnapshotTestSetup {
-    Bls24AtSnapshotBaseSetup() : Bls24SnapshotTestSetup{"-bls24activationheight=111"} {}
+    Bls24AtSnapshotBaseSetup() : Bls24SnapshotTestSetup{"-testactivationheight=pqai2@111"} {}
 };
 
 //! A snapshot carries nothing of the switch to BLS24-509: none is loaded whose base is followed

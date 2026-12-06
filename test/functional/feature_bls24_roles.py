@@ -61,7 +61,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
     def set_test_params(self):
         self.set_asset_locks_test_params([
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
-            f"-bls24activationheight={ACTIVATION_HEIGHT}",
+            f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             "-llmqinstantsenddip0024bls24=none",
             # masternodes sign the signal of testdummy on their own; kept shut until the switch
             TESTDUMMY_NEVER,
@@ -189,8 +189,8 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
 
         self.mine_two_member_quorum("llmq_test_platform", LLMQ_TEST_PLATFORM)
         self.activate_by_name("v24")
-        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
-        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
+        info = node.getdeploymentinfo()["deployments"]["pqai2"]
         assert "signing_height" not in info
         assert_equal(info["bls24_switch"]["next_decision_height"], ACTIVATION_HEIGHT + SWITCH_DELAY)
 
@@ -211,7 +211,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
         ChainLocks and EHF signals."""
         types = {"llmq_test_platform_bls24": LLMQ_TEST_PLATFORM_BLS24, "llmq_test_bls24": LLMQ_TEST_BLS24}
         for _ in range(6):
-            status = node.getdeploymentinfo()["deployments"]["bls24"]["bls24_switch"]
+            status = node.getdeploymentinfo()["deployments"]["pqai2"]["bls24_switch"]
             assert_equal(sorted(status["quorums"]), sorted(types))
             assert_equal(status["evonodes_registered"], 2)
             assert_equal(status["evonodes_required"], 2)
@@ -249,7 +249,7 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
 
     def test_before_switch(self, node, pubkey):
         self.log.info("Before the switch height: asset unlocks and EHF signals are those of BLS12-381")
-        assert "signing_height" not in node.getdeploymentinfo()["deployments"]["bls24"]
+        assert "signing_height" not in node.getdeploymentinfo()["deployments"]["pqai2"]
         assert softfork_active(node, "v24")
         unlock_v2 = self.create_assetunlock(101, COIN, pubkey, version=2)
         txid = self.send_tx(unlock_v2)

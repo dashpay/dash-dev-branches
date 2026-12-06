@@ -32,7 +32,7 @@ from test_framework.util import (
 DKG_INTERVAL = 24
 V24_HEIGHT = 250
 ACTIVATION_HEIGHT = 15 * DKG_INTERVAL
-SWITCH_DELAY = DKG_INTERVAL
+SWITCH_DELAY = 5 * DKG_INTERVAL  # the default of regtest
 SWITCH_WINDOW = 24
 
 LLMQ_TEST_BLS24 = 110
@@ -49,8 +49,7 @@ class Bls24SwitchTest(DashTestFramework):
     def set_test_params(self):
         args = [
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
-            f"-bls24activationheight={ACTIVATION_HEIGHT}",
-            f"-bls24switchdelay={SWITCH_DELAY}",
+            f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             # ChainLocks and EHF signals move, to llmq_test_bls24: the other roles stay
             "-llmqinstantsenddip0024bls24=none",
             "-llmqplatformbls24=none",
@@ -61,7 +60,7 @@ class Bls24SwitchTest(DashTestFramework):
         self.skip_if_no_wallet()
 
     def switch_info(self, node=None):
-        return (node or self.nodes[0]).getdeploymentinfo()["deployments"]["bls24"]
+        return (node or self.nodes[0]).getdeploymentinfo()["deployments"]["pqai2"]
 
     def coinbase_payload(self, node, block_hash=None):
         return node.getblock(block_hash or node.getbestblockhash(), 2)["tx"][0]["cbTx"]
@@ -111,7 +110,7 @@ class Bls24SwitchTest(DashTestFramework):
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
         self.mine_quorum()
-        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
         self.bls24_keys = {}
 
         if self.options.seats:

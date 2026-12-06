@@ -1700,16 +1700,16 @@ class DashTestFramework(BitcoinTestFramework):
         """Mines to the block that decides the switch to the quorums on BLS24-509 and returns the
         height it decides. The conditions of the switch have to hold at the next decision height."""
         node = node or self.nodes[0]
-        info = node.getdeploymentinfo()["deployments"]["bls24"]
+        info = node.getdeploymentinfo()["deployments"]["pqai2"]
         if "signing_height" not in info:
             decision_height = info["bls24_switch"]["next_decision_height"]
             while node.getblockcount() < decision_height - 1:
                 self.bump_mocktime(1)
                 self.generate(node, min(10, decision_height - 1 - node.getblockcount()), sync_fun=self.sync_blocks)
-            info = node.getdeploymentinfo()["deployments"]["bls24"]
+            info = node.getdeploymentinfo()["deployments"]["pqai2"]
             assert info["bls24_switch"]["ready"], info["bls24_switch"]
             self.generate(node, 1, sync_fun=self.sync_blocks)
-            info = node.getdeploymentinfo()["deployments"]["bls24"]
+            info = node.getdeploymentinfo()["deployments"]["pqai2"]
             assert_equal(info["signing_height"], decision_height + 24)
             assert_equal(node.getblock(node.getbestblockhash())["cbTx"]["bls24SwitchHeight"], decision_height + 24)
         return info["signing_height"]

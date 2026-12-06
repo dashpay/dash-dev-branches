@@ -207,26 +207,20 @@ public:
     /**
      * Startup parameters of the quorums on BLS24-509, for the chains that can turn them on.
      */
+    //! Regtest only, for tests that cannot run without them (no Platform or InstantSend quorum of the curve, the
+    //! share of keys, the PoSe height of a type): every other network has the values of its own parameters
     struct Bls24Options {
-        //! Start signalling for the bls24 deployment from the first block, and activate it no
-        //! earlier than this height
-        std::optional<int> activation_height{};
-        //! Least number of blocks between activation and the first block that may decide the switch
-        std::optional<int> switch_delay{};
+        //! -testactivationheight=pqai2@<height>: active from that height, with no signal
+        std::optional<int> pqai2_activation_height{};
         //! Share of the valid masternodes, in percent, that must hold a key on BLS24-509
         std::optional<int> min_key_percent{};
-        //! Names of the BLS24-509 quorums that take over each role, or "none" to leave a role
+        //! Names of the BLS24-509 quorums that take over InstantSend and Platform, or "none" to leave the role
         //! with its BLS12-381 quorum
-        std::optional<std::string> llmq_chainlocks{};
         std::optional<std::string> llmq_dip0024_instantsend{};
         std::optional<std::string> llmq_platform{};
-        std::optional<std::string> llmq_mnhf{};
         //! "<quorum name>:<height>" for each quorum type on BLS24-509 whose mined commitments penalise
         //! the members they leave out from that height, or not at all if the height is negative
         std::vector<std::string> dkg_pose{};
-        //! Regtest only: the deployment is signalled by miners, as on a network that has no fixed height for it,
-        //! with the times and thresholds of -vbparams. Gives the network its quorum types as the height does.
-        bool signalled{false};
     };
 
     /**
@@ -246,7 +240,6 @@ public:
         std::optional<std::string> llmq_platform{};
         std::optional<std::string> llmq_mnhf{};
         std::optional<LLMQParameters> llmq_devnet_parameters{};
-        Bls24Options bls24{};
     };
 
     /**
@@ -314,9 +307,7 @@ protected:
     int nCreditPoolPeriodBlocks;
 
     void AddLLMQ(Consensus::LLMQType llmqType);
-    //! Defines the bls24 deployment as one that never starts, with the given signalling window
-    void SetBls24Dormant(int window);
-    //! Applies the startup parameters of a devnet or of regtest
+    //! Applies the test parameters of regtest
     void ApplyBls24Options(const Bls24Options& opts);
 };
 

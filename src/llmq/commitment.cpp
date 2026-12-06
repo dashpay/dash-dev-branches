@@ -270,14 +270,14 @@ bool CheckLLMQCommitment(const llmq::UtilParameters& util_params, const CFinalCo
         return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-qc-height");
     }
 
-    // Quorum types come and go with the bls24 deployment. From its activation a type that is not enabled at a block has
+    // Quorum types come and go with pqai2. From its activation a type that is not enabled at a block has
     // no place in it, a null commitment included; a type on BLS24-509 has none before either, and a commitment of one
     // is of a version of its curve. Otherwise a block with a null commitment of a type that is not enabled stays as
     // valid as it has been, at any version
     const auto& consensus{util_params.m_chainman.GetConsensus()};
-    if (DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24)) {
+    if (DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQAI2)) {
         const bool active{
-            DeploymentActiveAfter(util_params.m_base_index, util_params.m_chainman, Consensus::DEPLOYMENT_BLS24)};
+            DeploymentActiveAfter(util_params.m_base_index, util_params.m_chainman, Consensus::DEPLOYMENT_PQAI2)};
         if ((active || llmq_params_opt->bls24) &&
             !util_params.m_chainman.IsQuorumTypeEnabled(qcTx.commitment.llmqType, util_params.m_base_index)) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-qc-type-not-enabled");

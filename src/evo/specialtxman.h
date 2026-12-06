@@ -63,7 +63,7 @@ struct SpecialTxRules {
     //! Scheme for operator signatures in provider transactions. Commitment signatures are derived
     //! by the quorum block processor from BLSSchemeAfter.
     BLSScheme bls_scheme{BLSScheme::Basic};
-    //! The bls24 deployment is active: masternodes may register operator keys on BLS24-509
+    //! The pqai2 deployment is active: masternodes may register operator keys on BLS24-509
     bool bls24{false};
     //! The quorums on BLS24-509 sign: BLS12-381 is no longer relied on
     bool bls24_signing{false};

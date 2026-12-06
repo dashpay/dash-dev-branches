@@ -2,7 +2,7 @@
 # Copyright (c) 2026 The Dash Core developers
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
-"""On a network that has not configured the bls24 deployment a node is what it was before BLS24-509.
+"""Until pqai2 is active a node is what it was before BLS24-509, save for the differences listed.
 
 Every message type, payload version and signature size that came with the curve is sent to a node
 of a plain regtest network, in the mempool, in a block and over P2P, and what the node does is
@@ -21,7 +21,6 @@ import json
 import os
 import re
 import struct
-import sys
 
 from test_framework.messages import (
     CBlock,
@@ -48,18 +47,6 @@ LLMQ_TEST_INSTANTSEND = 104
 LLMQ_TEST_BLS24 = 110
 MSG_GOVERNANCE_OBJECT = 17
 MSG_QUORUM_FINAL_COMMITMENT = 21
-
-# A deployment that miners signal for, which no network of this implementation has: regtest alone can be
-# started with one (-bls24signalled), to run this test in the three states that come before "active".
-# Start time, timeout, least activation height, window, thresholds.
-SIGNALLED = {
-    # Its start time is not reached
-    "defined": "4070908800:999999999999:0:24:19:14:5:0",
-    # Signalled in every block, and a threshold above the window: never locked in
-    "started": "0:999999999999:0:24:25:25:5:0",
-    # Locked in by the blocks of this test, and active no earlier than a height it does not reach
-    "locked_in": "0:999999999999:100000:24:19:14:5:0",
-}
 
 EXPECTED = json.loads(r"""
 {
@@ -387,12 +374,12 @@ EXPECTED = json.loads(r"""
 """)
 
 
-# Where a node that has configured the deployment, and where it is not active, differs from EXPECTED.
+# Where a node of a network with the quorum types on BLS24-509, where pqai2 is not active, differs from EXPECTED.
 # It is this and nothing else: no verdict on a block, a transaction or a message, no reject reason,
 # no score and no dropped peer.
 CONFIGURED_DIFFERENCES = {
-    # The deployment is listed
-    "/rpc/deployments": sorted(EXPECTED["rpc"]["deployments"] + ["bls24"]),
+    # pqai, which develop added after the record was taken, and pqai2 (relay_fee is not listed: regtest never starts it)
+    "/rpc/deployments": sorted(EXPECTED["rpc"]["deployments"] + ["pqai", "pqai2"]),
     # A masternode has the threads of the DKG sessions of the quorum types on BLS24-509, which run no DKG
     "/masternode_llmq_threads": sorted(EXPECTED["masternode_llmq_threads"] + ["d-llmq-110-0", "d-llmq-112-0", "d-llmq-112-1", "d-llmq-113-0"]),
     # The two messages of the curve are counted under their names in getpeerinfo. Both are unknown
@@ -441,23 +428,11 @@ class Bls24DormantTest(DashTestFramework):
         self.add_wallet_options(parser)
         parser.add_argument("--write-observed", dest="write_observed", default=None,
                             help="Write what the node did to this file, as the JSON that EXPECTED holds, and compare nothing")
-        parser.add_argument("--configured", dest="configured", default=False, action="store_true",
-                            help="Run on a network that has configured the deployment and where it is not active")
-        parser.add_argument("--signalled", dest="signalled", default=None, choices=sorted(SIGNALLED),
-                            help="Run on a network whose miners signal for the deployment, in this state of it")
 
     def set_test_params(self):
-        # No option of the bls24 deployment: the network has not configured it. With --configured
-        # it has, for a height the test does not reach: the state every upgraded node of a network
-        # is in from the release that carries the deployment until the deployment is active. With
-        # --signalled it has configured it as a network does that lets miners signal for it.
-        args = None
-        if "--configured" in sys.argv:
-            args = ["-bls24activationheight=5000"]
-        for arg in sys.argv:
-            if arg.startswith("--signalled="):
-                args = ["-bls24signalled", "-vbparams=bls24:" + SIGNALLED[arg.split("=", 1)[1]]]
-        self.set_dash_test_params(4, 3, [args] * 4 if args else None)
+        # Regtest has the quorum types on BLS24-509 and pqai2, which does not start here: the state every upgraded
+        # node of a network is in until pqai2 is active
+        self.set_dash_test_params(4, 3, [["-vbparams=pqai2:4070908800:999999999999"]] * 4)
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
@@ -587,11 +562,7 @@ class Bls24DormantTest(DashTestFramework):
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
         self.wait_for_sporks_same()
-        if self.options.signalled == "locked_in":
-            # Two windows of blocks that signal
-            self.generate(node, 48, sync_fun=self.sync_blocks)
-        if self.options.signalled:
-            assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["bip9"]["status"], self.options.signalled)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["bip9"]["status"], "defined")
         quorum_hash = self.mine_quorum()
         tip = self.generate(node, 1, sync_fun=self.sync_blocks)[0]
         self.wait_for_chainlocked_block_all_nodes(tip)
@@ -719,9 +690,9 @@ class Bls24DormantTest(DashTestFramework):
         observed["mempool"] = {name: self.mempool_probe(node, raw) for name, raw in transactions.items()}
         observed["block"] = {name: self.block_probe(node, raw) for name, raw in transactions.items()}
 
-        self.log.info("Coinbase payloads of version 5")
+        self.log.info("Coinbase payloads of version 5, which carried the fields of the curve before they moved to version 6")
         observed["coinbase"] = {
-            # the fields of version 5 after those of the version the block has
+            # the fields of the curve after those of the version the block has
             "v5_with_fields": self.block_with_coinbase_payload(node, lambda p: b"\x05\x00" + p[2:] + b"\x00\x00" + b"\x00" * 4),
             "v5_with_proof": self.block_with_coinbase_payload(
                 node, lambda p: b"\x05\x00" + p[2:] + b"\x01" + ser_compact_size(SIG_BLS24_509) + sig24 + b"\x00" * 4),
@@ -738,16 +709,11 @@ class Bls24DormantTest(DashTestFramework):
                 out.write(json.dumps(observed, indent=1, sort_keys=True) + "\n")
             self.log.info(f"Written to {self.options.write_observed}")
             return
-        if self.options.signalled:
-            # Through all of the above the deployment was in the state asked for
-            assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["bip9"]["status"], self.options.signalled)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["bip9"]["status"], "defined")
         differences = list(self.differences(observed, EXPECTED))
         for path, got, expected in differences:
             self.log.error(f"{path}: {got!r}, where the node without the curve has {expected!r}")
-        if self.options.configured or self.options.signalled:
-            assert_equal({path: got for path, got, _ in differences}, CONFIGURED_DIFFERENCES)
-        else:
-            assert_equal(differences, [])
+        assert_equal({path: got for path, got, _ in differences}, CONFIGURED_DIFFERENCES)
 
     def differences(self, got, expected, path=""):
         if isinstance(got, dict) and isinstance(expected, dict):

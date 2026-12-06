@@ -45,7 +45,7 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
         }
 
-        // From the activation of the bls24 deployment a coinbase names the scheme of its ChainLock,
+        // From the activation of pqai2 a coinbase names the scheme of its ChainLock,
         // so that it can carry one of BLS24-509 once those are signed. The version that does has the
         // asset unlock commitment too, whether or not v24 is active: without v24 no block has an
         // unlock the commitment is over, and it is null.
@@ -60,7 +60,7 @@ bool CheckCbTx(const CCbTx& cbTx, const CBlockIndex* pindexPrev, bool is_v24_act
             const bool requires_unlock_root{is_v24_active && isV20};
             if ((requires_unlock_root && cbTx.nVersion < CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
                 (!requires_unlock_root && cbTx.nVersion >= CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) ||
-                cbTx.nVersion >= CCbTx::Version::CLSIG_SCHEME) {
+                cbTx.nVersion > CCbTx::Version::MERKLE_ROOT_ASSETUNLOCKS) {
                 return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-cbtx-version");
             }
         }

@@ -51,7 +51,6 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_RELAY_FEE,   // The default minimum relay fee rises in the block that has this deployment's EHF signal; activation changes nothing
     DEPLOYMENT_PQAI,        // Deployment of post-quantum / post-AI hardening
     DEPLOYMENT_PQAI2,       // Deployment of the second set of post-quantum / post-AI changes
-    DEPLOYMENT_BLS24,       // Deployment of quorums on the BLS24-509 curve
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -220,13 +219,13 @@ struct Params {
     LLMQType llmqTypeMnhf{LLMQType::LLMQ_NONE};
 
     /** The quorum types on BLS24-509 that take over the four roles above at the switch height the
-     *  chain decides once DEPLOYMENT_BLS24 is active. LLMQ_NONE leaves a role with its BLS12-381
+     *  chain decides once DEPLOYMENT_PQAI2 is active. LLMQ_NONE leaves a role with its BLS12-381
      *  type. */
     LLMQType llmqTypeChainLocksBls24{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeDIP0024InstantSendBls24{LLMQType::LLMQ_NONE};
     LLMQType llmqTypePlatformBls24{LLMQType::LLMQ_NONE};
     LLMQType llmqTypeMnhfBls24{LLMQType::LLMQ_NONE};
-    /** The least number of blocks between the activation of DEPLOYMENT_BLS24, when masternodes
+    /** The least number of blocks between the activation of DEPLOYMENT_PQAI2, when masternodes
      *  may register keys on BLS24-509, and the first block that may decide the switch. The switch
      *  itself waits for the keys and the quorums: see Bls24SwitchDecisionHeight. */
     int nBls24SwitchDelay{0};
@@ -345,8 +344,8 @@ struct Params {
     {
         return type != LLMQType::LLMQ_NONE && (type == llmqTypeDIP0024InstantSend || type == llmqTypeDIP0024InstantSendBls24);
     }
-    //! Whether this network has quorum types on BLS24-509. It has them together with the bls24
-    //! deployment: a network with one and not the other is refused when its parameters are made.
+    //! Whether this network has quorum types on BLS24-509. Devnets and regtest have them, mainnet and testnet
+    //! have not; they take roles only once pqai2 is active.
     [[nodiscard]] bool HasBls24Quorums() const
     {
         return std::ranges::any_of(llmqs, [](const LLMQParams& params) { return params.bls24; });

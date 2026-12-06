@@ -1334,7 +1334,7 @@ static RPCHelpMan protx_update_bls24_key()
         "protx update_bls24_key",
         "\nCreates and sends a ProUpBls24Tx to the network. This sets the masternode's operator key on BLS24-509,\n"
         "which it needs to be a member of the quorums on that curve. The masternode itself is given the same key\n"
-        "with -masternodebls24privkey. Valid once the bls24 deployment is active.\n" +
+        "with -masternodebls24privkey. Valid once pqai2 is active.\n" +
             HELP_REQUIRING_PASSPHRASE,
         {
             GetRpcArg("proTxHash"),

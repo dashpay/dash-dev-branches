@@ -1119,7 +1119,7 @@ def further_vectors():
 
 def message_vectors():
     """What a quorum on BLS24-509 signs and how the signed objects are serialised: the ChainLock, the InstantSend lock
-    of version 2, the final commitment of versions 5 and 6, the coinbase payload of version 5, the asset unlock of
+    of version 2, the final commitment of versions 5 and 6, the coinbase payload of version 6, the asset unlock of
     version 3, the EHF signal of version 2 and the recovered signature. The quorum's key is the fourth test key;
     the quorum types are testnet's (117 ChainLocks and EHF, 118 InstantSend, 119 Platform)."""
     def g1(point):
@@ -1182,11 +1182,11 @@ def message_vectors():
             "sum_of_signers_keys": encode(signers_key, 256).hex(), "quorum_signature": quorum_signature.hex(),
             "members_signature": encode(members_signature, 64).hex(), "serialised": serialised.hex()})
 
-    # Coinbase payload, version 5: without a ChainLock, and with the ChainLock above as the best one
+    # Coinbase payload, version 6 (no fields of version 5 in this tree): without a ChainLock, and with the ChainLock above as the best one
     merkle_mn, merkle_quorums, merkle_unlocks = test_hash(b"merkle root mn list"), test_hash(b"merkle root quorums"), test_hash(b"merkle root asset unlocks")
     out["coinbase_payloads"] = []
     for scheme, proof, diff, switch_height in ((0, b"", 0, 0), (1, chainlock_signature, 2, 1234600)):
-        payload = ((5).to_bytes(2, "little") + (height + 3).to_bytes(4, "little", signed=True) + merkle_mn + merkle_quorums
+        payload = ((6).to_bytes(2, "little") + (height + 3).to_bytes(4, "little", signed=True) + merkle_mn + merkle_quorums
                    + compact_size(diff) + bytes(96) + (987654321).to_bytes(8, "little", signed=True) + merkle_unlocks
                    + bytes([scheme]) + compact_size(len(proof)) + proof + switch_height.to_bytes(4, "little"))
         out["coinbase_payloads"].append({
@@ -1403,7 +1403,7 @@ def message_markdown(messages):
                   f"quorum signature = {commitment['quorum_signature']}", f"members' signature = {commitment['members_signature']}",
                   f"serialised = {commitment['serialised']}"]
         out += ["", *block(*lines)]
-    out += ["", "**Coinbase payload, version 5**: the version, the height, two Merkle roots, the distance to the best ChainLock,",
+    out += ["", "**Coinbase payload, version 6** (without the block-size fields of version 5, which this branch does not have): the version, the height, two Merkle roots, the distance to the best ChainLock,",
             "the 96 bytes of a signature of BLS12-381 (zeros when the best ChainLock is not of that curve, and when there is",
             "none), the credit pool balance, the Merkle root of the asset unlocks, and then the scheme of the best ChainLock, its",
             "proof as a byte string and the switch height. The first has no ChainLock; the second has the ChainLock above."]

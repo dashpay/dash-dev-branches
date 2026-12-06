@@ -288,87 +288,38 @@ BOOST_AUTO_TEST_CASE(quorum_types_name_their_curve)
     BOOST_CHECK_EQUAL(llmq::QuorumDataCleanupOffset(llmqs), 58);
 }
 
-BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
+BOOST_AUTO_TEST_CASE(pqai2_and_the_types_go_together)
 {
-    // A chain of 60 blocks, longer than two of regtest's signalling windows
-    std::vector<CBlockIndex> blocks(60);
-    for (size_t i{0}; i < blocks.size(); i++) {
-        blocks[i].nHeight = static_cast<int>(i);
-        blocks[i].pprev = i == 0 ? nullptr : &blocks[i - 1];
-        blocks[i].nTime = 1700000000 + i;
-        blocks[i].nVersion = VERSIONBITS_TOP_BITS;
-        blocks[i].BuildSkip();
-    }
+    // Mainnet has neither the deployment nor the quorum types on the curve
     const auto& defaults{Params().GetConsensus()};
-    const uint32_t bit{VersionBitsCache::Mask(defaults, Consensus::DEPLOYMENT_BLS24)};
-    BOOST_CHECK_EQUAL(bit, uint32_t{1} << 15);
-
-    // As shipped the deployment never starts, on whatever chain
-    {
-        VersionBitsCache cache;
-        BOOST_CHECK_EQUAL(defaults.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
-        for (const CBlockIndex& block : blocks) {
-            BOOST_CHECK(cache.State(&block, defaults, Consensus::DEPLOYMENT_BLS24) == ThresholdState::FAILED);
-        }
-    }
-
-    // With a height it is active for the block at that height and every later one, whatever the
-    // blocks signal. It is never in a state in which a block signals for it.
-    Consensus::Params params{defaults};
-    params.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime = 0;
-    params.vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight = 37;
-    // A devnet looks at no signalling this low: the height holds there too
-    params.MinBIP9WarningHeight = 2018;
-    VersionBitsCache cache;
-    BOOST_CHECK(cache.State(nullptr, params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::DEFINED);
-    for (const CBlockIndex& parent : blocks) {
-        const bool active{parent.nHeight + 1 >= 37};
-        BOOST_CHECK(cache.State(&parent, params, Consensus::DEPLOYMENT_BLS24) ==
-                    (active ? ThresholdState::ACTIVE : ThresholdState::DEFINED));
-        BOOST_CHECK_EQUAL(cache.StateSinceHeight(&parent, params, Consensus::DEPLOYMENT_BLS24), active ? 37 : 0);
-    }
-    params.vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight = 0;
-    VersionBitsCache from_genesis;
-    BOOST_CHECK(from_genesis.State(nullptr, params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::ACTIVE);
-    BOOST_CHECK(from_genesis.State(&blocks[0], params, Consensus::DEPLOYMENT_BLS24) == ThresholdState::ACTIVE);
-
-    // The height brings the quorum types on the curve, by which a payload is read as of the curve. There is no network
-    // with the deployment and without them: the deployment takes no signalling parameters
+    BOOST_CHECK_EQUAL(VersionBitsCache::Mask(defaults, Consensus::DEPLOYMENT_PQAI2), uint32_t{1} << 17);
+    BOOST_CHECK_EQUAL(defaults.vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime, Consensus::BIP9Deployment::NEVER_ACTIVE);
     BOOST_CHECK(!defaults.HasBls24Quorums());
-    CChainParams::RegTestOptions with_height;
-    with_height.bls24.activation_height = 37;
-    const auto regtest{CChainParams::RegTest(with_height)};
+
+    // Regtest and devnets have both. The types that take over a role run DKGs, and a test may leave a role with
+    // BLS12-381. On a devnet the shapes of the other networks are there and have no role
+    CChainParams::RegTestOptions options;
+    const auto regtest{CChainParams::RegTest(options)};
     BOOST_CHECK(regtest->GetConsensus().HasBls24Quorums());
-    BOOST_CHECK_EQUAL(regtest->GetConsensus().vDeployments[Consensus::DEPLOYMENT_BLS24].nFixedActivationHeight, 37);
-    // The types that take over a role run DKGs, and a role may be left with BLS12-381. On a devnet the shapes of the
-    // other networks are there to be given a role by an option, and have none without
     BOOST_CHECK(regtest->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24));
-    with_height.bls24.llmq_platform = "none";
-    const auto without_platform{CChainParams::RegTest(with_height)};
+    options.bls24.llmq_platform = "none";
+    const auto without_platform{CChainParams::RegTest(options)};
     BOOST_CHECK(!without_platform->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24));
     BOOST_CHECK(without_platform->GetConsensus().HasBls24Role(BLS24_TYPE));
     BOOST_CHECK(!without_platform->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_NONE));
     CChainParams::DevNetOptions devnet_options;
     devnet_options.name = "bls24";
-    devnet_options.bls24.activation_height = 37;
     const auto devnet{CChainParams::DevNet(devnet_options)};
+    BOOST_CHECK(devnet->GetConsensus().HasBls24Quorums());
     for (const auto& params : devnet->GetConsensus().llmqs) {
         if (params.bls24 && params.size > 12) BOOST_CHECK(!devnet->GetConsensus().HasBls24Role(params.type));
     }
     BOOST_CHECK(devnet->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_DEVNET_BLS24));
-    devnet_options.bls24.llmq_chainlocks = "llmq_100_67_cl_bls24";
-    devnet_options.bls24.llmq_mnhf = "llmq_100_85_bls24";
-    const auto with_mainnet_shapes{CChainParams::DevNet(devnet_options)};
-    BOOST_CHECK(with_mainnet_shapes->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_100_67_CL_BLS24));
-    BOOST_CHECK(with_mainnet_shapes->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_100_85_BLS24));
-    BOOST_CHECK(!with_mainnet_shapes->GetConsensus().HasBls24Role(Consensus::LLMQType::LLMQ_100_67_BLS24));
-    BOOST_CHECK(with_mainnet_shapes->GetConsensus().ChainLocksType(/*bls24_signing=*/true) == Consensus::LLMQType::LLMQ_100_67_CL_BLS24);
-    BOOST_CHECK(with_mainnet_shapes->GetConsensus().ChainLocksType(/*bls24_signing=*/false) == Consensus::LLMQType::LLMQ_DEVNET);
-    BOOST_CHECK(with_mainnet_shapes->GetConsensus().MnhfType(/*bls24_signing=*/true) == Consensus::LLMQType::LLMQ_100_85_BLS24);
     // The retired names are names of nothing
     for (const char* retired : {"llmq_400_60_bls24", "llmq_400_85_bls24"}) {
-        devnet_options.bls24.llmq_chainlocks = retired;
-        BOOST_CHECK_THROW(CChainParams::DevNet(devnet_options), std::runtime_error);
+        CChainParams::RegTestOptions with_retired;
+        with_retired.bls24.llmq_dip0024_instantsend = retired;
+        BOOST_CHECK_THROW(CChainParams::RegTest(with_retired), std::runtime_error);
     }
 
     // What a block's EHF signals and asset unlocks are signed on follows the type of the role: BLS12-381 until the
@@ -381,21 +332,19 @@ BOOST_AUTO_TEST_CASE(deployment_with_a_fixed_height)
         BOOST_CHECK(!defaults.MnhfOnBls24(signing));
         BOOST_CHECK(!defaults.PlatformOnBls24(signing));
     }
-    CChainParams::RegTestOptions without_mnhf;
-    without_mnhf.bls24.activation_height = 37;
-    without_mnhf.bls24.llmq_mnhf = "none";
-    BOOST_CHECK(!CChainParams::RegTest(without_mnhf)->GetConsensus().MnhfOnBls24(/*bls24_signing=*/true));
-    BOOST_CHECK(CChainParams::RegTest(without_mnhf)->GetConsensus().PlatformOnBls24(/*bls24_signing=*/true));
 
-    for (const bool height : {false, true}) {
-        CChainParams::RegTestOptions signalled;
-        if (height) signalled.bls24.activation_height = 37;
-        signalled.version_bits_parameters[Consensus::DEPLOYMENT_BLS24] = {.start_time = 0,
-                                                                          .timeout = 999999999999,
-                                                                          .min_activation_height = 0};
-        BOOST_CHECK_EXCEPTION(CChainParams::RegTest(signalled), std::runtime_error,
-                              HasReason("The bls24 deployment takes no -vbparams"));
-    }
+    // A test may have it active from a height, with no signal
+    CChainParams::RegTestOptions at_height;
+    at_height.bls24.pqai2_activation_height = 37;
+    BOOST_CHECK_EQUAL(CChainParams::RegTest(at_height)->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].nFixedActivationHeight, 37);
+
+    // A test may keep the deployment from starting, as the test framework does unless a test asks for it: the types
+    // are there and take no role
+    CChainParams::RegTestOptions never;
+    never.version_bits_parameters[Consensus::DEPLOYMENT_PQAI2] = {.start_time = Consensus::BIP9Deployment::NEVER_ACTIVE,
+                                                                 .timeout = Consensus::BIP9Deployment::NO_TIMEOUT,
+                                                                 .min_activation_height = 0};
+    BOOST_CHECK(CChainParams::RegTest(never)->GetConsensus().HasBls24Quorums());
 }
 
 BOOST_AUTO_TEST_CASE(dkg_messages)
@@ -754,7 +703,7 @@ BOOST_AUTO_TEST_CASE(chainlock_message_forms)
     BOOST_CHECK(!Reads<chainlock::ChainLockSig>(bytes));
 }
 
-BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
+BOOST_AUTO_TEST_CASE(coinbase_payload_version_6)
 {
     const uint256 block_hash{InsecureRand256()};
     CCbTx v4;
@@ -768,7 +717,7 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     v4.merkleRootAssetUnlocks = InsecureRand256();
     const auto v4_bytes{RoundTrip(v4, 2 + 4 + 32 + 32 + 1 + SIG_381 + 8 + 32)};
 
-    // Version 5 with a ChainLock of BLS12-381: the fields of version 4, then scheme 0, no proof
+    // Version 6 with a ChainLock of BLS12-381: the fields of version 4, then scheme 0, no proof
     // and the switch height
     const size_t SWITCH{4};
     CCbTx v5{v4};
@@ -811,7 +760,7 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bls24_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, state));
     BOOST_CHECK(CheckCbTx(Read<CCbTx>(v5_bytes), /*pindexPrev=*/nullptr, /*is_v24_active=*/true, state));
 
-    // What version 5 does not read
+    // What version 6 does not read
     std::vector<uint8_t> bad{v5_bls24_bytes};
     bad[v4_bytes.size()] = 2; // a scheme that is not known
     BOOST_CHECK(!Reads<CCbTx>(bad));
@@ -835,7 +784,7 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_5)
     bad.pop_back(); // a switch height that is cut short
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad = v5_bytes;
-    bad.resize(v4_bytes.size() + 2); // version 5 without the switch height
+    bad.resize(v4_bytes.size() + 2); // version 6 without the switch height
     BOOST_CHECK(!Reads<CCbTx>(bad));
     bad.resize(v4_bytes.size()); // and without any of the new fields
     BOOST_CHECK(!Reads<CCbTx>(bad));
@@ -1565,7 +1514,7 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
 //! A node with a chain on which the deployment is active
 struct Bls24ActiveChainSetup : TestChain100Setup {
     Bls24ActiveChainSetup() :
-        TestChain100Setup{ChainType::REGTEST, {"-bls24activationheight=50"}}
+        TestChain100Setup{ChainType::REGTEST, {"-testactivationheight=pqai2@50"}}
     {
     }
 };

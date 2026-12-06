@@ -95,7 +95,7 @@ class CommitmentBudgetTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
-        self.extra_args = [[f"-bls24activationheight={ACTIVATION}"]]
+        self.extra_args = [[f"-testactivationheight=pqai2@{ACTIVATION}"]]
 
     def connect(self, last_byte):
         return self.nodes[0].add_p2p_connection(Announcer(f"127.0.0.{last_byte}"), supports_v2_p2p=False)
@@ -118,7 +118,7 @@ class CommitmentBudgetTest(BitcoinTestFramework):
         assert_equal(flooder.asked_of(junk), PER_TIP)
         assert_equal(honest.asked_of(wanted), 1)
         self.generate(node, ACTIVATION + 5 - node.getblockcount(), sync_fun=self.no_op)
-        assert node.getdeploymentinfo()["deployments"]["bls24"]["active"]
+        assert node.getdeploymentinfo()["deployments"]["pqai2"]["active"]
 
         self.log.info("A peer that announces sixteen at every tip is asked for four of them, and another peer's one at the same tip")
         self.new_tip(flooder, honest)

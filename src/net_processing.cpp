@@ -4601,8 +4601,8 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
     // are what any type is that this node does not know
     const bool unknown_bls24_msg{
         NetMessageNeedsBls24(msg_type) &&
-        !(DeploymentEnabled(m_chainparams.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
-          WITH_LOCK(cs_main, return DeploymentActiveAfter(m_chainman.ActiveChain().Tip(), m_chainman, Consensus::DEPLOYMENT_BLS24)))};
+        !(DeploymentEnabled(m_chainparams.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+          WITH_LOCK(cs_main, return DeploymentActiveAfter(m_chainman.ActiveChain().Tip(), m_chainman, Consensus::DEPLOYMENT_PQAI2)))};
 
     // Stop processing non-block data early in blocks only mode and for block-relay-only peers
     if (!unknown_bls24_msg && RejectIncomingTxs(pfrom) && NetMessageViolatesBlocksOnly(msg_type)) {

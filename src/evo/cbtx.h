@@ -43,10 +43,11 @@ public:
         MERKLE_ROOT_QUORUMS = 2,
         CLSIG_AND_BALANCE = 3,
         MERKLE_ROOT_ASSETUNLOCKS = 4,
-        //! The best ChainLock may be of a scheme other than BLS12-381: a scheme id and the proof of
-        //! such a ChainLock follow the fields of version 4, which keep their places and sizes. The
-        //! height from which the quorums on BLS24-509 sign follows them.
-        CLSIG_SCHEME = 5,
+        //! Version 5 is pqai's: the fields of version 4 and then the block-size state, flat (lane 9; not in
+        //! this tree, and refused here). Version 6, from pqai2, has the fields of version 5 and then these:
+        //! the scheme id and the proof of a best ChainLock of a scheme other than BLS12-381, and the height
+        //! from which the quorums on BLS24-509 sign. The fields before keep their places and sizes.
+        CLSIG_SCHEME = 6,
         UNKNOWN,
     };
 
@@ -87,7 +88,7 @@ public:
                 if (obj.nVersion >= Version::MERKLE_ROOT_ASSETUNLOCKS) {
                     READWRITE(obj.merkleRootAssetUnlocks);
                 }
-                // On a network without BLS24-509 there is no version 5: what follows the fields
+                // On a network without BLS24-509 there is no version 6: what follows the fields
                 // of version 4 is left unread, which fails the payload as it always did
                 if (bls24::Enabled() && obj.nVersion >= Version::CLSIG_SCHEME) {
                     uint8_t scheme{CL_SCHEME_BLS12_381};

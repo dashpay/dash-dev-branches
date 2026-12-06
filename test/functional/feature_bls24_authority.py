@@ -54,7 +54,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
     def set_test_params(self):
         self.set_asset_locks_test_params([
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
-            f"-bls24activationheight={ACTIVATION_HEIGHT}",
+            f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             "-llmqinstantsenddip0024bls24=none",
             # Two of three masternodes register a key
             "-bls24minkeypercent=60",
@@ -121,7 +121,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
 
         old_platform_quorum = self.mine_two_member_quorum("llmq_test_platform", LLMQ_TEST_PLATFORM)
         self.activate_by_name("v24")
-        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
 
         self.log.info("Signed while the keys of BLS12-381 still have the say, and held back")
         fees = self.fund(node_wallet, node, 24)
@@ -289,7 +289,7 @@ class Bls24AuthorityTest(Bls24RolesTest):
 
     def test_registered_before_switch(self, node_wallet, node, evo_a, evo_b, held, fees):
         self.log.info("Before the switch already: a masternode with a key on BLS24-509 is operated with that key alone")
-        assert "signing_height" not in node.getdeploymentinfo()["deployments"]["bls24"]
+        assert "signing_height" not in node.getdeploymentinfo()["deployments"]["pqai2"]
         self.refused(node, held["revoke_a"], "bad-protx-bls24-key-required")
         self.refused(node, held["key_a_by_bls12"], "bad-protx-bls24-auth-key-set")
         # The wallet does not even sign such a transaction

@@ -813,7 +813,7 @@ private:
         DisconnectedBlockTransactions& disconnectpool,
         bool fAddToMempool) EXCLUSIVE_LOCKS_REQUIRED(cs_main, m_mempool->cs);
 
-    /** Removes from the mempool what a rule of the bls24 deployment no longer admits for the
+    /** Removes from the mempool what a rule of pqai2 no longer admits for the
      *  block after `tip`: EHF signals and asset unlocks of the other curve than the one that
      *  signs for their role, and with `operator_txs` the transactions of an operator and about
      *  its keys, checked without their signatures. Those rules change with the chain (the

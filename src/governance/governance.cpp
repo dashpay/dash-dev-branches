@@ -1007,9 +1007,9 @@ bool CGovernanceManager::IsBls24SigningAtTip() const { return m_chainman.Bls24Si
 
 bool CGovernanceManager::IsBls24Active() const
 {
-    if (!DeploymentEnabled(m_chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return false;
+    if (!DeploymentEnabled(m_chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2)) return false;
     const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
-    return tip != nullptr && DeploymentActiveAfter(tip, m_chainman, Consensus::DEPLOYMENT_BLS24);
+    return tip != nullptr && DeploymentActiveAfter(tip, m_chainman, Consensus::DEPLOYMENT_PQAI2);
 }
 
 std::pair<std::vector<uint256>, std::vector<uint256>> CGovernanceManager::FetchGovernanceObjectVotes(

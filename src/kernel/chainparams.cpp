@@ -154,43 +154,13 @@ void CChainParams::AddLLMQ(Consensus::LLMQType llmqType)
     assert(false);
 }
 
-void CChainParams::SetBls24Dormant(int window)
-{
-    auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
-    deployment.bit = 15;
-    deployment.nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
-    deployment.nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
-    deployment.min_activation_height = 0;
-    deployment.nWindowSize = window;
-    deployment.nThresholdStart = window / 5 * 4; // 80% of window size
-    deployment.nThresholdMin = window / 5 * 3;   // 60% of window size
-    deployment.nFalloffCoeff = 5;                // this corresponds to 10 periods
-    // Not through a signal of the masternodes: that signal is a BLS12-381 quorum signature
-    deployment.useEHF = false;
-}
-
 void CChainParams::ApplyBls24Options(const Bls24Options& opts)
 {
-    if (opts.activation_height) {
-        if (*opts.activation_height < 0) throw std::runtime_error("Invalid height for -bls24activationheight.");
-        auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
-        // By height and not by signalling: a devnet considers no signalling in its first 2018 blocks
+    if (opts.pqai2_activation_height) {
+        auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2]};
         deployment.nStartTime = 0;
-        deployment.nFixedActivationHeight = *opts.activation_height;
-        LogPrintf("Setting the bls24 deployment to activate at height %d\n", *opts.activation_height);
-    } else if (opts.signalled) {
-        // From the first block, unless -vbparams gave it a start time
-        auto& deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24]};
-        if (deployment.nStartTime == Consensus::BIP9Deployment::NEVER_ACTIVE) deployment.nStartTime = 0;
-        LogPrintf("Setting the bls24 deployment to be signalled by miners\n");
-    }
-    if (opts.switch_delay) {
-        if (*opts.switch_delay < Consensus::Params::MIN_BLS24_SWITCH_DELAY) {
-            throw std::runtime_error(strprintf("Invalid number of blocks for -bls24switchdelay: at least %d.",
-                                               Consensus::Params::MIN_BLS24_SWITCH_DELAY));
-        }
-        consensus.nBls24SwitchDelay = *opts.switch_delay;
-        LogPrintf("Setting the bls24 switch delay to %d blocks\n", *opts.switch_delay);
+        deployment.nFixedActivationHeight = *opts.pqai2_activation_height;
+        LogPrintf("Setting pqai2 to activate at height %d\n", *opts.pqai2_activation_height);
     }
     if (opts.min_key_percent) {
         if (*opts.min_key_percent < 1 || *opts.min_key_percent > 100) {
@@ -212,10 +182,8 @@ void CChainParams::ApplyBls24Options(const Bls24Options& opts)
         }
         LogPrintf("Setting %s to %s\n", arg, *name);
     };
-    resolve(opts.llmq_chainlocks, consensus.llmqTypeChainLocksBls24, "-llmqchainlocksbls24");
     resolve(opts.llmq_dip0024_instantsend, consensus.llmqTypeDIP0024InstantSendBls24, "-llmqinstantsenddip0024bls24");
     resolve(opts.llmq_platform, consensus.llmqTypePlatformBls24, "-llmqplatformbls24");
-    resolve(opts.llmq_mnhf, consensus.llmqTypeMnhfBls24, "-llmqmnhfbls24");
     for (const std::string& entry : opts.dkg_pose) {
         const size_t colon{entry.rfind(':')};
         int32_t height{0};
@@ -358,7 +326,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
-        SetBls24Dormant(4032);
         consensus.nBls24SwitchDelay = 2304; // 4 days before the first block that may decide the switch
         consensus.nBls24SwitchWindow = 288; // half a day between the decision and the switch
 
@@ -602,7 +569,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
-        SetBls24Dormant(100);
         consensus.nBls24SwitchDelay = 2304;
         consensus.nBls24SwitchWindow = 288;
 
@@ -819,7 +785,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;          // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
-        SetBls24Dormant(120);
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -875,10 +840,8 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET);
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM);
-        // The quorum types on BLS24-509 are types of this network only if it is given the height
-        // at which their deployment activates: without it no node knows them, runs a thread for
-        // them or reads a message of theirs
-        if (opts.bls24.activation_height) {
+        // The quorum types on BLS24-509, which have roles once pqai2 is active and the chain has decided the switch
+        {
             AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_DIP0024_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_DEVNET_PLATFORM_BLS24);
@@ -905,7 +868,6 @@ public:
         UpdateDevnetLLMQMnhf(opts);
         UpdateLLMQDevnetParameters(opts);
         UpdateDevnetPowTargetSpacing(opts);
-        ApplyBls24Options(opts.bls24);
 
         fDefaultConsistencyChecks = false;
         fRequireRoutableExternalIP = true;
@@ -1172,7 +1134,6 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].nFalloffCoeff = 5;                 // this corresponds to 10 periods
         consensus.vDeployments[Consensus::DEPLOYMENT_PQAI2].useEHF = true;
 
-        SetBls24Dormant(24);
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -1272,8 +1233,8 @@ public:
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_V17);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024);
         AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM);
-        // As on a devnet: types of this network only with the height of their deployment
-        if (opts.bls24.activation_height || opts.bls24.signalled) {
+        // As on a devnet
+        {
             AddLLMQ(Consensus::LLMQType::LLMQ_TEST_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_TEST_DIP0024_BLS24);
             AddLLMQ(Consensus::LLMQType::LLMQ_TEST_PLATFORM_BLS24);
@@ -1364,10 +1325,6 @@ private:
         }
 
         for (const auto& [deployment_pos, version_bits_params] : opts.version_bits_parameters) {
-            if (deployment_pos == Consensus::DEPLOYMENT_BLS24 && (!opts.bls24.signalled || opts.bls24.activation_height)) {
-                throw std::runtime_error("The bls24 deployment takes no -vbparams: it is set with -bls24activationheight, "
-                                         "which gives the network its quorum types on BLS24-509.");
-            }
             consensus.vDeployments[deployment_pos].nStartTime = version_bits_params.start_time;
             consensus.vDeployments[deployment_pos].nTimeout = version_bits_params.timeout;
             consensus.vDeployments[deployment_pos].min_activation_height = version_bits_params.min_activation_height;
@@ -1466,36 +1423,22 @@ private:
     }
 };
 
-//! A network has the bls24 deployment and quorum types on BLS24-509 together or has neither: what is read as of the
-//! curve follows the types, and what the rules ask for follows the deployment.
-static std::unique_ptr<const CChainParams> WithBls24Checked(std::unique_ptr<const CChainParams> params)
-{
-    const auto& consensus{params->GetConsensus()};
-    const bool deployment{consensus.vDeployments[Consensus::DEPLOYMENT_BLS24].nStartTime !=
-                          Consensus::BIP9Deployment::NEVER_ACTIVE};
-    if (deployment != consensus.HasBls24Quorums()) {
-        throw std::runtime_error("The bls24 deployment and the quorum types on BLS24-509 are set together, with "
-                                 "-bls24activationheight.");
-    }
-    return params;
-}
-
 std::unique_ptr<const CChainParams> CChainParams::RegTest(const RegTestOptions& options)
 {
-    return WithBls24Checked(std::make_unique<const CRegTestParams>(options));
+    return std::make_unique<const CRegTestParams>(options);
 }
 
 std::unique_ptr<const CChainParams> CChainParams::DevNet(const DevNetOptions& options)
 {
-    return WithBls24Checked(std::make_unique<const CDevNetParams>(options));
+    return std::make_unique<const CDevNetParams>(options);
 }
 
 std::unique_ptr<const CChainParams> CChainParams::Main()
 {
-    return WithBls24Checked(std::make_unique<const CMainParams>());
+    return std::make_unique<const CMainParams>();
 }
 
 std::unique_ptr<const CChainParams> CChainParams::TestNet()
 {
-    return WithBls24Checked(std::make_unique<const CTestNetParams>());
+    return std::make_unique<const CTestNetParams>();
 }

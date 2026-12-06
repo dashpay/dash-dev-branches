@@ -67,7 +67,7 @@ class Bls24CheckpointTest(Bls24QuorumsTest):
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
         self.test_before_activation()
-        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
         self.test_key_registration()
         self.test_dkg_on_bls24()
         self.test_chainlocks_before_switch()

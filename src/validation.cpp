@@ -884,9 +884,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
     }
 
     if (!ContextualCheckTransaction(tx, state, chainparams.GetConsensus(), m_active_chainstate.m_chain.Tip(),
-                                    DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
+                                    DeploymentEnabled(chainparams.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
                                         DeploymentActiveAfter(m_active_chainstate.m_chain.Tip(), m_active_chainstate.m_chainman,
-                                                              Consensus::DEPLOYMENT_BLS24))) {
+                                                              Consensus::DEPLOYMENT_PQAI2))) {
         LogError("%s: ContextualCheckTransaction: %s, %s\n", __func__, hash.ToString(), state.ToString());
         return false;
     }
@@ -4806,8 +4806,14 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // Check that all transactions are finalized and not over-sized
     // Also count sigops
     unsigned int nSigOps = 0;
-    const bool bls24_active{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
-                            DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_BLS24)};
+    // pqai2 is an EHF deployment, whose state is read from the parent's signal record: only for a block that has
+    // the one transaction type it admits, as develop reads no such state here (the record is read where an error
+    // to read it is dealt with, in ConnectBlock)
+    const bool bls24_active{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+                            std::ranges::any_of(block.vtx, [](const CTransactionRef& tx) {
+                                return tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_BLS24_KEY;
+                            }) &&
+                            DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI2)};
     for (const auto& tx : block.vtx) {
         if (!IsFinalTx(*tx, nHeight, nLockTimeCutoff)) {
             return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-nonfinal", "non-final transaction");
@@ -6607,14 +6613,6 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
         return false;
     }
 
-    // A snapshot carries neither the decision of the switch to BLS24-509 nor what the blocks around it are judged by
-    if (DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
-        WITH_LOCK(::cs_main, return DeploymentActiveAfter(snapshot_start_block, *this, Consensus::DEPLOYMENT_BLS24))) {
-        LogPrintf("[snapshot] the bls24 deployment is active at the base of the snapshot (%d) - refusing to load snapshot\n",
-                  base_height);
-        return false;
-    }
-
     COutPoint outpoint;
     Coin coin;
     const uint64_t coins_count = metadata.m_coins_count;
@@ -6814,6 +6812,19 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
             LogPrintf("[snapshot] the evo section cannot be checked against the chain: %s\n", e.what());
             return false;
         }
+    }
+    // A snapshot carries neither the decision of the switch to BLS24-509 nor what the blocks around it are judged by.
+    // pqai2 is an EHF deployment: its state at the base is read from the signal record the section seeded.
+    try {
+        if (DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+            WITH_LOCK(::cs_main, return DeploymentActiveAfter(snapshot_start_block, *this, Consensus::DEPLOYMENT_PQAI2))) {
+            LogPrintf("[snapshot] pqai2 is active at the base of the snapshot (%d) - refusing to load snapshot\n",
+                      base_height);
+            return false;
+        }
+    } catch (const evo::LocalStateError& e) {
+        LogPrintf("[snapshot] the state of pqai2 at the base cannot be read: %s\n", e.what());
+        return false;
     }
     // Before activation, compute from the seeded state alone every quorum the
     // snapshot chainstate may need at or right after the base.
@@ -7189,8 +7200,8 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
     const bool fHaveDIP0024Quorums{
         optHaveDIP0024Quorums.value_or(pindexPrev->nHeight >= GetConsensus().DIP0024QuorumsHeight)};
 
-    const bool bls24_enabled{DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
-                             DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_BLS24)};
+    const bool bls24_enabled{DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+                             DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_PQAI2)};
     if (Consensus::IsBls24LLMQ(llmqType)) {
         // The quorums on BLS24-509 that take over a role run their DKGs from the activation of the
         // deployment on, a rotating type under the condition of the rotating types of BLS12-381.
@@ -7256,7 +7267,7 @@ bool ChainstateManager::IsBls24SigningActiveAtHeight(const CBlockIndex* known, i
 
 int ChainstateManager::Bls24SwitchHeight(const CBlockIndex* known) const
 {
-    if (known == nullptr || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24)) return 0;
+    if (known == nullptr || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2)) return 0;
     return m_bls24_decisions.SwitchHeight(*known);
 }
 
@@ -7300,7 +7311,7 @@ bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlo
 {
     const auto& consensus{GetConsensus()};
     // Only the block that decides is looked at: it is at a decision height
-    if (!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_BLS24) || index.nHeight % consensus.nBls24SwitchWindow != 0 ||
+    if (!DeploymentEnabled(consensus, Consensus::DEPLOYMENT_PQAI2) || index.nHeight % consensus.nBls24SwitchWindow != 0 ||
         block.vtx.empty() || block.vtx[0]->nType != TRANSACTION_COINBASE) {
         return true;
     }
@@ -7315,7 +7326,7 @@ bool ChainstateManager::RecordBls24Decision(const CBlockIndex& index, const CBlo
 bool ChainstateManager::LoadBls24Decisions()
 {
     AssertLockHeld(::cs_main);
-    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || m_blockman.m_block_tree_db == nullptr) return true;
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) || m_blockman.m_block_tree_db == nullptr) return true;
     const std::unique_ptr<CDBIterator> it{m_blockman.m_block_tree_db->NewIterator()};
     for (it->Seek(std::make_pair(DB_BLS24_DECISION, uint256{})); it->Valid(); it->Next()) {
         std::pair<std::string, uint256> key;
@@ -7339,7 +7350,7 @@ bool ChainstateManager::CheckBls24Decisions(const Chainstate& chainstate, biling
 {
     AssertLockHeld(::cs_main);
     const CBlockIndex* tip{chainstate.m_chain.Tip()};
-    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_BLS24) || tip == nullptr) return true;
+    if (!DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) || tip == nullptr) return true;
     CBlock block;
     // Without the block of the tip there is nothing to compare with
     if (!(tip->nStatus & BLOCK_HAVE_DATA) || !m_blockman.ReadBlockFromDisk(block, *tip) || block.vtx.empty()) return true;
@@ -7458,8 +7469,8 @@ bool IsBIP30Unspendable(const CBlockIndex& block_index)
 
 SpecialTxRules GetSpecialTxRules(const CBlockIndex* pindexPrev, const ChainstateManager& chainman)
 {
-    const bool bls24_enabled{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
-                             DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_BLS24)};
+    const bool bls24_enabled{DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+                             DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI2)};
     return SpecialTxRules{
         .v24 = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_V24),
         .evo_shares = DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_EVO_SHARES),

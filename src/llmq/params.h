@@ -61,7 +61,7 @@ enum class LLMQType : uint8_t {
     //                 145 is kept for a type of 200 members with a threshold of 170, should that shape be
     //                 chosen for EHF signals in place of 144
     // The types 110 to 119 and 142 have the shape of the BLS12-381 type they are named after. 143 and 144 are
-    // shapes of their own. Each takes over a role once the bls24 deployment has switched signing.
+    // shapes of their own. Each takes over a role once pqai2 has switched signing.
     LLMQ_TEST_BLS24 = 110,            // as LLMQ_TEST
     LLMQ_TEST_DIP0024_BLS24 = 112,    // as LLMQ_TEST_DIP0024
     LLMQ_TEST_PLATFORM_BLS24 = 113,   // as LLMQ_TEST_PLATFORM
@@ -831,7 +831,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
 
     /**
      * ChainLocks on BLS24-509: a type of its own, not the shape of LLMQ_400_60 nor Platform's type of this size.
-     * Used on mainnet, from the block at which the bls24 deployment switches signing.
+     * Used on mainnet, from the block at which pqai2 switches signing.
      */
     LLMQParams{
         .type = LLMQType::LLMQ_100_67_CL_BLS24,
@@ -866,7 +866,7 @@ static constexpr std::array<LLMQParams, 26> available_llmqs = {
 
     /**
      * EHF signals on BLS24-509: a type of its own, in the place of LLMQ_400_85.
-     * Used on mainnet, from the block at which the bls24 deployment switches signing.
+     * Used on mainnet, from the block at which pqai2 switches signing.
      */
     LLMQParams{
         .type = LLMQType::LLMQ_100_85_BLS24,

@@ -704,8 +704,8 @@ std::vector<Consensus::LLMQType> GetEnabledQuorumTypes(const ChainstateManager& 
 
 Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* pindexPrev)
 {
-    if (pindexPrev == nullptr || !DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) ||
-        !DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_BLS24)) {
+    if (pindexPrev == nullptr || !DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) ||
+        !DeploymentActiveAfter(pindexPrev, chainman, Consensus::DEPLOYMENT_PQAI2)) {
         return {};
     }
     return {.enabled = true, .signing = chainman.IsBls24SigningActive(pindexPrev)};
@@ -714,7 +714,7 @@ Bls24State GetBls24State(const ChainstateManager& chainman, const CBlockIndex* p
 int GetBls24ActiveSince(const ChainstateManager& chainman, const CBlockIndex* pindexPrev)
 {
     return chainman.VersionBitsCacheFor(pindexPrev).StateSinceHeight(pindexPrev, chainman.GetConsensus(),
-                                                                     Consensus::DEPLOYMENT_BLS24);
+                                                                     Consensus::DEPLOYMENT_PQAI2);
 }
 
 bool CanSwitchPlatformToBls24(const ChainstateManager& chainman, const CBlockIndex* pindexPrev)

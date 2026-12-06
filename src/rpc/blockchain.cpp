@@ -259,7 +259,7 @@ static RPCHelpMan getbestchainlock()
                 {RPCResult::Type::STR_HEX, "blockhash", "The block hash hex-encoded"},
                 {RPCResult::Type::NUM, "height", "The block height or index"},
                 {RPCResult::Type::STR_HEX, "signature", "The ChainLock's BLS signature"},
-                {RPCResult::Type::NUM, "scheme", /*optional=*/true, "What signed the ChainLock: 0 for a quorum on BLS12-381 (a 96-byte signature), 1 for a quorum on BLS24-509 (a 64-byte signature). Only with the bls24 deployment active"},
+                {RPCResult::Type::NUM, "scheme", /*optional=*/true, "What signed the ChainLock: 0 for a quorum on BLS12-381 (a 96-byte signature), 1 for a quorum on BLS24-509 (a 64-byte signature). Only with pqai2 active"},
                 {RPCResult::Type::BOOL, "known_block", "True if the block is known by our node"},
                 {RPCResult::Type::STR_HEX, "hex", "The serialized, hex-encoded data for best ChainLock"},
             }},
@@ -283,11 +283,11 @@ static RPCHelpMan getbestchainlock()
     result.pushKV("height", clsig.getHeight());
     result.pushKV("signature", clsig.getSig().ToString());
     {
-        // Named once there can be more than one: with the bls24 deployment active
+        // Named once there can be more than one: with pqai2 active
         const ChainstateManager& chainman = EnsureChainman(node);
         LOCK(cs_main);
-        if (DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_BLS24) &&
-            DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_BLS24)) {
+        if (DeploymentEnabled(chainman.GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
+            DeploymentActiveAfter(chainman.ActiveChain().Tip(), chainman, Consensus::DEPLOYMENT_PQAI2)) {
             result.pushKV("scheme", clsig.GetScheme());
         }
     }
@@ -1563,7 +1563,7 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
         rv.pushKV("height", chainman.m_versionbitscache.StateSinceHeight(blockindex, chainman.GetConsensus(), id));
     }
     rv.pushKV("active", ThresholdState::ACTIVE == next_state);
-    if (id == Consensus::DEPLOYMENT_BLS24 && ThresholdState::ACTIVE == next_state) {
+    if (id == Consensus::DEPLOYMENT_PQAI2 && ThresholdState::ACTIVE == next_state) {
         if (const int switch_height{chainman.Bls24SwitchHeight(blockindex)}; switch_height != 0) {
             rv.pushKV("signing_height", switch_height);
         }
@@ -1574,7 +1574,7 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
             // Below the base of a snapshot there is no masternode list to count from
         }
     }
-    if (id == Consensus::DEPLOYMENT_BLS24 && chainman.GetConsensus().HasBls24Quorums()) {
+    if (id == Consensus::DEPLOYMENT_PQAI2 && chainman.GetConsensus().HasBls24Quorums()) {
         UniValue dkg_pose(UniValue::VOBJ);
         for (const auto& llmq : chainman.GetConsensus().llmqs) {
             if (llmq.bls24) dkg_pose.pushKV(std::string{llmq.name}, chainman.GetConsensus().Bls24DkgPoSeHeight(llmq));
@@ -1785,7 +1785,6 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const CMNHFManager::Signa
                              Consensus::DEPLOYMENT_RELAY_FEE,
                              Consensus::DEPLOYMENT_PQAI,
                              Consensus::DEPLOYMENT_PQAI2,
-                             Consensus::DEPLOYMENT_BLS24,
                              Consensus::DEPLOYMENT_TESTDUMMY }) {
         SoftForkDescPushBack(blockindex, ehf_signals, softforks, chainman, ehf_deploy);
     }

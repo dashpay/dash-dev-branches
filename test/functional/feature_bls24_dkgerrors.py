@@ -39,8 +39,7 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
     def set_test_params(self):
         args = [
             f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
-            f"-bls24activationheight={ACTIVATION_HEIGHT}",
-            f"-bls24switchdelay={SWITCH_DELAY}",
+            f"-testactivationheight=pqai2@{ACTIVATION_HEIGHT}",
             "-llmqplatformbls24=none",
             # A member that sends a message which the others refuse outright (a complaint that names too many) is
             # scored 100 by each of them and disconnected. Every quorum type runs its DKG in the same blocks, so
@@ -74,7 +73,7 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         predictor = self.mninfo[1].get_node(self)
 
         def decided():
-            return node.getdeploymentinfo()["deployments"]["bls24"].get("signing_height")
+            return node.getdeploymentinfo()["deployments"]["pqai2"].get("signing_height")
         # A member of the next quorum on BLS24-509 that is in none of the type on BLS12-381 whose DKG runs beside
         # it, and in as few of the others as can be: two commitments of that curve ban by themselves, as on develop
         for _ in range(5):
@@ -216,17 +215,17 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         node.sporkupdate("SPORK_2_INSTANTSEND_ENABLED", 0)
         self.wait_for_sporks_same()
         self.test_before_activation()
-        self.activate_by_name("bls24", expected_activation_height=ACTIVATION_HEIGHT)
+        self.activate_by_name("pqai2", expected_activation_height=ACTIVATION_HEIGHT)
         self.test_key_registration()
         # The default of the regtest types: on from the first block, which is from the switch
-        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], 0)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], 0)
         self.test_dkg_on_bls24()
         self.test_fault_before_switch()
         # To the switch: a cycle of the rotating type beside the quorums of the type that locks the chain
         self.mine_cycle_quorum(llmq_type_name="llmq_test_dip0024_bls24", llmq_type=LLMQ_TEST_DIP0024_BLS24)
 
         def switch_height():
-            return node.getdeploymentinfo()["deployments"]["bls24"].get("signing_height")
+            return node.getdeploymentinfo()["deployments"]["pqai2"].get("signing_height")
         while switch_height() is None or node.getblockcount() < switch_height():
             self.bump_mocktime(1)
             self.generate(node, 1, sync_fun=self.sync_blocks)
@@ -299,8 +298,8 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         self.add_dynamically_node(self.extra_args[0] + ["-bls24dkgpose=llmq_test_bls24:-1"])
         self.start_node(index)
         other = self.nodes[index]
-        assert_equal(other.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], -1)
-        assert_equal(node.getdeploymentinfo()["deployments"]["bls24"]["dkg_pose"]["llmq_test_bls24"], 0)
+        assert_equal(other.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], -1)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], 0)
         with other.assert_debug_log(["bad-cbtx-mnmerkleroot"], timeout=240):
             self.connect_nodes(index, 0)
             self.wait_until(lambda: other.getblockcount() == ban_height - 1, timeout=240)
