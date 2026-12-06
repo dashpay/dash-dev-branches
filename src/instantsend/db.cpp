@@ -74,17 +74,29 @@ void CInstantSendDb::WriteOwnInputVote(const COutPoint& outpoint, const OwnInput
 {
     LOCK(cs_db);
     CDBBatch batch(*db);
-    batch.Write(std::make_tuple(DB_OWN_INPUT_VOTE, outpoint), vote);
-    batch.Write(std::make_tuple(DB_OWN_INPUT_VOTE_BY_TIME, htobe32_internal(static_cast<uint32_t>(vote.time)), outpoint), uint8_t{1});
+    batch.Write(std::make_tuple(DB_OWN_INPUT_VOTE, outpoint, vote.epoch), vote);
+    batch.Write(std::make_tuple(DB_OWN_INPUT_VOTE_BY_TIME, htobe32_internal(static_cast<uint32_t>(vote.time)), outpoint, vote.epoch), uint8_t{1});
     db->WriteBatch(batch);
 }
 
-std::optional<OwnInputVote> CInstantSendDb::GetOwnInputVote(const COutPoint& outpoint) const
+void CInstantSendDb::EraseOwnInputVote(const COutPoint& outpoint, uint32_t epoch)
 {
     LOCK(cs_db);
-    OwnInputVote vote;
-    if (!db->Read(std::make_tuple(DB_OWN_INPUT_VOTE, outpoint), vote)) return std::nullopt;
-    return vote;
+    // (its time key goes with the cleanup, which finds no vote to remove)
+    db->Erase(std::make_tuple(DB_OWN_INPUT_VOTE, outpoint, epoch));
+}
+
+std::vector<OwnInputVote> CInstantSendDb::GetOwnInputVotes(const COutPoint& outpoint) const
+{
+    LOCK(cs_db);
+    std::vector<OwnInputVote> votes;
+    auto it = std::unique_ptr<CDBIterator>(db->NewIterator());
+    for (it->Seek(std::make_tuple(std::string{DB_OWN_INPUT_VOTE}, outpoint, uint32_t{0})); it->Valid(); it->Next()) {
+        std::pair<std::string, COutPoint> head;
+        if (!it->GetKey(head) || head.first != DB_OWN_INPUT_VOTE || head.second != outpoint) break;
+        if (OwnInputVote vote; it->GetValue(vote)) votes.push_back(vote);
+    }
+    return votes;
 }
 
 void CInstantSendDb::CleanupOwnInputVotes(int64_t before)
@@ -92,19 +104,19 @@ void CInstantSendDb::CleanupOwnInputVotes(int64_t before)
     LOCK(cs_db);
     auto it = std::unique_ptr<CDBIterator>(db->NewIterator());
     CDBBatch batch(*db);
-    for (it->Seek(std::make_tuple(std::string{DB_OWN_INPUT_VOTE_BY_TIME}, uint32_t{0}, COutPoint{})); it->Valid(); it->Next()) {
-        // (the prefix and the time first: the keys that follow these are shorter)
+    size_t erased{0};
+    for (it->Seek(std::make_tuple(std::string{DB_OWN_INPUT_VOTE_BY_TIME}, uint32_t{0}, COutPoint{}, uint32_t{0})); it->Valid(); it->Next()) {
         std::pair<std::string, uint32_t> head;
         if (!it->GetKey(head) || head.first != DB_OWN_INPUT_VOTE_BY_TIME || be32toh_internal(head.second) >= before) break;
-        std::tuple<std::string, uint32_t, COutPoint> key;
+        std::tuple<std::string, uint32_t, COutPoint, uint32_t> key;
         if (!it->GetKey(key)) break;
         batch.Erase(key);
-        // (a later vote on the input keeps its entry)
-        OwnInputVote vote;
-        const auto entry{std::make_tuple(DB_OWN_INPUT_VOTE, std::get<2>(key))};
-        if (db->Read(entry, vote) && static_cast<uint32_t>(vote.time) == be32toh_internal(head.second)) batch.Erase(entry);
+        ++erased;
+        // (a later vote on the input in that epoch keeps its entry)
+        const auto entry{std::make_tuple(DB_OWN_INPUT_VOTE, std::get<2>(key), std::get<3>(key))};
+        if (OwnInputVote vote; db->Read(entry, vote) && static_cast<uint32_t>(vote.time) == be32toh_internal(head.second)) batch.Erase(entry);
     }
-    db->WriteBatch(batch);
+    if (erased > 0) db->WriteBatch(batch);
 }
 
 void CInstantSendDb::Upgrade(const util::DbWrapperParams& db_params)

@@ -110,12 +110,14 @@ public:
     void SetEpochs(bool epochs) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
 
     /**
-     * This masternode's last vote on an input, by the input alone, whatever its epoch: one read
-     * tells whether it voted on the input for another transaction in an epoch whose votes count.
-     * Kept as long as the votes are (CleanupOwnInputVotes).
+     * This masternode's votes on an input, one per epoch it voted in, found by the input alone:
+     * whether it voted on the input for another transaction in an epoch whose votes count takes as
+     * many reads as epochs it voted in, however many count. Kept as long as the votes are
+     * (CleanupOwnInputVotes).
      */
     void WriteOwnInputVote(const COutPoint& outpoint, const OwnInputVote& vote) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
-    std::optional<OwnInputVote> GetOwnInputVote(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    void EraseOwnInputVote(const COutPoint& outpoint, uint32_t epoch) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    std::vector<OwnInputVote> GetOwnInputVotes(const COutPoint& outpoint) const EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
     /** Removes the votes cast before `before` (seconds) */
     void CleanupOwnInputVotes(int64_t before) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
 
