@@ -32,6 +32,7 @@ from decimal import Decimal
 
 from test_framework.asset_locks import AssetLocksMixin
 from test_framework.blocktools import TIME_GENESIS_BLOCK
+from test_framework.descriptors import descsum_create
 from test_framework.key import ECKey
 from test_framework.messages import COIN, COutPoint, CTransaction, CTxIn, CTxOut
 from test_framework.script import CScript, LegacySignatureHash, OP_0, OP_1, OP_CHECKMULTISIG, OP_TRUE, SIGHASH_ALL
@@ -322,7 +323,7 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
     def collateral_exemption(self):
         node = self.nodes[0]
         mn = self.collateral_mn
-        withdrawal, elsewhere = node.getnewaddress(), node.getnewaddress()
+        withdrawal, elsewhere = node.pqgetnewaddress(), node.getnewaddress()
         # (the fee comes from a coin of no more than 100 DASH, which the freeze does not apply to)
         fee_coin = next(u for u in node.listunspent() if 1 < u["amount"] <= 100 and u["spendable"])
         node.lockunspent(False, [{"txid": fee_coin["txid"], "vout": fee_coin["vout"]}])
@@ -351,7 +352,18 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
 
         self.log.info("From then on it goes to that address, and only there, on its ECDSA signature")
         assert_equal(verdict(pay(elsewhere)), "bad-collateral-withdrawal-address")
-        withdrawal_tx = pay(withdrawal)
+        assert_equal(verdict(pay(withdrawal)), "allowed")
+
+        self.log.info("A wallet that holds the collateral's key spends it so where it is chosen, and in no other way")
+        assert all(r["success"] for r in node.importdescriptors([{"desc": descsum_create(f"pkh({mn.collateral_wif})"), "timestamp": 0}]))
+        collateral = {"txid": mn.collateral_txid, "vout": mn.collateral_vout}
+        # (the wallet keeps a masternode collateral out of every payment that does not choose it)
+        assert collateral in node.listlockunspent()
+        chosen = {"inputs": [collateral], "add_inputs": True, "add_to_wallet": False}
+        for outputs in ({node.pqgetnewaddress(): 1000}, {withdrawal: 500, node.pqgetnewaddress(): 500}):
+            assert_raises_rpc_error(None, "goes to its withdrawal address only", node.send, outputs=outputs, options=chosen)
+        assert_raises_rpc_error(None, "goes to its withdrawal address only", node.sendall, [node.pqgetnewaddress()], options={"inputs": [collateral], "add_to_wallet": False})
+        withdrawal_tx = node.send(outputs={withdrawal: 1000}, options=chosen)["hex"]
         assert_equal(verdict(withdrawal_tx), "allowed")
         withdrawal_txid = node.sendrawtransaction(withdrawal_tx)
 

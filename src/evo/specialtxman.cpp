@@ -385,6 +385,13 @@ std::function<bool(const COutPoint&)> CSpecialTxProcessor::EcdsaFreezeExemptFilt
     return {};
 }
 
+// cppcheck-suppress functionStatic
+std::optional<CScript> CSpecialTxProcessor::EcdsaFreezeWithdrawalScript(gsl::not_null<const CBlockIndex*> pindexPrev,
+                                                                        const COutPoint& outpoint) const
+{
+    return std::nullopt;
+}
+
 static void HandleQuorumCommitment(const llmq::CFinalCommitment& qc, const std::vector<CDeterministicMNCPtr>& members,
                                    bool debugLogs, CDeterministicMNList& mnList)
 {

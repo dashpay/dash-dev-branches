@@ -22,6 +22,7 @@
 #include <masternode/meta.h>
 #include <node/context.h>
 #include <node/transaction.h>
+#include <pqsig/rules.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
 #include <rpc/util.h>
@@ -2275,6 +2276,10 @@ static RPCHelpMan protx_shared_register_prepare_wrapper(const MnType mn_type)
     }
     if (!evo::provider::GetCapabilities(node).extended_addresses) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "shared masternode registration requires provider transaction version 3");
+    }
+    // Its share owners join by ECDSA signatures, and so would sign its dissolution, which the freeze refuses
+    if (pqsig::IsFreezeLockedInAtTip()) {
+        throw JSONRPCError(RPC_INVALID_REQUEST, "The ECDSA freeze is locked in: a shared masternode registered now could not be dissolved once it is active");
     }
 
     typed_request.shares = ParseShares(request.params[1], "shares");

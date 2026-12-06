@@ -24,6 +24,7 @@ MN_PAYOUT_HEIGHT = 460
 # The freeze starts once the clock is moved past its start time, and is active from its height
 FREEZE_START = TIME_GENESIS_BLOCK + 199 * 156 + 10_000_000
 FREEZE_HEIGHT = 600
+V24_HEIGHT = 480
 PQ_BIT = 1 << 17
 
 
@@ -39,8 +40,8 @@ class PQProviderTxsTest(BitcoinTestFramework):
             f"-vbparams=ecdsa_freeze:{FREEZE_START}:9999999999:{FREEZE_HEIGHT}:{WINDOW}:8:8:5:0",
             f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}",
             "-pqmnpayoutswithfreeze=0",
-            # (shared masternodes come with v24, which miners activate here after the freeze)
-            f"-vbparams=v24:0:999999999999:{FREEZE_HEIGHT + 10}:10:8:6:5:0",
+            # (shared masternodes come with v24, which miners activate here once the payouts are checked)
+            f"-vbparams=v24:0:999999999999:{V24_HEIGHT}:10:8:6:5:0",
         ]
         self.extra_args = [self.pq_args, self.pq_args]
 
@@ -175,6 +176,24 @@ class PQProviderTxsTest(BitcoinTestFramework):
                    for masternode in block["masternodes"] for payee in masternode["payees"]]
         assert any("pqAddress" in payee and payee["address"] == "" for payee in winners), winners
 
+        self.log.info("A shared registration made before the lock-in")
+        assert_greater_than(V24_HEIGHT, node.getblockcount())
+        self.generate(node, V24_HEIGHT - node.getblockcount())
+        assert_equal(node.getdeploymentinfo()["deployments"]["v24"]["active"], True)
+        shared_funds = node.pqgetnewaddress()
+        node.sendtoaddress(shared_funds, 1010)
+        self.generate(node, 1)
+        shared_coin = next(u for u in node.listunspent(1, 9999999, [shared_funds]))
+        node.lockunspent(False, [{"txid": shared_coin["txid"], "vout": shared_coin["vout"]}])
+        funding = node.createrawtransaction([{"txid": shared_coin["txid"], "vout": shared_coin["vout"]}], {node.pqgetnewaddress(): Decimal("9.99")})
+        shares = [{"amount": 600 * COIN, "refundAddress": node.getnewaddress(), "ownerAddress": node.getnewaddress()},
+                  {"amount": 400 * COIN, "refundAddress": node.getnewaddress(), "ownerAddress": node.getnewaddress()}]
+        shared_args = [shares, "127.0.0.1:20006", node.bls("generate")["public"], node.getnewaddress(), 0, 10, 50 * COIN]
+        prepared = node.protx("shared_register_prepare", funding, *shared_args)
+        combined = node.protx("shared_combine", prepared["tx"], node.protx("shared_sign", prepared["tx"])["signatures"])
+        shared_registration = node.signrawtransactionwithwallet(combined)
+        assert_equal(shared_registration["complete"], True)
+
         self.log.info("The freeze is locked in: a masternode owner can still act with an ECDSA key")
         pq_funds = node.pqgetnewaddress()
         node.sendtoaddress(pq_funds, 5000)
@@ -193,11 +212,14 @@ class PQProviderTxsTest(BitcoinTestFramework):
         info = node.getpqinfo()
         assert_equal(info["ecdsa_freeze"]["locked_in"], True)
         assert_equal(info["ecdsa_freeze"]["active"], False)
+        # A shared masternode registered from now on could not be dissolved once the freeze is active
+        assert_raises_rpc_error(-32600, "The ECDSA freeze is locked in", node.protx, "shared_register_prepare", funding, *shared_args)
         assert_equal(other_node.getpqinfo(), info)
         third_payout = node.pqgetnewaddress()
         node.protx("update_registrar", pq_mn, "", "", third_payout, self.funded_address(1))
         self.generate(node, 1)
-        assert_equal(node.protx("info", pq_mn)["state"]["pqPayoutAddress"], third_payout)
+        # (an update under v24 lists the payouts)
+        assert_equal(node.protx("info", pq_mn)["state"]["payouts"], [{"pqAddress": third_payout, "script": node.getaddressinfo(third_payout)["scriptPubKey"], "reward": 10000}])
         operator_fees = node.pqgetnewaddress()
         node.sendtoaddress(operator_fees, 10)
         self.generate(node, FREEZE_HEIGHT - 2 - node.getblockcount())
@@ -227,20 +249,6 @@ class PQProviderTxsTest(BitcoinTestFramework):
         assert_equal(node.protx("info", pq_mn)["state"]["addresses"]["core_p2p"], ["127.0.0.1:20002"])
 
         self.log.info("So is a shared registration, whose owners join by ECDSA signatures and alone could dissolve it")
-        while not node.getdeploymentinfo()["deployments"]["v24"]["active"]:
-            self.generate(node, 1)
-        shared_funds = node.pqgetnewaddress()
-        node.sendtoaddress(shared_funds, 1010)
-        self.generate(node, 1)
-        shared_coin = next(u for u in node.listunspent(1, 9999999, [shared_funds]))
-        funding = node.createrawtransaction([{"txid": shared_coin["txid"], "vout": shared_coin["vout"]}], {node.pqgetnewaddress(): Decimal("9.99")})
-        shares = [{"amount": 600 * COIN, "refundAddress": node.getnewaddress(), "ownerAddress": node.getnewaddress()},
-                  {"amount": 400 * COIN, "refundAddress": node.getnewaddress(), "ownerAddress": node.getnewaddress()}]
-        prepared = node.protx("shared_register_prepare", funding, shares, "127.0.0.1:20006", node.bls("generate")["public"],
-                              node.getnewaddress(), 0, 10, 50 * COIN)
-        combined = node.protx("shared_combine", prepared["tx"], node.protx("shared_sign", prepared["tx"])["signatures"])
-        shared_registration = node.signrawtransactionwithwallet(combined)
-        assert_equal(shared_registration["complete"], True)
         assert_raises_rpc_error(-26, "bad-protx-ecdsa-retired", node.sendrawtransaction, shared_registration["hex"])
 
         self.log.info("A registration that brings its collateral still works, and a collateral can be taken back")

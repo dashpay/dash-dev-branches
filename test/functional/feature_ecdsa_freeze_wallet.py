@@ -237,6 +237,10 @@ class EcdsaFreezeWalletTest(BitcoinTestFramework):
         assert any(utxo["amount"] > 100 for utxo in coins)
         assert all(utxo["spendable"] == (utxo["amount"] <= 100) for utxo in coins)
         assert all(utxo["spendable"] == (utxo["amount"] <= 100 or utxo["scriptPubKey"].startswith("5220")) for utxo in node.listunspent())
+        # nor takes one that is chosen by hand
+        frozen_coin = next(utxo for utxo in coins if utxo["amount"] > 100)
+        assert_raises_rpc_error(None, "is frozen", legacy_node.send, outputs={addresses["shrincs"]: 1},
+                                options={"inputs": [{"txid": frozen_coin["txid"], "vout": frozen_coin["vout"]}], "add_to_wallet": False})
         assert_equal(node.pqgetwalletinfo()["freeze_active"], True)
 
         self.log.info("Post-quantum, hybrid and small spends go on, and blocks are found")
