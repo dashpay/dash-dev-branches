@@ -1574,7 +1574,7 @@ static void SoftForkDescPushBack(const CBlockIndex* blockindex, const AbstractEH
             // Below the base of a snapshot there is no masternode list to count from
         }
     }
-    if (id == Consensus::DEPLOYMENT_PQAI2 && chainman.GetConsensus().HasBls24Quorums()) {
+    if (id == Consensus::DEPLOYMENT_PQAI2 && ThresholdState::ACTIVE == next_state) {
         UniValue dkg_pose(UniValue::VOBJ);
         for (const auto& llmq : chainman.GetConsensus().llmqs) {
             if (llmq.bls24) dkg_pose.pushKV(std::string{llmq.name}, chainman.GetConsensus().Bls24DkgPoSeHeight(llmq));
@@ -1700,16 +1700,16 @@ const std::vector<RPCResult> RPCHelpForDeployment{
     {RPCResult::Type::STR, "type", "one of \"buried\", \"bip9\""},
     {RPCResult::Type::NUM, "height", /*optional=*/true, "height of the first block which the rules are or will be enforced (only for \"buried\" type, or \"bip9\" type with \"active\" status)"},
     {RPCResult::Type::BOOL, "active", "true if the rules are enforced for the mempool and the next block"},
-    {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"bls24\" with \"active\" status, once the chain has decided it: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
-    {RPCResult::Type::OBJ_DYN, "dkg_pose", /*optional=*/true, "only for \"bls24\" on a network with quorum types on BLS24-509: the chain parameter this node was started with for each of them, which every node of the network must share",
+    {RPCResult::Type::NUM, "signing_height", /*optional=*/true, "only for \"pqai2\" with \"active\" status, once the chain has decided it: height of the first block for which ChainLocks, InstantSend locks, EHF signals and asset unlocks are signed by the quorums on BLS24-509"},
+    {RPCResult::Type::OBJ_DYN, "dkg_pose", /*optional=*/true, "only for \"pqai2\" with \"active\" status: the chain parameter this node was started with for each quorum type on BLS24-509, which every node of the network must share",
     {
         {RPCResult::Type::NUM, "name", "the height from which a mined commitment of the quorum type PoSe-penalises the members it leaves out, or -1 for never; no such commitment penalises below \"signing_height\""},
     }},
-    {RPCResult::Type::OBJ_DYN, "dkg_pose_after_switch", /*optional=*/true, "only for \"bls24\", if the network counts that height from the switch for a quorum type (such a type has -1 in \"dkg_pose\")",
+    {RPCResult::Type::OBJ_DYN, "dkg_pose_after_switch", /*optional=*/true, "only for \"pqai2\", if the network counts that height from the switch for a quorum type (such a type has -1 in \"dkg_pose\")",
     {
         {RPCResult::Type::NUM, "name", "the number of blocks after \"signing_height\" from which a mined commitment of the quorum type PoSe-penalises the members it leaves out"},
     }},
-    {RPCResult::Type::OBJ, "bls24_switch", /*optional=*/true, "only for \"bls24\" with \"active\" status: what the switch to the quorums on BLS24-509 waits for",
+    {RPCResult::Type::OBJ, "bls24_switch", /*optional=*/true, "only for \"pqai2\" with \"active\" status: what the switch to the quorums on BLS24-509 waits for",
     {
         {RPCResult::Type::NUM, "next_decision_height", /*optional=*/true, "the next height at which a block decides the switch if the conditions hold for its parent (only while it is not decided)"},
         {RPCResult::Type::NUM, "masternodes_valid", "valid masternodes"},

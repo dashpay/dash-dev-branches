@@ -6816,9 +6816,10 @@ bool ChainstateManager::PopulateAndValidateSnapshot(
     }
     // A snapshot carries neither the decision of the switch to BLS24-509 nor what the blocks around it are judged by.
     // pqai2 is an EHF deployment: its state at the base is read from the signal record the section seeded.
+    AssertLockHeld(::cs_main);
     try {
         if (DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
-            WITH_LOCK(::cs_main, return DeploymentActiveAfter(snapshot_start_block, *this, Consensus::DEPLOYMENT_PQAI2))) {
+            DeploymentActiveAfter(snapshot_start_block, *this, Consensus::DEPLOYMENT_PQAI2)) {
             LogPrintf("[snapshot] pqai2 is active at the base of the snapshot (%d) - refusing to load snapshot\n",
                       base_height);
             return false;
@@ -7201,19 +7202,21 @@ bool ChainstateManager::IsQuorumTypeEnabled(const Consensus::LLMQType llmqType,
     const bool fHaveDIP0024Quorums{
         optHaveDIP0024Quorums.value_or(pindexPrev->nHeight >= GetConsensus().DIP0024QuorumsHeight)};
 
-    const bool bls24_enabled{DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) &&
-                             DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_PQAI2)};
     if (Consensus::IsBls24LLMQ(llmqType)) {
         // The quorums on BLS24-509 that take over a role run their DKGs from the activation of the
         // deployment on, a rotating type under the condition of the rotating types of BLS12-381.
         // A type without a role runs none: its DKG would cost what one of the curve costs and
-        // serve nothing.
-        if (!bls24_enabled || !GetConsensus().HasBls24Role(llmqType)) return false;
+        // serve nothing. pqai2 is an EHF deployment, whose state is read only for these types.
+        if (!GetConsensus().HasBls24Role(llmqType) || !DeploymentEnabled(GetConsensus(), Consensus::DEPLOYMENT_PQAI2) ||
+            !DeploymentActiveAfter(pindexPrev, *this, Consensus::DEPLOYMENT_PQAI2)) {
+            return false;
+        }
         const auto params{GetParams().GetLLMQ(llmqType)};
         return params && (!params->useRotation || fDIP0024IsActive);
     }
-    // A type whose roles have all passed to quorums on BLS24-509 runs no further DKG
-    if (bls24_enabled && GetConsensus().IsRetiredByBls24(llmqType) && IsBls24SigningActive(pindexPrev)) return false;
+    // A type whose roles have all passed to quorums on BLS24-509 runs no further DKG. A decided switch implies
+    // pqai2, so nothing of the deployment is read for a type of BLS12-381.
+    if (GetConsensus().IsRetiredByBls24(llmqType) && IsBls24SigningActive(pindexPrev)) return false;
 
     switch (llmqType) {
     case Consensus::LLMQType::LLMQ_DEVNET:

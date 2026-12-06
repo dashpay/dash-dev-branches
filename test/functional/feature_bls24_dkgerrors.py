@@ -298,12 +298,13 @@ class Bls24DkgErrorsTest(Bls24QuorumsTest):
         self.add_dynamically_node(self.extra_args[0] + ["-bls24dkgpose=llmq_test_bls24:-1"])
         self.start_node(index)
         other = self.nodes[index]
-        assert_equal(other.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], -1)
-        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], 0)
         with other.assert_debug_log(["bad-cbtx-mnmerkleroot"], timeout=240):
             self.connect_nodes(index, 0)
             self.wait_until(lambda: other.getblockcount() == ban_height - 1, timeout=240)
         assert_equal(other.getblockcount(), ban_height - 1)
+        # Each shows the parameter it was started with once pqai2 is active at its tip
+        assert_equal(other.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], -1)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["dkg_pose"]["llmq_test_bls24"], 0)
         assert any(tip["status"] == "invalid" for tip in other.getchaintips())
         # It took the block of the first penalty and every one up to the ban, with another score for the member
         penalising = node.getblockhash(first)

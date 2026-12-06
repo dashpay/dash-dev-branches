@@ -43,10 +43,11 @@ public:
         MERKLE_ROOT_QUORUMS = 2,
         CLSIG_AND_BALANCE = 3,
         MERKLE_ROOT_ASSETUNLOCKS = 4,
-        //! Version 5 is pqai's: the fields of version 4 and then the block-size state, flat (lane 9; not in
-        //! this tree, and refused here). Version 6, from pqai2, has the fields of version 5 and then these:
-        //! the scheme id and the proof of a best ChainLock of a scheme other than BLS12-381, and the height
-        //! from which the quorums on BLS24-509 sign. The fields before keep their places and sizes.
+        //! Version 5 is pqai's: the fields of version 4 and then the block-size state, flat (lane 9). Version 6,
+        //! from pqai2, is meant to have the fields of version 5 and then these: the scheme id and the proof of a
+        //! best ChainLock of a scheme other than BLS12-381, and the height from which the quorums on BLS24-509
+        //! sign. This tree has no fields of version 5 and refuses it: its version 6 is the fields of version 4
+        //! and then these, and becomes the full one when the block-size fields are merged before them.
         CLSIG_SCHEME = 6,
         UNKNOWN,
     };
