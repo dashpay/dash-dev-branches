@@ -19,9 +19,11 @@ from .script import CScript
 ROLE_OWNER = 1
 ROLE_VOTING = 2
 ROLE_OPERATOR = 3
-ROLE_NAMES = {ROLE_OWNER: "owner", ROLE_VOTING: "voting", ROLE_OPERATOR: "operator"}
+ROLE_BLS24_OPERATOR = 4
+ROLE_NAMES = {ROLE_OWNER: "owner", ROLE_VOTING: "voting", ROLE_OPERATOR: "operator", ROLE_BLS24_OPERATOR: "operatorBls24"}
 # algorithm id, public key size, signature size
-ROLE_PARAMS = {ROLE_OWNER: (4, 2592, 4627), ROLE_VOTING: (3, 1312, 2420), ROLE_OPERATOR: (1, 1952, 3309)}
+ROLE_PARAMS = {ROLE_OWNER: (4, 2592, 4627), ROLE_VOTING: (3, 1312, 2420), ROLE_OPERATOR: (1, 1952, 3309),
+               ROLE_BLS24_OPERATOR: (5, 256, 64)}
 
 ANCHOR_PROTX = 1
 ANCHOR_REGISTRATION = 2
@@ -131,7 +133,7 @@ class NoClockJumpInFlight:
 
 
 class PqKey:
-    """A lattice key made by a node from a seed"""
+    """A masternode key made by a node from a seed: a lattice key, or the operator's key on BLS24-509"""
 
     def __init__(self, node, role, seed=None):
         ret = node.protx("pq_keygen", ROLE_NAMES[role], seed or "")
@@ -171,28 +173,6 @@ class PqKey:
         pop = self.sign(node, "pop", {"anchorType": anchor_type, "anchor": anchor[::-1].hex()},
                         pop_message(self.chain_id, self.role, anchor_type, anchor, self.key_id))
         return PqKeyEntry(self.role, self.pubkey, pop)
-
-
-ROLE_BLS24_OPERATOR = 4
-
-
-class Bls24StandInKey:
-    """An operator key on BLS24-509 under the regtest stand-in for the curve (-pqmnbls24standin):
-    any 256 bytes that are not all zero, with a hash for its proof of possession"""
-
-    def __init__(self, seed):
-        self.pubkey = b"".join(sha256(bytes([seed, i])).digest() for i in range(8))
-        self.key_id = hash256(bytes([5]) + ser_string(self.pubkey))
-
-    @property
-    def key_id_hex(self):
-        return self.key_id[::-1].hex()
-
-    def entry(self, anchor_type, anchor):
-        """role 4 || key || proof of possession over m_pop; `anchor` as it is serialized"""
-        m_pop = pop_message(REGTEST_CHAIN_ID, ROLE_BLS24_OPERATOR, anchor_type, anchor, self.key_id)
-        pop = b"".join(sha256(bytes([1, half]) + self.pubkey + m_pop).digest() for half in (0, 1))
-        return PqKeyEntry(ROLE_BLS24_OPERATOR, self.pubkey, pop)
 
 
 class PqKeyEntry:
@@ -350,10 +330,10 @@ class PqMasternode:
         self.warnings = result["warnings"]
         return result["txid" if fee_address is None else "hex"]
 
-    def pq_register_operator(self, seed, bls24_key=None, fee_address=None):
-        """The operator's first keys, with its BLS key: the lattice key from `seed` ("" for none) and
-        the key on BLS24-509 `bls24_key` ({"publicKey", "pop"}, None for none)"""
-        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, bls24_key or {},
+    def pq_register_operator(self, seed, bls24_seed="", fee_address=None):
+        """The operator's first keys, with its BLS key: the lattice key from `seed` and the key on
+        BLS24-509 from `bls24_seed` ("" for none)"""
+        return self.wallet.protx("pq_register_operator", self.pro_tx_hash, self.bls["secret"], seed, bls24_seed or "",
                                  fee_address or self.fee_address, fee_address is None)
 
     def pq_set_withdrawal_address(self, owner_seed, withdrawal_address, consent, fee_address=None):

@@ -118,7 +118,7 @@ class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
 
         self.log.info("Its operator sets the lattice operator key with its BLS key, and that is every key it needs")
         operator_key = PqKey(node, ROLE_OPERATOR)
-        node.protx("pq_register_operator", pro_tx_hash, bls["secret"], operator_key.seed, {}, self.fee_address(), True)
+        node.protx("pq_register_operator", pro_tx_hash, bls["secret"], operator_key.seed, "", self.fee_address(), True)
         self.mine()
         first_key_height = node.getblockcount()
         assert_equal(node.protx("info", pro_tx_hash)["state"]["pq"],
@@ -130,7 +130,7 @@ class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
         self.log.info("... and cannot replace it with its BLS key once it is set: the share owners reset the operator")
         replacement = PqKey(node, ROLE_OPERATOR)
         assert_raises_rpc_error(-8, "the operator's keys are set already", node.protx, "pq_register_operator", pro_tx_hash,
-                                bls["secret"], replacement.seed, {}, self.fee_address(), True)
+                                bls["secret"], replacement.seed, "", self.fee_address(), True)
 
         self.log.info("The share owners change the operator: the lattice key of the old one goes with its BLS key")
         new_bls = node.bls("generate")
@@ -144,8 +144,8 @@ class PqmnSharedTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(state["pq"], {"classicalAuthHeight": node.getblockcount(), "withdrawalAddressSet": False})
         assert_equal(node.protx("pq_status")["fullSet"], 0)
         assert_raises_rpc_error(None, "", node.protx, "pq_register_operator", pro_tx_hash, bls["secret"],
-                                operator_key.seed, {}, self.fee_address(), True)
-        node.protx("pq_register_operator", pro_tx_hash, new_bls["secret"], operator_key.seed, {}, self.fee_address(), True)
+                                operator_key.seed, "", self.fee_address(), True)
+        node.protx("pq_register_operator", pro_tx_hash, new_bls["secret"], operator_key.seed, "", self.fee_address(), True)
         self.mine()
         assert_equal(node.protx("info", pro_tx_hash)["state"]["pq"]["operatorKeyId"], operator_key.key_id_hex)
 

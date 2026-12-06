@@ -132,7 +132,7 @@ class CSecretKey
 
 public:
     CSecretKey() = default;
-    /** Expands a seed. Returns nullopt for a seed that is not 32 bytes and for a role of no lattice key. */
+    /** Expands a seed. Returns nullopt for a seed that is not 32 bytes and for a role this code does not know. */
     [[nodiscard]] static std::optional<CSecretKey> FromSeed(Role role, Span<const uint8_t> seed);
     /** A key from 32 fresh random bytes, of a lattice key's role. */
     [[nodiscard]] static CSecretKey Generate(Role role);
@@ -142,7 +142,8 @@ public:
     [[nodiscard]] Span<const uint8_t> Seed() const { return m_seed; }
     [[nodiscard]] const std::vector<uint8_t>& PubKey() const { return m_pubkey; }
     [[nodiscard]] const uint256& GetKeyId() const { return m_key_id; }
-    /** Hedged signature over a 32-byte message. */
+    [[nodiscard]] Span<const uint8_t> SecretKey() const { return m_seckey; }
+    /** Hedged signature over a 32-byte message (lattice keys only). */
     [[nodiscard]] bool Sign(const uint256& message, std::vector<uint8_t>& sig) const;
 };
 

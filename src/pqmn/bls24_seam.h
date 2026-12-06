@@ -6,6 +6,7 @@
 #define BITCOIN_PQMN_BLS24_SEAM_H
 
 #include <span.h>
+#include <support/allocators/secure.h>
 #include <uint256.h>
 
 #include <cstddef>
@@ -13,8 +14,8 @@
 #include <vector>
 
 /** The operator's key on BLS24-509 (role 4 of a key entry), as far as this code needs the
- *  curve: one question. This build has no such curve and answers "no", so an entry with such
- *  a key is refused. The branch that has the curve gives VerifyBls24OperatorKey its body. */
+ *  curve: a key from a seed, its proof of possession, and the check of both. The library is
+ *  called directly; this is registration only and does not depend on bls24::Enabled(). */
 namespace pqmn {
 
 inline constexpr size_t BLS24_PUBKEY_SIZE{256};
@@ -25,10 +26,11 @@ inline constexpr size_t BLS24_SIG_SIZE{64};
  *  tag. */
 [[nodiscard]] bool VerifyBls24OperatorKey(Span<const uint8_t> pubkey, Span<const uint8_t> pop, const uint256& m_pop);
 
-/** For tests only (regtest, -pqmnbls24standin): a stand-in for the curve. A key is any 256
- *  bytes that are not all zero, and its proof a hash anyone can compute. */
-void SetBls24StandInForTesting(bool enabled);
-[[nodiscard]] std::vector<uint8_t> Bls24StandInPop(Span<const uint8_t> pubkey, const uint256& m_pop);
+/** The secret and the public key of a seed of 32 bytes or more (KeyGen). */
+[[nodiscard]] bool Bls24KeyFromSeed(Span<const uint8_t> seed, SecureVector& secret, std::vector<uint8_t>& pubkey);
+
+/** The proof of possession of `secret` over the 32 bytes of `m_pop`. */
+[[nodiscard]] std::vector<uint8_t> Bls24ProvePossession(Span<const uint8_t> secret, const uint256& m_pop);
 
 } // namespace pqmn
 

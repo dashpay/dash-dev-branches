@@ -229,10 +229,18 @@ BOOST_AUTO_TEST_CASE(a_role_this_code_does_not_know_has_no_algorithm_no_key_and_
 
 BOOST_AUTO_TEST_CASE(the_operators_key_on_bls24_509_is_role_4_of_a_key_entry)
 {
-    const uint256 chain_id{uint256S("0a")};
-    const uint256 pro_tx_hash{uint256S("0b")};
-    std::vector<uint8_t> key(pqmn::BLS24_PUBKEY_SIZE);
-    for (size_t i{0}; i < key.size(); ++i) key[i] = static_cast<uint8_t>(i + 1);
+    // The library's frozen vectors (src/bls24/vectors/signatures.json, prove_possession/00 and
+    // /01): the test secret 2 on the chain 80..9f, for the masternode 40..5f and for a registration
+    const uint256 chain_id{uint256{ParseHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")}};
+    const uint256 pro_tx_hash{uint256{ParseHex("404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f")}};
+    const uint256 registration{uint256{ParseHex("7f99a7bda671d6622c26689b7676cbfa1318426574f7b2191135d9f753a05d23")}};
+    const std::vector<uint8_t> key{ParseHex(
+        "801e22ffbc2a0b8ff2730c9fb270478a10fb72d318b902dff000d15180e9dbc225c335fe765cd2c30d2f030a8830750787caf9b5803c943d"
+        "c15a617dc9b0cd7005d4610c38570afdac7021b49efe298271ab7d6b990241aa7145c3bcee27395fe35d59cf156df880fbf59f171b203bc1"
+        "c6a319891e8204a24553e1bb8d35ac3400b6a4af688ba0f47b91a562d840a649a986e64d510373cfc574a31615607cd25564b3fe8cbc89fe"
+        "2c2ff3eb2c3113e1a6931d4d5866fc6fc3a396ae7e26607c03460e5d16846ca302ac2c5f6d144aafebea2ec1d31d2b2c1f6f1cba510374ee"
+        "3c0d0c4c3fedfa96a8653292c577c414ca6d01c494424bdc28a177d619ed4921")};
+    const std::vector<uint8_t> secret{ParseHex("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002")};
 
     // keyId = SHA256d(05 || fd 00 01 || key)
     const auto key_id{pqmn::KeyId(pqmn::Role::BLS24_OPERATOR, key)};
@@ -240,34 +248,46 @@ BOOST_AUTO_TEST_CASE(the_operators_key_on_bls24_509_is_role_4_of_a_key_entry)
     std::vector<uint8_t> id_preimage{0x05, 0xfd, 0x00, 0x01};
     id_preimage.insert(id_preimage.end(), key.begin(), key.end());
     BOOST_CHECK(*key_id == Hash(id_preimage));
+    BOOST_CHECK_EQUAL(HexStr(*key_id), "909074d94b39d8639c9c127a55ea4812c76c3a3f155be4fd48f8ea2f02c8d9b4");
     BOOST_CHECK(!pqmn::RoleAlgorithm(pqmn::Role::BLS24_OPERATOR));
     BOOST_CHECK_EQUAL(pqmn::RoleName(pqmn::Role::BLS24_OPERATOR), "operatorBls24");
-    BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::BLS24_OPERATOR, std::vector<uint8_t>(32, 1)));
 
+    // m_pop is the lattice keys' proof message under role 4, and the proof is the library's over its 32 bytes
     const uint256 m_pop{pqmn::PopMessage(chain_id, pqmn::Role::BLS24_OPERATOR, pqmn::Anchor::PROTX, pro_tx_hash, *key_id)};
+    BOOST_CHECK_EQUAL(HexStr(m_pop), "c0e1d2f4c85be2832d8d39557485fbb17d690362440327fb9c4ed2e6f210b5c6");
     pqmn::CKeyEntry entry;
     entry.role = 4;
     entry.pubKey = key;
-    entry.pop = pqmn::Bls24StandInPop(key, m_pop);
+    entry.pop = pqmn::Bls24ProvePossession(secret, m_pop);
+    BOOST_CHECK_EQUAL(HexStr(entry.pop), "9023e1f380366efbc9b91f08a1d5e344ab4bf38c690d4e1c838e5817e679aa042db83dabba9bcca1b4c94ff6071821116291fb28bbb0f0fead28e7b41e92b062");
+    BOOST_CHECK_EQUAL(HexStr(pqmn::PopMessage(chain_id, pqmn::Role::BLS24_OPERATOR, pqmn::Anchor::REGISTRATION, registration, *key_id)),
+                      "3b83094a444f3278dc9cb043ec63b6089e2432eb5f4ee133389b5d23bacadccb");
+    pqmn::CKeyEntry for_registration{entry};
+    for_registration.pop = ParseHex("a0cd4f995210ef990c27fc5fd95280da07ed14439ee99c0aa2f485973bb91951bf7ffd0e297ce4a8729c88c7a5bb8f06199d2737821721600d1cc244929fce28");
+    BOOST_CHECK(for_registration.VerifyPop(chain_id, pqmn::Anchor::REGISTRATION, registration));
+    BOOST_CHECK(!for_registration.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
     // The frozen form: 04, fd 00 01 and the key, 40 and the proof: 325 bytes
     const auto bytes{Bytes(entry)};
     BOOST_REQUIRE_EQUAL(bytes.size(), 325U);
     BOOST_CHECK_EQUAL(HexStr(Span{bytes}.first(4)), "04fd0001");
     BOOST_CHECK_EQUAL(bytes[260], 0x40);
     BOOST_CHECK(entry.IsWellFormed() && entry.GetKeyId() == *key_id);
-
-    // This build has no curve: no key on it is proven, whatever its proof
-    BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
-
-    pqmn::SetBls24StandInForTesting(true);
     BOOST_CHECK(entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+
     // the proof is of this key for this masternode on this chain under role 4, and nothing else
     BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, uint256S("0c")));
     BOOST_CHECK(!entry.VerifyPop(chain_id, pqmn::Anchor::REGISTRATION, pro_tx_hash));
     BOOST_CHECK(!entry.VerifyPop(uint256S("0d"), pqmn::Anchor::PROTX, pro_tx_hash));
+    const auto other_key{pqmn::CSecretKey::FromSeed(pqmn::Role::BLS24_OPERATOR, std::vector<uint8_t>(32, 7))};
+    BOOST_REQUIRE(other_key);
     pqmn::CKeyEntry other{entry};
-    other.pubKey[0] ^= 1;
+    other.pop = pqmn::Bls24ProvePossession(other_key->SecretKey(), m_pop);
     BOOST_CHECK(!other.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+    other.pubKey = other_key->PubKey();
+    other.pop = entry.pop;
+    BOOST_CHECK(!other.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
+    const pqmn::CKeyEntry made{pqmn::MakeKeyEntry(*other_key, chain_id, pqmn::Anchor::PROTX, pro_tx_hash)};
+    BOOST_CHECK(made.IsWellFormed() && made.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
     // a key and a proof of the sizes of another role are not an entry of this one
     pqmn::CKeyEntry wrong_size{entry};
     wrong_size.pubKey.pop_back();
@@ -276,11 +296,28 @@ BOOST_AUTO_TEST_CASE(the_operators_key_on_bls24_509_is_role_4_of_a_key_entry)
     pqmn::CKeyEntry lattice_as_role_4{operator_entry};
     lattice_as_role_4.role = 4;
     BOOST_CHECK(!lattice_as_role_4.IsWellFormed());
-    pqmn::CKeyEntry zero_key{entry};
-    zero_key.pubKey.assign(pqmn::BLS24_PUBKEY_SIZE, 0);
-    zero_key.pop = pqmn::Bls24StandInPop(zero_key.pubKey, m_pop);
-    BOOST_CHECK(!zero_key.VerifyPop(chain_id, pqmn::Anchor::PROTX, pro_tx_hash));
-    pqmn::SetBls24StandInForTesting(false);
+    // the point at infinity is no key and no proof, and bytes that are no point are neither
+    std::vector<uint8_t> infinity(pqmn::BLS24_PUBKEY_SIZE, 0);
+    infinity[0] = 0xc0;
+    BOOST_CHECK(!pqmn::VerifyBls24OperatorKey(infinity, entry.pop, m_pop));
+    std::vector<uint8_t> infinite_proof(pqmn::BLS24_SIG_SIZE, 0);
+    infinite_proof[0] = 0xc0;
+    BOOST_CHECK(!pqmn::VerifyBls24OperatorKey(key, infinite_proof, m_pop));
+    BOOST_CHECK(!pqmn::VerifyBls24OperatorKey(std::vector<uint8_t>(pqmn::BLS24_PUBKEY_SIZE, 0), entry.pop, m_pop));
+
+    // A key is made from a seed by the library's KeyGen (src/bls24/vectors/keys.json, keygen/00)
+    const auto from_seed{pqmn::CSecretKey::FromSeed(pqmn::Role::BLS24_OPERATOR, ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))};
+    BOOST_REQUIRE(from_seed);
+    BOOST_CHECK_EQUAL(HexStr(from_seed->PubKey()),
+                      "8e24fd2863c1a28e61ebd28d9ab435b8d758085239a9feb8df6f2a5c174f9ddb1f9206fd8d2d9aa8ec80774fd85856bebfb0d8259ea72936"
+                      "09152fcd7ec977fe0d4bc36994b618f24cdb159eae0b7fe1f6f92277b347713d0d132543b903365b54a908f4696b00a2fa4581a12adc8cd5"
+                      "65ded59248db019aefd9c93fc12d64a70985b9232145c3558b36fee0b160a763443f4c38369ce892ec41f9d00c8a8766e75253817dee3d3e"
+                      "dfd57f025b02efc7025bb89136e6632a2d2252ca3c15d2e102c59e57afeba3bac4cb14f5de6617e1f08376a67cd2761d0b9d152238d5d2f8"
+                      "fa3c23c763b4b9d4d7d5c067a37a89e760289455584087e86323834c44042ffa");
+    BOOST_CHECK(!pqmn::CSecretKey::FromSeed(pqmn::Role::BLS24_OPERATOR, std::vector<uint8_t>(31, 1)));
+    // ... and signs nothing but its proof of possession
+    std::vector<uint8_t> sig;
+    BOOST_CHECK(!from_seed->Sign(m_pop, sig));
 
     // Roles ascending, at most one of each: role 4 after role 3
     BOOST_CHECK(pqmn::AreKeyEntriesWellFormed({operator_entry, entry}));

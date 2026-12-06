@@ -13,13 +13,12 @@ Once active:
   registration itself. From the block that gives a masternode a lattice owner key, its ECDSA
   owner key signs nothing for it. The operator signs with its BLS key and its lattice key.
 - The operator's key on BLS24-509 is registered as role 4 of the same key entries
-  (`operatorBls24`; a 256-byte key and a 64-byte proof of possession). Nothing signs with it in
-  this release. This build cannot verify such a key and refuses every entry of role 4
-  (`bad-protx-pq-pop`), in the mempool and in a block: the curve's library must be merged
-  before these rules are activated anywhere.
+  (`operatorBls24`; a 256-byte key and a 64-byte proof of possession over the same 32-byte
+  message as the lattice keys' proofs). Nothing signs with it in this release. The RPCs make it
+  from a 32-byte seed as they make the lattice keys (`protx pq_keygen operatorBls24`).
 - The operator's BLS key sets the operator's post-quantum keys (role 3, role 4 or both) only
   while the masternode has neither; set both in one transaction (`protx pq_register_operator
-  <proTxHash> <operatorKey> <seed> <bls24Key>`, whose fourth argument is new). Afterwards only
+  <proTxHash> <operatorKey> <seed> <bls24Seed>`, whose fourth argument is new). Afterwards only
   the owner sets, replaces or clears them: the operator no longer replaces its own lattice key.
   The owner's first lattice key clears both unless it names them again, and appointing another
   operator (`ProUpRegTx`, `ProUpSharedRegTx`) or `ProUpRevTx` clears both.

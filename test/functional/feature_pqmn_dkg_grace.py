@@ -50,7 +50,7 @@ class PqmnDkgGraceTest(NoClockJumpInFlight, DashTestFramework):
 
         mn = self.mninfo[0]
         key = PqKey(node, ROLE_OPERATOR)
-        registration = node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, key.seed, {}, fee)
+        registration = node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, key.seed, "", fee)
         self.bump_mocktime(1)
         self.generate(node, 1)
         self.log.info("An operator lattice key is registered and the masternode's node runs on without -masternodepqkey")

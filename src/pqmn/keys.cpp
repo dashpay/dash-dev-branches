@@ -172,13 +172,16 @@ bool Verify(Role role, Span<const uint8_t> pubkey, const uint256& message, Span<
 
 std::optional<CSecretKey> CSecretKey::FromSeed(Role role, Span<const uint8_t> seed)
 {
-    const auto algorithm{RoleAlgorithm(role)};
-    if (!algorithm) return std::nullopt;
+    if (seed.size() != MLDSA_SEED_SIZE) return std::nullopt;
     CSecretKey key;
     key.m_role = role;
-    if (!MlDsaKeyGen(*algorithm, seed, key.m_pubkey, key.m_seckey)) return std::nullopt;
+    if (role == Role::BLS24_OPERATOR) {
+        if (!Bls24KeyFromSeed(seed, key.m_seckey, key.m_pubkey)) return std::nullopt;
+    } else if (const auto algorithm{RoleAlgorithm(role)}; !algorithm || !MlDsaKeyGen(*algorithm, seed, key.m_pubkey, key.m_seckey)) {
+        return std::nullopt;
+    }
     key.m_seed.assign(seed.begin(), seed.end());
-    key.m_key_id = KeyId(*algorithm, key.m_pubkey);
+    key.m_key_id = *Assert(KeyId(role, key.m_pubkey));
     return key;
 }
 
@@ -233,7 +236,10 @@ CKeyEntry MakeKeyEntry(const CSecretKey& key, const uint256& chain_id, Anchor an
     CKeyEntry entry;
     entry.role = static_cast<uint8_t>(key.GetRole());
     entry.pubKey = key.PubKey();
-    if (!key.Sign(PopMessage(chain_id, key.GetRole(), anchor_type, anchor, key.GetKeyId()), entry.pop)) {
+    const uint256 m_pop{PopMessage(chain_id, key.GetRole(), anchor_type, anchor, key.GetKeyId())};
+    if (key.GetRole() == Role::BLS24_OPERATOR) {
+        entry.pop = Bls24ProvePossession(key.SecretKey(), m_pop);
+    } else if (!key.Sign(m_pop, entry.pop)) {
         entry.pop.clear();
     }
     return entry;

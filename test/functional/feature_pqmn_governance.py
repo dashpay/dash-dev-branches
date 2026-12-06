@@ -85,7 +85,7 @@ class PqmnGovernanceTest(NoClockJumpInFlight, DashTestFramework):
         for mn in self.mninfo:
             assert self.verified_by_controller(mn)
             mn.pq_operator = PqKey(node, ROLE_OPERATOR)
-            node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, {}, next(fees))
+            node.protx("pq_register_operator", mn.proTxHash, mn.keyOperator, mn.pq_operator.seed, "", next(fees))
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.no_op)
         self.sync_blocks()

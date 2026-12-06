@@ -3,17 +3,16 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 """The operator's key on BLS24-509, role 4 of a key entry: who sets it, that it is one masternode's,
-that the owner's decisions remove what the operator's BLS12-381 key set, and that a build without
-the curve takes none. Node 0 runs with the regtest stand-in for the curve, node 1 without."""
+and that the owner's decisions remove what the operator's BLS12-381 key set."""
 
 from test_framework.script import hash160
 from test_framework.pqmn import (
     ANCHOR_PROTX,
     ANCHOR_REGISTRATION,
-    Bls24StandInKey,
     NoClockJumpInFlight,
     PqKey,
     PqMasternode,
+    ROLE_BLS24_OPERATOR,
     ROLE_OPERATOR,
     ROLE_OWNER,
     assert_rejected,
@@ -37,14 +36,10 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
     def set_test_params(self):
         args = [f"-vbparams=v24:{self.mocktime}:999999999999:{V24_ACTIVATION_THRESHOLD}:10:8:6:5:0",
                 f"-pqmnactivationheight={PQMN_HEIGHT}"]
-        self.set_dash_test_params(2, 0, extra_args=[args + ["-pqmnbls24standin"], args])
+        self.set_dash_test_params(1, 0, extra_args=[args])
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
-
-    def bury_tx(self, node, txid, sync_fun=None):
-        # node 1, without the curve, is cut off once it has refused the key: it would refuse the blocks
-        return super().bury_tx(node, txid, sync_fun=self.no_op if self.cut_off else sync_fun)
 
     def bury(self, txid):
         self.bury_tx(self.nodes[0], txid)
@@ -54,8 +49,7 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
         return pq.get("operatorKeyId"), pq.get("pubKeyOperatorBls24")
 
     def run_test(self):
-        self.cut_off = False
-        node, no_curve = self.nodes
+        node = self.nodes[0]
         bank, wallet = setup_wallets(self, node)
         self.activate_by_name("v24")
         if node.getblockcount() < PQMN_HEIGHT:
@@ -63,43 +57,30 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
         fees = fund_fee_addresses(self, bank, wallet, 8)
         mn = PqMasternode(self, bank, wallet, 25001)
         other = PqMasternode(self, bank, wallet, 25002)
-        bls24_a, bls24_b, bls24_c = (Bls24StandInKey(seed) for seed in (1, 2, 3))
+        bls24_a, bls24_b, bls24_c = (PqKey(node, ROLE_BLS24_OPERATOR) for _ in range(3))
         operator_a, operator_b = (PqKey(node, ROLE_OPERATOR) for _ in range(2))
         anchor = hash_to_bytes(mn.pro_tx_hash)
-        self.sync_blocks()
-
-        self.log.info("A build without the curve takes no key on BLS24-509: not in its mempool, not from its RPC")
-        both = mn.pq_register_operator(operator_a.seed, bls24_a.entry(ANCHOR_PROTX, anchor).to_json(), fee_address=fees[0])
-        result = no_curve.testmempoolaccept([both])[0]
-        assert_equal((result["allowed"], result["reject-reason"]), (False, "bad-protx-pq-pop"))
-        assert_raises_rpc_error(-8, "this build cannot verify keys on BLS24-509", no_curve.protx, "pq_register_operator",
-                                mn.pro_tx_hash, mn.bls["secret"], "", bls24_a.entry(ANCHOR_PROTX, anchor).to_json())
-        self.isolate_node(1)
-        self.cut_off = True
 
         self.log.info("The operator sets both its keys with its BLS12-381 key while it has neither, in one transaction; "
                       "what the mempool takes is mined")
+        both = mn.pq_register_operator(operator_a.seed, bls24_a.seed, fee_address=fees[0])
         alone_later = mn.pq_register_operator(operator_b.seed, fee_address=fees[1])
-        assert_raises_rpc_error(-8, "seed and bls24Key are both empty", mn.pq_register_operator, "")
-        before = node.getblockcount()
+        assert_raises_rpc_error(-8, "seed and bls24Seed are both empty", mn.pq_register_operator, "")
         self.bury(node.sendrawtransaction(both))
         assert_equal(self.operator_keys(mn), (operator_a.key_id_hex, bls24_a.pubkey.hex()))
-        self.log.info("... and the block that carries it is refused by a build without the curve")
-        assert_equal(no_curve.submitblock(node.getblock(node.getblockhash(before + 1), 0)), "bad-protx-pq-pop")
 
         self.log.info("... and nothing more with it: once one is set only the owner sets, replaces or clears them")
         assert_rejected(node, alone_later, "bad-protx-pq-auth")
         assert_raises_rpc_error(-8, "the operator's keys are set already", mn.pq_register_operator, operator_b.seed)
 
         self.log.info("A key on BLS24-509 is one masternode's")
-        assert_raises_rpc_error(None, "bad-protx-dup-key", other.pq_register_operator, "",
-                                bls24_a.entry(ANCHOR_PROTX, hash_to_bytes(other.pro_tx_hash)).to_json())
+        assert_raises_rpc_error(None, "bad-protx-dup-key", other.pq_register_operator, "", bls24_a.seed)
         self.log.info("... and a proof is of one key for one masternode")
-        assert_raises_rpc_error(-8, "proof of possession is not valid", other.pq_register_operator, "",
-                                bls24_b.entry(ANCHOR_PROTX, anchor).to_json())
+        assert_raises_rpc_error(-8, "proof of possession is not valid", other.pq_register,
+                                {"owner": PqKey(node, ROLE_OWNER).seed, "operatorBls24": bls24_b.entry(node, ANCHOR_PROTX, anchor).to_json()})
 
         self.log.info("The operator may set one of its keys alone; it then cannot add the other itself")
-        self.bury(other.pq_register_operator("", bls24_b.entry(ANCHOR_PROTX, hash_to_bytes(other.pro_tx_hash)).to_json()))
+        self.bury(other.pq_register_operator("", bls24_b.seed))
         assert_equal(self.operator_keys(other), (None, bls24_b.pubkey.hex()))
         assert_raises_rpc_error(-8, "the operator's keys are set already", other.pq_register_operator, operator_b.seed)
 
@@ -112,17 +93,15 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(self.operator_keys(mn), (None, None))
         other_owner_key = PqKey(node, ROLE_OWNER)
         self.bury(other.pq_register({"owner": other_owner_key.seed,
-                                     "operatorBls24": bls24_b.entry(ANCHOR_PROTX, hash_to_bytes(other.pro_tx_hash)).to_json()}))
+                                     "operatorBls24": bls24_b.seed}))
         assert_equal(self.operator_keys(other), (None, bls24_b.pubkey.hex()))
 
         self.log.info("The owner sets and replaces them with its lattice owner key; the freed key is anybody's again")
-        self.bury(mn.pq_register({"operator": operator_a.seed, "operatorBls24": bls24_c.entry(ANCHOR_PROTX, anchor).to_json()},
-                                 "", owner_key.seed))
+        self.bury(mn.pq_register({"operator": operator_a.seed, "operatorBls24": bls24_c.seed}, "", owner_key.seed))
         assert_equal(self.operator_keys(mn), (operator_a.key_id_hex, bls24_c.pubkey.hex()))
-        self.bury(mn.pq_register({"operatorBls24": bls24_a.entry(ANCHOR_PROTX, anchor).to_json()}, "", owner_key.seed))
+        self.bury(mn.pq_register({"operatorBls24": bls24_a.entry(node, ANCHOR_PROTX, anchor).to_json()}, "", owner_key.seed))
         assert_equal(self.operator_keys(mn), (operator_a.key_id_hex, bls24_a.pubkey.hex()))
-        self.bury(other.pq_register({"operatorBls24": bls24_c.entry(ANCHOR_PROTX, hash_to_bytes(other.pro_tx_hash)).to_json()},
-                                    "", other_owner_key.seed))
+        self.bury(other.pq_register({"operatorBls24": bls24_c.seed}, "", other_owner_key.seed))
         assert_equal(self.operator_keys(other), (None, bls24_c.pubkey.hex()))
 
         self.log.info("Appointing another operator clears both")
@@ -131,7 +110,7 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
         assert_equal(self.operator_keys(mn), (None, None))
         self.log.info("... and an operator transaction behind the owner's in the same block is refused: the owner's set a key first")
         owner_names_operator = mn.pq_register({"operator": operator_a.seed}, "", owner_key.seed, fee_address=fees[3])
-        by_operator = mn.pq_register_operator(operator_b.seed, bls24_b.entry(ANCHOR_PROTX, anchor).to_json(), fee_address=fees[4])
+        by_operator = mn.pq_register_operator(operator_b.seed, bls24_b.seed, fee_address=fees[4])
         assert_equal(node.submitblock(block_with(node, owner_names_operator, by_operator)), "bad-protx-pq-auth")
         self.log.info("... and the new operator sets its first keys with its new BLS12-381 key")
         self.bury(node.sendrawtransaction(by_operator))
@@ -147,9 +126,9 @@ class PqmnBls24OperatorKeyTest(NoClockJumpInFlight, DashTestFramework):
         operator_bls = wallet.bls("generate")
         registration = registration_anchor(self.key_id(wallet, owner_address), bytes.fromhex(operator_bls["public"]),
                                            self.key_id(wallet, voting_address))
-        bls24_d = Bls24StandInKey(4)
+        bls24_d = PqKey(node, ROLE_BLS24_OPERATOR)
         registered = PqMasternode(self, bank, wallet, 25003,
-                                  {"operatorBls24": bls24_d.entry(ANCHOR_REGISTRATION, registration).to_json()},
+                                  {"operatorBls24": bls24_d.entry(node, ANCHOR_REGISTRATION, registration).to_json()},
                                   owner_address=owner_address, voting_address=voting_address, bls=operator_bls)
         assert_equal(self.operator_keys(registered), (None, bls24_d.pubkey.hex()))
 
