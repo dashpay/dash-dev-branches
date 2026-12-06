@@ -22,7 +22,9 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than
 
 WINDOW = 10
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0"]
+# A node without the schedule: on this chain the deployment never starts
+NO_SCHEDULE = ["-vbparams=pqai2:-2:0"]
 
 
 class PQWitnessRollTest(BitcoinTestFramework):
@@ -31,7 +33,7 @@ class PQWitnessRollTest(BitcoinTestFramework):
 
     def set_test_params(self):
         self.num_nodes = 3
-        self.extra_args = [[]] * 3
+        self.extra_args = [NO_SCHEDULE] * 3
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()

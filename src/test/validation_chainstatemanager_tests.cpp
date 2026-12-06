@@ -543,7 +543,7 @@ BOOST_FIXTURE_TEST_CASE(chainstatemanager_activate_snapshot, SnapshotTestSetup)
 struct PQSnapshotTestSetup : TestChain100Setup {
     PQSnapshotTestSetup() : TestChain100Setup{
                                 ChainType::REGTEST,
-                                {"-pqvbparams=pq:-1:9999999999:0:10:8"},
+                                {"-vbparams=pqai2:-1:9999999999:0:10:8:8:5:0"},
                                 /*coins_db_in_memory=*/false,
                                 /*block_tree_db_in_memory=*/false,
                                 /*dash_dbs_in_memory=*/false,
@@ -596,10 +596,10 @@ struct PQSignalSnapshotTestSetup : TestChain100Setup {
     }
 };
 struct PQStartedBySignalSetup : PQSignalSnapshotTestSetup {
-    PQStartedBySignalSetup() : PQSignalSnapshotTestSetup{"-pqvbparams=pq:0:9999999999:0:10:8:1"} {}
+    PQStartedBySignalSetup() : PQSignalSnapshotTestSetup{"-vbparams=pqai2:0:9999999999:0:10:8:8:5:1"} {}
 };
 struct PQNotYetStartedBySignalSetup : PQSignalSnapshotTestSetup {
-    PQNotYetStartedBySignalSetup() : PQSignalSnapshotTestSetup{"-pqvbparams=pq:9999999990:9999999999:0:10:8:1"} {}
+    PQNotYetStartedBySignalSetup() : PQSignalSnapshotTestSetup{"-vbparams=pqai2:9999999990:9999999999:0:10:8:8:5:1"} {}
 };
 
 BOOST_FIXTURE_TEST_CASE(chainstatemanager_snapshot_where_a_signal_starts_post_quantum_outputs, PQStartedBySignalSetup)

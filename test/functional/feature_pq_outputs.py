@@ -8,8 +8,7 @@ Before activation an OP_2 <32 bytes> output is what it has always been: not
 relayed, and spendable by anyone in a block. After activation it is a
 post-quantum output that the wallet funds and spends with SHRINCS, with
 SLH-DSA, with a hybrid of ECDSA and SHRINCS, and with a two-leaf script.
-A wallet signs SHRINCS on the stateless path unless it is told otherwise;
-wallet_pq_stateful.py covers the stateful path.
+A wallet signs SHRINCS on its stateless path.
 """
 
 from decimal import Decimal
@@ -22,7 +21,7 @@ from test_framework.util import assert_equal, assert_greater_than, assert_raises
 
 WINDOW = 10
 PQ_ARGS = [
-    f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8",
+    f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0",
     "-acceptnonstdtxn=0",
 ]
 
@@ -80,8 +79,9 @@ class PQOutputsTest(BitcoinTestFramework):
         assert_equal(info["ecdsa_retired"], False)
         assert_equal(info["tripwire"]["pubkey"], "02bc037283009246c426ddbaf5d310790b31e58da8e3af9a67f13c415249f9523d")
         assert_equal(info["tripwire"]["test_key"], False)
-        assert "pq" in node.getdeploymentinfo()["deployments"]
-        assert_equal(node.getdeploymentinfo()["pq_retirement"]["active"], False)
+        assert "pqai2" in node.getdeploymentinfo()["deployments"]
+        # What getdeploymentinfo says of the retirement it says once the outputs are active
+        assert "pq_retirement" not in node.getdeploymentinfo()
         assert_raises_rpc_error(-4, "Post-quantum outputs are not active on this chain", node.pqgetnewaddress)
 
         root = bytes(range(32))
@@ -138,10 +138,8 @@ class PQOutputsTest(BitcoinTestFramework):
             assert blocks <= 4 * WINDOW
         activation_height = node.getblockcount() + 1
         self.log.info(f"Active from height {activation_height}")
-        assert_equal(node.getdeploymentinfo()["deployments"]["pq"]["active"], True)
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["active"], True)
         assert_equal(node.getdeploymentinfo()["pq_retirement"]["ecdsa_retired"], False)
-        # The lockdown deployment is not scheduled here, so it is not listed
-        assert "pq_lockdown" not in node.getdeploymentinfo()["deployments"]
         # The state can be asked for at any block
         before = node.getpqinfo(node.getblockhash(activation_height - 2))
         assert_equal(before["active"], False)
@@ -169,8 +167,6 @@ class PQOutputsTest(BitcoinTestFramework):
         wallet_info = node.pqgetwalletinfo()
         assert_equal(wallet_info["supported"], True)
         assert_equal(wallet_info["active"], True)
-        # No wallet signs statefully unless its user asked for it
-        assert_equal(wallet_info["stateful_allowed"], False)
         assert_equal(wallet_info["warnings"], [])
         assert_equal(wallet_info["types"]["shrincs"]["handed_out"], 1)
         assert_equal(wallet_info["types"]["shrincs"]["ready"], 5)
@@ -236,12 +232,7 @@ class PQOutputsTest(BitcoinTestFramework):
         node.sendrawtransaction(good)
         self.generate(node, 1)
 
-        self.log.info("None of it used a state, and a restart changes nothing")
-        state = {a["address"]: a for a in node.pqgetwalletinfo(True)["addresses"]}
-        for t in ("shrincs", "hybrid", "fallback"):
-            assert_equal(state[addresses[t]]["shrincs_stateful_left"], 0)
-        assert "shrincs_stateful_left" not in state[addresses["slhdsa"]]
-        assert "shrincs_stateful_left" not in state[addresses["mldsa"]]
+        self.log.info("A restart changes nothing")
         txid, vout = self.fund(node, addresses["mldsa"], 5)
         self.sync_mempools()
         self.generate(node, 1)
@@ -249,7 +240,6 @@ class PQOutputsTest(BitcoinTestFramework):
         self.restart_node(0, self.extra_args[0] + ["-pqavoidmldsa=1"])
         self.connect_nodes(0, 1)
         self.connect_nodes(0, 2)
-        assert_equal(node.pqgetwalletinfo()["stateful_allowed"], False)
         assert_equal(node.getaddressinfo(addresses["shrincs"])["ismine"], True)
         through_slhdsa = self.spend_pq_utxo(node, txid, vout, Decimal(5), dest)
         elements = witness_items(node.decoderawtransaction(through_slhdsa)["vin"][0])
@@ -303,23 +293,18 @@ class PQOutputsTest(BitcoinTestFramework):
         self.sync_mempools()
         self.generate(node, 1)
 
-        self.log.info("A wallet that never asked for stateful signing is copied like any other")
+        self.log.info("A wallet is copied like any other, and the copy signs")
         txid, vout = self.fund(node, addresses["shrincs"], 5)
         self.generate(node, 1)
         backup_path = node.datadir_path / "pq-backup.dat"
         node.backupwallet(str(backup_path))
         node.restorewallet("restored", str(backup_path))
         restored = node.get_wallet_rpc("restored")
-        assert_equal(restored.pqgetwalletinfo()["stateful_allowed"], False)
-        assert "stateful_ended" not in restored.pqgetwalletinfo()
         raw = restored.createrawtransaction([{"txid": txid, "vout": vout}], {dest: Decimal("4.99")})
         stateless = restored.signrawtransactionwithwallet(raw)
         assert_equal(stateless["complete"], True)
         assert_equal(max(len(e) for e in witness_items(node.decoderawtransaction(stateless["hex"])["vin"][0])), SHRINCS_STATELESS_SIG + 1)
         node.sendrawtransaction(stateless["hex"])
-        # A wallet that was loaded from a file cannot be told to sign statefully
-        assert_raises_rpc_error(-4, "only be turned on for a wallet in the session that created it", restored.pqsetstateful, True,
-                                "this is the only copy and it will never be restored from a copy")
         restored.unloadwallet()
         self.generate(node, 1)
 
@@ -379,7 +364,7 @@ class PQOutputsTest(BitcoinTestFramework):
         self.connect_nodes(2, 0)
         self.sync_blocks()
         assert_equal(loose.getbestblockhash(), tip)
-        assert_equal(loose.getpqinfo(), node.getpqinfo() | {"lockdown_signal": False})
+        assert_equal(loose.getpqinfo(), node.getpqinfo())
 
 
 if __name__ == '__main__':

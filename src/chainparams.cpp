@@ -123,35 +123,6 @@ static void ReadRegTestActivationArgs(const ArgsManager& args, CChainParams::Reg
 /** Post-quantum output settings, which a devnet and a regtest take alike. */
 static void ReadPQArgs(const ArgsManager& args, CChainParams::PQOptions& options)
 {
-    for (const std::string& arg : args.GetArgs("-pqvbparams")) {
-        const std::vector<std::string> fields = SplitString(arg, ':');
-        if (fields.size() != 6 && fields.size() != 7) {
-            throw std::runtime_error("Post-quantum version bits parameters malformed, expecting "
-                                     "<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>[:<useehf>]");
-        }
-        Consensus::DeploymentPos pos;
-        if (fields[0] == VersionBitsDeploymentInfo[Consensus::DEPLOYMENT_PQ].name) {
-            pos = Consensus::DEPLOYMENT_PQ;
-        } else if (fields[0] == VersionBitsDeploymentInfo[Consensus::DEPLOYMENT_PQ_LOCKDOWN].name) {
-            pos = Consensus::DEPLOYMENT_PQ_LOCKDOWN;
-        } else {
-            throw std::runtime_error(strprintf("Invalid deployment (%s) for -pqvbparams, expecting pq or pq_lockdown", fields[0]));
-        }
-        CChainParams::VersionBitsParameters vb{};
-        if (!ParseInt64(fields[1], &vb.start_time) || !ParseInt64(fields[2], &vb.timeout) ||
-            !ParseInt32(fields[3], &vb.min_activation_height) || vb.min_activation_height < 0 ||
-            !ParseInt64(fields[4], &vb.window_size) || vb.window_size < 1 ||
-            !ParseInt64(fields[5], &vb.threshold_start) || vb.threshold_start < 1 || vb.threshold_start > vb.window_size) {
-            throw std::runtime_error(strprintf("Invalid -pqvbparams value (%s)", arg));
-        }
-        vb.use_ehf = 0;
-        if (fields.size() == 7 && (!ParseInt64(fields[6], &vb.use_ehf) || (vb.use_ehf != 0 && vb.use_ehf != 1))) {
-            throw std::runtime_error(strprintf("Invalid -pqvbparams value (%s): useehf is 0 or 1", arg));
-        }
-        options.version_bits_parameters[pos] = vb;
-        LogPrintf("Setting version bits activation parameters for %s to start=%ld, timeout=%ld, min_activation_height=%ld, window=%ld, threshold=%ld\n",
-                  fields[0], vb.start_time, vb.timeout, vb.min_activation_height, vb.window_size, vb.threshold_start);
-    }
     if (args.IsArgSet("-pqretirementgrace")) {
         const int64_t grace{args.GetIntArg("-pqretirementgrace", 0)};
         if (grace < 1 || grace > 1'000'000) {
@@ -422,7 +393,7 @@ void SelectParams(const ChainType chain)
 {
     SelectBaseParams(chain);
     globalChainParams = CreateChainParams(gArgs, chain);
-    SetPQOutputsKnown(globalChainParams->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE);
+    SetPQOutputsKnown(globalChainParams->GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQAI2].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE);
 }
 
 void SetupChainParamsOptions(ArgsManager& argsman)
@@ -437,11 +408,10 @@ void SetupChainParamsOptions(ArgsManager& argsman)
     argsman.AddArg("-llmqchainlocks=<quorum name>", "Override the default LLMQ type used for ChainLocks. Allows using ChainLocks with smaller LLMQs. (default: llmq_devnet, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqdevnetparams=<size>:<threshold>", "Override the default LLMQ size for the LLMQ_DEVNET quorum (devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqinstantsenddip0024=<quorum name>", "Override the default LLMQ type used for InstantSendDIP0024. (default: llmq_devnet_dip0024, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqvbparams=<deployment>:<start>:<end>:<min_activation_height>:<window>:<threshold>[:<useehf>]", "Set the version bits parameters of a post-quantum deployment, pq or pq_lockdown, which is otherwise never active. Activation is by miner signalling alone, unless useehf is 1: miners then signal only from the block that has a signal of the masternodes for the deployment's bit. (devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqmnpayoutswithretirement", "Whether masternode payout scripts may be post-quantum outputs from the moment a retirement of ECDSA-only spending is foreseen, whatever -pqmnpayoutheight says (default: 1; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqretirementgrace=<n>", "Blocks between a tripwire proof or miner lockdown and ECDSA-only spends becoming invalid (default: 576 on devnet, 100 on regtest; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqtesttripwirekey=<hex>", "Replace the post-quantum tripwire key, whose private key nobody has, with the given compressed secp256k1 public key, to rehearse a break of ECDSA (devnet and regtest only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
-    argsman.AddArg("-pqmnpayoutheight=<n>", "Height from which masternode payout scripts may be post-quantum outputs (default: never; devnet and regtest only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmnpayoutswithretirement", "Whether masternode payout scripts may be post-quantum outputs from the moment a retirement of ECDSA-only spending is foreseen, whatever -pqmnpayoutheight says (default: 1; devnet and regtest only, refused elsewhere: a test of a chain that opens payouts only at their height)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqretirementgrace=<n>", "Blocks between a tripwire proof and ECDSA-only spends becoming invalid (default: 864 on devnet, 100 on regtest; devnet and regtest only, refused elsewhere: a test or a rehearsal that reaches the retirement within its run. A devnet refuses less than two DKG cycles of its InstantSend quorums, their mining window and the signing offset: 124 with the default quorums)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqtesttripwirekey=<hex>", "Replace the post-quantum tripwire key, whose private key nobody has, with the given compressed secp256k1 public key, to rehearse a break of ECDSA (devnet and regtest only, refused elsewhere: the proof of a break needs a key that someone holds)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);
+    argsman.AddArg("-pqmnpayoutheight=<n>", "Height from which masternode payout scripts may be post-quantum outputs (default: never; devnet and regtest only, refused elsewhere: a test of the payouts before and after that height)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqplatform=<quorum name>", "Override the default LLMQ type used for Platform. (default: llmq_devnet_platform, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqmnhf=<quorum name>", "Override the default LLMQ type used for EHF. (default: llmq_devnet, devnet-only)", ArgsManager::ALLOW_ANY, OptionsCategory::CHAINPARAMS);
     argsman.AddArg("-llmqtestinstantsenddip0024=<quorum name>", "Override the default LLMQ type used for InstantSendDIP0024. Used mainly to test Platform. (default: llmq_test_dip0024, regtest-only)", ArgsManager::ALLOW_ANY | ArgsManager::DEBUG_ONLY, OptionsCategory::CHAINPARAMS);

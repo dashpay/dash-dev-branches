@@ -82,7 +82,7 @@ void initialize_process_message_witness()
 {
     static const auto testing_setup = MakeNoLogFileContext<const TestingSetup>(
         /*chain_type=*/ChainType::REGTEST,
-        /*extra_args=*/{"-txreconciliation", "-pqvbparams=pq:0:9999999999:0:10:8"});
+        /*extra_args=*/{"-txreconciliation", "-vbparams=pqai2:0:9999999999:0:10:8:8:5:0"});
     g_setup = testing_setup.get();
     const node::NodeContext& node{g_setup->m_node};
     ChainstateManager& chainman{*Assert(node.chainman)};

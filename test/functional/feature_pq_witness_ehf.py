@@ -32,7 +32,7 @@ from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_greater_than
 
 WINDOW = 10
-PQ_BIT = 18  # the version bit of the deployment
+PQ_BIT = 17  # the version bit of the deployment (pqai2)
 # A post-quantum output whose tree is one leaf that drops twelve items and leaves a one:
 # anyone can spend it, with a witness as large as a witness may be
 DROP_LEAF = bytes([0x6d] * 6 + [0x51])
@@ -46,7 +46,7 @@ class PQWitnessEhfTest(DashTestFramework):
 
     def set_test_params(self):
         # The last field: the deployment starts with an EHF signal of the masternodes
-        args = [f"-vbparams=pq:0:999999999999:0:{WINDOW}:8:8:5:1", "-acceptnonstdtxn=1", "-rpcserialversion=1", "-persistmempool=0"]
+        args = [f"-vbparams=pqai2:0:999999999999:0:{WINDOW}:8:8:5:1", "-acceptnonstdtxn=1", "-rpcserialversion=1", "-persistmempool=0"]
         # One masternode is enough: the EHF signal only needs a recovered signature of any quorum
         self.set_dash_test_params(4, 1, extra_args=[args] * 4)
         self.set_dash_llmq_test_params(1, 1)
@@ -117,7 +117,7 @@ class PQWitnessEhfTest(DashTestFramework):
                     self.disconnect_nodes(other.index, peer.index)
             assert_equal(other.getpeerinfo(), [])
         left_at = node.getblockcount()
-        assert_equal(node.getdeploymentinfo()["deployments"]["pq"]["bip9"]["status"], "defined")
+        assert_equal(node.getdeploymentinfo()["deployments"]["pqai2"]["bip9"]["status"], "defined")
 
         self.log.info("A quorum signs the signal, a block has it, and miners signal until witnesses are active")
         self.mine_quorum_single_member()

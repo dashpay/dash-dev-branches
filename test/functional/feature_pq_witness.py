@@ -74,7 +74,7 @@ from test_framework.util import assert_equal, assert_greater_than, assert_raises
 
 WINDOW = 10
 MIN_BLOCKS_TO_KEEP = 288  # what a node that prunes blocks keeps at least, on regtest
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8", "-acceptnonstdtxn=1", "-txindex=1"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0", "-acceptnonstdtxn=1", "-txindex=1"]
 PRUNE_ARGS = [a for a in PQ_ARGS if a != "-txindex=1"] + ["-prune=1", "-fastprune"]
 # What a node tells of the chain in serialized form is without witnesses unless it is asked to
 WITH_WITNESSES = ["-rpcserialversion=1"]
@@ -493,8 +493,8 @@ class PQWitnessTest(BitcoinTestFramework):
         unaware = node.getblocktemplate()
         assert_equal((unaware["weightlimit"], unaware["witnesslimit"]), (MAX_BLOCK_WEIGHT, MAX_BLOCK_WITNESS_SIZE))
         assert_equal([t for t in unaware["transactions"] if tx_from_hex(t["data"]).has_witness()], [])
-        assert "pq" in unaware["rules"]
-        template = node.getblocktemplate({"rules": ["pq"]})
+        assert "pqai2" in unaware["rules"]
+        template = node.getblocktemplate({"rules": ["pqai2"]})
         assert_equal(node.getblocktemplate()["transactions"], unaware["transactions"])
         assert_equal(template["weightlimit"], MAX_BLOCK_WEIGHT)
         assert_equal(template["witnesslimit"], MAX_BLOCK_WITNESS_SIZE)
@@ -517,7 +517,7 @@ class PQWitnessTest(BitcoinTestFramework):
     def signature_work_of_a_block(self):
         node, keeper, pruner, _ = self.nodes
         self.log.info("The witness of a spend counts against the signature operations of its block: the checks of its leaf, and one for each 400 bytes")
-        limit = node.getblocktemplate({"rules": ["pq"]})["sigoplimit"]
+        limit = node.getblocktemplate({"rules": ["pqai2"]})["sigoplimit"]
         assert_equal(limit, 40000)
         value = Decimal("0.01")
         p2pkh = bytes.fromhex(self.dest_script)
@@ -598,7 +598,7 @@ class PQWitnessTest(BitcoinTestFramework):
         # Its size for fees is what its signature operations make it, as for any transaction
         tx_sigops = 20 * per_input + 1  # and one for its output
         assert_equal(node.getmempoolentry(in_pool[0].hash)["vsize"], tx_sigops * 20)
-        template = node.getblocktemplate({"rules": ["pq"]})
+        template = node.getblocktemplate({"rules": ["pqai2"]})
         assert_equal([t["sigops"] for t in template["transactions"]], [tx_sigops] * len(template["transactions"]))
         assert_equal(len(template["transactions"]), (limit - coinbase_sigops) // tx_sigops)
         assert_greater_than(len(in_pool), len(template["transactions"]))

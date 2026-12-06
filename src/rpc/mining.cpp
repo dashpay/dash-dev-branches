@@ -23,6 +23,7 @@
 #include <deploymentstatus.h>
 #include <governance/superblock.h>
 #include <interfaces/mining.h>
+#include <addresstype.h>
 #include <key_io.h>
 #include <llmq/blockprocessor.h>
 #include <llmq/context.h>
@@ -699,6 +700,7 @@ static RPCHelpMan getblocktemplate()
                         {RPCResult::Type::OBJ, "", "",
                             {
                                 {RPCResult::Type::STR_HEX, "payee", "payee address"},
+                                {RPCResult::Type::STR, "pqPayee", /*optional=*/true, "payee address if it is a post-quantum one; payee is empty then, and script is what the coinbase has to pay"},
                                 {RPCResult::Type::STR_HEX, "script", "payee scriptPubKey"},
                                 {RPCResult::Type::NUM, "amount", "required amount to pay"},
                             }},
@@ -710,6 +712,7 @@ static RPCHelpMan getblocktemplate()
                         {RPCResult::Type::OBJ, "", "",
                             {
                                 {RPCResult::Type::STR_HEX, "payee", "payee address"},
+                                {RPCResult::Type::STR, "pqPayee", /*optional=*/true, "payee address if it is a post-quantum one; payee is empty then, and script is what the coinbase has to pay"},
                                 {RPCResult::Type::STR_HEX, "script", "payee scriptPubKey"},
                                 {RPCResult::Type::NUM, "amount", "required amount to pay"},
                             }},
@@ -871,14 +874,12 @@ static RPCHelpMan getblocktemplate()
     static CBlockIndex* pindexPrev;
     static int64_t time_start;
     static std::unique_ptr<CBlockTemplate> pblocktemplate;
-    // The template's version carries the lockdown bit only for a miner who asked
-    static bool lockdown_signal;
     // A transaction with a witness is in the template only for a client that names the rule
-    // "pq": its "data" is then not what its "hash" is the hash of, and software that does
+    // "pqai2": its "data" is then not what its "hash" is the hash of, and software that does
     // not know that would build a block with another Merkle root. Others get the rest.
     static bool template_has_witness_txs;
-    const bool client_knows_witnesses{setClientRules.count(VersionBitsDeploymentInfo[Consensus::DEPLOYMENT_PQ].name) > 0};
-    if (!pindexPrev || pindexPrev->GetBlockHash() != tip || lockdown_signal != pqsig::GetLockdownSignal() ||
+    const bool client_knows_witnesses{setClientRules.count(VersionBitsDeploymentInfo[Consensus::DEPLOYMENT_PQAI2].name) > 0};
+    if (!pindexPrev || pindexPrev->GetBlockHash() != tip ||
         template_has_witness_txs != client_knows_witnesses ||
         (miner.getTransactionsUpdated() != nTransactionsUpdatedLast && GetTime() - time_start > 5))
     {
@@ -900,7 +901,6 @@ static RPCHelpMan getblocktemplate()
 
         // Need to update only after we know createNewBlock succeeded
         pindexPrev = pindexPrevNew;
-        lockdown_signal = pqsig::GetLockdownSignal();
         template_has_witness_txs = client_knows_witnesses;
     }
     CHECK_NONFATAL(pindexPrev);
@@ -966,13 +966,6 @@ static RPCHelpMan getblocktemplate()
     for (int j = 0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
         Consensus::DeploymentPos pos = Consensus::DeploymentPos(j);
         ThresholdState state = chainman.m_versionbitscache.State(pindexPrev, consensusParams, pos);
-        if (pos == Consensus::DEPLOYMENT_PQ_LOCKDOWN && state == ThresholdState::STARTED && !pqsig::GetLockdownSignal()) {
-            // Signalling for the miner lockdown retires ECDSA-only spending. That is a decision
-            // and not a sign of readiness, so the bit is not offered to a miner who has not
-            // asked for it: software that sets every available bit would signal by accident.
-            pblock->nVersion &= ~chainman.m_versionbitscache.Mask(consensusParams, pos);
-            continue;
-        }
         switch (state) {
             case ThresholdState::DEFINED:
             case ThresholdState::FAILED:
@@ -1042,7 +1035,11 @@ static RPCHelpMan getblocktemplate()
         ExtractDestination(txout.scriptPubKey, dest);
 
         UniValue obj(UniValue::VOBJ);
-        obj.pushKV("payee", EncodeDestination(dest).c_str());
+        // "payee" keeps to the addresses it always held. For a post-quantum payee it is empty,
+        // as it is for any script that has no address, and "script" says what to pay.
+        const bool post_quantum{std::holds_alternative<PQMerkleRoot>(dest)};
+        obj.pushKV("payee", post_quantum ? "" : EncodeDestination(dest).c_str());
+        if (post_quantum) obj.pushKV("pqPayee", EncodeDestination(dest));
         obj.pushKV("script", HexStr(txout.scriptPubKey));
         obj.pushKV("amount", txout.nValue);
         masternodeObj.push_back(obj);
@@ -1058,7 +1055,9 @@ static RPCHelpMan getblocktemplate()
             UniValue entry(UniValue::VOBJ);
             CTxDestination dest;
             ExtractDestination(txout.scriptPubKey, dest);
-            entry.pushKV("payee", EncodeDestination(dest).c_str());
+            const bool post_quantum{std::holds_alternative<PQMerkleRoot>(dest)};
+            entry.pushKV("payee", post_quantum ? "" : EncodeDestination(dest).c_str());
+            if (post_quantum) entry.pushKV("pqPayee", EncodeDestination(dest));
             entry.pushKV("script", HexStr(txout.scriptPubKey));
             entry.pushKV("amount", txout.nValue);
             superblockObjArray.push_back(entry);

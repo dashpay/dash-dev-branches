@@ -15,7 +15,6 @@ static constexpr std::string_view DB_HASH_BY_OUTPOINT{"is_in"};
 static constexpr std::string_view DB_HASH_BY_TXID{"is_tx"};
 static constexpr std::string_view DB_ISLOCK_BY_HASH{"is_i"};
 static constexpr std::string_view DB_MINED_BY_HEIGHT_AND_HASH{"is_m"};
-static constexpr std::string_view DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH{"is_ph"};
 static constexpr std::string_view DB_VERSION{"is_v"};
 
 namespace instantsend {
@@ -69,8 +68,7 @@ void CInstantSendDb::Upgrade(const util::DbWrapperParams& db_params)
     }
 }
 
-void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock,
-                                             std::optional<int> mined_height, bool holds_at_ecdsa_retirement)
+void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantSendLockPtr& islock)
 {
     LOCK(cs_db);
     CDBBatch batch(*db);
@@ -79,8 +77,6 @@ void CInstantSendDb::WriteNewInstantSendLock(const uint256& hash, const InstantS
     for (const auto& in : islock->inputs) {
         batch.Write(std::make_tuple(DB_HASH_BY_OUTPOINT, in), hash);
     }
-    if (mined_height) WriteInstantSendLockMined(batch, hash, *mined_height);
-    if (holds_at_ecdsa_retirement) batch.Write(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, hash), true);
     db->WriteBatch(batch);
 
     islockCache.insert(hash, islock);
@@ -100,51 +96,10 @@ void CInstantSendDb::RemoveInstantSendLock(CDBBatch& batch, const uint256& hash,
     for (auto& in : islock.inputs) {
         batch.Erase(std::make_tuple(DB_HASH_BY_OUTPOINT, in));
     }
-    batch.Erase(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, hash));
 
     if (!keep_cache) {
         EraseInstantSendLockCache(hash, islock);
     }
-}
-
-void CInstantSendDb::WriteHoldsAtEcdsaRetirement(const uint256& islock_hash, bool holds)
-{
-    LOCK(cs_db);
-    if (!holds) {
-        db->Erase(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, islock_hash));
-    } else if (GetInstantSendLockByHashInternal(islock_hash) != nullptr) {
-        db->Write(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, islock_hash), true);
-    }
-}
-
-bool CInstantSendDb::HoldsAtEcdsaRetirement(const uint256& islock_hash) const
-{
-    LOCK(cs_db);
-    return db->Exists(std::make_tuple(DB_HOLDS_AT_ECDSA_RETIREMENT_BY_HASH, islock_hash));
-}
-
-std::vector<InstantSendLockPtr> CInstantSendDb::UnminedLocks() const
-{
-    LOCK(cs_db);
-    Uint256HashSet mined;
-    auto it = std::unique_ptr<CDBIterator>(db->NewIterator());
-    auto mined_key = BuildInversedISLockKey(DB_MINED_BY_HEIGHT_AND_HASH, std::numeric_limits<int>::max(), uint256());
-    for (it->Seek(mined_key); it->Valid(); it->Next()) {
-        decltype(mined_key) key;
-        if (!ReadInversedISLockKey(*it, DB_MINED_BY_HEIGHT_AND_HASH, key)) break;
-        mined.insert(std::get<2>(key));
-    }
-
-    std::vector<InstantSendLockPtr> found;
-    auto lock_key = std::make_tuple(std::string{DB_ISLOCK_BY_HASH}, uint256());
-    for (it->Seek(lock_key); it->Valid(); it->Next()) {
-        decltype(lock_key) key;
-        if (!it->GetKey(key) || std::get<0>(key) != DB_ISLOCK_BY_HASH) break;
-        const uint256& hash{std::get<1>(key)};
-        if (mined.count(hash) > 0) continue;
-        if (auto islock = GetInstantSendLockByHashInternal(hash, false)) found.push_back(std::move(islock));
-    }
-    return found;
 }
 
 void CInstantSendDb::EraseInstantSendLockCache(const uint256& hash, const InstantSendLock& islock)
@@ -161,6 +116,14 @@ void CInstantSendDb::EraseInstantSendLockCache(const uint256& hash, const Instan
     for (const auto& in : islock.inputs) {
         erase_owned(outpointCache, in);
     }
+}
+
+void CInstantSendDb::WriteInstantSendLockMined(const uint256& hash, int nHeight)
+{
+    LOCK(cs_db);
+    CDBBatch batch(*db);
+    WriteInstantSendLockMined(batch, hash, nHeight);
+    db->WriteBatch(batch);
 }
 
 void CInstantSendDb::WriteInstantSendLockMined(CDBBatch& batch, const uint256& hash, int nHeight)
@@ -305,6 +268,30 @@ void CInstantSendDb::RemoveBlockInstantSendLocks(const gsl::not_null<std::shared
     if (batch.SizeEstimate() > 0) {
         db->WriteBatch(batch);
     }
+}
+
+std::vector<InstantSendLockPtr> CInstantSendDb::UnminedLocks() const
+{
+    LOCK(cs_db);
+    Uint256HashSet mined;
+    auto it = std::unique_ptr<CDBIterator>(db->NewIterator());
+    auto mined_key = BuildInversedISLockKey(DB_MINED_BY_HEIGHT_AND_HASH, std::numeric_limits<int>::max(), uint256());
+    for (it->Seek(mined_key); it->Valid(); it->Next()) {
+        decltype(mined_key) key;
+        if (!ReadInversedISLockKey(*it, DB_MINED_BY_HEIGHT_AND_HASH, key)) break;
+        mined.insert(std::get<2>(key));
+    }
+
+    std::vector<InstantSendLockPtr> found;
+    auto lock_key = std::make_tuple(std::string{DB_ISLOCK_BY_HASH}, uint256());
+    for (it->Seek(lock_key); it->Valid(); it->Next()) {
+        decltype(lock_key) key;
+        if (!it->GetKey(key) || std::get<0>(key) != DB_ISLOCK_BY_HASH) break;
+        const uint256& hash{std::get<1>(key)};
+        if (mined.count(hash) > 0) continue;
+        if (auto islock = GetInstantSendLockByHashInternal(hash, false)) found.push_back(std::move(islock));
+    }
+    return found;
 }
 
 bool CInstantSendDb::KnownInstantSendLock(const uint256& islockHash) const

@@ -115,17 +115,11 @@ BASE_SCRIPTS = [
     'p2p_pq_witness.py --descriptors',
     'p2p_pq_witness_roll.py --descriptors',
     'feature_pq_retirement.py --descriptors',
-    'feature_pq_lockdown.py --descriptors',
+    'feature_pq_provider_txs.py --descriptors',
     'feature_pq_masternodes.py --descriptors',
     'feature_pq_instantsend.py --descriptors',
     'feature_pq_retired_locks.py --descriptors',
-    'feature_pq_retired_locks.py --descriptors --reorg',
-    'feature_pq_retired_locks.py --descriptors --replay',
-    'feature_pq_retired_locks.py --descriptors --latelock',
-    'feature_pq_retired_locks.py --descriptors --package',
-    'feature_pq_retired_locks.py --descriptors --waited',
     'feature_pq_downgrade.py --descriptors',
-    'wallet_pq_stateful.py --descriptors',
     'rpc_pq_addresses.py --descriptors',
     'feature_asset_locks.py', # NOTE: needs dash_hash to pass
     'feature_asset_locks_v24.py', # NOTE: needs dash_hash to pass

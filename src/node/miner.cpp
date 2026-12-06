@@ -262,11 +262,6 @@ std::unique_ptr<CBlockTemplate> BlockAssembler::CreateNewBlock(const CScript& sc
     m_max_witness_size = GetBlockCostLimits(pindexPrev, m_chainstate.m_chainman).max_witness_size;
 
     pblock->nVersion = m_chainstate.m_chainman.m_versionbitscache.ComputeBlockVersion(pindexPrev, chainparams.GetConsensus());
-    // The miner lockdown retires ECDSA-only spending. Signalling for it is a decision, not a
-    // sign of readiness, so the bit is only set when the miner asked for it.
-    if (!pqsig::GetLockdownSignal()) {
-        pblock->nVersion &= ~static_cast<int32_t>(VersionBitsCache::Mask(chainparams.GetConsensus(), Consensus::DEPLOYMENT_PQ_LOCKDOWN));
-    }
     // Non-mainnet only: allow overriding block.nVersion with
     // -blockversion=N to test forking scenarios
     if (chainparams.GetChainType() != ChainType::MAIN) {

@@ -16,8 +16,11 @@
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
 
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace wallet {
@@ -42,54 +45,28 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     PQScriptPubKeyMan man{wallet, wallet.cs_wallet,
                           [](SecureVector&) { return false; },
                           [](const platformkeys::Path&, platformkeys::ExtKey256&) { return false; },
-                          /*coin_type=*/1, /*keypool_size=*/2, gArgs.GetDataDirBase() / "pqpermits"};
+                          /*coin_type=*/1, /*keypool_size=*/2};
 
     LIMITED_WHILE(provider.ConsumeBool(), 30)
     {
         const auto type{static_cast<PQAddressType>(provider.ConsumeIntegral<uint8_t>())};
-        const uint32_t index{provider.ConsumeIntegralInRange<uint32_t>(0, 4)};
+        // Mostly the first few, where records meet each other, and the ends of what an index can be
+        const uint32_t index{provider.ConsumeBool() ? provider.ConsumeIntegralInRange<uint32_t>(0, 4)
+                                                    : provider.PickValueInArray<uint32_t>({PQ_MAX_KEY_INDEX - 1, PQ_MAX_KEY_INDEX, PQ_MAX_KEY_INDEX + 1,
+                                                                                           std::numeric_limits<uint32_t>::max() - 1, std::numeric_limits<uint32_t>::max()})};
         CallOneOf(
             provider,
             [&] {
                 if (const auto record{ConsumeDeserializable<PQKeyRecord>(provider)}) man.LoadKey(type, index, *record);
             },
-            [&] {
-                if (const auto state{ConsumeDeserializable<PQKeyState>(provider)}) man.LoadState(type, index, *state);
-            },
             [&] { man.LoadNextIndex(type, provider.ConsumeIntegral<uint32_t>()); },
             [&] {
                 if (const auto meta{ConsumeDeserializable<PQMeta>(provider)}) man.LoadMeta(*meta);
-            },
-            [&] {
-                if (const auto used{ConsumeDeserializable<PQUsedState>(provider)}) man.LoadUsedState(type, index, provider.ConsumeIntegral<uint64_t>(), *used);
-            },
-            [&] {
-                if (const auto permit{ConsumeDeserializable<PQStatefulPermit>(provider)}) man.LoadStatefulPermit(*permit);
-            },
-            [&] {
-                if (const auto ended{ConsumeDeserializable<PQStatefulEnded>(provider)}) man.LoadStatefulEnded(*ended);
             });
     }
-    if (provider.ConsumeBool()) {
-        const int height{provider.ConsumeIntegralInRange<int>(-1, 1000)};
-        man.SetChainPosition([height]() -> std::optional<std::pair<int, uint256>> {
-            if (height < 0) return std::nullopt;
-            return std::pair{height, uint256{static_cast<uint8_t>(height)}};
-        });
-    }
-    man.FinishLoad(provider.ConsumeBool());
+    man.FinishLoad();
     if (provider.ConsumeBool()) (void)man.CommitLoad();
-    if (provider.ConsumeBool()) man.SetSeedGeneratedHere(ConsumeUInt256(provider));
 
-    // An input as a wallet is shown it: with a witness and the scriptSig that commits to it,
-    // or without the witness, as a copy in the form without witnesses has it
-    CTxIn spending_input;
-    LIMITED_WHILE(provider.ConsumeBool(), 6)
-    {
-        spending_input.scriptWitness.stack.push_back(provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 700)));
-    }
-    spending_input.scriptSig = WitnessCommitmentScript(spending_input.scriptWitness);
-    if (provider.ConsumeBool()) spending_input.scriptWitness.SetNull();
     for (const auto& info : man.ListAddresses()) {
         assert(man.IsMine(info.script) == ISMINE_SPENDABLE);
         const auto solving{man.GetSolvingProvider(info.script)};
@@ -105,36 +82,15 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
             }
         }
         WalletBatch batch{wallet.GetDatabase()};
-        man.ObserveSpend(batch, info.script, spending_input);
         (void)man.MarkUnusedAddresses(batch, info.script, std::nullopt);
-        man.NotePaymentInBlock(info.script, provider.ConsumeIntegralInRange<int>(0, 1000));
-    }
-    {
-        // What a node says it verified, under a key that may be one of the wallet's
-        pqsig::VerifiedStatefulSignature seen;
-        seen.pubkey = ConsumeRandomLengthByteVector(provider, 40);
-        seen.signature = ConsumeRandomLengthByteVector(provider, 600);
-        seen.id = pqsig::SignatureId(seen.signature);
-        (void)man.ObserveVerifiedSignature(seen);
     }
     (void)man.KeyScheme();
-    {
-        const auto waiting{man.KeysWaitingForScan()};
-        (void)man.ScanFromHeight();
-        (void)man.StatefulBirth();
-        man.NoteScanned(waiting, provider.ConsumeIntegralInRange<int>(0, 1000), provider.ConsumeIntegralInRange<int>(0, 1000));
-    }
     for (const PQAddressType type : PQ_ADDRESS_TYPES) {
         (void)man.PeekPQDestination(type);
         (void)man.GetNewPQDestination(type);
     }
     (void)man.TopUp();
-    (void)man.EnableStateful(provider.ConsumeBool() ? PQ_STATEFUL_PROMISE : provider.ConsumeRandomLengthString(80));
-    if (provider.ConsumeBool()) man.DisableStateful();
-    (void)man.IsStatefulAllowed();
     (void)man.Warnings();
-    (void)man.TakeAlerts();
-    (void)man.ReusedScripts();
     (void)man.IsInUse();
     (void)man.GetScriptPubKeys();
 }

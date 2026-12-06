@@ -48,7 +48,7 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
 
 WINDOW = 10
-PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8", "-acceptnonstdtxn=0"]
+PQ_ARGS = [f"-vbparams=pqai2:0:9999999999:0:{WINDOW}:8:8:5:0", "-acceptnonstdtxn=0"]
 
 # A post-quantum output whose tree is one leaf that drops twelve items and leaves a one:
 # anyone can spend it, with a witness of any size that a witness may have

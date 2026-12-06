@@ -123,23 +123,6 @@ bool HasPQSpendShape(const CTxIn& txin)
     return (last[0] & PQ_LEAF_VERSION_MASK) == PQ_LEAF_VERSION && (last[0] & ~PQ_LEAF_VERSION_MASK) == 1;
 }
 
-bool MayCarryStatefulSignature(const CScriptWitness& witness)
-{
-    const std::vector<std::vector<unsigned char>>& stack{witness.stack};
-    size_t signatures{stack.size()};
-    if (stack.size() >= 2) {
-        // The last two items of a spend are its leaf and its control block. A leaf that is keys
-        // alone names the scheme of every signature under it.
-        signatures -= 2;
-        const std::vector<unsigned char>& leaf{stack[stack.size() - 2]};
-        const auto keys{ParseAllOfLeafScript(CScript{leaf.begin(), leaf.end()})};
-        if (keys && std::none_of(keys->begin(), keys->end(), [](const TypedPubKey& key) { return key[0] == KEY_TYPE_SHRINCS; })) return false;
-    }
-    return std::any_of(stack.begin(), stack.begin() + signatures, [](const std::vector<unsigned char>& item) {
-        return item.size() > shrincs::STATEFUL_SIG_SIZE_MIN && item.size() <= shrincs::STATEFUL_SIG_SIZE_MAX + 1;
-    });
-}
-
 CScript ScriptForMerkleRoot(const uint256& root)
 {
     return CScript() << OP_2 << std::vector<unsigned char>(root.begin(), root.end());
