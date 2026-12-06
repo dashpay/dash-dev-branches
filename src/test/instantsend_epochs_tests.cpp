@@ -76,7 +76,7 @@ constexpr uint32_t LIVE_EPOCHS{10000};
 
 // A rule with ten thousand epochs whose votes count, one per event, none of which a view lists
 struct ManyEpochs final : instantsend::LockEpochRule, instantsend::ForgetRule {
-        bool CanGiveEpochs() const override { return true; }
+    bool CanGiveEpochs() const override { return true; }
     bool Admits(uint32_t epoch) const override { return instantsend::IsEventEpoch(epoch); }
     bool Binds(const InstantSendLock&, const CBlockIndex*) const override EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return true; }
     struct View final : ForgetView {
@@ -416,36 +416,47 @@ BOOST_FIXTURE_TEST_CASE(one_read_tells_a_masternode_its_vote_on_an_input, NoEpoc
     WITH_LOCK(cs_main, isman.Rules().Refresh(m_node.chainman->ActiveChain().Tip(), nullptr));
     const auto& rules{isman.Rules()};
     using instantsend::EventEpoch;
-    using instantsend::OwnVoteBars;
+    using instantsend::OwnVoteBarring;
 
     const COutPoint input{GetRandHash(), 0};
     const uint256 a{GetRandHash()}, b{GetRandHash()};
-    BOOST_CHECK(!isman.GetOwnInputVote(input));
-    BOOST_CHECK(!OwnVoteBars(isman.GetOwnInputVote(input), b, EventEpoch(1), rules));
+    const auto bars = [&](const COutPoint& outpoint, const uint256& txid, uint32_t epoch) {
+        return OwnVoteBarring(isman.GetOwnInputVotes(outpoint), txid, epoch, rules) != nullptr;
+    };
+    BOOST_CHECK(isman.GetOwnInputVotes(input).empty());
+    BOOST_CHECK(!bars(input, b, EventEpoch(1)));
 
-    // One vote, for a, in one of the epochs: whether it bars another vote is one read
+    // One vote, for a, in one of the epochs: whether it bars another vote takes one read
     isman.WriteOwnInputVote(input, {EventEpoch(5000), a, 1000});
-    const auto own{isman.GetOwnInputVote(input)};
-    BOOST_REQUIRE(own);
-    BOOST_CHECK_EQUAL(own->epoch, EventEpoch(5000));
-    BOOST_CHECK(own->txid == a);
+    const auto own{isman.GetOwnInputVotes(input)};
+    BOOST_REQUIRE_EQUAL(own.size(), 1U);
+    BOOST_CHECK_EQUAL(own[0].epoch, EventEpoch(5000));
+    BOOST_CHECK(own[0].txid == a);
     // It bars a vote for another transaction in any other epoch, that of develop's locks included
     for (const uint32_t epoch : {EventEpoch(0), EventEpoch(9999), instantsend::EPOCH_DEVELOP, instantsend::EPOCH_ECDSA_RETIREMENT}) {
-        BOOST_CHECK(OwnVoteBars(own, b, epoch, rules));
+        BOOST_CHECK(bars(input, b, epoch));
     }
     // not one in its own epoch (that is the vote on the same request id), nor one for a itself
-    BOOST_CHECK(!OwnVoteBars(own, b, EventEpoch(5000), rules));
-    BOOST_CHECK(!OwnVoteBars(own, a, EventEpoch(7), rules));
-    // A vote in an epoch whose votes no longer count bars nothing
+    BOOST_CHECK(!bars(input, b, EventEpoch(5000)));
+    BOOST_CHECK(!bars(input, a, EventEpoch(7)));
+    // A later vote for a in an epoch whose votes no longer count keeps the earlier one, which still bars
     isman.WriteOwnInputVote(input, {EventEpoch(LIVE_EPOCHS), a, 2000});
-    BOOST_CHECK(!OwnVoteBars(isman.GetOwnInputVote(input), b, EventEpoch(7), rules));
+    BOOST_CHECK_EQUAL(isman.GetOwnInputVotes(input).size(), 2U);
+    BOOST_CHECK(bars(input, b, EventEpoch(7)));
+    // A vote only in such an epoch bars nothing
+    const COutPoint other_input{GetRandHash(), 0};
+    isman.WriteOwnInputVote(other_input, {EventEpoch(LIVE_EPOCHS + 1), a, 2000});
+    BOOST_CHECK(!bars(other_input, b, EventEpoch(7)));
+    // A vote that was recorded but not cast goes
+    isman.EraseOwnInputVote(other_input, EventEpoch(LIVE_EPOCHS + 1));
+    BOOST_CHECK(isman.GetOwnInputVotes(other_input).empty());
 
-    // The votes go as the masternode's votes do, by when they were cast: the later one stays
-    // past the time of the earlier
+    // The votes go as the masternode's votes do, by when they were cast, each by itself
     isman.CleanupOwnInputVotes(1500);
-    BOOST_CHECK(isman.GetOwnInputVote(input));
+    BOOST_REQUIRE_EQUAL(isman.GetOwnInputVotes(input).size(), 1U);
+    BOOST_CHECK(!bars(input, b, EventEpoch(7)));
     isman.CleanupOwnInputVotes(2500);
-    BOOST_CHECK(!isman.GetOwnInputVote(input));
+    BOOST_CHECK(isman.GetOwnInputVotes(input).empty());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
