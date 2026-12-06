@@ -22,7 +22,7 @@
 #include <univalue.h>
 
 namespace {
-/** The chains the tests select have no schedule for post-quantum outputs, and SelectParams() says so. */
+/** Mainnet and testnet do not schedule post-quantum outputs, and SelectParams() says so. */
 void SelectParamsWithPQ(ChainType chain)
 {
     SelectParams(chain);
@@ -576,7 +576,10 @@ BOOST_AUTO_TEST_CASE(bech32m_address_without_a_schedule)
         {ChainType::REGTEST, "dsrt1zqqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sc02u38"},
     };
     for (const auto& [chain, address] : addresses) {
+        // Regtest schedules them unless told that they never activate
+        if (chain == ChainType::REGTEST) gArgs.ForceSetArg("-vbparams", "pqai2:-2:0");
         SelectParams(chain);
+        gArgs.ForceRemoveArg("vbparams");
         BOOST_CHECK(!ArePQOutputsKnown());
         BOOST_CHECK(!IsValidDestinationString(address));
         BOOST_CHECK_EQUAL(DecodeError(address), "Post-quantum addresses are not in use on this chain");
