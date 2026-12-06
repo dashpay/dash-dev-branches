@@ -6,10 +6,12 @@
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
 #include <net_processing.h>
+#include <sync.h>
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -65,19 +67,23 @@ public:
     void Stop() override;
     void Interrupt() override { workInterrupt(); };
 
-    void WorkThreadMain();
+    void WorkThreadMain() EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
 protected:
     // -- CValidationInterface
     void SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,
                                     bool fInitialDownload) override;
-    void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override;
-    void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override;
+    void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
-    void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;
+    void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
     void BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected) override;
-    void NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig) override;
+    void NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig) override
+        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
 private:
     struct BatchVerificationData;
@@ -92,21 +98,30 @@ private:
     Uint256HashSet ApplyVerificationResults(
         const Consensus::LLMQParams& llmq_params, bool ban,
         BatchVerificationData& data,
-        const std::vector<instantsend::PendingISLockEntry>& pend);
+        const std::vector<instantsend::PendingISLockEntry>& pend) EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
-    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
-    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
+    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock)
+        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
-    //! Which outpoints are collaterals whose address binds the block after the tip; empty if none can be
-    [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter() const;
+    /** Forgets each stored lock that keeps `tx` from being locked and binds nothing under the best
+     *  ChainLock (see instantsend::LockStanding) */
+    void ForgetLocksThatBindNothingUnderChainLock(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
     Uint256HashSet ProcessPendingInstantSendLocks(
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
-        const std::vector<instantsend::PendingISLockEntry>& pend);
+        const std::vector<instantsend::PendingISLockEntry>& pend) EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
     void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
+    //! (one at a time: a vote it erases is checked to be for the forgotten transaction first)
+    void ReleaseInputs(const std::vector<instantsend::InstantSendLockPtr>& forgotten) EXCLUSIVE_LOCKS_REQUIRED(m_held_mutex);
+    /** At a ChainLock, or with ChainLocks off at the block nInstantSendKeepLock deep: forgets the
+     *  locks a block spent past that bind nothing under it, and tries again what such locks held
+     *  back */
+    void ReleaseLocksAtFinalBlock() EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
     void HandleFullyConfirmedBlock(const CBlockIndex* pindex);
     void ClearConflicting(const Uint256HashMap<CTransactionRef>& to_delete);
@@ -119,6 +134,14 @@ private:
     const ChainstateManager& m_chainman;
     CTxMemPool& m_mempool;
     const CMasternodeSync& m_mn_sync;
+    /** The decision to hold a lock that arrives and the ChainLock's queuing of the held locks run
+     *  one at a time: no lock is held after the ChainLock that would have released it. So do the
+     *  releases of what was signed for forgotten locks. */
+    Mutex m_held_mutex;
+    //! Locks held back while a stored lock that binds nothing at the tip names one of their inputs
+    std::map<uint256, std::pair<NodeId, instantsend::InstantSendLockPtr>> m_held_for_chainlock GUARDED_BY(m_held_mutex);
+    //! Locks a connected block spent an input of otherwise, as it may where they bind nothing
+    std::map<uint256, instantsend::InstantSendLockPtr> m_spent_past GUARDED_BY(m_held_mutex);
 
     std::thread workThread;
     CThreadInterrupt workInterrupt;

@@ -403,7 +403,47 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     if (m_signer) {
         m_signer->ClearLockFromQueue(islock);
     }
-    if (!m_is_manager.PreVerifyIsLock(hash, islock, from)) return;
+    // A lock that binds nothing under the ChainLock binds nothing on any chain this node can
+    // take: every node that had it removed it (see instantsend::LockStanding)
+    if (instantsend::GetLockStanding(*islock, m_chainman, m_chainlocks) == instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) {
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: binds nothing under the ChainLock, dropped, peer=%d\n",
+                 __func__, islock->txid.ToString(), hash.ToString(), from);
+        // (a masternode that voted for it and never stored it forgets its votes too)
+        WITH_LOCK(m_held_mutex, ReleaseInputs({islock}));
+        return;
+    }
+    {
+        // A stored lock that binds nothing at the tip, or will on this chain, does not refuse a
+        // lock on one of its inputs, nor is it replaced by one before a ChainLock ends it: the new
+        // lock is held until then. Whether a node takes it then does not depend on the order in
+        // which the two came, nor on how far behind the network the node is.
+        LOCK(m_held_mutex);
+        std::vector<instantsend::InstantSendLockPtr> passed_over;
+        const auto binds_nothing_now = [&](const instantsend::InstantSendLock& stored) {
+            return instantsend::GetLockStanding(stored, m_chainman, m_chainlocks) != instantsend::LockStanding::BINDS;
+        };
+        if (!m_is_manager.PreVerifyIsLock(hash, islock, from, binds_nothing_now, &passed_over)) return;
+        std::vector<instantsend::InstantSendLockPtr> forgotten;
+        Uint256HashSet seen;
+        bool held{false};
+        for (const auto& stored : passed_over) {
+            const uint256 stored_hash{::SerializeHash(*stored)};
+            if (!seen.insert(stored_hash).second) continue;
+            if (instantsend::GetLockStanding(*stored, m_chainman, m_chainlocks) == instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) {
+                m_is_manager.RemoveConflictingLock(stored_hash, *stored);
+                forgotten.push_back(stored);
+            } else {
+                held = true;
+            }
+        }
+        ReleaseInputs(forgotten);
+        if (held) {
+            LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s, islock=%s: an input is named by a lock that binds nothing ahead, held until a ChainLock, peer=%d\n",
+                     __func__, islock->txid.ToString(), hash.ToString(), from);
+            m_held_for_chainlock.try_emplace(hash, from, islock);
+            return;
+        }
+    }
 
     uint256 hashBlock{};
     auto tx = GetTransaction(nullptr, &m_mempool, islock->txid, hashBlock, m_chainman.m_blockman);
@@ -499,6 +539,7 @@ void NetInstantSend::TransactionAddedToMempool(const CTransactionRef& tx, int64_
     instantsend::InstantSendLockPtr islock = m_is_manager.AttachISLockToTx(tx);
     if (islock == nullptr) {
         if (m_signer) {
+            ForgetLocksThatBindNothingUnderChainLock(*tx);
             m_signer->ProcessTx(*tx, false, Params().GetConsensus());
         }
         // TX is not locked, so make sure it is tracked
@@ -518,18 +559,14 @@ void NetInstantSend::ClearConflicting(const Uint256HashMap<CTransactionRef>& to_
     }
 }
 
-std::function<bool(const COutPoint&)> NetInstantSend::LockedCollateralFilter() const
-{
-    LOCK(::cs_main);
-    const Chainstate& chainstate{m_chainman.ActiveChainstate()};
-    return chainstate.m_special_tx.LockedCollateralFilter(chainstate.m_chain.Tip());
-}
-
 void NetInstantSend::RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock)
 {
     Uint256HashMap<CTransactionRef> toDelete;
-    // A lock with an input that is a collateral whose address binds the next block holds nothing back
-    if (const auto exempt{LockedCollateralFilter()}; exempt && std::ranges::any_of(islock.inputs, exempt)) return;
+    // A lock that binds nothing in the next block holds nothing back
+    if (const auto standing{instantsend::GetLockStanding(islock, m_chainman, m_chainlocks)};
+        standing == instantsend::LockStanding::NOTHING_AT_TIP || standing == instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) {
+        return;
+    }
 
     {
         LOCK(m_mempool.cs);
@@ -579,6 +616,7 @@ void NetInstantSend::UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockI
 
     if (pindex) {
         HandleFullyConfirmedBlock(pindex);
+        ReleaseLocksAtFinalBlock();
     }
 }
 
@@ -601,6 +639,14 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         for (const auto& tx : pblock->vtx) {
             if (!instantsend::HasLockInputs(*tx)) {
                 continue;
+            }
+            // A lock the block spends an input of otherwise binds nothing in it; it goes once that
+            // holds under a ChainLock
+            if (Params().GetConsensus().PqmnCanActivate()) {
+                if (auto passed{m_is_manager.GetConflictingLock(*tx)}) {
+                    LOCK(m_held_mutex);
+                    m_spent_past.try_emplace(::SerializeHash(*passed), std::move(passed));
+                }
             }
 
             if (!m_is_manager.IsLocked(tx->GetHash()) && !has_chainlock) {
@@ -638,35 +684,82 @@ void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblo
 void NetInstantSend::NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig)
 {
     HandleFullyConfirmedBlock(pindex);
+    ReleaseLocksAtFinalBlock();
+}
+
+void NetInstantSend::ReleaseLocksAtFinalBlock()
+{
+    if (!Params().GetConsensus().PqmnCanActivate()) return;
+    // A lock that binds nothing at the tip may bind nothing under this ChainLock: it goes if a
+    // block spent one of its inputs, and what it held back is tried again
+    decltype(m_held_for_chainlock) held;
+    {
+        LOCK(m_held_mutex);
+        held.swap(m_held_for_chainlock);
+        std::vector<instantsend::InstantSendLockPtr> forgotten;
+        std::erase_if(m_spent_past, [&](const auto& entry) {
+            const auto& [hash, islock] = entry;
+            const auto stored{m_is_manager.GetInstantSendLockByTxid(islock->txid)};
+            if (stored == nullptr || ::SerializeHash(*stored) != hash) return true;
+            switch (instantsend::GetLockStanding(*islock, m_chainman, m_chainlocks)) {
+            case instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK:
+                m_is_manager.RemoveConflictingLock(hash, *islock);
+                forgotten.push_back(islock);
+                return true;
+            case instantsend::LockStanding::BINDS: // the block that spent past it is gone
+                return true;
+            case instantsend::LockStanding::ENDS_AHEAD:
+            case instantsend::LockStanding::NOTHING_AT_TIP:
+                return false;
+            }
+            return false;
+        });
+        ReleaseInputs(forgotten);
+    }
+    for (const auto& [hash, entry] : held) {
+        m_is_manager.TryEmplacePendingLock(hash, entry.first, entry.second);
+    }
+    if (!m_signer) return;
+    for (const auto& txid : m_signer->TakeTxsWaitingForChainLock()) {
+        if (const auto tx{m_mempool.get(txid)}) {
+            ForgetLocksThatBindNothingUnderChainLock(*tx);
+            m_signer->ProcessTx(*tx, false, Params().GetConsensus());
+        }
+    }
+}
+
+void NetInstantSend::ForgetLocksThatBindNothingUnderChainLock(const CTransaction& tx)
+{
+    if (!Params().GetConsensus().PqmnCanActivate()) return;
+    LOCK(m_held_mutex);
+    std::vector<instantsend::InstantSendLockPtr> forgotten;
+    while (const auto conflicting{m_is_manager.GetConflictingLock(tx)}) {
+        if (instantsend::GetLockStanding(*conflicting, m_chainman, m_chainlocks) != instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) break;
+        LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s: islock %s binds nothing under the ChainLock, removed\n", __func__,
+                 tx.GetHash().ToString(), ::SerializeHash(*conflicting).ToString());
+        m_is_manager.RemoveConflictingLock(::SerializeHash(*conflicting), *conflicting);
+        forgotten.push_back(conflicting);
+    }
+    ReleaseInputs(forgotten);
 }
 
 void NetInstantSend::ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock)
 {
     auto conflicts = m_is_manager.RetrieveISConflicts(islockHash, islock);
-    // A lock with an input that is a collateral whose withdrawal address binds a block decides
-    // nothing about that block. If the lowest conflict of the active chain is such a block, the
-    // lock is overridden there, as nodes that had it then removed it; otherwise its conflicts are
-    // judged as they always are.
-    bool overridden{false};
+    // A block in which the lock binds nothing (see instantsend::LockStanding) is no conflict: it
+    // is judged as every node that had the lock judged it. The chain, and the record of the
+    // collaterals whose addresses blocks ended in force, say so, whatever this node has seen.
     if (Params().GetConsensus().PqmnCanActivate()) {
         LOCK(::cs_main);
-        Chainstate& chainstate{m_chainman.ActiveChainstate()};
-        const CBlockIndex* lowest{nullptr};
-        bool lowest_exempt{false};
+        const CSpecialTxProcessor& special_tx{m_chainman.ActiveChainstate().m_special_tx};
         std::erase_if(conflicts, [&](const auto& block) {
-            const auto exempt{chainstate.m_special_tx.LockedCollateralFilter(block.first->pprev)};
-            const bool is_exempt{exempt && std::ranges::any_of(islock.inputs, exempt)};
-            if (chainstate.m_chain.Contains(block.first) && (lowest == nullptr || block.first->nHeight < lowest->nHeight)) {
-                lowest = block.first;
-                lowest_exempt = is_exempt;
-            }
-            return is_exempt;
+            const auto binds_nothing{special_tx.LockBindsNothingFilter(block.first->pprev)};
+            return binds_nothing && std::ranges::any_of(islock.inputs, binds_nothing);
         });
-        overridden = lowest_exempt;
     }
 
     // Lets see if any of the conflicts was already mined into a ChainLocked block
-    bool hasChainLockedConflict = overridden;
+    bool hasChainLockedConflict = false;
     for (const auto& p : conflicts) {
         const auto* pindex = p.first;
         if (m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash())) {
@@ -731,6 +824,24 @@ void NetInstantSend::TruncateRecoveredSigsForInputs(const instantsend::InstantSe
     for (const auto& id : ids) {
         m_sigman.TruncateRecoveredSig(Params().GetConsensus().llmqTypeDIP0024InstantSend, id);
     }
+}
+
+void NetInstantSend::ReleaseInputs(const std::vector<instantsend::InstantSendLockPtr>& forgotten)
+{
+    // A masternode voted on each input, and on the lock, for the forgotten transaction, which would
+    // keep it from voting for another until the votes expire; it may vote again, for any
+    Uint256HashMap<uint256> txid_by_request;
+    for (const auto& islock : forgotten) {
+        const Uint256HashSet input_ids{GetIdsFromLockable(islock->inputs)};
+        for (const auto& id : input_ids) txid_by_request.emplace(id, islock->txid);
+        txid_by_request.emplace(islock->GetRequestId(), islock->txid);
+        if (m_signer) {
+            m_signer->ClearInputsFromQueue(input_ids);
+            m_signer->ClearLockFromQueue(islock);
+        }
+    }
+    if (txid_by_request.empty()) return;
+    m_sigman.ForgetSigning(Params().GetConsensus().llmqTypeDIP0024InstantSend, txid_by_request);
 }
 
 void NetInstantSend::HandleFullyConfirmedBlock(const CBlockIndex* pindex)

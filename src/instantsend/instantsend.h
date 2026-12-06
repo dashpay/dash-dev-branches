@@ -129,9 +129,7 @@ public:
                                                        const std::function<bool(const COutPoint&)>& exempt = {}) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
         const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt = {}) const;
-    //! `only_with`: if given, only locks with an input for which it holds are removed
-    void RemoveConflictingISLocksByTx(const CTransaction& tx, const std::function<bool(const COutPoint&)>& only_with = {})
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
     // This helper returns up to 32 pending locks and remove them from queue of pending
@@ -154,7 +152,14 @@ public:
     void AddPendingISLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
 
-    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const;
+    //! A stored lock that does not refuse a lock that arrives
+    using PassOver = std::function<bool(const instantsend::InstantSendLock& stored)>;
+    /** Whether a lock that arrives is taken: not if it is known, or if a stored lock names its
+     *  transaction or one of its inputs. A stored lock on an input that `pass_over` passes over
+     *  does not refuse it, and is added to `passed_over`. */
+    bool PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from,
+                         const PassOver& pass_over = {},
+                         std::vector<instantsend::InstantSendLockPtr>* passed_over = nullptr) const;
 
     bool AlreadyHave(const CInv& inv) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     bool GetInstantSendLockByHash(const uint256& hash, instantsend::InstantSendLock& ret) const

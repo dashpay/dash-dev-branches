@@ -35,6 +35,7 @@ static const std::string DB_LIST_SNAPSHOT = "dmn_S3";
 static const std::string DB_LIST_DIFF = "dmn_D4";        // Bumped for nVersion-first format
 static const std::string DB_LIST_DIFF_LEGACY = "dmn_D3"; // Legacy format key
 static const std::string DB_PQ_KEY = "dmn_PQ";        // lattice masternode key by identifier
+static const std::string DB_PQ_LOCK_END = "dmn_PQe";  // the blocks that ended a collateral's address in force
 static const std::string DB_LIST_REPAIRED = "dmn_R1";
 
 uint64_t CDeterministicMN::GetInternalId() const
@@ -925,6 +926,8 @@ bool CDeterministicMNManager::ProcessBlock(gsl::not_null<const CBlockIndex*> pin
             CleanupCache(nHeight);
         }
 
+        if (consensusParams.PqmnCanActivate()) RecordLocksEndedInForce(pindex, oldList, diff);
+
         diff.nHeight = pindex->nHeight;
         mnListDiffsCache.emplace(pindex->GetBlockHash(), diff);
         mnListsCache.insert_or_assign(newList.GetBlockHash(), newList);
@@ -958,6 +961,39 @@ bool CDeterministicMNManager::ProcessBlock(gsl::not_null<const CBlockIndex*> pin
         LogPrintf("CDeterministicMNManager::%s -- DIP3 is enforced now. nHeight=%d\n", __func__, nHeight);
     }
     return true;
+}
+
+//! The blocks (height and hash) that ended the address of a collateral in force, on any chain:
+//! a reorganisation leaves an entry whose block is on no chain anymore, which no lookup matches
+using LockEnds = std::vector<std::pair<int32_t, uint256>>;
+
+void CDeterministicMNManager::RecordLocksEndedInForce(gsl::not_null<const CBlockIndex*> pindex,
+                                                      const CDeterministicMNList& oldList,
+                                                      const CDeterministicMNListDiff& diff)
+{
+    const int delay{Params().GetConsensus().pqmn.lockDelayBlocks};
+    const auto record = [&](uint64_t internal_id) {
+        const auto dmn{oldList.GetMNByInternalId(internal_id)};
+        if (!dmn || !dmn->pdmnState->pq.IsLockInForceAt(pindex->nHeight, delay)) return;
+        const auto key{std::make_pair(DB_PQ_LOCK_END, dmn->collateralOutpoint)};
+        LockEnds ends;
+        m_evoDb.Read(key, ends);
+        const std::pair<int32_t, uint256> end{pindex->nHeight, pindex->GetBlockHash()};
+        if (std::ranges::find(ends, end) != ends.end()) return;
+        ends.push_back(end);
+        m_evoDb.Write(key, ends);
+    };
+    for (const uint64_t internal_id : diff.removedMns) record(internal_id);
+}
+
+bool CDeterministicMNManager::LockEndedInForce(const COutPoint& collateral, gsl::not_null<const CBlockIndex*> pindex)
+{
+    LockEnds ends;
+    if (!m_evoDb.Read(std::make_pair(DB_PQ_LOCK_END, collateral), ends)) return false;
+    return std::ranges::any_of(ends, [&](const auto& end) {
+        const CBlockIndex* const ancestor{end.first <= pindex->nHeight ? pindex->GetAncestor(end.first) : nullptr};
+        return ancestor != nullptr && ancestor->GetBlockHash() == end.second;
+    });
 }
 
 void CDeterministicMNManager::ResetPlatformBans(const CBlock& block, const CBlockIndex& index)

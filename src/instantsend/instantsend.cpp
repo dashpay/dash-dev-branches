@@ -93,7 +93,9 @@ instantsend::PendingState CInstantSendManager::FetchPendingLocks()
     return ret;
 }
 
-bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from) const
+bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend::InstantSendLockPtr& islock, NodeId from,
+                                          const PassOver& pass_over,
+                                          std::vector<instantsend::InstantSendLockPtr>* passed_over) const
 {
     if (db.KnownInstantSendLock(hash)) {
         return false;
@@ -105,6 +107,10 @@ bool CInstantSendManager::PreVerifyIsLock(const uint256& hash, const instantsend
     }
     for (const auto& in : islock->inputs) {
         const auto sameOutpointIsLock = db.GetInstantSendLockByInput(in);
+        if (sameOutpointIsLock != nullptr && pass_over && pass_over(*sameOutpointIsLock)) {
+            if (passed_over) passed_over->push_back(sameOutpointIsLock);
+            continue;
+        }
         if (sameOutpointIsLock != nullptr) {
             // The lock we hold stays until a ChainLock decides between the two
             LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: conflicting outpoint in islock. input=%s, other islock=%s, peer=%d\n", __func__,
@@ -483,12 +489,11 @@ std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSend
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
 
-void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx,
-                                                       const std::function<bool(const COutPoint&)>& only_with)
+void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx)
 {
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
         const auto islock = db.GetInstantSendLockByInput(outpoint);
-        if (islock && islock->txid != tx.GetHash() && (!only_with || std::ranges::any_of(islock->inputs, only_with))) {
+        if (islock && islock->txid != tx.GetHash()) {
             RemoveConflictingLock(::SerializeHash(*islock), *islock);
         }
     }
