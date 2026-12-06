@@ -29,7 +29,7 @@ from test_framework.p2p import P2PInterface
 from test_framework.test_framework import DashTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, force_finish_mnsync
 
-PQMN_HEIGHT = 150
+PQMN_HEIGHT = 200
 MSG_ISDLOCK = 31
 
 
@@ -102,10 +102,10 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         node.sporkupdate("SPORK_17_QUORUM_DKG_ENABLED", 0)
         self.wait_for_sporks_same()
         self.mine_quorum_single_member()
-        if node.getblockcount() < PQMN_HEIGHT:
-            self.generate(node, PQMN_HEIGHT - node.getblockcount())
         self.bank, self.wallet = setup_wallets(self, node)
         bank, wallet = self.bank, self.wallet
+        self.scheduled_pqai_locks_as_develop()
+        self.generate(node, PQMN_HEIGHT - node.getblockcount())
         merchant = self.nodes[1].getnewaddress()
         withdrawal = wallet.getnewaddress()
 
@@ -278,6 +278,26 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.signer_waits_for_the_chainlock(22009)
         self.no_lock_builds_on_a_collateral_spend(22010)
         self.withdrawal_is_locked_once_mined(22011)
+
+    def scheduled_pqai_locks_as_develop(self):
+        self.log.info("While pqai is scheduled and not active, a spend of a collateral is locked as develop locks it, "
+                      "and so is a transaction that builds on it")
+        node = self.nodes[0]
+        assert not node.protx("pq_status")["active"]
+        mn = PqMasternode(self, self.bank, self.wallet, 21990)
+        self.generate(node, 2)  # every input is old enough for a lock
+        pay = spend_collaterals(self.bank, [mn], {self.bank.getnewaddress(): 1000})
+        pay_txid = node.sendrawtransaction(pay)
+        self.wait_for_instantlock(pay_txid)
+        lock = node.getislocks([pay_txid])[0]
+        assert "epoch" not in lock and bytes.fromhex(lock["hex"])[0] == 1
+        out = next(o for o in node.decoderawtransaction(pay)["vout"] if o["value"] == 1000)
+        child = self.bank.signrawtransactionwithwallet(
+            self.bank.createrawtransaction([{"txid": pay_txid, "vout": out["n"]}], {self.bank.getnewaddress(): 999.999}),
+            [{"txid": pay_txid, "vout": out["n"], "scriptPubKey": out["scriptPubKey"]["hex"], "amount": out["value"]}])["hex"]
+        self.wait_for_instantlock(node.sendrawtransaction(child))
+        self.bury_tx(node, txid_of(child))
+        assert node.getblockcount() < PQMN_HEIGHT and not node.protx("pq_status")["active"]
 
     def locked_then_addressed(self, port, blocks_after_s):
         """A masternode whose collateral pays a payment locked by nodes 0, 1 and 3 while node 2 is

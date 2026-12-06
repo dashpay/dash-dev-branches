@@ -373,12 +373,10 @@ bool InstantSendSigner::CheckCanLock(const CTransaction& tx, bool printDebug, co
                 }
                 return false;
             }
-        }
-        // No lock for a transaction that builds on a spend of a masternode collateral that is
-        // unconfirmed or in a block that is not final: the lock of that spend may come to bind
-        // nothing once the collateral has an address, and one that builds on it would bind on by
-        // its own inputs
-        if (tip != nullptr) {
+            // No lock for a transaction that builds on a spend of a masternode collateral that is
+            // unconfirmed or in a block that is not final: the lock of that spend may come to bind
+            // nothing once the collateral has an address, and one that builds on it would bind on by
+            // its own inputs
             if (best_chainlocked != nullptr && !chainstate.m_chain.Contains(best_chainlocked)) best_chainlocked = nullptr;
             const bool chainlocks_on{chainlocks_enabled && tip->pprev != nullptr && tip->pprev->nHeight >= params.DIP0008Height};
             const CBlockIndex* const final_block{

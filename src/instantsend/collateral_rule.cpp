@@ -17,6 +17,7 @@
 #include <validation.h>
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 #include <set>
 
@@ -38,15 +39,25 @@ const CBlockIndex* FinalBlock(const CBlockIndex* tip, const CBlockIndex* best_ch
 }
 
 namespace {
+//! Whether pqai is active at the tip the views were last made at: Admits() is asked without chain access
+struct CollateralRuleState {
+    std::atomic<bool> active{false};
+};
+
 class CollateralLockRule final : public LockEpochRule
 {
     const ChainstateManager& m_chainman;
+    const std::shared_ptr<CollateralRuleState> m_state;
 
 public:
-    explicit CollateralLockRule(const ChainstateManager& chainman) : m_chainman{chainman} {}
+    CollateralLockRule(const ChainstateManager& chainman, std::shared_ptr<CollateralRuleState> state) :
+        m_chainman{chainman}, m_state{std::move(state)}
+    {
+    }
 
     bool CanGiveEpochs() const override { return m_chainman.GetConsensus().PqmnCanActivate(); }
-    bool Admits(uint32_t epoch) const override { return IsEventEpoch(epoch); }
+    //! (before pqai is active a lock of these epochs is dropped unscored, as develop drops it)
+    bool Admits(uint32_t epoch) const override { return IsEventEpoch(epoch) && m_state->active.load(); }
 
     bool Binds(const InstantSendLock& lock, const CBlockIndex* pindexPrev) const override EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
@@ -60,7 +71,7 @@ public:
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
     {
         AssertLockHeld(::cs_main);
-        if (tip == nullptr) return {};
+        if (tip == nullptr || !IsPqmnActiveAfter(tip, m_chainman)) return {};
         const auto list{m_chainman.ActiveChainstate().m_special_tx.DeterministicMNManager().GetListForBlock(tip)};
         std::optional<COutPoint> collateral;
         for (const auto& in : tx.vin) {
@@ -116,10 +127,12 @@ class CollateralForgetRule final : public ForgetRule
 {
     const ChainstateManager& m_chainman;
     const chainlock::Chainlocks& m_chainlocks;
+    const std::shared_ptr<CollateralRuleState> m_state;
 
 public:
-    CollateralForgetRule(const ChainstateManager& chainman, const chainlock::Chainlocks& chainlocks) :
-        m_chainman{chainman}, m_chainlocks{chainlocks}
+    CollateralForgetRule(const ChainstateManager& chainman, const chainlock::Chainlocks& chainlocks,
+                         std::shared_ptr<CollateralRuleState> state) :
+        m_chainman{chainman}, m_chainlocks{chainlocks}, m_state{std::move(state)}
     {
     }
 
@@ -128,6 +141,7 @@ public:
     {
         AssertLockHeld(::cs_main);
         auto view{std::make_unique<CollateralForgetView>()};
+        m_state->active = tip != nullptr && IsPqmnActiveAfter(tip, m_chainman);
         if (tip == nullptr) return view;
         const Consensus::Params& consensus{m_chainman.GetConsensus()};
         CDeterministicMNManager& dmnman{m_chainman.ActiveChainstate().m_special_tx.DeterministicMNManager()};
@@ -193,8 +207,9 @@ void RegisterCollateralLockRule(llmq::CInstantSendManager& isman, const Chainsta
                                 const chainlock::Chainlocks& chainlocks)
 {
     if (!chainman.GetConsensus().PqmnCanActivate()) return;
-    isman.Rules().Register(std::make_shared<CollateralLockRule>(chainman),
-                           std::make_shared<CollateralForgetRule>(chainman, chainlocks));
+    auto state{std::make_shared<CollateralRuleState>()};
+    isman.Rules().Register(std::make_shared<CollateralLockRule>(chainman, state),
+                           std::make_shared<CollateralForgetRule>(chainman, chainlocks, state));
     isman.EpochRulesChanged();
 }
 } // namespace instantsend
