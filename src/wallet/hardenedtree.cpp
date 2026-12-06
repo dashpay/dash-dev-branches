@@ -13,7 +13,7 @@
 
 namespace wallet::hardened {
 namespace {
-constexpr std::string_view MASTER_HMAC_KEY{"Dash hardened seed"};
+constexpr std::string_view MASTER_HMAC_KEY{"PQ seed"};
 constexpr uint32_t HARDENED_BIT{0x80000000};
 } // namespace
 
