@@ -72,14 +72,17 @@ class PQRetirementTest(BitcoinTestFramework):
         return block["hash"]
 
     def fund_script(self, node, script, amount):
+        """An output of the script, built by hand from a coin of the wallet: a wallet may refuse to make
+        some scripts itself (P2PK, by -allowcreatepubkeyoutputs where that option exists)."""
+        coin = next(u for u in node.listunspent() if u["scriptPubKey"].startswith("76a914") and u["amount"] > amount + 1)
+        change_script = bytes.fromhex(node.getaddressinfo(node.getnewaddress())["scriptPubKey"])
         tx = CTransaction()
         tx.nVersion = 2
-        tx.vout = [CTxOut(int(amount * COIN), script)]
-        funded = node.fundrawtransaction(tx.serialize().hex())["hex"]
-        signed = node.signrawtransactionwithwallet(funded)["hex"]
-        txid = node.sendrawtransaction(signed)
-        vout = next(o["n"] for o in node.decoderawtransaction(signed)["vout"] if o["scriptPubKey"]["hex"] == script.hex())
-        return txid, vout
+        tx.vin = [CTxIn(COutPoint(int(coin["txid"], 16), coin["vout"]))]
+        tx.vout = [CTxOut(int(amount * COIN), script), CTxOut(int((coin["amount"] - amount) * COIN) - 10000, change_script)]
+        signed = node.signrawtransactionwithwallet(tx.serialize().hex())
+        assert signed["complete"]
+        return node.sendrawtransaction(signed["hex"]), 0
 
     def claim(self, txid, vout, amount, script, dest_script, *, p2pk):
         """Spend an output of the tripwire key, as someone who can forge its signatures would."""
