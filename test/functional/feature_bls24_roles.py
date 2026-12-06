@@ -27,7 +27,7 @@ from test_framework.messages import (
     ser_string,
 )
 from test_framework.script_util import key_to_p2pk_script
-from test_framework.test_framework import DashTestFramework
+from test_framework.test_framework import DashTestFramework, throttled
 from test_framework.util import (
     assert_equal,
     assert_greater_than_or_equal,
@@ -389,9 +389,12 @@ class Bls24RolesTest(AssetLocksMixin, DashTestFramework):
             self.wait_until(lambda: mn.get_node(self).masternode("status")["state"] == "READY")
             others = {other.proTxHash for other in self.mninfo if other is not mn}
 
-            # The masternodes open their quorum connections on a timer of mocktime: it has to move
+            # The masternodes open their quorum connections on a timer of mocktime: it has to move, a second for a
+            # second of the wall clock
+            bump = throttled(lambda: self.bump_mocktime(1))
+
             def connected():
-                self.bump_mocktime(1)
+                bump()
                 return others <= {peer.get("verified_proregtx_hash") for peer in mn.get_node(self).getpeerinfo()}
             self.wait_until(connected)
         assert_equal(self.signals_in_mempool(mn_node, TESTDUMMY_BIT), [])
