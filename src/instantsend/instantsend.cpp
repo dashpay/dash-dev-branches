@@ -387,6 +387,13 @@ void CInstantSendManager::RemoveConflictingLock(const uint256& islockHash, const
     }
 }
 
+void CInstantSendManager::ForgetLock(const uint256& islockHash, const instantsend::InstantSendLock& islock)
+{
+    LogPrintf("CInstantSendManager::%s -- txid=%s, islock=%s: forgetting ISLOCK that binds nothing\n", __func__,
+              islock.txid.ToString(), islockHash.ToString());
+    db.RemoveInstantSendLockAlone(islockHash, islock, GetTipHeight());
+}
+
 bool CInstantSendManager::AlreadyHave(const CInv& inv) const
 {
     if (!IsInstantSendEnabled()) {
@@ -481,6 +488,20 @@ instantsend::InstantSendLockPtr CInstantSendManager::GetConflictingLock(
     return nullptr;
 }
 
+std::vector<instantsend::InstantSendLockPtr> CInstantSendManager::GetConflictingLocks(const CTransaction& tx) const
+{
+    std::vector<instantsend::InstantSendLockPtr> found;
+    if (!IsInstantSendEnabled()) return found;
+    Uint256HashSet seen;
+    for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
+        auto other{db.GetInstantSendLockByInput(outpoint)};
+        if (other && other->txid != tx.GetHash() && seen.insert(::SerializeHash(*other)).second) {
+            found.push_back(std::move(other));
+        }
+    }
+    return found;
+}
+
 std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSendManager::ConflictingISLockIfAny(
     const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt) const
 {
@@ -489,12 +510,17 @@ std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> CInstantSend
     return std::make_pair(::SerializeHash(*islock), islock->txid);
 }
 
-void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx)
+void CInstantSendManager::RemoveConflictingISLocksByTx(const CTransaction& tx,
+                                                       const std::function<bool(const COutPoint&)>& binds_nothing)
 {
     for (const auto& outpoint : instantsend::GetLockInputs(tx)) {
         const auto islock = db.GetInstantSendLockByInput(outpoint);
         if (islock && islock->txid != tx.GetHash()) {
-            RemoveConflictingLock(::SerializeHash(*islock), *islock);
+            if (binds_nothing && std::ranges::any_of(islock->inputs, binds_nothing)) {
+                ForgetLock(::SerializeHash(*islock), *islock);
+            } else {
+                RemoveConflictingLock(::SerializeHash(*islock), *islock);
+            }
         }
     }
 }

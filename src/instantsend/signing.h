@@ -10,15 +10,20 @@
 #include <llmq/signing.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
+#include <kernel/cs_main.h>
 #include <sync.h>
 #include <threadsafety.h>
 
 #include <atomic>
 #include <optional>
+#include <utility>
 
 class CMasternodeSync;
 class ChainstateManager;
 class CSporkManager;
+class CBlockIndex;
+class CChain;
+class Chainstate;
 class CTxMemPool;
 
 namespace Consensus {
@@ -135,6 +140,15 @@ private:
      *  before the ChainLock that ends the other. */
     [[nodiscard]] InstantSendLockPtr FindConflictingLock(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_waiting_for_chainlock);
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
+    //! Whether an ancestor of `tx` in the mempool, or in a block above `final_height`, spends the
+    //! collateral of a masternode listed before it
+    //! A transaction of a block of `chain` above `final_height`, and that block
+    [[nodiscard]] std::pair<CTransactionRef, const CBlockIndex*> FindInBlocksAbove(const uint256& txid, const CChain& chain,
+                                                                                 int final_height) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    [[nodiscard]] bool SpendsCollateralThroughUnsettledAncestor(const CTransaction& tx, Chainstate& chainstate,
+                                                                int final_height) const
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     [[nodiscard]] bool CheckCanLock(const COutPoint& outpoint, bool printDebug, const uint256& txHash,
                                     const Consensus::Params& params) const;
     /** Whether an asset unlock may be locked: a version 2 instance that is minable in the next

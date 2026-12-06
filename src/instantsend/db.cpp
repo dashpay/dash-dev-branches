@@ -426,4 +426,16 @@ std::vector<uint256> CInstantSendDb::RemoveChainedInstantSendLocks(const uint256
 
     return result;
 }
+
+void CInstantSendDb::RemoveInstantSendLockAlone(const uint256& islockHash, const InstantSendLock& islock, int nHeight)
+{
+    LOCK(cs_db);
+    CDBBatch batch(*db);
+    if (GetInstantSendLockByHashInternal(islockHash, /*use_cache=*/false)) {
+        RemoveInstantSendLock(batch, islockHash, islock);
+    }
+    EraseInstantSendLockCache(islockHash, islock);
+    WriteInstantSendLockArchived(batch, islockHash, nHeight);
+    db->WriteBatch(batch);
+}
 } // namespace instantsend

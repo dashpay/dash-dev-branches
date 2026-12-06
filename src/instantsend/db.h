@@ -161,6 +161,9 @@ public:
      */
     std::vector<uint256> RemoveChainedInstantSendLocks(const uint256& islockHash, const InstantSendLock& islock,
                                                        int nHeight) EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
+    /** Removes and archives one IS Lock and nothing that builds on it */
+    void RemoveInstantSendLockAlone(const uint256& islockHash, const InstantSendLock& islock, int nHeight)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_db);
 };
 } // namespace instantsend
 

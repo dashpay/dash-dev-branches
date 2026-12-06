@@ -430,7 +430,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
             const uint256 stored_hash{::SerializeHash(*stored)};
             if (!seen.insert(stored_hash).second) continue;
             if (instantsend::GetLockStanding(*stored, m_chainman, m_chainlocks) == instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) {
-                m_is_manager.RemoveConflictingLock(stored_hash, *stored);
+                m_is_manager.ForgetLock(stored_hash, *stored);
                 forgotten.push_back(stored);
             } else {
                 held = true;
@@ -703,7 +703,7 @@ void NetInstantSend::ReleaseLocksAtFinalBlock()
             if (stored == nullptr || ::SerializeHash(*stored) != hash) return true;
             switch (instantsend::GetLockStanding(*islock, m_chainman, m_chainlocks)) {
             case instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK:
-                m_is_manager.RemoveConflictingLock(hash, *islock);
+                m_is_manager.ForgetLock(hash, *islock);
                 forgotten.push_back(islock);
                 return true;
             case instantsend::LockStanding::BINDS: // the block that spent past it is gone
@@ -733,11 +733,11 @@ void NetInstantSend::ForgetLocksThatBindNothingUnderChainLock(const CTransaction
     if (!Params().GetConsensus().PqmnCanActivate()) return;
     LOCK(m_held_mutex);
     std::vector<instantsend::InstantSendLockPtr> forgotten;
-    while (const auto conflicting{m_is_manager.GetConflictingLock(tx)}) {
-        if (instantsend::GetLockStanding(*conflicting, m_chainman, m_chainlocks) != instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) break;
+    for (const auto& conflicting : m_is_manager.GetConflictingLocks(tx)) {
+        if (instantsend::GetLockStanding(*conflicting, m_chainman, m_chainlocks) != instantsend::LockStanding::NOTHING_UNDER_CHAINLOCK) continue;
         LogPrint(BCLog::INSTANTSEND, "NetInstantSend::%s -- txid=%s: islock %s binds nothing under the ChainLock, removed\n", __func__,
                  tx.GetHash().ToString(), ::SerializeHash(*conflicting).ToString());
-        m_is_manager.RemoveConflictingLock(::SerializeHash(*conflicting), *conflicting);
+        m_is_manager.ForgetLock(::SerializeHash(*conflicting), *conflicting);
         forgotten.push_back(conflicting);
     }
     ReleaseInputs(forgotten);

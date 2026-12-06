@@ -264,6 +264,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.reorganisation_keeps_the_lock(22007)
         self.late_lock_after_a_restart_invalidates_nothing(22008)
         self.signer_waits_for_the_chainlock(22009)
+        self.no_lock_builds_on_a_collateral_spend(22010)
 
     def locked_then_addressed(self, port, blocks_after_s):
         """A masternode whose collateral pays a payment locked by nodes 0, 1 and 3 while node 2 is
@@ -463,6 +464,37 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.refused_by_all(self.spend_of_fee_coin(pay, to=self.wallet.getnewaddress()), "conflict-tx-lock")
         node.prioritisetransaction(spend_txid, 100000000)
         self.bury_tx(node, spend_txid)
+
+    def no_lock_builds_on_a_collateral_spend(self, port):
+        self.log.info("No lock is made for a transaction that builds on an unconfirmed spend of a collateral: the "
+                      "spend's lock may come to bind nothing, and one on its child would go on binding")
+        node, keeper, lone, mn_node = self.nodes
+        mn = self.new_masternode(port)
+        self.generate(node, 2)  # every input is old enough for a lock
+        pay = spend_collaterals(self.bank, [mn], {self.bank.getnewaddress(): 1000})
+        pay_txid = node.sendrawtransaction(pay)
+        self.wait_for_instantlock(pay_txid)
+        out = next(o for o in node.decoderawtransaction(pay)["vout"] if o["value"] == 1000)
+        child = self.bank.signrawtransactionwithwallet(
+            self.bank.createrawtransaction([{"txid": pay_txid, "vout": out["n"]}], {self.bank.getnewaddress(): 999.999}),
+            [{"txid": pay_txid, "vout": out["n"], "scriptPubKey": out["scriptPubKey"]["hex"], "amount": out["value"]}])["hex"]
+        refused = f"txid={txid_of(child)}: an ancestor not yet final spends a masternode collateral"
+        with mn_node.assert_debug_log([refused]):
+            child_txid = node.sendrawtransaction(child)
+            self.sync_mempools()
+            mn_node.syncwithvalidationinterfacequeue()
+        assert not self.wait_until(lambda: any(self.locked_on(n, child_txid) for n in self.nodes), timeout=4,
+                                   do_assert=False)
+        self.log.info("... nor, once both are mined, while their block is not final (with ChainLocks off, so that "
+                      "none makes it final first)")
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800)
+        self.wait_for_sporks_same()
+        with mn_node.assert_debug_log([refused]):
+            self.bury_tx(node, child_txid, sync_fun=self.sync_blocks)
+            mn_node.syncwithvalidationinterfacequeue()
+        assert not self.locked_on(mn_node, child_txid)
+        node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
+        self.wait_for_sporks_same()
 
 
 if __name__ == '__main__':

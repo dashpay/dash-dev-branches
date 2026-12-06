@@ -3123,7 +3123,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
-                    m_isman->RemoveConflictingISLocksByTx(*tx);
+                    m_isman->RemoveConflictingISLocksByTx(*tx, lock_exempt);
                 } else {
                     // The node which relayed this should switch to correct chain.
                     // TODO: relay instantsend data/proof.

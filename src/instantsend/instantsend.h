@@ -127,9 +127,13 @@ public:
     //! in force): a lock that has one decides nothing about any of its inputs
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx,
                                                        const std::function<bool(const COutPoint&)>& exempt = {}) const;
+    //! Every stored lock of another transaction that names one of the inputs of `tx`, once each
+    std::vector<instantsend::InstantSendLockPtr> GetConflictingLocks(const CTransaction& tx) const;
     std::optional<std::pair</*islock_hash=*/uint256, /*txid=*/uint256>> ConflictingISLockIfAny(
         const CTransaction& tx, const std::function<bool(const COutPoint&)>& exempt = {}) const;
-    void RemoveConflictingISLocksByTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    //! `binds_nothing`: a lock with such an input is forgotten alone (ForgetLock())
+    void RemoveConflictingISLocksByTx(const CTransaction& tx, const std::function<bool(const COutPoint&)>& binds_nothing = {})
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
 
     /* Helpers for communications between CInstantSendManager & NetInstantSend */
     // This helper returns up to 32 pending locks and remove them from queue of pending
@@ -169,6 +173,10 @@ public:
     void TransactionIsRemoved(const CTransactionRef& tx)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
     void RemoveConflictingLock(const uint256& islockHash, const instantsend::InstantSendLock& islock)
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
+    /** Forgets a lock that binds nothing on any chain a node can take, and nothing else: a lock
+     *  that builds on it binds by its own inputs */
+    void ForgetLock(const uint256& islockHash, const instantsend::InstantSendLock& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
     void TryEmplacePendingLock(const uint256& hash, const NodeId id, const instantsend::InstantSendLockPtr& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
