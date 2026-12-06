@@ -410,6 +410,10 @@ CONFIGURED_DIFFERENCES = {
     # refused for without the curve.
     "/mempool/assetunlock_v3/txid_is_hash_of_transaction": False,
     "/mempool/assetunlock_v3_unsigned/txid_is_hash_of_transaction": False,
+    # Where a rule can give InstantSend locks epochs, as pqai's here, a lock of version 2 that is too short to read is
+    # dropped as one of an unknown version is, not taken for a parse error (InstantSend's lock epochs); a network where
+    # none can, as mainnet, reads it as develop does
+    "/p2p/isdlock_v2/parse_exception": False,
 }
 
 

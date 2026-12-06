@@ -348,10 +348,11 @@ void NetInstantSend::ProcessMessage(CNode& pfrom, const std::string& msg_type, D
     // A lock of an epoch only where a rule can give that epoch (instantsend/epochs.h)
     if (!islock->HasKnownVersion() || (islock->nVersion == instantsend::InstantSendLock::BLS24_VERSION && !bls24_lock) ||
         !m_is_manager.Rules().Admits(islock->epoch)) {
-        if (bls24::Enabled() && islock->GetBLSScheme() == BLSScheme::Bls24 &&
+        if (m_is_manager.Rules().EpochsPossible() && islock->GetBLSScheme() == BLSScheme::Bls24 &&
             vRecv.size() < BLS_CURVE_SIG_SIZE - (sizeof(islock->epoch) + BLS24_SIG_SIZE)) {
-            // Read with its epoch and the signature of BLS24-509 where a node without the curve reads a signature
-            // of BLS12-381 and finds the message too short: it ends here as it ends there
+            // Read with its epoch and the signature of BLS24-509 (UnserializeNetworkLock reads with the curve's
+            // encoding only where locks can have epochs) where a node without the curve reads a signature of
+            // BLS12-381 and finds the message too short: it ends here as it ends there
             throw std::ios_base::failure("DataStream::read(): end of data");
         }
         return;
