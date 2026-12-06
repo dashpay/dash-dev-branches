@@ -792,25 +792,27 @@ class Bls24QuorumsTest(DashTestFramework):
             for lock in self.bls12_locks:
                 assert_equal(n.getislocks([lock["txid"]])[0]["hex"][:2], "01")
 
-        # The other node is at the block below the switch when the locks come: it takes those of BLS24-509, and
-        # none of BLS12-381. One that came while its next block was below the switch and is checked after is none
-        # either
+        # The other node takes the locks of BLS24-509 once its chain has decided, and one of BLS12-381 while its next
+        # block is below the switch. One of BLS12-381 that came then and waits until its next block is the switch
+        # is neither verified nor taken; the locks of BLS24-509 queued beside it are
+        for txid in waited:
+            behind.sendrawtransaction(node.getrawtransaction(txid))
         behind.setinstantsendworkeractive(False)
-        with behind.assert_debug_log([f"ISDLOCK txid={last_bls12['txid']}"]):
-            self.offer_locks(behind, [last_bls12])
+        with behind.assert_debug_log([f"ISDLOCK txid={lock['txid']}" for lock in [last_bls12] + bls24_locks]):
+            self.offer_locks(behind, [last_bls12] + bls24_locks)
         self.give_blocks(behind, S - 1)
-        with behind.assert_debug_log([f"txid={last_bls12['txid']}, islock=", "processing islock"], timeout=30):
+        # Its quorums are retired from the block below the switch: a verification would fail, and hold it against
+        # the peer that relayed it in time
+        with behind.assert_debug_log([], unexpected_msgs=[f"txid={last_bls12['txid']}, islock=", "Misbehaving: peer="]):
             behind.setinstantsendworkeractive(True)
+            for lock in bls24_locks:
+                self.wait_for_lock(behind, lock, final=True)
             self.let_lock_worker_run(4)
         assert_equal(behind.getislocks([last_bls12["txid"]]), ["None"])
+        # And at the block below the switch none of BLS12-381 is taken when it comes
         with behind.assert_debug_log([], unexpected_msgs=[f"ISDLOCK txid={lock['txid']}" for lock in (payment, last_bls12)]):
             self.offer_locks(behind, [payment, last_bls12])
             self.bump_mocktime(5)
-        for txid in waited:
-            behind.sendrawtransaction(node.getrawtransaction(txid))
-        self.offer_locks(behind, bls24_locks)
-        for lock in bls24_locks:
-            self.wait_for_lock(behind, lock, final=True)
         for lock in (payment, last_bls12):
             assert_equal(behind.getislocks([lock["txid"]]), ["None"])
 

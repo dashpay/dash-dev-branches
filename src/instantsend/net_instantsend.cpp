@@ -164,13 +164,6 @@ std::unique_ptr<NetInstantSend::BatchVerificationData> NetInstantSend::BuildVeri
             const int next_cycle_height = *cycleHeightOpt + dkgInterval;
             const int sign_height = next_cycle_height < active_chain.Height() ? next_cycle_height - 1 : -1;
             pindex_start = llmq::SelectQuorumForSigningStartBlock(active_chain, sign_height, signOffset);
-            // A type the switch to BLS24-509 retired has quorums up to the block below the switch
-            // and none from there: a lock it signed just before is checked against those
-            if (const int switch_height{m_chainman.Bls24SwitchHeight(active_chain.Tip())};
-                switch_height >= 2 && !llmq_params.bls24 && pindex_start != nullptr &&
-                pindex_start->nHeight > switch_height - 2 && Params().GetConsensus().IsRetiredByBls24(llmq_params.type)) {
-                pindex_start = active_chain[switch_height - 2];
-            }
         }
         // For RegTest non-rotating quorum cycleHash has directly quorum hash
         llmq::CQuorumCPtr quorum;
@@ -456,9 +449,16 @@ Uint256HashSet NetInstantSend::ProcessPendingInstantSendLocks(
 void NetInstantSend::ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
 {
     // Around the switch to BLS24-509 locks of both versions can be pending. Each is checked against
-    // the quorum type of its version.
+    // the quorum type of its version. One of BLS12-381 that waited until the node's next block is the
+    // switch is not taken (ProcessInstantSendLock), so it is not verified either.
     const auto& consensus{Params().GetConsensus()};
     if (consensus.llmqTypeDIP0024InstantSendBls24 != Consensus::LLMQType::LLMQ_NONE) {
+        if (const CBlockIndex* tip{WITH_LOCK(::cs_main, return m_chainman.ActiveTip())};
+            !llmq::TakesInstantSendLock(m_chainman, tip, /*bls24_lock=*/false)) {
+            std::erase_if(locks_to_process, [](const instantsend::PendingISLockEntry& pending) {
+                return pending.islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION;
+            });
+        }
         std::vector<instantsend::PendingISLockEntry> bls24_locks;
         std::erase_if(locks_to_process, [&](instantsend::PendingISLockEntry& pending) {
             if (pending.islock->nVersion != instantsend::InstantSendLock::BLS24_VERSION) return false;
