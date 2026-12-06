@@ -4691,9 +4691,9 @@ bool CWallet::IsTxLockedByInstantSend(const CWalletTx& wtx) const
     AssertLockHeld(cs_wallet);
     if (wtx.fIsChainlocked) {
         wtx.fIsInstantSendLocked = false;
-    } else if (!wtx.fIsInstantSendLocked || bls24::Enabled()) {
-        // On a network with quorums on BLS24-509 a lock of BLS12-381 stops binding at the switch:
-        // what was locked is asked again, not remembered
+    } else if (!wtx.fIsInstantSendLocked || bls24::Enabled() || Params().GetConsensus().PqmnCanActivate()) {
+        // On a network with quorums on BLS24-509 a lock of BLS12-381 stops binding at the switch, and where a lock of
+        // a collateral spend can come to bind nothing: what was locked is asked again, not remembered
         wtx.fIsInstantSendLocked = chain().isInstantSendLockedTx(wtx.GetHash());
     }
     return wtx.fIsInstantSendLocked;

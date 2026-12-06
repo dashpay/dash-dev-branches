@@ -42,6 +42,7 @@
 #include <llmq/snapshot.h>
 #include <llmq/utils.h>
 #include <masternode/payments.h>
+#include <pqmn/keys.h>
 
 #include <algorithm>
 #include <utility>
@@ -100,6 +101,7 @@ void BlockAssembler::resetBlock()
     // Reserve space for coinbase tx
     nBlockSize = 1000;
     nBlockSigOps = 100;
+    nBlockPqKeyCheckCost = 0;
 
     // These counters do not include coinbase tx
     nBlockTx = 0;
@@ -452,14 +454,35 @@ bool BlockAssembler::TestPackage(uint64_t packageSize, unsigned int packageSigOp
     return true;
 }
 
+bool BlockAssembler::FitsPqKeyCheckBudget(const CTxMemPool::setEntries& package, const CTxMemPool::setEntries& extra) const
+{
+    if (!chainparams.GetConsensus().PqmnCanActivate()) return true;
+    int64_t cost{nBlockPqKeyCheckCost};
+    for (const auto& it : package) {
+        cost += PqKeyCheckCost(it->GetTx());
+    }
+    for (const auto& it : extra) {
+        if (!package.count(it)) cost += PqKeyCheckCost(it->GetTx());
+    }
+    return cost <= pqmn::MAX_BLOCK_KEY_CHECK_COST;
+}
+
 // Perform transaction-level checks before adding to block:
 // - transaction finality (locktime)
 // - safe TXs in regard to ChainLocks
 bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& package) const
 {
     const SpecialTxRules special_tx_rules{GetSpecialTxRules(m_chainstate.m_chain.Tip(), m_chainstate.m_chainman)};
+    // Where InstantSend locks have epochs, a lock may come to bind after a transaction that
+    // conflicts with it entered the mempool: such a transaction is left out, as ConnectBlock
+    // would refuse it (instantsend/epochs.h)
+    const auto* const locks{m_chainstate.m_isman};
+    const auto disregard_lock{locks != nullptr ? locks->Rules().BindsNothingAfter(m_chainstate.m_chain.Tip()) : nullptr};
     for (CTxMemPool::txiter it : package) {
         if (!IsFinalTx(it->GetTx(), nHeight, m_lock_time_cutoff)) {
+            return false;
+        }
+        if (disregard_lock && locks->ConflictingISLockIfAny(it->GetTx(), disregard_lock)) {
             return false;
         }
 
@@ -504,7 +527,7 @@ bool BlockAssembler::TestPackageTransactions(const CTxMemPool::setEntries& packa
         }
 
         const auto& txid = it->GetTx().GetHash();
-        if (auto* isman{m_chainstate.m_isman}; isman == nullptr || !isman->IsInstantSendEnabled() || isman->IsLocked(txid)) {
+        if (auto* isman{m_chainstate.m_isman}; isman == nullptr || !isman->IsInstantSendEnabled() || isman->CountsAsLocked(txid)) {
             continue;
         }
 
@@ -523,6 +546,7 @@ void BlockAssembler::AddToBlock(CTxMemPool::txiter iter)
     nBlockSize += iter->GetTxSize();
     ++nBlockTx;
     nBlockSigOps += iter->GetSigOpCount();
+    if (chainparams.GetConsensus().PqmnCanActivate()) nBlockPqKeyCheckCost += PqKeyCheckCost(iter->GetTx());
     nFees += iter->GetFee();
     inBlock.insert(iter->GetSharedTx()->GetHash());
 
@@ -760,8 +784,12 @@ void BlockAssembler::addPackageTxs(const CTxMemPool& mempool, int& nPackagesSele
             }
         }
 
-        // Test if all tx's are Final and safe
-        if (!TestPackageTransactions(ancestors)) {
+        if (!serviceUpdates.empty() && !FitsPqKeyCheckBudget(ancestors, serviceUpdates)) {
+            serviceUpdates.clear();
+        }
+
+        // Test if all tx's are Final and safe, and the block can check their keys
+        if (!FitsPqKeyCheckBudget(ancestors) || !TestPackageTransactions(ancestors)) {
             if (fUsingModified) {
                 mapModifiedTx.get<ancestor_score>().erase(modit);
                 failedTx.insert(iter->GetSharedTx()->GetHash());

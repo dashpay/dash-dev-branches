@@ -145,11 +145,17 @@ For operators:
   list eight blocks before its first block, so the first quorums without such masternodes are
   those that begin eight blocks after the selection height. At the deadline the masternode is
   banned. Register before the selection height.
-- A devnet data directory written by an earlier build of this code with lattice keys in it
-  needs `-reindex` (the stored masternode state has grown).
+- A devnet data directory written by an earlier build of this code with lattice keys in it, or
+  with `pqai` active, needs `-reindex`: the node refuses to start on it and says so.
   A devnet on which an earlier build set a withdrawal address, removed one, or let two
   masternodes share an operator lattice key has blocks that these rules refuse: it is started
   anew.
+
+Blocks: the lattice signatures and proofs of possession that a block's provider transactions
+ask for count against a budget per block of 100 proofs of BLS24-509 keys (about a second of a
+node's time; an ML-DSA check counts for a small fraction of one). A block over it is refused as
+`bad-blk-pq-key-checks`, and block templates stay within it. Proofs of possession are checked
+after everything else about a transaction, in the mempool only once its inputs' scripts verify.
 
 Mempool: a provider transaction signed with the authority of a masternode's owner (a
 `ProUpPqTx` of an owner key, or a move of the collateral) replaces transactions of that
@@ -172,11 +178,21 @@ alone.
 
 InstantSend: no lock overrides the block that sets a withdrawal address. A lock made before
 that block on a spend of the collateral binds as any lock does until the address is in force;
-from then on a lock that has the collateral among its inputs decides nothing about a block, for
-any of its inputs, and a block that conflicts with it removes it, as a ChainLock does. A node
-that learns such a lock after such a block drops it the same way. Masternodes make no lock for
-a spend of a collateral that has an address: such a spend is confirmed by a block. A removed
-lock is not restored when a reorganisation disconnects the block that removed it.
+from then on a lock that has the collateral among its inputs binds nothing in a block, for any
+of its inputs, and neither does it after a block of that chain spent the collateral. Where
+`pqai` can activate (devnets and regtest today), masternodes sign a spend of a listed
+masternode's collateral under an epoch of that collateral (an `isdlock` of version 2), and
+every other transaction as before. Once the best ChainLocked block is one after which such a
+lock binds nothing (with ChainLocks off, also once that block is as deep as InstantSend keeps
+the locks of mined transactions), every node forgets the lock and the masternodes their votes
+in its epoch: a spend of another of its inputs is then locked. A node that learns such a lock
+after that drops it. Until then a transaction counts as locked, in the wallet's balances and
+for mining, only while its lock binds the next block.
+After a reorganisation the mempool drops spends that a lock binds again. Masternodes make no
+lock for a spend of a collateral that has an address: such a spend is confirmed by a block, and
+once it is mined the lock they make for it lets its block be ChainLocked at once. Where `pqai`
+can activate, from before its activation, they lock no transaction that builds on a spend of
+any masternode collateral that is unconfirmed or not yet ChainLocked.
 
 New RPCs: `protx pq_keygen`, `pq_sign`, `pq_pop`, `pq_pop_registration`, `pq_key`,
 `pq_status`, `pq_register`, `pq_register_operator`, `pq_withdrawal_consent`,

@@ -329,8 +329,10 @@ static RPCArg GetRpcArg(const std::string& strParamName)
     return it->second;
 }
 
+#ifdef ENABLE_WALLET
 static RPCArg PqKeysArg();
 static std::vector<pqmn::CKeyEntry> ParsePqKeys(const UniValue& value, pqmn::Anchor anchor_type, const uint256& anchor);
+#endif // ENABLE_WALLET
 static std::optional<pqmn::CSecretKey> ParseOptionalPqSeed(const UniValue& value, pqmn::Role role, const std::string& name);
 
 static CBLSSecretKey ParseBLSSecretKey(const std::string& hexKey, const std::string& paramName)
@@ -2579,6 +2581,7 @@ static UniValue PqKeyToJson(const pqmn::CSecretKey& key, bool with_seed)
     return obj;
 }
 
+#ifdef ENABLE_WALLET
 //! Keys to register, by role: for each either the seed, from which the key and its proof of
 //! possession are made here, or the public key with a proof made elsewhere
 static std::vector<pqmn::CKeyEntry> ParsePqKeys(const UniValue& value, pqmn::Anchor anchor_type, const uint256& anchor)
@@ -2627,6 +2630,7 @@ static RPCArg PqKeysArg()
             },
             RPCArgOptions{.skip_type_check = true}};
 }
+#endif // ENABLE_WALLET
 
 static RPCResult PqKeyResult(bool with_seed)
 {
@@ -2635,11 +2639,11 @@ static RPCResult PqKeyResult(bool with_seed)
         {RPCResult::Type::STR, "algorithm", "The ML-DSA parameter set of the role, or BLS24-509"},
     };
     if (with_seed) {
-        fields.push_back({RPCResult::Type::STR_HEX, "seed", /*optional=*/true,
-                          "The 32-byte secret a new key is made from. Back it up. Absent for a seed that was given."});
+        fields.emplace_back(RPCResult::Type::STR_HEX, "seed", /*optional=*/true,
+                            "The 32-byte secret a new key is made from. Back it up. Absent for a seed that was given.");
     }
-    fields.push_back({RPCResult::Type::STR_HEX, "publicKey", "The public key"});
-    fields.push_back({RPCResult::Type::STR_HEX, "keyId", "The identifier the masternode list names the key by"});
+    fields.emplace_back(RPCResult::Type::STR_HEX, "publicKey", "The public key");
+    fields.emplace_back(RPCResult::Type::STR_HEX, "keyId", "The identifier the masternode list names the key by");
     return {RPCResult::Type::OBJ, "", "", fields};
 }
 
@@ -3621,6 +3625,7 @@ Span<const CRPCCommand> GetWalletEvoRPCCommands()
         {"evo", &protx_shared_dissolve_prepare},
         {"evo", &protx_shared_update_share},
         {"evo", &protx_shared_update_registrar_prepare},
+        {"evo", &protx_pq_withdrawal_consent},
         {"evo", &protx_pq_register},
         {"evo", &protx_pq_register_operator},
         {"evo", &protx_pq_set_withdrawal_address},
@@ -3653,7 +3658,6 @@ void RegisterEvoRPCCommands(CRPCTable& t)
         {"evo", &protx_pq_pop},
         {"evo", &protx_pq_pop_registration},
         {"evo", &protx_pq_sign},
-        {"evo", &protx_pq_withdrawal_consent},
         {"evo", &protx_pq_key},
         {"evo", &protx_pq_status},
         {"hidden", &evodb_verify},

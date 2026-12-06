@@ -804,9 +804,10 @@ BOOST_AUTO_TEST_CASE(coinbase_payload_version_6)
                             [](uint8_t b) { return b == 0; }));
 }
 
-BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
+BOOST_AUTO_TEST_CASE(instantsend_lock_version_3)
 {
-    instantsend::InstantSendLock lock;
+    using instantsend::InstantSendLock;
+    InstantSendLock lock;
     lock.inputs = {COutPoint{InsecureRand256(), 0}, COutPoint{InsecureRand256(), 1}};
     lock.txid = InsecureRand256();
     lock.cycleHash = InsecureRand256();
@@ -816,22 +817,45 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
     BOOST_CHECK_EQUAL(lock.nVersion, 1);
     const auto v1_bytes{RoundTrip(lock, without_sig + SIG_381)};
 
-    lock.nVersion = instantsend::InstantSendLock::BLS24_VERSION;
+    // Version 3: the lock's epoch, whichever it is, then the signature of BLS24-509
+    lock.nVersion = InstantSendLock::BLS24_VERSION;
     const CBLSSignature sig{NewKey().Sign(lock.txid)};
     lock.sig.Set(sig);
-    const auto v2_bytes{RoundTrip(lock, without_sig + SIG)};
-    BOOST_CHECK_EQUAL(v2_bytes[0], 2);
-    BOOST_CHECK(Read<instantsend::InstantSendLock>(v2_bytes).sig.Get() == sig);
-    // The request a lock is signed for does not depend on its version
-    BOOST_CHECK(Read<instantsend::InstantSendLock>(v1_bytes).GetRequestId() == lock.GetRequestId());
+    std::vector<uint8_t> v3_bytes;
+    for (const uint32_t epoch : {instantsend::EPOCH_DEVELOP, instantsend::EPOCH_ECDSA_RETIREMENT, instantsend::EventEpoch(1234)}) {
+        lock.epoch = epoch;
+        const auto bytes{RoundTrip(lock, without_sig + sizeof(uint32_t) + SIG)};
+        BOOST_CHECK_EQUAL(bytes[0], 3);
+        const auto read{Read<InstantSendLock>(bytes)};
+        BOOST_CHECK_EQUAL(read.epoch, epoch);
+        BOOST_CHECK(read.sig.Get() == sig);
+        BOOST_CHECK(read.HasKnownVersion());
+        if (epoch == instantsend::EPOCH_DEVELOP) v3_bytes = bytes;
+    }
+    lock.epoch = instantsend::EPOCH_DEVELOP;
+    // The request a lock is signed for depends on its epoch, not on its version
+    BOOST_CHECK(Read<InstantSendLock>(v1_bytes).GetRequestId() == lock.GetRequestId());
 
-    // A lock that names the other version does not end where it should
-    std::vector<uint8_t> bad{v2_bytes};
-    bad[0] = 1;
-    BOOST_CHECK(!Reads<instantsend::InstantSendLock>(bad));
-    bad = v1_bytes;
-    bad[0] = 2;
-    BOOST_CHECK(!Reads<instantsend::InstantSendLock>(bad));
+    // The version of a lock: of BLS24-509 whatever its epoch, else develop's for epoch 0 and the epochs' for another
+    BOOST_CHECK_EQUAL(InstantSendLock::VersionFor(BLS24_ROTATED_TYPE, instantsend::EPOCH_DEVELOP), 3);
+    BOOST_CHECK_EQUAL(InstantSendLock::VersionFor(BLS24_ROTATED_TYPE, instantsend::EventEpoch(7)), 3);
+    BOOST_CHECK_EQUAL(InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024, instantsend::EPOCH_DEVELOP), 1);
+    BOOST_CHECK_EQUAL(InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024, instantsend::EPOCH_ECDSA_RETIREMENT), 2);
+
+    // A lock that names another version does not end where it should
+    for (const uint8_t other : {1, 2}) {
+        std::vector<uint8_t> bad{v3_bytes};
+        bad[0] = other;
+        BOOST_CHECK(!Reads<InstantSendLock>(bad));
+    }
+    std::vector<uint8_t> bad{v1_bytes};
+    bad[0] = 3;
+    BOOST_CHECK(!Reads<InstantSendLock>(bad));
+
+    // On a network without the curve version 3 is a version that is not known
+    bls24::SetEnabled(false);
+    BOOST_CHECK(!lock.HasKnownVersion());
+    bls24::SetEnabled(true);
 
     // Which quorums sign locks, and which locks a node takes, around a switch at height 1000: the curve of the
     // first until four blocks below it, nothing in those four, the second from the switch
@@ -864,9 +888,6 @@ BOOST_AUTO_TEST_CASE(instantsend_lock_version_2)
         BOOST_CHECK(!Consensus::Params::TakesInstantSendLock(false, switch_height, next_height));
         BOOST_CHECK(Consensus::Params::TakesInstantSendLock(true, switch_height, next_height));
     }
-
-    BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(BLS24_ROTATED_TYPE), 2);
-    BOOST_CHECK_EQUAL(instantsend::InstantSendLock::VersionFor(Consensus::LLMQType::LLMQ_TEST_DIP0024), 1);
 }
 
 BOOST_AUTO_TEST_CASE(ehf_signal_version_2)
@@ -1049,8 +1070,16 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
         lock.cycleHash = hash_of(vector["cycle_hash"]);
         const CBLSSignature signature{signature_of(vector["signature"])};
         lock.sig.Set(signature);
-        BOOST_CHECK_EQUAL(HexStr(Bytes(lock)), vector["isdlock"].get_str());
-        BOOST_CHECK(::SerializeHash(lock) == hash_of(vector["inventory_hash"]));
+        // A vector of the version this lock had before version 3 (2: no epoch) is that lock of epoch 0 without its
+        // epoch: the same fields, the request id and the signature
+        std::string expected{vector["isdlock"].get_str()};
+        const bool before_version_3{expected.starts_with("02")};
+        if (before_version_3) {
+            const size_t cycle_hash_end{expected.size() - 2 * SIG};
+            expected = "03" + expected.substr(2, cycle_hash_end - 2) + "00000000" + expected.substr(cycle_hash_end);
+        }
+        BOOST_CHECK_EQUAL(HexStr(Bytes(lock)), expected);
+        if (!before_version_3) BOOST_CHECK(::SerializeHash(lock) == hash_of(vector["inventory_hash"]));
         BOOST_CHECK(lock.GetRequestId() == hash_of(vector["request_id"]));
         for (size_t i{0}; i < lock.inputs.size(); i++) {
             BOOST_CHECK(instantsend::GenInputLockRequestId(lock.inputs[i]) == hash_of(vector["input_request_ids"][i]));

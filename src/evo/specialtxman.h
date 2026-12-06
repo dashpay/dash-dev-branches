@@ -134,9 +134,11 @@ public:
                                  const evo::StateOrigin& origin = evo::GenesisOrigin());
     ~CSpecialTxProcessor();
 
+    /** `check_pops`: false where the proofs of possession are checked apart, after everything
+     *  else (CheckPqProofs()) */
     bool CheckSpecialTx(const CTransaction& tx, const CBlockIndex* pindexPrev, SpecialTxRules rules,
-                        const CCoinsViewCache& view, bool check_sigs, TxValidationState& state)
-        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+                        const CCoinsViewCache& view, bool check_sigs, TxValidationState& state,
+                        bool check_pops = true) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool ProcessSpecialTxsInBlock(Chainstate& chainstate, const CChain& chain, const CBlock& block,
                                   const CBlockIndex* pindex, SpecialTxRules rules, const CCoinsViewCache& view,
                                   CAmount blockSubsidy, bool fJustCheck, bool fCheckCbTxMerkleRoots,
@@ -167,10 +169,12 @@ public:
                                    TxValidationState& state) const;
     /** Whether an input of `tx` is a collateral whose address binds the block after pindexPrev. */
     bool SpendsLockedCollateral(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev) const;
-    /** For the block after pindexPrev: which outpoints are collaterals whose address binds it. An
-     *  InstantSend lock decides nothing about such an input. Empty (no outpoint is) where
-     *  DEPLOYMENT_PQAI is not active. */
-    [[nodiscard]] std::function<bool(const COutPoint&)> LockedCollateralFilter(const CBlockIndex* pindexPrev) const;
+    /** For the block after pindexPrev: which inputs of an InstantSend lock make it bind nothing
+     *  there. A collateral whose address binds the block, and one whose address a block of this
+     *  chain ended while it was in force: a lock that decided nothing once decides nothing on
+     *  that chain again. Empty where DEPLOYMENT_PQAI is not active. Ask it only of the inputs of
+     *  a lock: it reads the EvoDB. */
+    [[nodiscard]] std::function<bool(const COutPoint&)> LockBindsNothingFilter(const CBlockIndex* pindexPrev) const;
     /** Whether the deadline for lattice masternode keys applies to the block after pindexPrev. */
     bool PqmnDeadlinePassed(gsl::not_null<const CBlockIndex*> pindexPrev) const;
     /** The ChainLock certified by `pindex`'s coinbase. At the base of a snapshot
@@ -269,7 +273,8 @@ private:
 
     bool CheckSpecialTxInner(const CChain* chain, const CTransaction& tx, const CBlockIndex* pindexPrev,
                              SpecialTxRules rules, const CCoinsViewCache& view, const std::optional<CRangesSet>& indexes,
-                             bool check_sigs, TxValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+                             bool check_sigs, TxValidationState& state, bool check_pops = true)
+        EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool CheckCreditPoolDiffForBlock(const CBlock& block, const CBlockIndex* pindex, const CCbTx& cbTx,
                                      CAmount blockSubsidy, BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 };
@@ -324,7 +329,7 @@ bool CheckCbTxBestChainlock(const CCbTx& cbTx, const CBlockIndex* pindex, const 
 
 bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
-                   TxValidationState& state, bool check_sigs);
+                   TxValidationState& state, bool check_sigs, bool check_pops = true);
 bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                       CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                       TxValidationState& state, bool check_sigs);
@@ -333,7 +338,21 @@ bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> p
                      TxValidationState& state, bool check_sigs);
 bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                     const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
-                    TxValidationState& state, bool check_sigs);
+                    TxValidationState& state, bool check_sigs, bool check_pops = true);
+/** The operator's BLS12-381 key in a masternode's state: the key that signs a ProUpPqTx of the
+ *  operator (nAuth 3), wherever that signature is checked */
+const CBLSPublicKey& OperatorBlsKeyFor(const CDeterministicMNState& mn_state);
+/** Whether `sig` is that key's signature of `hash`. `scheme`: the BLS scheme of the block that
+ *  holds the transaction (BLSSchemeAfter() of its parent), as for every signature of a
+ *  provider transaction. */
+bool VerifyOperatorBlsSig(const CDeterministicMNState& mn_state, const uint256& hash, Span<const uint8_t> sig,
+                          BLSScheme scheme);
+/** The proofs of possession of the key entries of a ProRegTx or a ProUpPqTx, which depend on the
+ *  transaction alone. The mempool checks them last, once the inputs' scripts verify. */
+bool CheckPqProofs(const CTransaction& tx, const Consensus::Params& consensus_params, TxValidationState& state);
+/** What the checks of lattice and BLS24-509 keys a transaction asks for cost a block's budget
+ *  (pqmn::MAX_BLOCK_KEY_CHECK_COST), from its payload alone */
+[[nodiscard]] int64_t PqKeyCheckCost(const CTransaction& tx);
 bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
                      TxValidationState& state, bool check_sigs);

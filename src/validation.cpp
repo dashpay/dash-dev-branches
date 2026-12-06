@@ -510,8 +510,9 @@ void Chainstate::MaybeUpdateMempoolForReorg(
         if (IsProviderTx(tx)) {
             const CBlockIndex* tip{m_chain.Tip()};
             TxValidationState state;
+            // (the proofs of possession depend on the transaction alone: they were checked)
             if (!m_special_tx.CheckSpecialTx(tx, tip, GetSpecialTxRules(tip, m_chainman), CoinsTip(),
-                                             /*check_sigs=*/true, state)) {
+                                             /*check_sigs=*/true, state, /*check_pops=*/false)) {
                 return true;
             }
         }
@@ -555,6 +556,18 @@ void Chainstate::MaybeUpdateMempoolForReorg(
     // The filter above has checked the provider transactions, with their signatures
     if (bls24::Enabled() && m_chain.Tip()) {
         RemoveStaleBls24Txs(*m_chain.Tip(), /*operator_txs=*/false);
+    }
+    // A lock that bound nothing at the old tip may bind the next block again (instantsend/epochs.h):
+    // what spends one of its inputs otherwise leaves, as on a lock's arrival
+    if (m_isman && m_isman->Rules().EpochsPossible()) {
+        const auto binds_nothing{m_isman->Rules().BindsNothingAfter(m_chain.Tip())};
+        std::vector<CTransactionRef> conflicting;
+        for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
+            if (m_isman->ConflictingISLockIfAny(entry.GetTx(), binds_nothing)) conflicting.push_back(entry.GetSharedTx());
+        }
+        for (const CTransactionRef& tx : conflicting) {
+            m_mempool->removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+        }
     }
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(*m_mempool, this->CoinsTip());
@@ -874,7 +887,7 @@ bool MemPoolAccept::CheckSpecialTxForMempool(const CTransaction& tx, SpecialTxRu
     const auto check_at = [&](const CBlockIndex* pindex,
                               TxValidationState& check_state) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
         return m_special_tx.CheckSpecialTx(tx, pindex, rules, m_active_chainstate.CoinsTip(),
-                                                         /*check_sigs=*/true, check_state);
+                                                         /*check_sigs=*/true, check_state, /*check_pops=*/false);
     };
     const auto payload{IsAssetUnlockWithStableTxid(tx) ? GetTxPayload<CAssetUnlockPayload>(tx) : std::nullopt};
     if (!payload) return check_at(chain.Tip(), state);
@@ -960,12 +973,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // An InstantSend lock decides nothing about an input that is a masternode collateral whose
-    // withdrawal address binds the next block
-    const auto locked_collateral{m_special_tx.LockedCollateralFilter(m_active_chainstate.m_chain.Tip())};
-    const bool spends_locked_collateral{
-        locked_collateral && std::any_of(tx.vin.begin(), tx.vin.end(), [&](const CTxIn& in) { return locked_collateral(in.prevout); })};
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, locked_collateral) : std::nullopt; conflictLockOpt.has_value()) {
+    // A lock that binds nothing in the next block is passed over (instantsend/epochs.h)
+    const auto disregard_lock{m_isman ? m_isman->Rules().BindsNothingAfter(m_active_chainstate.m_chain.Tip()) : nullptr};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -973,9 +983,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
-    // ... and a lock that waits for this transaction takes nothing out of the mempool for it
-    // if it spends one: which spend of such a collateral is valid is the block's to say
-    if (m_isman && m_isman->IsWaitingForTx(hash) && !spends_locked_collateral) {
+    if (m_isman && m_isman->IsWaitingForTx(hash, disregard_lock)) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
         m_pool.removeAssetUnlockConflicts(tx);
@@ -1309,6 +1317,14 @@ bool MemPoolAccept::PolicyScriptChecks(const ATMPArgs& args, Workspace& ws)
     // This is done last to help prevent CPU exhaustion denial-of-service attacks.
     if (!CheckInputScripts(tx, state, m_view, scriptVerifyFlags, true, false, ws.m_precomputed_txdata)) {
         return false; // state filled in by CheckInputScripts
+    }
+
+    // The proofs of possession of lattice and BLS24-509 keys cost more than all of the above:
+    // they come after it, so that only a sender of signed inputs makes a node check them
+    // (PreChecks() left them out of CheckSpecialTx())
+    if (m_active_chainstate.m_chainman.GetConsensus().PqmnCanActivate() &&
+        !CheckPqProofs(tx, m_active_chainstate.m_chainman.GetConsensus(), state)) {
+        return false;
     }
 
     return true;
@@ -2847,12 +2863,19 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         LogError("%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
-    // CheckBlock() remembers a pass, which may have been made before the parent was connected,
-    // with pqai's payload limits (PqmnMayBeActiveAfter())
-    if (!pqmn_active && params.GetConsensus().PqmnCanActivate() &&
-        std::ranges::any_of(block.vtx, [](const auto& tx) { return tx->vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD; })) {
-        LogError("%s: a payload is larger than pqai's absence allows\n", __func__);
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-payload-oversize");
+    // CheckBlock() and ContextualCheckBlock() remember a pass, which may have been made before the
+    // parent was connected, with pqai's payload limits and transaction type (PqmnMayBeActiveAfter())
+    if (!pqmn_active && params.GetConsensus().PqmnCanActivate()) {
+        for (const auto& tx : block.vtx) {
+            if (tx->vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD) {
+                LogError("%s: a payload is larger than pqai's absence allows\n", __func__);
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-payload-oversize");
+            }
+            if (tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+                LogError("%s: a transaction of a type pqai's absence does not know\n", __func__);
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-type");
+            }
+        }
     }
 
     if (pindex->pprev && pindex->phashBlock && m_chainlocks.HasConflictingChainLock(pindex->nHeight, pindex->GetBlockHash())) {
@@ -3131,23 +3154,14 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // DASH : CHECK TRANSACTIONS FOR INSTANTSEND
 
-    // An InstantSend lock with an input that is a masternode collateral whose withdrawal address
-    // binds this block decides nothing about the block, and the block overrides it where they
-    // conflict, as a ChainLock does, once the block is connected (also in the initial download, so
-    // that a node that catches up drops what the others dropped)
-    const auto lock_exempt{special_tx_rules.pqmn ? LockedCollateralFilterFor(mnlist_updates.old_list)
-                                                 : std::function<bool(const COutPoint&)>{}};
-    std::vector<CTransactionRef> lock_overriding;
-    if (m_isman != nullptr && lock_exempt) {
-        std::ranges::copy_if(block.vtx, std::back_inserter(lock_overriding),
-                             [](const auto& tx) { return instantsend::HasLockInputs(*tx); });
-    }
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        // A lock that binds nothing in this block is passed over (instantsend/epochs.h)
+        const auto disregard_lock{m_isman->Rules().BindsNothingAfter(pindex->pprev)};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, lock_exempt)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, disregard_lock)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
@@ -3219,10 +3233,6 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     if (fJustCheck)
         return true;
-
-    for (const auto& tx : lock_overriding) {
-        m_isman->RemoveConflictingISLocksByTx(*tx, lock_exempt);
-    }
 
     const auto time_6{SteadyClock::now()};
 
@@ -5282,8 +5292,10 @@ bool ChainstateManager::ProcessNewBlock(const std::shared_ptr<const CBlock>& blo
         // https://lists.linuxfoundation.org/pipermail/bitcoin-dev/2019-February/016697.html.  Because CheckBlock() is
         // not very expensive, the anti-DoS benefits of caching failure (of a definitely-invalid block) are not substantial.
         const CBlockIndex* prev_index{m_blockman.LookupBlockIndex(block->hashPrevBlock)};
+        // A block whose parent is not known is refused for that further on, without a score
         bool ret = CheckBlock(*block, state, GetConsensus(), true, true, nullptr,
-                              PqmnMayBeActiveAfter(prev_index, *this));
+                              prev_index != nullptr ? PqmnMayBeActiveAfter(prev_index, *this)
+                                                    : !block->hashPrevBlock.IsNull() && GetConsensus().PqmnCanActivate());
         if (ret) {
             // Store to disk
             ret = AcceptBlock(block, state, &pindex, force_processing, nullptr, new_block);

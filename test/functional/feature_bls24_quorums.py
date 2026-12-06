@@ -1283,7 +1283,7 @@ class Bls24QuorumsTest(DashTestFramework):
         # Version 2 with the valid signature of another transaction's lock: checked against the
         # quorum of its cycle, refused and scored
         txid = node.sendrawtransaction(signed)
-        replayed = msg_isdlock(2, inputs, tx.sha256, cycle_hash, bytes.fromhex(valid_lock["signature"]))
+        replayed = msg_isdlock(3, inputs, tx.sha256, cycle_hash, bytes.fromhex(valid_lock["signature"]))
         with node.assert_debug_log(["Misbehaving: peer="], timeout=30):
             peer.send_message(replayed)
             peer.sync_with_ping()
@@ -1292,7 +1292,7 @@ class Bls24QuorumsTest(DashTestFramework):
         assert not node.getrawtransaction(txid, True)["instantlock"]
         # Version 2 with bytes that are no point of the curve where the signature stands: no quorum made it and no
         # honest peer relays it. Scored as a malformed lock is when its turn comes, and the connection ends
-        garbage = msg_isdlock(2, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
+        garbage = msg_isdlock(3, inputs, tx.sha256, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509)
         # From another peer: of the one whose lock was just refused nothing is looked at for a minute
         node.disconnect_p2ps()
         peer = node.add_p2p_connection(P2PInterface())
@@ -1310,7 +1310,7 @@ class Bls24QuorumsTest(DashTestFramework):
             peer = node.add_p2p_connection(P2PInterface())
             node.setinstantsendworkeractive(False)
             for i in range(32):
-                peer.send_message(msg_isdlock(2, [COutPoint(0xb1524 + i + 100 * peer_stays, 0)], 0xfa4e + i + 100 * peer_stays, cycle_hash,
+                peer.send_message(msg_isdlock(3, [COutPoint(0xb1524 + i + 100 * peer_stays, 0)], 0xfa4e + i + 100 * peer_stays, cycle_hash,
                                               bytes.fromhex(valid_lock["signature"])))
             peer.sync_with_ping()
             if not peer_stays:
@@ -1405,7 +1405,7 @@ class Bls24QuorumsTest(DashTestFramework):
         cycle_hash = int(undecodable["cycleHash"], 16)
         peer = self.as_masternode(victim, mn)
         with victim.assert_debug_log(["Misbehaving: peer="], timeout=30):
-            peer.send_message(msg_isdlock(2, [COutPoint(0xdead01, 0)], 0xbeef01, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509))
+            peer.send_message(msg_isdlock(3, [COutPoint(0xdead01, 0)], 0xbeef01, cycle_hash, b"\x01" * SIG_SIZE_BLS24_509))
             peer.wait_for_disconnect()
         victim.disconnect_p2ps()
         honest = victim.add_p2p_connection(LockPeer())
@@ -1445,7 +1445,7 @@ class Bls24QuorumsTest(DashTestFramework):
         """Locks of BLS24-509 on transactions that do not exist, with the signature of another lock: a point of the
         group, which the quorum of the cycle did not make for them"""
         cycle_hash, signature = int(lock["cycleHash"], 16), bytes.fromhex(lock["signature"])
-        return [msg_isdlock(2, [COutPoint(0x5a17 + 1000 * salt + i, 0)], 0x7a17 + 1000 * salt + i, cycle_hash, signature) for i in range(count)]
+        return [msg_isdlock(3, [COutPoint(0x5a17 + 1000 * salt + i, 0)], 0x7a17 + 1000 * salt + i, cycle_hash, signature) for i in range(count)]
 
     @staticmethod
     def as_masternode(victim, mn):
