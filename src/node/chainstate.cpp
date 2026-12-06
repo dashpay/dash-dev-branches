@@ -9,6 +9,7 @@
 #include <coins.h>
 #include <chainparamsbase.h>
 #include <consensus/params.h>
+#include <dbwrapper.h>
 #include <logging.h>
 #include <node/blockstorage.h>
 #include <node/caches.h>
@@ -125,7 +126,13 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
 
     if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
 
-    if (pblocktree->HasSeparateWitnessFiles()) {
+    bool separate_witness_files;
+    try {
+        separate_witness_files = pblocktree->HasSeparateWitnessFiles();
+    } catch (const dbwrapper_error&) {
+        return {ChainstateLoadStatus::FAILURE, _("Error loading block database")};
+    }
+    if (separate_witness_files) {
         return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB, _("This data directory was written by a test version that kept the witnesses of post-quantum spends in files of their own (wit?????.dat). Restart with -reindex: the blocks whose witnesses were kept apart are downloaded again. The wit?????.dat files can then be deleted.")};
     }
 
