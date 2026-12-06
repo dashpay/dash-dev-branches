@@ -1360,7 +1360,8 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
 {
     CDeterministicMNState state;
     state.nVersion = ProTxVersion::BasicBLS;
-    state.pubKeyOperator.Set(NewKey(BLSCurve::Bls12_381).GetPublicKey());
+    const CBLSSecretKey state_operator_secret{NewKey(BLSCurve::Bls12_381)};
+    state.pubKeyOperator.Set(state_operator_secret.GetPublicKey());
     state.netInfo = NetInfoInterface::MakeNetInfo(state.nVersion);
     state.keyIDOwner = CKeyID{uint160{std::vector<uint8_t>(20, 7)}};
     state.keyIDVoting = state.keyIDOwner;
@@ -1382,6 +1383,14 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
         BOOST_CHECK(*Assert(state.OperatorSigningKey(rules)) == key);
     }
     BOOST_CHECK(*Assert(state.OperatorSigningKey(BEFORE_PQAI2)) == state.pubKeyOperator.Get());
+    // A provider transaction of the operator is signed with its key on BLS12-381 whatever role 4 holds, and with no
+    // BLS key once the quorums on BLS24-509 sign
+    BOOST_CHECK(OperatorBlsKeyFor(state, /*bls24_signing=*/false) == state.pubKeyOperator.Get());
+    BOOST_CHECK(!OperatorBlsKeyFor(state, /*bls24_signing=*/true).IsValid());
+    const uint256 provider_hash{uint256::ONE};
+    const CBLSSignature provider_sig{state_operator_secret.Sign(provider_hash)};
+    BOOST_CHECK(VerifyOperatorBlsSig(state, /*bls24_signing=*/false, provider_hash, provider_sig.ToByteVector(), BLSScheme::Basic));
+    BOOST_CHECK(!VerifyOperatorBlsSig(state, /*bls24_signing=*/true, provider_hash, provider_sig.ToByteVector(), BLSScheme::Basic));
     const auto read{Read<CDeterministicMNState>(Bytes(state))};
     BOOST_CHECK(read.pq == state.pq);
     BOOST_CHECK(read.Bls24OperatorKey() == key);
