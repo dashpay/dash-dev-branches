@@ -8,7 +8,8 @@ Masternode payout and collateral scripts may be post-quantum outputs from a
 height of their own. After ECDSA is retired, the registered set changes only
 through transactions whose inputs authorise the change: a provider
 transaction that an owner's ECDSA key or an operator's BLS key authorises
-is refused.
+is refused. The options that set these parameters are for regtest and
+devnet only.
 """
 
 from decimal import Decimal
@@ -267,6 +268,13 @@ class PQProviderTxsTest(BitcoinTestFramework):
         assert_equal(len(node.protx("list", "registered")), 3)
         # A wallet that holds legacy coins alone has nothing left to spend
         assert_raises_rpc_error(-6, "Insufficient funds", other_node.sendtoaddress, pq_payout, Decimal("0.1"))
+
+        self.log.info("A network that others use refuses the options that set post-quantum chain parameters")
+        self.stop_node(1)
+        for arg in ("-pqretirementgrace=5", f"-pqtesttripwirekey={self.tripwire_key.get_pubkey().get_bytes().hex()}",
+                    f"-pqmnpayoutheight={MN_PAYOUT_HEIGHT}", "-pqmnpayoutswithretirement=1"):
+            name = arg.split("=")[0]
+            other_node.assert_start_raises_init_error(["-regtest=0", "-testnet", arg], f"Error: {name} is for devnet and regtest only")
 
 
 if __name__ == '__main__':

@@ -1424,6 +1424,14 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         }
     }
 
+    // The post-quantum chain parameters that a test or a rehearsal on a devnet sets; a network
+    // that others use takes them from its chain parameters alone
+    if (chainparams.GetChainType() != ChainType::REGTEST && chainparams.GetChainType() != ChainType::DEVNET) {
+        for (const char* arg : {"-pqretirementgrace", "-pqtesttripwirekey", "-pqmnpayoutheight", "-pqmnpayoutswithretirement"}) {
+            if (args.IsArgSet(arg)) return InitError(Untranslated(strprintf("%s is for devnet and regtest only", arg)));
+        }
+    }
+
     if (args.GetBoolArg("-disablegovernance", !DEFAULT_GOVERNANCE_ENABLE)) {
         InitWarning(_("You are starting with governance validation disabled."));
     }
@@ -1532,13 +1540,6 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
 
     ValidationCacheSizes validation_cache_sizes{};
     ApplyArgsManOptions(args, validation_cache_sizes);
-    // The post-quantum chain parameters that a test or a rehearsal on a devnet sets; a network
-    // that others use takes them from its chain parameters alone
-    if (chainparams.GetChainType() != ChainType::REGTEST && chainparams.GetChainType() != ChainType::DEVNET) {
-        for (const char* arg : {"-pqretirementgrace", "-pqtesttripwirekey", "-pqmnpayoutheight", "-pqmnpayoutswithretirement"}) {
-            if (args.IsArgSet(arg)) return InitError(Untranslated(strprintf("%s is for devnet and regtest only", arg)));
-        }
-    }
     if (args.GetBoolArg("-pqtestuntracked", false)) {
         if (chainparams.GetChainType() != ChainType::REGTEST) {
             return InitError(Untranslated("-pqtestuntracked is for regtest only"));
