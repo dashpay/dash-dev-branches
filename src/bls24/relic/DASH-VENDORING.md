@@ -1,9 +1,9 @@
 # RELIC, the `dash-subtree` branch
 
 This branch is a subset of [RELIC](https://github.com/relic-toolkit/relic), an
-elliptic-curve and pairing library, with one local change. It exists to be
+elliptic-curve and pairing library, with two local changes. It exists to be
 pulled as a git subtree: `git subtree` cannot leave paths out, so the trim and
-the change are commits here, on top of upstream's history.
+the changes are commits here, on top of upstream's history.
 
 | | |
 |---|---|
@@ -42,9 +42,17 @@ mapping of messages to the curve.
    `core_set()`. Without the define nothing changes; RELIC's own test programs
    are built without it and use the default context.
 3. This file.
+4. **label: prefix the hash code of `src/md`** (`include/relic_label.h`,
+   `src/md/sha.h`, `src/md/blake2.h`). At the base, `RLC_LABEL` prefixes every
+   external symbol of the library except 25: `md_keccak_init`,
+   `md_keccak_absorb` and `md_keccak_squeeze`, which `relic_label.h` does not
+   list, and the 22 functions of the SHA-2 code of RFC 6234 and the BLAKE2s
+   reference, whose headers do not include it. The three are added to the list,
+   the 22 are added under a heading of their own, and the two headers include
+   `relic_label.h`. Without `RLC_LABEL` nothing changes.
 
-`git diff 0.8.0 -- . ':!DASH-VENDORING.md'` shows the trim and the change, and
-`git diff 0.8.0 --diff-filter=M` the change alone.
+`git diff 0.8.0 -- . ':!DASH-VENDORING.md'` shows the trim and the changes, and
+`git diff 0.8.0 --diff-filter=M` the changes alone.
 
 ## How it is built
 

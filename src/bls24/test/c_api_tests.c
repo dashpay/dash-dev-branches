@@ -95,6 +95,20 @@ int main(void)
         CHECK_STATUS(bls24_secret_key_public_key(key + i * BLS24_PUBLIC_KEY_SIZE, secret[i]), BLS24_OK);
         CHECK_STATUS(bls24_secret_key_sign(sig + i * BLS24_SIGNATURE_SIZE, secret[i], hash), BLS24_OK);
     }
+    {
+        uint8_t seed[BLS24_SEED_MIN_SIZE];
+        uint8_t from_seed[BLS24_SECRET_KEY_SIZE], again[BLS24_SECRET_KEY_SIZE];
+        for (i = 0; i < sizeof(seed); i++) seed[i] = (uint8_t)i;
+        CHECK_STATUS(bls24_secret_key_from_seed(from_seed, seed, sizeof(seed)), BLS24_OK);
+        CHECK(from_seed[0] == 0x00 && from_seed[1] == 0x2d && from_seed[BLS24_SECRET_KEY_SIZE - 1] == 0xdb);
+        CHECK_STATUS(bls24_secret_key_check(from_seed), BLS24_OK);
+        CHECK_STATUS(bls24_secret_key_from_seed(again, seed, sizeof(seed)), BLS24_OK);
+        CHECK(memcmp(from_seed, again, sizeof(again)) == 0);
+        CHECK_STATUS(bls24_secret_key_from_seed(again, seed, sizeof(seed) - 1), BLS24_SEED_TOO_SHORT);
+        CHECK_STATUS(bls24_secret_key_from_seed(again, NULL, sizeof(seed)), BLS24_BAD_ARGUMENT);
+        CHECK_STATUS(bls24_secret_key_from_seed(NULL, seed, sizeof(seed)), BLS24_BAD_ARGUMENT);
+        CHECK(strcmp(bls24_status_name(BLS24_SEED_TOO_SHORT), "seed_too_short") == 0);
+    }
     CHECK_STATUS(bls24_secret_key_sign(point1, zero, hash), BLS24_SECRET_ZERO);
     CHECK_STATUS(bls24_secret_key_sign(point1, secret[0], NULL), BLS24_BAD_ARGUMENT);
 

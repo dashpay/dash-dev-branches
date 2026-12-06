@@ -112,6 +112,18 @@ FUZZ_TARGET(bls24_c_possession)
     const size_t bit{provider.ConsumeIntegralInRange<size_t>(0, 8 * m_pop.size() - 1)};
     m_pop[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
     assert(bls24_verify_possession(pk.data(), proof.data(), m_pop.data()) == BLS24_NOT_VERIFIED);
+
+    // The rest of the input as a seed: a key from 32 bytes or more, the same twice; fewer are refused
+    const std::vector<uint8_t> seed{provider.ConsumeRemainingBytes<uint8_t>()};
+    Scalar from_seed, again;
+    const bls24_status status{bls24_secret_key_from_seed(from_seed.data(), seed.data(), seed.size())};
+    if (seed.size() < BLS24_SEED_MIN_SIZE) {
+        assert(status == BLS24_SEED_TOO_SHORT || (seed.empty() && status == BLS24_BAD_ARGUMENT));
+        return;
+    }
+    assert(status == BLS24_OK);
+    assert(bls24_secret_key_check(from_seed.data()) == BLS24_OK);
+    assert(bls24_secret_key_from_seed(again.data(), seed.data(), seed.size()) == BLS24_OK && again == from_seed);
 }
 
 FUZZ_TARGET(bls24_c_threshold)

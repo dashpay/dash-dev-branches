@@ -6,6 +6,7 @@
 # bls24_tests.cpp that use the curve alone.
 add_executable(bls24_tests bls24_tests.cpp compile_checks.cpp)
 target_include_directories(bls24_tests PRIVATE ${BLS24_SOURCE_DIR})
+target_include_directories(bls24_tests SYSTEM PRIVATE ${BLS24_RELIC_INCLUDE_DIRS})
 target_link_libraries(bls24_tests PRIVATE bls24)
 add_test(NAME unit COMMAND bls24_tests)
 

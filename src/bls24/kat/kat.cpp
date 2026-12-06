@@ -18,7 +18,7 @@
 #include <vector>
 
 // SHA-256 as RELIC has it, which the library links anyway
-extern "C" void md_map_sh256(uint8_t* hash, const uint8_t* msg, size_t len);
+#include <relic.h>
 
 //! A message hash or a member id
 using Hash = std::array<uint8_t, 32>;
@@ -119,6 +119,12 @@ static void Transcript()
         std::cout << "pk " << Encoded<bls24::G2, bls24::G2_SIZE>(pk) << "\nsig " << Encoded<bls24::G1, bls24::G1_SIZE>(sig) << "\npop "
                   << Encoded<bls24::G1, bls24::G1_SIZE>(pop) << "\nverify " << bls24::Verify(pk, hash, sig) << " "
                   << bls24::VerifyPossession(pk, pop, m_pop) << " " << bls24::VerifyPossession(pk, pop, other_m_pop) << "\n";
+        std::vector<uint8_t> seed(32 + 7 * round);
+        Fill(seed.data(), seed.size(), round, 10);
+        std::array<uint8_t, bls24::SCALAR_SIZE> from_seed{};
+        const bool generated = bls24::KeyGen(from_seed.data(), seed);
+        std::cout << "keygen " << generated << " " << ToHex(from_seed) << " "
+                  << bls24::KeyGen(from_seed.data(), std::span{seed}.first(31)) << "\n";
 
         // Bytes that are mostly no point, some a point outside the group
         for (uint32_t k = 0; k < 20; k++) {

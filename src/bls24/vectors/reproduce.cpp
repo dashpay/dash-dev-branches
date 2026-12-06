@@ -636,6 +636,60 @@ void CheckPopMessage(const Bytes& m_pop, const Json* construction)
     if (made != m_pop) throw std::runtime_error("reference_only: the m_pop is not the one its construction gives");
 }
 
+//! The salt, PRK and OKM of reference_only made again with RELIC's SHA-384, and the OKM reduced
+//! modulo r with RELIC's numbers, to be the secret the library gives
+void CheckKeyGen(const Bytes& seed, const Bytes& secret, const Json* steps)
+{
+    if (!steps) return;
+    const Bytes salt{FromHex(steps->At("salt").string)}, prk{FromHex(steps->At("prk").string)}, okm{FromHex(steps->At("okm").string)};
+    if (salt.size() != 48 || prk.size() != 48 || okm.size() != 77) throw std::runtime_error("reference_only: a KeyGen step of another size");
+    const std::string tag{"BLS-SIG-KEYGEN-SALT-"};
+    Bytes made(48);
+    md_map_sh384(made.data(), reinterpret_cast<const uint8_t*>(tag.data()), tag.size());
+    // The seeds of the vectors give a secret other than zero in the first round
+    if (made != salt) throw std::runtime_error("reference_only: another salt");
+    const Bytes ikm{Concat({seed, Bytes{0x00}})};
+    md_hmac(made.data(), ikm.data(), ikm.size(), salt.data(), salt.size());
+    if (made != prk) throw std::runtime_error("reference_only: another PRK");
+    Bytes expanded, block;
+    for (uint8_t counter{1}; expanded.size() < okm.size(); counter++) {
+        const Bytes in{Concat({block, Bytes{0x00, 77, counter}})};
+        block.assign(48, 0);
+        md_hmac(block.data(), in.data(), in.size(), prk.data(), prk.size());
+        expanded.insert(expanded.end(), block.begin(), block.end());
+    }
+    expanded.resize(okm.size());
+    if (expanded != okm) throw std::runtime_error("reference_only: another OKM");
+    bn_t number, order;
+    bn_null(number);
+    bn_null(order);
+    bn_new(number);
+    bn_new(order);
+    bn_read_bin(number, okm.data(), okm.size());
+    ep_curve_get_ord(order);
+    bn_mod(number, number, order);
+    Bytes reduced(BLS24_SECRET_KEY_SIZE);
+    bn_write_bin(reduced.data(), reduced.size(), number);
+    bn_free(number);
+    bn_free(order);
+    if (err_get_code() != RLC_OK) throw std::runtime_error("RELIC reported an error");
+    if (reduced != secret) throw std::runtime_error("reference_only: the OKM modulo r is not the secret the library gives");
+}
+
+Result SecretKeyFromSeed(const Json& input, const Json* reference_only)
+{
+    const Bytes seed{Field(input, "seed")};
+    std::array<uint8_t, BLS24_SECRET_KEY_SIZE> secret;
+    const bls24_status status{bls24_secret_key_from_seed(secret.data(), seed.data(), seed.size())};
+    if (status != BLS24_OK) return Refused(status);
+    CheckKeyGen(seed, Bytes(secret.begin(), secret.end()), reference_only);
+    std::array<uint8_t, BLS24_PUBLIC_KEY_SIZE> key;
+    if (bls24_secret_key_public_key(key.data(), secret.data()) != BLS24_OK) throw std::runtime_error("a seed's secret without a public key");
+    Result result;
+    result.output.Set("secret", ToHex(secret)).Set("public_key", ToHex(key));
+    return result;
+}
+
 Result ProvePossession(const Json& input, const Json* reference_only)
 {
     const Bytes secret{Fixed(input, "secret", BLS24_SECRET_KEY_SIZE)}, m_pop{Fixed(input, "m_pop", BLS24_HASH_SIZE)};
@@ -789,6 +843,7 @@ Result Run(const std::string& operation, const Json& input, const Json* referenc
     if (operation == "g2_sign_of_ordinate") return SignOfOrdinate(input, reference_only);
     if (operation == "secret_key_check") return SecretKeyCheck(input);
     if (operation == "hash_to_g1") return HashToG1(input, reference_only);
+    if (operation == "secret_key_from_seed") return SecretKeyFromSeed(input, reference_only);
     if (operation == "secret_key_public_key") return PublicKey(input);
     if (operation == "secret_key_add") return SecretKeyAdd(input);
     if (operation == "secret_key_sign") return Sign(input);

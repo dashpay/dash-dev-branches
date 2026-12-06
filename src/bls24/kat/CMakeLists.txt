@@ -24,6 +24,7 @@ add_custom_command(
 
 add_executable(bls24_kat kat.cpp ${_kat_vectors})
 target_include_directories(bls24_kat PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(bls24_kat SYSTEM PRIVATE ${BLS24_RELIC_INCLUDE_DIRS})
 target_link_libraries(bls24_kat PRIVATE bls24)
 
 add_test(NAME kat COMMAND bls24_kat)

@@ -45,6 +45,8 @@ jobs:
           -DBLS24_WERROR=ON -DBLS24_BUILD_RELIC_TESTS=ON -DBLS24_BUILD_FUZZ=ON
       - name: Build
         run: cmake --build build -j "$(nproc)"
+      - name: Every external symbol is the library's
+        run: contrib/check-symbols.sh build/libbls24.a
       - name: Test
         run: ctest --test-dir build -j "$(nproc)" -LE reference
       - name: The known-answer program builds without CMake

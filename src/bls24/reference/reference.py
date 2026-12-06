@@ -41,6 +41,7 @@ Run it to print the known answers that kat/kat.cpp and test/bls24_tests.cpp chec
 """
 
 import hashlib
+import hmac
 import sys
 from math import isqrt
 
@@ -362,6 +363,30 @@ def pop_message(chain_id, anchor_type, anchor, key_id):
 
 def registration_m_pop(secret, chain_id=TEST_CHAIN_ID, anchor=TEST_PROTX):
     return pop_message(chain_id, 1, anchor, pop_key_id(encode(public_key(secret), 256)))
+
+
+def keygen(seed):
+    """KeyGen of the IETF BLS signature draft (section 2.3) with SHA-384 in place of SHA-256 and this curve's r:
+    HKDF-SHA-384 with the draft's salt, L = 77, an empty key_info. Returns the secret key and the salt, PRK and OKM of
+    the last round. The seed is at least 32 bytes."""
+    if len(seed) < 32:
+        raise ValueError("seed_too_short")
+    length = (3 * R.bit_length() + 15) // 16
+    assert length == 77
+    salt = b"BLS-SIG-KEYGEN-SALT-"
+    secret = 0
+    while secret == 0:
+        salt = hashlib.sha384(salt).digest()
+        prk = hmac.new(salt, seed + b"\x00", hashlib.sha384).digest()
+        info = length.to_bytes(2, "big")
+        okm, block, counter = b"", b"", 1
+        while len(okm) < length:
+            block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha384).digest()
+            okm += block
+            counter += 1
+        okm = okm[:length]
+        secret = int.from_bytes(okm, "big") % R
+    return secret, salt, prk, okm
 
 
 def prove_possession(secret, m_pop):
@@ -1512,7 +1537,7 @@ SUITE_NAME = "bls24-509"
 SUITE_FORMAT = 1
 REASONS = ("wrong_size", "not_compressed", "infinity_with_sign", "infinity_not_zero", "coordinate_not_below_p", "not_on_curve",
            "not_in_subgroup", "is_infinity", "secret_zero", "secret_not_below_r", "id_zero", "id_repeated", "message_repeated",
-           "not_verified")
+           "not_verified", "seed_too_short")
 
 
 def refusal(data, size):
@@ -1814,8 +1839,21 @@ def vector_suite():
                                 "sum": {"x": fp(both[0]), "y": fp(both[1])}})
 
     # ---- keys.json ----
-    name = suite.file("keys", "Secret keys to public keys, and sums of secret keys. No derivation of a secret key from a seed "
-                              "is defined yet: a secret key is 52 random bytes drawn again until they are a number in [1, r - 1].")
+    name = suite.file("keys", "Secret keys from seeds, secret keys to public keys, and sums of secret keys. A secret key is made "
+                              "from a seed of at least 32 bytes by KeyGen (keygen), or drawn as 52 random bytes again until they are a "
+                              "number in [1, r - 1].")
+    add = suite.group(name, "keygen", "secret_key_from_seed",
+                      "KeyGen of the IETF BLS signature draft, section 2.3, with SHA-384 for SHA-256 and this curve's r: salt = "
+                      "SHA-384('BLS-SIG-KEYGEN-SALT-'), PRK = HKDF-Extract(salt, seed || 00), OKM = HKDF-Expand(PRK, 00 4d, 77), "
+                      "SK = OKM mod r, with the salt hashed again and all of it repeated while SK is zero (no known seed does). "
+                      "key_info is empty. reference_only has the salt, PRK and OKM of the round that gave SK.")
+    for description, seed in (("the bytes 0 to 31", bytes(range(32))), ("32 bytes of ff", b"\xff" * 32),
+                              ("the bytes 0 to 47", bytes(range(48))), ("64 bytes of SHA-512('dash bls24 test seed')",
+                                                                         hashlib.sha512(b"dash bls24 test seed").digest())):
+        secret_k, salt, prk, okm = keygen(seed)
+        add(description, {"seed": seed.hex()}, output={"secret": scalar(secret_k), "public_key": g2(suite.public_key(secret_k))},
+            reference_only={"salt": salt.hex(), "prk": prk.hex(), "okm": okm.hex()})
+    add("31 bytes, which are too few", {"seed": bytes(range(31)).hex()}, reason="seed_too_short")
     add = suite.group(name, "public_key", "secret_key_public_key", "The public key of a secret key: the generator of G2 times it")
     for description, secret in (("one: the generator", secrets[0]), ("two", secrets[1]), ("the group order less one: the generator's negative", secrets[2]),
                                 ("SHA-512(\"dash bls24 test secret\") mod r", secrets[3])):

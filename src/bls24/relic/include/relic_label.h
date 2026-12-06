@@ -4182,6 +4182,62 @@
 #define md_xof_int 	RLC_PREFIX(md_xof_int)
 #define md_xof_bits 	RLC_PREFIX(md_xof_bits)
 
+#undef md_keccak_init
+#undef md_keccak_absorb
+#undef md_keccak_squeeze
+
+#define md_keccak_init 	RLC_PREFIX(md_keccak_init)
+#define md_keccak_absorb 	RLC_PREFIX(md_keccak_absorb)
+#define md_keccak_squeeze 	RLC_PREFIX(md_keccak_squeeze)
+
+/* The third-party hash code in src/md (sha.h, blake2.h). */
+
+#undef SHA224Reset
+#undef SHA224Input
+#undef SHA224FinalBits
+#undef SHA224Result
+#undef SHA256Reset
+#undef SHA256Input
+#undef SHA256FinalBits
+#undef SHA256Result
+#undef SHA384Reset
+#undef SHA384Input
+#undef SHA384FinalBits
+#undef SHA384Result
+#undef SHA512Reset
+#undef SHA512Input
+#undef SHA512FinalBits
+#undef SHA512Result
+#undef blake2s
+#undef blake2s_init
+#undef blake2s_init_key
+#undef blake2s_init_param
+#undef blake2s_update
+#undef blake2s_final
+
+#define SHA224Reset 	RLC_PREFIX(SHA224Reset)
+#define SHA224Input 	RLC_PREFIX(SHA224Input)
+#define SHA224FinalBits 	RLC_PREFIX(SHA224FinalBits)
+#define SHA224Result 	RLC_PREFIX(SHA224Result)
+#define SHA256Reset 	RLC_PREFIX(SHA256Reset)
+#define SHA256Input 	RLC_PREFIX(SHA256Input)
+#define SHA256FinalBits 	RLC_PREFIX(SHA256FinalBits)
+#define SHA256Result 	RLC_PREFIX(SHA256Result)
+#define SHA384Reset 	RLC_PREFIX(SHA384Reset)
+#define SHA384Input 	RLC_PREFIX(SHA384Input)
+#define SHA384FinalBits 	RLC_PREFIX(SHA384FinalBits)
+#define SHA384Result 	RLC_PREFIX(SHA384Result)
+#define SHA512Reset 	RLC_PREFIX(SHA512Reset)
+#define SHA512Input 	RLC_PREFIX(SHA512Input)
+#define SHA512FinalBits 	RLC_PREFIX(SHA512FinalBits)
+#define SHA512Result 	RLC_PREFIX(SHA512Result)
+#define blake2s 	RLC_PREFIX(blake2s)
+#define blake2s_init 	RLC_PREFIX(blake2s_init)
+#define blake2s_init_key 	RLC_PREFIX(blake2s_init_key)
+#define blake2s_init_param 	RLC_PREFIX(blake2s_init_param)
+#define blake2s_update 	RLC_PREFIX(blake2s_update)
+#define blake2s_final 	RLC_PREFIX(blake2s_final)
+
 #endif /* RLC_LABEL */
 
 #endif /* !RLC_LABEL_H */

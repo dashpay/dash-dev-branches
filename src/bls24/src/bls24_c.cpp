@@ -25,6 +25,7 @@ static_assert(BLS24_SCALAR_SIZE == bls24::SCALAR_SIZE);
 static_assert(BLS24_G1_SIZE == bls24::G1_SIZE);
 static_assert(BLS24_G2_SIZE == bls24::G2_SIZE);
 static_assert(BLS24_HASH_SIZE == Bytes32::SIZE && BLS24_ID_SIZE == Bytes32::SIZE);
+static_assert(BLS24_SEED_MIN_SIZE == bls24::SEED_MIN_SIZE);
 
 //! No exception leaves the library: what the C++ below can throw is the failure of an allocation
 template <typename Function>
@@ -173,6 +174,7 @@ const char* bls24_status_name(bls24_status status)
     case BLS24_NOT_VERIFIED: return "not_verified";
     case BLS24_BAD_ARGUMENT: return "bad_argument";
     case BLS24_INTERNAL_ERROR: return "internal_error";
+    case BLS24_SEED_TOO_SHORT: return "seed_too_short";
     }
     return "unknown";
 }
@@ -244,6 +246,14 @@ bls24_status bls24_g2_weighted_sum(uint8_t* out, const uint8_t* points, const ui
         Points<G2, bls24::G2_SIZE> decoded;
         if (const bls24_status status{decoded.Decode(points, count, Infinity::Taken)}; status != BLS24_OK) return status;
         return Encoded(out, bls24::WeightedSum(std::span<const G2* const>{decoded.pointers}, ToScalars(factors, count)));
+    });
+}
+
+bls24_status bls24_secret_key_from_seed(uint8_t* secret, const uint8_t* seed, size_t seed_size)
+{
+    return Run([&] {
+        if (!secret || !seed) return BLS24_BAD_ARGUMENT;
+        return bls24::KeyGen(secret, {seed, seed_size}) ? BLS24_OK : BLS24_SEED_TOO_SHORT;
     });
 }
 
