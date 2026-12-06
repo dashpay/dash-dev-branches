@@ -1768,7 +1768,7 @@ bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pin
         if (tx.vExtraPayload.size() - section_size > MAX_TX_EXTRA_PAYLOAD) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-txns-payload-oversize");
         }
-        // (and of roles a masternode's state has a key of)
+        // Each entry well formed, and of a role the masternode's state has a key of
         pqmn::CMnState keys;
         bool held{pqmn::AreKeyEntriesWellFormed(opt_ptx->pqKeys)};
         for (const auto& key : opt_ptx->pqKeys) {

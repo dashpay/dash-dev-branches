@@ -586,8 +586,9 @@ struct LatticeKey {
     void Unserialize(Stream& s)
     {
         s >> role;
-        if (!pqmn::IsValidRole(role)) throw std::ios_base::failure("unknown evo snapshot lattice key role");
-        pubkey.resize(*pqmn::RolePubKeySize(static_cast<pqmn::Role>(role)));
+        const auto size{pqmn::RolePubKeySize(static_cast<pqmn::Role>(role))};
+        if (!pqmn::IsValidRole(role) || !size) throw std::ios_base::failure("unknown evo snapshot lattice key role");
+        pubkey.resize(*size);
         s.read(MakeWritableByteSpan(pubkey));
     }
 };

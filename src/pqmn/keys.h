@@ -126,9 +126,9 @@ class CSecretKey
 
 public:
     CSecretKey() = default;
-    /** Expands a seed. Returns nullopt for a seed that is not 32 bytes. */
+    /** Expands a seed. Returns nullopt for a seed that is not 32 bytes and for a role of no lattice key. */
     [[nodiscard]] static std::optional<CSecretKey> FromSeed(Role role, Span<const uint8_t> seed);
-    /** A key from 32 fresh random bytes. */
+    /** A key from 32 fresh random bytes, of a lattice key's role. */
     [[nodiscard]] static CSecretKey Generate(Role role);
 
     [[nodiscard]] bool IsValid() const { return !m_pubkey.empty(); }

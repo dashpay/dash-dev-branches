@@ -14,6 +14,7 @@
 #include <script/solver.h>
 #include <support/cleanse.h>
 #include <tinyformat.h>
+#include <util/check.h>
 #include <util/strencodings.h>
 
 #include <univalue.h>
@@ -168,7 +169,7 @@ CSecretKey CSecretKey::Generate(Role role)
 {
     std::vector<uint8_t, secure_allocator<uint8_t>> seed(MLDSA_SEED_SIZE);
     GetStrongRandBytes(seed);
-    return *FromSeed(role, seed);
+    return *Assert(FromSeed(role, seed));
 }
 
 bool CSecretKey::Sign(const uint256& message, std::vector<uint8_t>& sig) const

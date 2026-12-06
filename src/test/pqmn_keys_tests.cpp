@@ -184,6 +184,11 @@ BOOST_AUTO_TEST_CASE(a_role_this_code_does_not_know_has_no_algorithm_no_key_and_
     const pqmn::CAuth auth{pqmn::MakeAuth(operator_key, message)};
     pqmn::CKeyEntry operator_entry{pqmn::MakeKeyEntry(operator_key, chain_id, pqmn::Anchor::PROTX, message)};
     BOOST_REQUIRE(operator_entry.VerifyPop(chain_id, pqmn::Anchor::PROTX, message));
+    std::vector<uint8_t> bare_pubkey;
+    SecureVector bare_seckey;
+    BOOST_REQUIRE(pqmn::MlDsaKeyGen(pqmn::MlDsa::LEVEL_65, std::vector<uint8_t>(32, 3), bare_pubkey, bare_seckey));
+    std::vector<uint8_t> bare_sig;
+    BOOST_REQUIRE(pqmn::MlDsaSign(pqmn::MlDsa::LEVEL_65, bare_seckey, message, {}, std::vector<uint8_t>(32, 0), bare_sig));
     for (const uint8_t value : {uint8_t{0}, uint8_t{4}, uint8_t{5}, uint8_t{255}}) {
         const auto role{static_cast<pqmn::Role>(value)};
         BOOST_CHECK(!pqmn::IsValidRole(value));
@@ -192,10 +197,16 @@ BOOST_AUTO_TEST_CASE(a_role_this_code_does_not_know_has_no_algorithm_no_key_and_
         BOOST_CHECK(!pqmn::RoleSigSize(role));
         BOOST_CHECK(!pqmn::KeyId(role, operator_key.PubKey()));
         BOOST_CHECK(!pqmn::CSecretKey::FromSeed(role, std::vector<uint8_t>(32, 3)));
-        // an ML-DSA-65 key with its valid signature or proof is nothing under the role
+        // An ML-DSA-65 key with a valid signature under an empty context is nothing under the
+        // role: the helpers once took such a role for ML-DSA-65 with an empty context
+        BOOST_CHECK(pqmn::MlDsaVerify(pqmn::MlDsa::LEVEL_65, bare_pubkey, message, {}, bare_sig));
+        BOOST_CHECK(!pqmn::Verify(role, bare_pubkey, message, bare_sig));
+        pqmn::CAuth bare_auth;
+        bare_auth.pubKey = bare_pubkey;
+        bare_auth.sig = bare_sig;
+        BOOST_CHECK(!bare_auth.Verify(role, pqmn::KeyId(pqmn::MlDsa::LEVEL_65, bare_pubkey), message));
         BOOST_CHECK(!pqmn::Verify(role, operator_key.PubKey(), message, sig));
         BOOST_CHECK(!auth.Verify(role, operator_key.GetKeyId(), message));
-        BOOST_CHECK(!pqmn::CAuth{}.Verify(role, uint256{}, message));
         pqmn::CKeyEntry entry{operator_entry};
         entry.role = value;
         BOOST_CHECK(!entry.IsWellFormed());

@@ -370,8 +370,8 @@ void SignPayload(const CMutableTransaction& tx, Payload& payload, const CBLSSecr
 pqmn::CAuth PlaceholderPqAuth(pqmn::Role role)
 {
     pqmn::CAuth auth;
-    auth.pubKey.assign(pqmn::RolePubKeySize(role).value_or(0), 0);
-    auth.sig.assign(pqmn::RoleSigSize(role).value_or(0), 0);
+    auth.pubKey.assign(*Assert(pqmn::RolePubKeySize(role)), 0);
+    auth.sig.assign(*Assert(pqmn::RoleSigSize(role)), 0);
     return auth;
 }
 
