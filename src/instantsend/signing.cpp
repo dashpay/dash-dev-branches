@@ -182,7 +182,7 @@ llmq::RecoveredSigResult InstantSendSigner::HandleNewRecoveredSig(const llmq::CR
         return std::monostate{};
     }
 
-    if (Params().GetConsensus().llmqTypeDIP0024InstantSend == Consensus::LLMQType::LLMQ_NONE) {
+    if (!Params().GetConsensus().IsInstantSendType(recoveredSig.getLlmqType())) {
         return std::monostate{};
     }
 
