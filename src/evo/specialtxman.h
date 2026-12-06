@@ -130,11 +130,11 @@ public:
 
     /** `check_pops`: false where the proofs of possession are checked apart, after everything
      *  else (CheckPqProofs()) */
-    bool CheckSpecialTx(const CTransaction& tx, const CBlockIndex* pindexPrev, SpecialTxRules rules,
+    bool CheckSpecialTx(const CTransaction& tx, const CBlockIndex* pindexPrev, const SpecialTxRules& rules,
                         const CCoinsViewCache& view, bool check_sigs, TxValidationState& state,
                         bool check_pops = true) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool ProcessSpecialTxsInBlock(Chainstate& chainstate, const CChain& chain, const CBlock& block,
-                                  const CBlockIndex* pindex, SpecialTxRules rules, const CCoinsViewCache& view,
+                                  const CBlockIndex* pindex, const SpecialTxRules& rules, const CCoinsViewCache& view,
                                   CAmount blockSubsidy, bool fJustCheck, bool fCheckCbTxMerkleRoots,
                                   BlockValidationState& state, MNListUpdates& updatesRet)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
@@ -211,7 +211,7 @@ private:
                             CDeterministicMNList& mnListRet) const;
 
     bool CheckSpecialTxInner(const CChain* chain, const CTransaction& tx, const CBlockIndex* pindexPrev,
-                             SpecialTxRules rules, const CCoinsViewCache& view, const std::optional<CRangesSet>& indexes,
+                             const SpecialTxRules& rules, const CCoinsViewCache& view, const std::optional<CRangesSet>& indexes,
                              bool check_sigs, TxValidationState& state, bool check_pops = true)
         EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
     bool CheckCreditPoolDiffForBlock(const CBlock& block, const CBlockIndex* pindex, const CCbTx& cbTx,
@@ -267,16 +267,16 @@ bool CheckCbTxBestChainlock(const CCbTx& cbTx, const CBlockIndex* pindex, const 
                             const CSpecialTxProcessor& special_tx, BlockValidationState& state);
 
 bool CheckProRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
-                   const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                   const CCoinsViewCache& view, const Consensus::Params& consensus_params, const SpecialTxRules& rules,
                    TxValidationState& state, bool check_sigs, bool check_pops = true);
 bool CheckProUpServTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
-                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                      CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, const SpecialTxRules& rules,
                       TxValidationState& state, bool check_sigs);
 bool CheckProUpRegTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
-                     const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                     const CCoinsViewCache& view, const Consensus::Params& consensus_params, const SpecialTxRules& rules,
                      TxValidationState& state, bool check_sigs);
 bool CheckProUpPqTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
-                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                    const CCoinsViewCache& view, const Consensus::Params& consensus_params, const SpecialTxRules& rules,
                     TxValidationState& state, bool check_sigs, bool check_pops = true);
 /** The operator's BLS12-381 key in a masternode's state: the key that signs a ProUpPqTx of the
  *  operator (nAuth 3), wherever that signature is checked */
@@ -293,7 +293,7 @@ bool CheckPqProofs(const CTransaction& tx, const Consensus::Params& consensus_pa
  *  (pqmn::MAX_BLOCK_KEY_CHECK_COST), from its payload alone */
 [[nodiscard]] int64_t PqKeyCheckCost(const CTransaction& tx);
 bool CheckProUpRevTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev,
-                     CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, SpecialTxRules rules,
+                     CDeterministicMNManager& dmnman, const Consensus::Params& consensus_params, const SpecialTxRules& rules,
                      TxValidationState& state, bool check_sigs);
 bool CheckProDisTx(const CTransaction& tx, gsl::not_null<const CBlockIndex*> pindexPrev, CDeterministicMNManager& dmnman,
                    const Consensus::Params& consensus_params, bool is_v24_active, TxValidationState& state,
