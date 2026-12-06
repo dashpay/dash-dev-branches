@@ -67,6 +67,15 @@ BenchKey BenchMlDsaKey(uint8_t tweak = 1)
     return {pqsig::KEY_TYPE_MLDSA44, {sk.begin(), sk.end()}, pqsig::TypedMlDsa44PubKey(pk)};
 }
 
+BenchKey BenchMlDsa65Key(uint8_t tweak = 1)
+{
+    pqsig::MlDsa65SecKey sk;
+    pqsig::MlDsa65PubKey pk;
+    const bool ok{pqsig::MlDsa65KeyGen(Span{BenchSeed(tweak)}.first(pqsig::MLDSA65_SEED_SIZE), sk, pk)};
+    assert(ok);
+    return {pqsig::KEY_TYPE_MLDSA65, {sk.begin(), sk.end()}, pqsig::TypedMlDsa65PubKey(pk)};
+}
+
 struct EccGuard {
     EccGuard() { ECC_Start(); }
     ~EccGuard() { ECC_Stop(); }
@@ -269,6 +278,21 @@ void MlDsaVerify(benchmark::Bench& bench)
     });
 }
 
+void MlDsa65Verify(benchmark::Bench& bench)
+{
+    const BenchKey key{BenchMlDsa65Key()};
+    pqsig::MlDsa65SecKey sk;
+    std::copy(key.seckey.begin(), key.seckey.end(), sk.begin());
+    std::vector<uint8_t> sig;
+    const bool signed_ok{pqsig::MlDsa65Sign(BENCH_MESSAGE, sk, BENCH_MLDSA_RND, sig)};
+    assert(signed_ok);
+    const Span<const unsigned char> pubkey{Span{key.typed}.subspan(1)};
+    bench.run([&] {
+        const bool ok{pqsig::MlDsa65Verify(BENCH_MESSAGE, sig, pubkey)};
+        assert(ok);
+    });
+}
+
 /** ECDSA over secp256k1, the scheme the others are compared with. */
 void EcdsaVerifyBaseline(benchmark::Bench& bench)
 {
@@ -310,6 +334,7 @@ void PQVerifyInputShrincsStateful(benchmark::Bench& bench) { VerifyInput(bench, 
 void PQVerifyInputShrincsStateless(benchmark::Bench& bench) { VerifyInput(bench, BenchShrincsKey(), std::nullopt); }
 void PQVerifyInputSlhDsa(benchmark::Bench& bench) { VerifyInput(bench, BenchSlhDsaKey(), std::nullopt); }
 void PQVerifyInputMlDsa(benchmark::Bench& bench) { VerifyInput(bench, BenchMlDsaKey(), std::nullopt); }
+void PQVerifyInputMlDsa65(benchmark::Bench& bench) { VerifyInput(bench, BenchMlDsa65Key(), std::nullopt); }
 
 void PQVerifyInputEcdsaLeaf(benchmark::Bench& bench)
 {
@@ -410,12 +435,14 @@ BENCHMARK(SlhDsaVerify, benchmark::PriorityLevel::HIGH);
 BENCHMARK(MlDsaKeyGen, benchmark::PriorityLevel::HIGH);
 BENCHMARK(MlDsaSign, benchmark::PriorityLevel::HIGH);
 BENCHMARK(MlDsaVerify, benchmark::PriorityLevel::HIGH);
+BENCHMARK(MlDsa65Verify, benchmark::PriorityLevel::HIGH);
 BENCHMARK(EcdsaSignBaseline, benchmark::PriorityLevel::HIGH);
 BENCHMARK(EcdsaVerifyBaseline, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputShrincsStateful, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputShrincsStateless, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputSlhDsa, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputMlDsa, benchmark::PriorityLevel::HIGH);
+BENCHMARK(PQVerifyInputMlDsa65, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputEcdsaLeaf, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyInputEcdsaRepeated, benchmark::PriorityLevel::HIGH);
 BENCHMARK(PQVerifyBlockOfShrincsSpends, benchmark::PriorityLevel::LOW);

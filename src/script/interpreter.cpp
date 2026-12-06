@@ -387,6 +387,11 @@ static bool EvalChecksigPQLeaf(const valtype& vchSig, const valtype& vchPubKey, 
         cost = PQ_VALIDATION_COST_MLDSA44;
         sig_size_ok = sig_size == pqsig::MLDSA44_SIG_SIZE;
         break;
+    case pqsig::KEY_TYPE_MLDSA65:
+        pubkey_size = 1 + pqsig::MLDSA65_PUBKEY_SIZE;
+        cost = PQ_VALIDATION_COST_MLDSA65;
+        sig_size_ok = sig_size == pqsig::MLDSA65_SIG_SIZE;
+        break;
     case 0x00:
     case 0x04:
     case 0x06:
@@ -1842,6 +1847,8 @@ bool GenericTransactionSignatureChecker<T>::VerifyPQSignature(uint8_t key_type, 
         return pqsig::SlhDsaVerify(sighash, sig, pubkey);
     case pqsig::KEY_TYPE_MLDSA44:
         return pqsig::MlDsa44Verify(sighash, sig, pubkey);
+    case pqsig::KEY_TYPE_MLDSA65:
+        return pqsig::MlDsa65Verify(sighash, sig, pubkey);
     }
     return false;
 }

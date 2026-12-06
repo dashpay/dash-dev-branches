@@ -190,6 +190,7 @@ target_json_data_sources(test_bitcoin
   data/proposals_invalid.json
   data/pqsig_shrincs.json
   data/pqsig_mldsa44_acvp.json
+  data/pqsig_mldsa65_acvp.json
   data/pqsig_slhdsa_acvp.json
   data/proposals_valid.json
   data/trivially_invalid.json

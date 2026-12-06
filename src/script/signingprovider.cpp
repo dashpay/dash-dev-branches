@@ -95,6 +95,7 @@ size_t FlatSigningProvider::GetPQSignatureSize(Span<const unsigned char> typed_p
     switch (typed_pubkey[0]) {
     case pqsig::KEY_TYPE_SHRINCS: return shrincs::STATELESS_SIG_SIZE;
     case pqsig::KEY_TYPE_MLDSA44: return pqsig::MLDSA44_SIG_SIZE;
+    case pqsig::KEY_TYPE_MLDSA65: return pqsig::MLDSA65_SIG_SIZE;
     default: return pqsig::SLHDSA_SIG_SIZE;
     }
 }

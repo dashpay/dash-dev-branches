@@ -27,8 +27,9 @@ inline constexpr uint8_t KEY_TYPE_SHRINCS{0x01};
 inline constexpr uint8_t KEY_TYPE_ECDSA_EVEN{0x02};
 inline constexpr uint8_t KEY_TYPE_ECDSA_ODD{0x03};
 inline constexpr uint8_t KEY_TYPE_SLHDSA_SHA2_128S{0x10};
-//! 0x21 and 0x22 are left for the two larger parameter sets
+//! 0x22 is left for ML-DSA-87
 inline constexpr uint8_t KEY_TYPE_MLDSA44{0x20};
+inline constexpr uint8_t KEY_TYPE_MLDSA65{0x21};
 
 inline constexpr size_t SLHDSA_SEED_SIZE{48};
 inline constexpr size_t SLHDSA_SECKEY_SIZE{64};
@@ -46,6 +47,15 @@ inline constexpr size_t MLDSA44_RND_SIZE{32};
 
 using MlDsa44SecKey = std::array<uint8_t, MLDSA44_SECKEY_SIZE>;
 using MlDsa44PubKey = std::array<uint8_t, MLDSA44_PUBKEY_SIZE>;
+
+inline constexpr size_t MLDSA65_SEED_SIZE{32};
+inline constexpr size_t MLDSA65_SECKEY_SIZE{4032};
+inline constexpr size_t MLDSA65_PUBKEY_SIZE{1952};
+inline constexpr size_t MLDSA65_SIG_SIZE{3309};
+inline constexpr size_t MLDSA65_RND_SIZE{32};
+
+using MlDsa65SecKey = std::array<uint8_t, MLDSA65_SECKEY_SIZE>;
+using MlDsa65PubKey = std::array<uint8_t, MLDSA65_PUBKEY_SIZE>;
 
 /** FIPS 205 slh_keygen_internal for SLH-DSA-SHA2-128s; seed is SK.seed | SK.prf | PK.seed. */
 bool SlhDsaKeyGen(Span<const uint8_t> seed, SlhDsaSecKey& seckey, SlhDsaPubKey& pubkey);
@@ -73,6 +83,13 @@ bool MlDsa44Sign(Span<const uint8_t> message, const MlDsa44SecKey& seckey, Span<
 
 /** FIPS 204 ML-DSA.Verify (pure) for ML-DSA-44. Post-quantum outputs verify with an empty context. */
 bool MlDsa44Verify(Span<const uint8_t> message, Span<const uint8_t> signature, Span<const uint8_t> pubkey,
+                   Span<const uint8_t> context = {});
+
+/** ML-DSA-65 as ML-DSA-44 above, with the parameter set of FIPS 204's ML-DSA-65. */
+bool MlDsa65KeyGen(Span<const uint8_t> seed, MlDsa65SecKey& seckey, MlDsa65PubKey& pubkey);
+bool MlDsa65Sign(Span<const uint8_t> message, const MlDsa65SecKey& seckey, Span<const uint8_t> rnd,
+                 std::vector<uint8_t>& signature, Span<const uint8_t> context = {});
+bool MlDsa65Verify(Span<const uint8_t> message, Span<const uint8_t> signature, Span<const uint8_t> pubkey,
                    Span<const uint8_t> context = {});
 
 /** SHRINCS verification with an empty context, as post-quantum outputs use it. */

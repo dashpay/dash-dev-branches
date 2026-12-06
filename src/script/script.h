@@ -69,6 +69,7 @@ static const int64_t PQ_VALIDATION_COST_ECDSA = 50;
 static const int64_t PQ_VALIDATION_COST_SHRINCS = 500;
 static const int64_t PQ_VALIDATION_COST_SLHDSA = 1000;
 static const int64_t PQ_VALIDATION_COST_MLDSA44 = 250;
+static const int64_t PQ_VALIDATION_COST_MLDSA65 = 400;
 // A check against a key type that is not defined yet. Types defined later cost at least this.
 static const int64_t PQ_VALIDATION_COST_UNKNOWN = 50;
 

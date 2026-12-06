@@ -112,11 +112,17 @@ bool SignTyped(uint8_t key_type, Span<const uint8_t> seckey, std::optional<uint6
         MlDsa44SecKey key;
         std::copy(seckey.begin(), seckey.end(), key.begin());
         static_assert(SIGN_RANDOM_SIZE == MLDSA44_RND_SIZE);
-        std::array<uint8_t, MLDSA44_RND_SIZE> rnd;
-        std::copy(random.begin(), random.end(), rnd.begin());
-        const bool ok{MlDsa44Sign(message, key, rnd, signature)};
+        const bool ok{MlDsa44Sign(message, key, random, signature)};
         memory_cleanse(key.data(), key.size());
-        memory_cleanse(rnd.data(), rnd.size());
+        return ok;
+    }
+    case KEY_TYPE_MLDSA65: {
+        if (seckey.size() != MLDSA65_SECKEY_SIZE) return false;
+        MlDsa65SecKey key;
+        std::copy(seckey.begin(), seckey.end(), key.begin());
+        static_assert(SIGN_RANDOM_SIZE == MLDSA65_RND_SIZE);
+        const bool ok{MlDsa65Sign(message, key, random, signature)};
+        memory_cleanse(key.data(), key.size());
         return ok;
     }
     }

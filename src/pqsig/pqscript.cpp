@@ -24,6 +24,7 @@ TypedPubKey PrefixKeyType(uint8_t key_type, Span<const uint8_t> pubkey)
 TypedPubKey TypedShrincsPubKey(const shrincs::PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_SHRINCS, pubkey); }
 TypedPubKey TypedSlhDsaPubKey(const SlhDsaPubKey& pubkey) { return PrefixKeyType(KEY_TYPE_SLHDSA_SHA2_128S, pubkey); }
 TypedPubKey TypedMlDsa44PubKey(const MlDsa44PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_MLDSA44, pubkey); }
+TypedPubKey TypedMlDsa65PubKey(const MlDsa65PubKey& pubkey) { return PrefixKeyType(KEY_TYPE_MLDSA65, pubkey); }
 
 TypedPubKey TypedEcdsaPubKey(const CPubKey& pubkey)
 {
@@ -48,6 +49,8 @@ bool IsValidTypedPubKey(Span<const unsigned char> typed_pubkey)
         return typed_pubkey.size() == 1 + SLHDSA_PUBKEY_SIZE;
     case KEY_TYPE_MLDSA44:
         return typed_pubkey.size() == 1 + MLDSA44_PUBKEY_SIZE;
+    case KEY_TYPE_MLDSA65:
+        return typed_pubkey.size() == 1 + MLDSA65_PUBKEY_SIZE;
     }
     return false;
 }

@@ -35,6 +35,8 @@ struct ValidSignatures {
     std::vector<uint8_t> slhdsa;
     pqsig::MlDsa44PubKey mldsa_pubkey;
     std::vector<uint8_t> mldsa;
+    pqsig::MlDsa65PubKey mldsa65_pubkey;
+    std::vector<uint8_t> mldsa65;
 };
 
 const ValidSignatures& Valid()
@@ -58,6 +60,11 @@ const ValidSignatures& Valid()
         ok = pqsig::MlDsa44KeyGen(Span{seed}.first(pqsig::MLDSA44_SEED_SIZE), mldsa_sk, v.mldsa_pubkey);
         assert(ok);
         ok = pqsig::MlDsa44Sign(v.message, mldsa_sk, std::vector<uint8_t>(pqsig::MLDSA44_RND_SIZE, 0), v.mldsa);
+        assert(ok);
+        pqsig::MlDsa65SecKey mldsa65_sk;
+        ok = pqsig::MlDsa65KeyGen(Span{seed}.first(pqsig::MLDSA65_SEED_SIZE), mldsa65_sk, v.mldsa65_pubkey);
+        assert(ok);
+        ok = pqsig::MlDsa65Sign(v.message, mldsa65_sk, std::vector<uint8_t>(pqsig::MLDSA65_RND_SIZE, 0), v.mldsa65);
         assert(ok);
         return v;
     }();
@@ -148,32 +155,46 @@ FUZZ_TARGET(pq_slhdsa_verify, .init = initialize_pq)
     }
 }
 
-FUZZ_TARGET(pq_mldsa_verify, .init = initialize_pq)
+template <typename PubKey, typename VerifyFn>
+void FuzzMlDsaVerify(FuzzedDataProvider& provider, const std::vector<uint8_t>& valid_message, const PubKey& valid_pubkey,
+                     const std::vector<uint8_t>& valid_sig, VerifyFn verify)
 {
-    FuzzedDataProvider provider(buffer.data(), buffer.size());
-    const ValidSignatures& valid{Valid()};
     if (provider.ConsumeBool()) {
-        std::vector<uint8_t> sig{valid.mldsa};
-        std::vector<uint8_t> message{valid.message};
+        std::vector<uint8_t> sig{valid_sig};
+        std::vector<uint8_t> message{valid_message};
         if (provider.ConsumeBool()) message[provider.ConsumeIntegralInRange<size_t>(0, message.size() - 1)] ^= 1;
-        const bool changed{Mutate(provider, sig) || message != valid.message};
+        const bool changed{Mutate(provider, sig) || message != valid_message};
         // The scheme is strongly unforgeable and a signature has one encoding
-        assert(pqsig::MlDsa44Verify(message, sig, valid.mldsa_pubkey) == !changed);
+        assert(verify(message, sig, valid_pubkey, {}) == !changed);
     } else {
         const std::vector<uint8_t> message{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 64))};
         const std::vector<uint8_t> context{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 300))};
         // A key of the right size, so that the signature is parsed, or of any size
-        std::vector<uint8_t> pubkey{valid.mldsa_pubkey.begin(), valid.mldsa_pubkey.end()};
+        std::vector<uint8_t> pubkey{valid_pubkey.begin(), valid_pubkey.end()};
         if (provider.ConsumeBool()) {
             (void)Mutate(provider, pubkey);
         } else {
-            pubkey = provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 2 * pqsig::MLDSA44_PUBKEY_SIZE));
+            pubkey = provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 2 * valid_pubkey.size()));
         }
         std::vector<uint8_t> sig{provider.ConsumeRemainingBytes<uint8_t>()};
-        if (!sig.empty() && sig[0] & 1) sig.resize(pqsig::MLDSA44_SIG_SIZE);
-        const bool verified{pqsig::MlDsa44Verify(message, sig, pubkey, context)};
-        assert(verified == pqsig::MlDsa44Verify(message, sig, pubkey, context));
+        if (!sig.empty() && sig[0] & 1) sig.resize(valid_sig.size());
+        const bool verified{verify(message, sig, pubkey, context)};
+        assert(verified == verify(message, sig, pubkey, context));
     }
+}
+
+FUZZ_TARGET(pq_mldsa_verify, .init = initialize_pq)
+{
+    FuzzedDataProvider provider(buffer.data(), buffer.size());
+    const ValidSignatures& valid{Valid()};
+    FuzzMlDsaVerify(provider, valid.message, valid.mldsa_pubkey, valid.mldsa, pqsig::MlDsa44Verify);
+}
+
+FUZZ_TARGET(pq_mldsa65_verify, .init = initialize_pq)
+{
+    FuzzedDataProvider provider(buffer.data(), buffer.size());
+    const ValidSignatures& valid{Valid()};
+    FuzzMlDsaVerify(provider, valid.message, valid.mldsa65_pubkey, valid.mldsa65, pqsig::MlDsa65Verify);
 }
 
 FUZZ_TARGET(pq_leaf_script, .init = initialize_pq_scripts)
@@ -222,7 +243,8 @@ FUZZ_TARGET(pq_script_spend, .init = initialize_pq)
     if (provider.ConsumeBool()) {
         leaf = pqsig::AllOfLeafScript({provider.PickValueInArray<pqsig::TypedPubKey>({pqsig::TypedShrincsPubKey(valid.shrincs_pubkey),
                                                                                     pqsig::TypedSlhDsaPubKey(valid.slhdsa_pubkey),
-                                                                                    pqsig::TypedMlDsa44PubKey(valid.mldsa_pubkey)})});
+                                                                                    pqsig::TypedMlDsa44PubKey(valid.mldsa_pubkey),
+                                                                                    pqsig::TypedMlDsa65PubKey(valid.mldsa65_pubkey)})});
     }
     std::vector<unsigned char> control{static_cast<unsigned char>(provider.ConsumeBool() ? (PQ_LEAF_VERSION | 1) : provider.ConsumeIntegral<uint8_t>())};
     const std::vector<uint8_t> path{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 4) * 32 + provider.ConsumeIntegralInRange<size_t>(0, 1))};
@@ -255,7 +277,7 @@ FUZZ_TARGET(pq_script_spend, .init = initialize_pq)
             provider,
             [&] { witness.stack.push_back(provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 80))); },
             [&] {
-                std::vector<uint8_t> sig{provider.PickValueInArray<std::vector<uint8_t>>({valid.shrincs_stateful, valid.slhdsa, valid.mldsa})};
+                std::vector<uint8_t> sig{provider.PickValueInArray<std::vector<uint8_t>>({valid.shrincs_stateful, valid.slhdsa, valid.mldsa, valid.mldsa65})};
                 sig.push_back(provider.ConsumeIntegral<uint8_t>());
                 witness.stack.push_back(std::move(sig));
             });
