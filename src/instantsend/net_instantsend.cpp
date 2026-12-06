@@ -647,7 +647,7 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
             // A lock the block spends an input of otherwise binds nothing in it; it goes once that
             // holds under a ChainLock
             if (Params().GetConsensus().PqmnCanActivate()) {
-                if (auto passed{m_is_manager.GetConflictingLock(*tx)}) {
+                for (auto& passed : m_is_manager.GetConflictingLocks(*tx)) {
                     LOCK(m_held_mutex);
                     m_spent_past.try_emplace(::SerializeHash(*passed), std::move(passed));
                 }

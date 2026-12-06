@@ -941,12 +941,23 @@ public:
      *  collateral (no transaction clears an address, and a replacement keeps its height). Recorded
      *  as a node connects the block, whatever InstantSend locks it has, so that what a lock binds
      *  is a matter of the chain alone; a data directory that connected blocks with pqai active
-     *  before the record existed is refused at start (see CheckPqmnDataDirMark()). */
+     *  before the record existed is refused at start (see PqmnDataDirMarks). */
     [[nodiscard]] bool LockEndedInForce(const COutPoint& collateral, gsl::not_null<const CBlockIndex*> pindex);
-    /** Whether this build kept the post-quantum records of the EvoDB from before pqai was active,
-     *  as LockEndedInForce() needs: false for a database an earlier build of the post-quantum
-     *  branch wrote. A build that connects a block marks the database. */
-    [[nodiscard]] bool CheckPqmnDataDirMark(bool pqai_active_at_tip);
+    /** The marks of the EvoDB that say which build kept its post-quantum records: one of an
+     *  earlier build of the post-quantum branch, and this build's, which it writes as it connects
+     *  a block. Read before any block is replayed at start, which would write this build's. */
+    struct PqmnDataDirMarks {
+        bool earlier{false};
+        bool records{false};
+        //! The EvoDB had no block yet: whatever replaying blocks wrote, this build wrote
+        bool fresh{false};
+        //! Whether the records are what LockEndedInForce() needs, with pqai active at the tip or not
+        [[nodiscard]] bool Usable(bool pqai_active_at_tip) const
+        {
+            return !earlier && (!pqai_active_at_tip || records || fresh);
+        }
+    };
+    [[nodiscard]] PqmnDataDirMarks ReadPqmnDataDirMarks();
 
     void SetListForBlockForTesting(const CDeterministicMNList& list) EXCLUSIVE_LOCKS_REQUIRED(!cs)
     {

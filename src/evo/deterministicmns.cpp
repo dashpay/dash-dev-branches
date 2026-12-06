@@ -989,9 +989,12 @@ void CDeterministicMNManager::RecordLocksEndedInForce(gsl::not_null<const CBlock
     for (const uint64_t internal_id : diff.removedMns) record(internal_id);
 }
 
-bool CDeterministicMNManager::CheckPqmnDataDirMark(bool pqai_active_at_tip)
+CDeterministicMNManager::PqmnDataDirMarks CDeterministicMNManager::ReadPqmnDataDirMarks()
 {
-    return !m_evoDb.Exists(DB_PQ_EARLIER) && (!pqai_active_at_tip || m_evoDb.Exists(DB_PQ_RECORDS));
+    uint256 best_block;
+    return {.earlier = m_evoDb.Exists(DB_PQ_EARLIER),
+            .records = m_evoDb.Exists(DB_PQ_RECORDS),
+            .fresh = !m_evoDb.ReadBestBlock(best_block) || best_block.IsNull()};
 }
 
 bool CDeterministicMNManager::LockEndedInForce(const COutPoint& collateral, gsl::not_null<const CBlockIndex*> pindex)
