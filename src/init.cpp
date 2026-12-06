@@ -2569,6 +2569,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         // updates via CValidationInterface but misses InitializeCurrentBlockTip.
         // TODO: move cache updates from NetInstantSend to g_ds_notification due to specific of Tip's processing
         node.isman->CacheTipHeight(WITH_LOCK(::cs_main, return chainman.ActiveChain().Tip()));
+        // The InstantSend lock rules' views are empty while blocks are imported, and a lock may come before the next block
+        if (node.isman->Rules().EpochsPossible()) {
+            LOCK(::cs_main);
+            const CBlockIndex* best_chainlocked{node.chainlocks->GetBestChainlockWithPindex().second};
+            if (best_chainlocked != nullptr && !chainman.ActiveChain().Contains(best_chainlocked)) best_chainlocked = nullptr;
+            node.isman->Rules().Refresh(chainman.ActiveChain().Tip(), best_chainlocked);
+        }
 
         if (skip_evodb_repair_on_reindex) {
             LogPrintf("Skipping evodb repair during reindex\n");
