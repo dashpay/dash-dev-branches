@@ -267,13 +267,13 @@ BOOST_AUTO_TEST_CASE(addresses_derive_from_the_seed_alone)
         BOOST_REQUIRE(a.Database().MakeBatch()->Read(std::make_pair(DBKeys::PQ_KEY, std::make_pair(static_cast<uint8_t>(type), uint32_t{0})), record));
         return record;
     }};
-    for (const PQAddressType type : {PQAddressType::SLHDSA}) {
+    for (const PQAddressType type : {PQAddressType::SLHDSA, PQAddressType::SHRINCS_SLHDSA}) {
         pqsig::SlhDsaSecKey sk;
         pqsig::SlhDsaPubKey pk;
         BOOST_REQUIRE(pqsig::SlhDsaKeyGen(leaf_seed(type, 8, "Dash hardened SLH_DSA_SHA2_128S", "SLH-DSA-SHA2-128s"), sk, pk));
         BOOST_CHECK(record_of(type).slhdsa == pqsig::TypedSlhDsaPubKey(pk));
     }
-    for (const PQAddressType type : {PQAddressType::SHRINCS, PQAddressType::HYBRID, PQAddressType::FALLBACK}) {
+    for (const PQAddressType type : {PQAddressType::SHRINCS, PQAddressType::HYBRID, PQAddressType::FALLBACK, PQAddressType::SHRINCS_SLHDSA}) {
         shrincs::SecKey sk;
         shrincs::PubKey pk;
         BOOST_REQUIRE(shrincs::KeyGen(leaf_seed(type, 10, "Dash hardened SHRINCS", "SHRINCS"), shrincs::SHAPE_UNBALANCED, PQ_WALLET_SHRINCS_DEPTH, sk, pk));

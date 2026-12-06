@@ -31,9 +31,11 @@ enum class PQAddressType : uint8_t {
     SLHDSA = 2,   //!< one leaf: an SLH-DSA-SHA2-128s key
     HYBRID = 3,   //!< one leaf: an ECDSA key and a SHRINCS key, both of which must sign
     FALLBACK = 4, //!< two leaves: an ECDSA key alone, or a SHRINCS key alone
+    SHRINCS_SLHDSA = 5, //!< two leaves: a SHRINCS key alone, or an SLH-DSA-SHA2-128s key alone
 };
-inline constexpr std::array<PQAddressType, 4> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
-                                                                PQAddressType::HYBRID, PQAddressType::FALLBACK};
+inline constexpr std::array<PQAddressType, 5> PQ_ADDRESS_TYPES{PQAddressType::SHRINCS, PQAddressType::SLHDSA,
+                                                                PQAddressType::HYBRID, PQAddressType::FALLBACK,
+                                                                PQAddressType::SHRINCS_SLHDSA};
 
 std::optional<PQAddressType> ParsePQAddressType(const std::string& name);
 std::string FormatPQAddressType(PQAddressType type);

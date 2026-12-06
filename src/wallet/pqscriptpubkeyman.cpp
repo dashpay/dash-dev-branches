@@ -36,7 +36,7 @@ constexpr uint8_t ROLE_ECDSA{3};
 const std::string SEED_ID_TAG{"DashPQ/seedid"};
 
 bool HasShrincs(PQAddressType type) { return type != PQAddressType::SLHDSA; }
-bool HasSlhDsa(PQAddressType type) { return type == PQAddressType::SLHDSA; }
+bool HasSlhDsa(PQAddressType type) { return type == PQAddressType::SLHDSA || type == PQAddressType::SHRINCS_SLHDSA; }
 bool HasEcdsa(PQAddressType type) { return type == PQAddressType::HYBRID || type == PQAddressType::FALLBACK; }
 
 } // namespace
@@ -56,6 +56,7 @@ std::string FormatPQAddressType(PQAddressType type)
     case PQAddressType::SLHDSA: return "slhdsa";
     case PQAddressType::HYBRID: return "hybrid";
     case PQAddressType::FALLBACK: return "fallback";
+    case PQAddressType::SHRINCS_SLHDSA: return "shrincs-slhdsa";
     }
     return "unknown";
 }
@@ -319,6 +320,9 @@ bool PQScriptPubKeyMan::BuildEntry(Entry& entry, PQAddressType type) const
         break;
     case PQAddressType::FALLBACK:
         leaf_scripts = {pqsig::AllOfLeafScript({r.ecdsa}), pqsig::AllOfLeafScript({r.shrincs})};
+        break;
+    case PQAddressType::SHRINCS_SLHDSA:
+        leaf_scripts = {pqsig::AllOfLeafScript({r.shrincs}), pqsig::AllOfLeafScript({r.slhdsa})};
         break;
     }
     if ((HasShrincs(type) && !pqsig::IsValidTypedPubKey(r.shrincs)) || (HasSlhDsa(type) && !pqsig::IsValidTypedPubKey(r.slhdsa)) ||
