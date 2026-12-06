@@ -385,7 +385,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.sync_blocks()
         before_s_k = node.getbestblockhash()
         others = [node, keeper, mn_node]
-        attack = spend_collaterals(self.bank, [mn], {self.wallet.getnewaddress(): 1000})
+        attack = pay_from(self.bank, mn, self.wallet.getnewaddress())  # (no fee coin: valid on the shorter chain too)
         self.isolate_node(2)
         self.bury_tx(node, node.sendrawtransaction(spend_collaterals(self.bank, [mn], {withdrawal: 1000})),
                      sync_fun=lambda: self.sync_blocks(others))
@@ -453,7 +453,8 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         mn, withdrawal, pay, pay_txid, _ = self.locked_then_addressed(port, blocks_after_s=8)  # tip S + K
         self.reconnect_isolated_node(2, 0)
         self.sync_blocks()
-        withdraw_txid = node.sendrawtransaction(spend_collaterals(self.bank, [mn], {withdrawal: 1000}))
+        # (its fee coin stays mature on the chain that goes back: only the lock may take it out)
+        withdraw_txid = node.sendrawtransaction(spend_collaterals(self.bank, [mn], {withdrawal: 1000}, fee_minconf=110))
         node.prioritisetransaction(withdraw_txid, -100000000)  # (kept out of blocks)
         below_s_k = node.getblockheader(node.getbestblockhash())["previousblockhash"]
         node.invalidateblock(below_s_k)  # (tip S + K - 2: the lock binds the next block)
