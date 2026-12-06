@@ -1,0 +1,21 @@
+# What this tree is made of. One "name value" pair a line; CI checks the
+# lines it can check against the tree.
+
+library 0.1.0
+# Not tagged. MAJOR changes when a byte of an existing vector changes.
+
+relic_subtree_commit c2f71e006cad6e01fe309904e4f26ede240da78c
+# relic/ is a git subtree of the dash-subtree branch of the RELIC fork at this
+# commit: upstream's history up to the base, a commit that removes the files
+# the library does not use, and the patches below.
+relic_upstream https://github.com/relic-toolkit/relic
+relic_upstream_base 0.8.0 97db921bf8cbf9221742c7655c5099b1741cb286
+relic_trim_commit 30e4b2013a8f5688eedd1aaac5fcecc3bcd68846
+relic_patch 63e357276c9f4cdcfe08b5f22ca2330e6ea35693 core: no default context when DASH_RELIC_NO_DEFAULT_CTX is defined
+
+vectors_suite bls24-509 format 1
+vectors_manifest_sha256 1befe5a4d1528f3ada281f5a3a5bdd9328a940febd214b6399fd155073f0d754
+# SHA-256 of vectors/MANIFEST.json, which has the SHA-256 of every vector file.
+
+kat_transcript_sha256 3293e9cdb4dcaaaf9420cba1cea1edbc7cf55e42cb9f71a731dfecf7a327dd19
+# SHA-256 of what `kat --transcript` prints, the same on every host (kat/transcript.sha256).
