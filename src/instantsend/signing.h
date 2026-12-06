@@ -6,12 +6,9 @@
 #define BITCOIN_INSTANTSEND_SIGNING_H
 
 #include <consensus/amount.h>
-#include <instantsend/db.h>
-#include <instantsend/epochs.h>
 #include <instantsend/lock.h>
 #include <kernel/cs_main.h>
 #include <llmq/signing.h>
-#include <llmq/types.h>
 #include <policy/feerate.h>
 #include <primitives/transaction.h>
 #include <sync.h>
@@ -44,13 +41,6 @@ class CQuorumManager;
 
 namespace instantsend {
 
-/**
- * Of this masternode's own votes on an input (CInstantSendDb::GetOwnInputVotes), the one that keeps
- * it from voting on the input for txid under epoch, if any: one for another transaction in another
- * epoch whose votes still count. (One in the same epoch is the vote on the same request id.)
- */
-const OwnInputVote* OwnVoteBarring(const std::vector<OwnInputVote>& own, const uint256& txid, uint32_t epoch, const LockRules& rules);
-
 /** Whether this node has seen an InstantSend quorum commit to the transaction: a lock for it, or a
  *  recovered signature locking one of its inputs to it */
 bool HasInstantSendEvidence(const llmq::CInstantSendManager& isman, const llmq::CSigningManager& sigman,
@@ -78,8 +68,6 @@ private:
      * in-progress input lock.
      */
     Uint256HashSet inputRequestIds GUARDED_BY(cs_input_requests);
-    //! Held from the check of this masternode's votes on a transaction's inputs to its votes on them
-    Mutex cs_vote;
 
     /**
      * These are the islocks that are currently in the middle of being created. Entries are created when we observed
@@ -108,25 +96,23 @@ public:
     void UnregisterRecoveryInterface();
 
     void ClearInputsFromQueue(const Uint256HashSet& ids) EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests);
-    /** ClearInputsFromQueue for the input ids of the transaction, of every epoch whose votes count */
-    void ClearInputsOfTx(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests);
 
     void ClearLockFromQueue(const InstantSendLockPtr& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating);
 
     [[nodiscard]] llmq::RecoveredSigResult HandleNewRecoveredSig(const llmq::CRecoveredSig& recoveredSig) override
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests, !cs_vote);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
 
     void ProcessPendingRetryLockTxs(const std::vector<CTransactionRef>& retryTxs, bool retroactive = false)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests, !cs_vote);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
     void ProcessTx(const CTransaction& tx, bool fRetroactive, const Consensus::Params& params)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests, !cs_vote);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
     /** Whether the feerate asked for a lock fell below one that left out a transaction, or signing resumed
      *  after leaving one out */
     [[nodiscard]] bool LockFeeFloorFell();
     /** Try to lock those of the unconfirmed transactions that pay the feerate asked for a lock */
     void RetryTxsPayingLockFee(const std::vector<CTransactionRef>& txs)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests, !cs_vote);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_creating, !cs_input_requests);
 
 private:
     [[nodiscard]] bool CheckCanLock(const CTransaction& tx, bool printDebug, const Consensus::Params& params) const;
@@ -159,19 +145,9 @@ private:
     [[nodiscard]] bool PaysLockFee(const CTransaction& tx, const CFeeRate& lock_fee) const;
     void RecordSkippedLockFee(CAmount lock_fee);
 
-    /**
-     * The epoch to sign the transaction under: the first candidate of the rules whose quorums,
-     * selected for each of its request ids at the tip, may sign it; nullopt if none may now.
-     */
-    [[nodiscard]] std::optional<EpochCandidate> ChooseEpoch(const CTransaction& tx) const;
-    /** The first candidate epoch at the tip in which every input of the transaction has its recovered signature */
-    [[nodiscard]] std::optional<EpochCandidate> RecoveredEpochOf(const CTransaction& tx) const;
-    /** The quorum selected at the tip for the request id, if `candidate` lets it sign; nullptr if none or it may not */
-    [[nodiscard]] llmq::CQuorumCPtr QuorumFor(const uint256& id, const EpochCandidate& candidate) const;
-
     [[nodiscard]] bool TrySignInputLocks(const CTransaction& tx, bool allowResigning, Consensus::LLMQType llmqType,
                                          const Consensus::Params& params)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests, !cs_vote);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_input_requests);
     void TrySignInstantSendLock(const CTransaction& tx)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_creating);
 };

@@ -373,7 +373,7 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   kernel/mempool_removal_reason.cpp
   instantsend/collateral_rule.cpp
   instantsend/db.cpp
-  instantsend/epochs.cpp
+  instantsend/lockrules.cpp
   instantsend/instantsend.cpp
   instantsend/lock.cpp
   instantsend/net_instantsend.cpp
