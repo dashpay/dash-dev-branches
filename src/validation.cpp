@@ -2818,12 +2818,19 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         LogError("%s: Consensus::CheckBlock: %s\n", __func__, state.ToString());
         return false;
     }
-    // CheckBlock() remembers a pass, which may have been made before the parent was connected,
-    // with pqai's payload limits (PqmnMayBeActiveAfter())
-    if (!pqmn_active && params.GetConsensus().PqmnCanActivate() &&
-        std::ranges::any_of(block.vtx, [](const auto& tx) { return tx->vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD; })) {
-        LogError("%s: a payload is larger than pqai's absence allows\n", __func__);
-        return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-payload-oversize");
+    // CheckBlock() and ContextualCheckBlock() remember a pass, which may have been made before the
+    // parent was connected, with pqai's payload limits and transaction type (PqmnMayBeActiveAfter())
+    if (!pqmn_active && params.GetConsensus().PqmnCanActivate()) {
+        for (const auto& tx : block.vtx) {
+            if (tx->vExtraPayload.size() > MAX_TX_EXTRA_PAYLOAD) {
+                LogError("%s: a payload is larger than pqai's absence allows\n", __func__);
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-payload-oversize");
+            }
+            if (tx->IsSpecialTxVersion() && tx->nType == TRANSACTION_PROVIDER_UPDATE_PQ) {
+                LogError("%s: a transaction of a type pqai's absence does not know\n", __func__);
+                return state.Invalid(BlockValidationResult::BLOCK_CONSENSUS, "bad-txns-type");
+            }
+        }
     }
 
     if (pindex->pprev && pindex->phashBlock && m_chainlocks.HasConflictingChainLock(pindex->nHeight, pindex->GetBlockHash())) {
