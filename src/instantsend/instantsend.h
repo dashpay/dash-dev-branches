@@ -166,6 +166,12 @@ public:
     [[nodiscard]] bool IsDiscredited(NodeId from, const uint256& masternode) const
         EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     void SetFetchPendingActive(bool active) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
+    /** The tracked transactions that are neither locked nor mined */
+    [[nodiscard]] std::vector<CTransactionRef> GetUnminedNonLockedTxs() const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
+    /** Whether a tracked transaction that is not locked is mined */
+    [[nodiscard]] bool IsMinedNonLocked(const uint256& txid) const EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked);
+    /** Stop retrying to lock a transaction, which stays tracked */
+    void RemovePendingRetry(const uint256& txid) EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingRetry);
     [[nodiscard]] std::vector<CTransactionRef> PrepareTxToRetry()
         EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry);
 
@@ -183,7 +189,7 @@ public:
     instantsend::InstantSendLockPtr GetInstantSendLockByTxid(const uint256& txid) const;
 
     void TransactionIsRemoved(const CTransactionRef& tx)
-        EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache, !cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
+        EXCLUSIVE_LOCKS_REQUIRED(!cs_nonLocked, !cs_pendingRetry, !cs_timingsTxSeen);
     void RemoveConflictingLock(const uint256& islockHash, const instantsend::InstantSendLock& islock)
         EXCLUSIVE_LOCKS_REQUIRED(!cs_height_cache);
     void TryEmplacePendingLock(const uint256& hash, const NodeId id, const instantsend::InstantSendLockPtr& islock)

@@ -59,6 +59,9 @@ struct AssumeutxoData {
     //! We need to hardcode the value here because this is computed cumulatively using block data,
     //! which we do not necessarily have at the time of snapshot load.
     const unsigned int nChainTx;
+
+    //! The snapshot base block this entry authorizes, or null for any block at its height.
+    const uint256 blockhash{};
 };
 
 using MapAssumeutxo = std::map<int, const AssumeutxoData>;
@@ -262,6 +265,8 @@ public:
         Bls24Options bls24{};
         //! A checkpoint above the genesis block, for the rules that read the last checkpoint of a release
         std::optional<std::pair<int, uint256>> checkpoint{};
+        //! Extra exact snapshot authorizations, keyed by base height
+        std::vector<std::pair<int, AssumeutxoData>> assumeutxo_data{};
     };
 
     static std::unique_ptr<const CChainParams> RegTest(const RegTestOptions& options);

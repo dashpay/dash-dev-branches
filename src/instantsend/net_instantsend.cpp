@@ -537,6 +537,7 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
     }
     // we ignore failure here as we must be able to propagate the lock even if we don't have the TX locally
     const auto minedHeight = GetBlockHeight(m_is_manager, m_chainman.ActiveChainstate(), hashBlock);
+    bool left_mempool{false};
     if (found_transaction) {
         // Let's see if the TX that was locked by this islock is already mined in a ChainLocked block. If yes,
         // we can simply ignore the islock, as the ChainLock implies locking of all TXs in that chain
@@ -547,9 +548,15 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
                      __func__, islock->txid.ToString(), hash.ToString(), hashBlock.ToString(), from);
             return;
         }
+        LOCK(m_mempool.cs);
+        m_mempool.PinInstantSendLocked(islock->txid);
         m_is_manager.WriteNewISLock(hash, islock, minedHeight);
+        left_mempool = hashBlock.IsNull() && !m_mempool.exists(islock->txid);
     } else {
         m_is_manager.AddPendingISLock(hash, islock, from);
+        // The transaction may have arrived since it was looked up, too early to find this lock.
+        // The lock then comes back through here, this time with its transaction.
+        if (const auto arrived{m_mempool.get(islock->txid)}; arrived && m_is_manager.AttachISLockToTx(arrived)) return;
     }
 
     // This will also add children TXs to pendingRetryTxs
@@ -573,8 +580,8 @@ void NetInstantSend::ProcessInstantSendLock(NodeId from, const uint256& hash, co
         m_peer_manager->PeerRelayInvFiltered(inv, *tx);
     } else {
         m_peer_manager->PeerRelayInvFiltered(inv, islock->txid);
-        m_peer_manager->PeerAskPeersForTransaction(islock->txid);
     }
+    if (!found_transaction || left_mempool) m_peer_manager->PeerAskPeersForTransaction(islock->txid);
 }
 
 void NetInstantSend::WorkThreadMain()
@@ -720,30 +727,15 @@ void NetInstantSend::BlockConnected(const std::shared_ptr<const CBlock>& pblock,
         // The new tip may have moved a pending withdrawal into its height window or freed
         // enough of the credit pool limit for every pending withdrawal to fit
         m_is_manager.RetryUnminedAssetUnlocks();
-        if (const int switch_height{m_chainman.InstantSendSwitchHeight(pindex)};
-            m_signer && switch_height != 0 && pindex->nHeight + 1 == switch_height) {
-            SignWaitingAtSwitch();
+        // Locked transactions it mined leave the mempool, so the feerate asked for a lock may fall. At the block
+        // below the switch to BLS24-509 what waited through the pause is offered to the quorums of that curve.
+        const int switch_height{m_chainman.InstantSendSwitchHeight(pindex)};
+        const bool fee_fell{m_signer && m_signer->LockFeeFloorFell()};
+        if (m_signer && (fee_fell || (switch_height != 0 && pindex->nHeight + 1 == switch_height))) {
+            m_signer->RetryTxsPayingLockFee(m_is_manager.GetUnminedNonLockedTxs());
         }
     }
     m_is_manager.WriteBlockISLocks(pblock, pindex);
-}
-
-void NetInstantSend::SignWaitingAtSwitch()
-{
-    // What came during the pause before the switch waits with no lock: the quorums of BLS24-509 sign for it now
-    std::vector<CTransactionRef> waiting;
-    {
-        LOCK(m_mempool.cs);
-        waiting.reserve(m_mempool.mapTx.size());
-        for (const CTxMemPoolEntry& entry : m_mempool.mapTx) {
-            waiting.push_back(entry.GetSharedTx());
-        }
-    }
-    for (const CTransactionRef& tx : waiting) {
-        if (instantsend::HasLockInputs(*tx) && !m_is_manager.IsLocked(tx->GetHash())) {
-            m_signer->ProcessTx(*tx, false, Params().GetConsensus());
-        }
-    }
 }
 
 void NetInstantSend::BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected)

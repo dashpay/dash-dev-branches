@@ -109,8 +109,6 @@ private:
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
 
     void HandleFullyConfirmedBlock(const CBlockIndex* pindex);
-    //! At the block below the switch to BLS24-509: the signer signs for what waits in the mempool with no lock
-    void SignWaitingAtSwitch();
     void ClearConflicting(const Uint256HashMap<CTransactionRef>& to_delete);
 
     llmq::CInstantSendManager& m_is_manager;
