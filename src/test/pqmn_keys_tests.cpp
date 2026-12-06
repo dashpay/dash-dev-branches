@@ -808,11 +808,16 @@ BOOST_AUTO_TEST_CASE(withdrawal_scripts_key_sets_and_heights)
         whole << pq;
         const DataStream same{fields(pq.scriptLock, pq.lockSetHeight)};
         BOOST_CHECK(std::ranges::equal(same, whole));
-        for (const bool address : {true, false}) {
-            DataStream bad{address ? fields(pq.scriptLock, -1) : fields(CScript{}, pq.lockSetHeight)};
+        // ... and a height that set an address is one of a block
+        for (DataStream bad : {fields(pq.scriptLock, -1), fields(CScript{}, pq.lockSetHeight), fields(pq.scriptLock, -2),
+                               fields(CScript{}, -2)}) {
             pqmn::CMnState refused;
             BOOST_CHECK_THROW(bad >> refused, std::ios_base::failure);
         }
+        DataStream at_zero{fields(pq.scriptLock, 0)};
+        pqmn::CMnState taken;
+        at_zero >> taken;
+        BOOST_CHECK_EQUAL(taken.lockSetHeight, 0);
     }
 }
 

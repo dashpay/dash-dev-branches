@@ -294,11 +294,16 @@ public:
         READWRITE(obj.ownerKeyId, obj.votingKeyId, obj.operatorKeyId, obj.scriptLock, obj.classicalAuthHeight,
                   obj.operatorKeyHeight, obj.quorumExcluded, obj.bls24OperatorKey, obj.lockSetHeight);
         SER_READ(obj, obj.ThrowIfMalformed());
-        SER_WRITE(obj, Assume(obj.scriptLock.empty() == (obj.lockSetHeight == -1)));
+        SER_WRITE(obj, Assume(obj.HasConsistentLock()));
+    }
+    //! The address and the height that set it are both there, or neither
+    [[nodiscard]] bool HasConsistentLock() const
+    {
+        return scriptLock.empty() ? lockSetHeight == -1 : lockSetHeight >= 0;
     }
     void ThrowIfMalformed() const
     {
-        if (scriptLock.empty() != (lockSetHeight == -1)) {
+        if (!HasConsistentLock()) {
             throw std::ios_base::failure("withdrawal address without the height that set it, or the other way round");
         }
         if (!bls24OperatorKey.empty() && bls24OperatorKey.size() != BLS24_PUBKEY_SIZE) {
