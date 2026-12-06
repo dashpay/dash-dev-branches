@@ -5,13 +5,13 @@
 #ifndef BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 #define BITCOIN_INSTANTSEND_NET_INSTANTSEND_H
 
+#include <kernel/cs_main.h>
 #include <net_processing.h>
 #include <sync.h>
 #include <util/threadinterrupt.h>
 #include <validationinterface.h>
 
-#include <functional>
-#include <map>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -67,23 +67,19 @@ public:
     void Stop() override;
     void Interrupt() override { workInterrupt(); };
 
-    void WorkThreadMain() EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void WorkThreadMain();
 
 protected:
     // -- CValidationInterface
     void SynchronousUpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork,
                                     bool fInitialDownload) override;
-    void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
-    void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void UpdatedBlockTip(const CBlockIndex* pindexNew, const CBlockIndex* pindexFork, bool fInitialDownload) override;
+    void TransactionAddedToMempool(const CTransactionRef&, int64_t, uint64_t mempool_sequence) override;
     void TransactionRemovedFromMempool(const CTransactionRef& ptx, MemPoolRemovalReason reason,
                                        uint64_t mempool_sequence) override;
-    void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void BlockConnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindex) override;
     void BlockDisconnected(const std::shared_ptr<const CBlock>& pblock, const CBlockIndex* pindexDisconnected) override;
-    void NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig) override
-        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void NotifyChainLock(const CBlockIndex* pindex, const std::shared_ptr<const chainlock::ChainLockSig>& clsig) override;
 
 private:
     struct BatchVerificationData;
@@ -98,35 +94,28 @@ private:
     Uint256HashSet ApplyVerificationResults(
         const Consensus::LLMQParams& llmq_params, bool ban,
         BatchVerificationData& data,
-        const std::vector<instantsend::PendingISLockEntry>& pend) EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+        const std::vector<instantsend::PendingISLockEntry>& pend);
 
-    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
-    void ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock)
-        EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+    void ProcessPendingISLocks(std::vector<instantsend::PendingISLockEntry>&& locks_to_process);
+    /** Whether the lock was stored (or waits for its transaction) */
+    bool ProcessInstantSendLock(NodeId from, const uint256& hash, const instantsend::InstantSendLockPtr& islock);
     void RemoveMempoolConflictsForLock(const uint256& hash, const instantsend::InstantSendLock& islock);
-    /** Forgets each stored lock that keeps `tx` from being locked and binds nothing under the best
-     *  ChainLock (see instantsend::LockStanding) */
-    void ForgetLocksThatBindNothingUnderChainLock(const CTransaction& tx) EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
     Uint256HashSet ProcessPendingInstantSendLocks(
         const Consensus::LLMQParams& llmq_params, int signOffset, bool ban,
-        const std::vector<instantsend::PendingISLockEntry>& pend) EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
+        const std::vector<instantsend::PendingISLockEntry>& pend);
 
     void ResolveBlockConflicts(const uint256& islockHash, const instantsend::InstantSendLock& islock);
 
     void TruncateRecoveredSigsForInputs(const instantsend::InstantSendLock& islock);
-    //! (one at a time: a vote it erases is checked to be for the forgotten transaction first)
-    void ReleaseInputs(const std::vector<instantsend::InstantSendLockPtr>& forgotten) EXCLUSIVE_LOCKS_REQUIRED(m_held_mutex);
-    //! Whether the transaction is in a block of the active chain (with -txindex, as masternodes have)
-    [[nodiscard]] bool IsMinedInActiveChain(const uint256& txid) const;
-    /** At a ChainLock, or with ChainLocks off at the block nInstantSendKeepLock deep: forgets the
-     *  locks a block spent past that bind nothing under it, and tries again what such locks held
-     *  back */
-    void ReleaseLocksAtFinalBlock() EXCLUSIVE_LOCKS_REQUIRED(!m_held_mutex);
 
     void HandleFullyConfirmedBlock(const CBlockIndex* pindex);
     void ClearConflicting(const Uint256HashMap<CTransactionRef>& to_delete);
+
+    /** The rules' views anew, at the tip and the best ChainLock in the active chain */
+    void RefreshEpochViews() EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
+    /** Forgotten locks go; if a masternode may now sign what it could not, it tries every transaction that counts as unlocked again */
+    void AfterEpochViews();
 
     llmq::CInstantSendManager& m_is_manager;
     instantsend::InstantSendSigner* m_signer; // non-null only for masternode
@@ -136,14 +125,8 @@ private:
     const ChainstateManager& m_chainman;
     CTxMemPool& m_mempool;
     const CMasternodeSync& m_mn_sync;
-    /** The decision to hold a lock that arrives and the ChainLock's queuing of the held locks run
-     *  one at a time: no lock is held after the ChainLock that would have released it. So do the
-     *  releases of what was signed for forgotten locks. */
-    Mutex m_held_mutex;
-    //! Locks held back while a stored lock that binds nothing at the tip names one of their inputs
-    std::map<uint256, std::pair<NodeId, instantsend::InstantSendLockPtr>> m_held_for_chainlock GUARDED_BY(m_held_mutex);
-    //! Locks a connected block spent an input of otherwise, as it may where they bind nothing
-    std::map<uint256, instantsend::InstantSendLockPtr> m_spent_past GUARDED_BY(m_held_mutex);
+
+    std::atomic<bool> m_retry_signing{false};
 
     std::thread workThread;
     CThreadInterrupt workInterrupt;

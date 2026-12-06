@@ -22,6 +22,7 @@ from test_framework.pqmn import (
     spend_collaterals,
 )
 from decimal import Decimal
+from io import BytesIO
 
 from test_framework.messages import CInv, COutPoint, hash256, msg_inv, msg_isdlock, tx_from_hex, uint256_from_str
 from test_framework.p2p import P2PInterface
@@ -36,13 +37,19 @@ def txid_of(raw_tx):
     return tx_from_hex(raw_tx).rehash()
 
 
+def collateral_epoch(mn):
+    """The epoch of a spend of the masternode's collateral: 0x80000000 | the first 31 bits of SHA256d(outpoint)"""
+    outpoint = COutPoint(int(mn.collateral_txid, 16), mn.collateral_vout).serialize()
+    return 0x80000000 | (int.from_bytes(hash256(outpoint)[:4], "little") & 0x7fffffff)
+
+
 class LockGiver(P2PInterface):
     """A peer that announces an InstantSend lock and gives it when asked"""
 
     def __init__(self, lock):
         super().__init__()
-        self.lock = msg_isdlock(1, [COutPoint(int(i["txid"], 16), i["vout"]) for i in lock["inputs"]], int(lock["txid"], 16),
-                                int(lock["cycleHash"], 16), bytes.fromhex(lock["signature"]))
+        self.lock = msg_isdlock()
+        self.lock.deserialize(BytesIO(bytes.fromhex(lock["hex"])))
         self.lock_hash = uint256_from_str(hash256(self.lock.serialize()))
 
     def on_getdata(self, message):
@@ -175,11 +182,11 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
             assert late_pay_txid not in n.getrawmempool()
             assert_raises_rpc_error(-26, "bad-collateral-withdrawal-address", n.sendrawtransaction, late_pay)
         self.refused_by_all(late_pay, "bad-collateral-withdrawal-address")
-        assert self.locked_on(keeper, late_pay_txid)
+        # once S + K - 1 is ChainLocked, the lock binds nothing on any chain a node can take: it is forgotten
+        self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
+        self.wait_until(lambda: not any(self.locked_on(n, late_pay_txid) for n in self.nodes))
         to_address_txid = node.sendrawtransaction(to_address)
         spent_at = self.bury_tx(node, to_address_txid)
-        # no block removes it: only a ChainLock over a block in which it binds nothing ends it
-        assert self.locked_on(keeper, late_pay_txid)
         for n in self.nodes:
             assert_equal(n.getrawtransaction(to_address_txid, 1)["confirmations"], 1)
             assert not late_mn.listed(n)
@@ -249,7 +256,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         assert late_pay_txid not in lone.getrawmempool()
         tip = node.getbestblockhash()
         giver = lone.add_p2p_connection(LockGiver(late_lock))
-        with lone.assert_debug_log([f"txid={late_pay_txid}", "binds nothing under the ChainLock, dropped"], timeout=30):
+        with lone.assert_debug_log([f"txid={late_pay_txid}", "forgotten, dropped"], timeout=30):
             giver.announce()
             giver.sync_with_ping()
         giver.sync_with_ping()
@@ -257,7 +264,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         assert lone.getblockheader(spent_at)["confirmations"] > 0
         giver.peer_disconnect()
 
-        self.held_lock_is_taken_at_the_chainlock(22005)
+        self.lock_beside_a_lock_that_will_bind_nothing(22005)
         self.late_lock_after_a_chainlocked_spend_is_dropped(22006)
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 4070908800)
         self.wait_for_sporks_same()
@@ -299,9 +306,9 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         return self.bank.signrawtransactionwithwallet(
             self.bank.createrawtransaction([coin_input], {to or self.bank.getnewaddress(): value - Decimal("0.001")}))["hex"]
 
-    def held_lock_is_taken_at_the_chainlock(self, port):
-        self.log.info("A lock on an input of a stored lock that will bind nothing is held, not dropped, by a node behind "
-                      "the network, and taken once a ChainLock ends the stored lock")
+    def lock_beside_a_lock_that_will_bind_nothing(self, port):
+        self.log.info("A node behind the network keeps a lock on an input of a stored lock that will bind nothing, "
+                      "and has it alone once a ChainLock makes the stored lock forgotten")
         node, keeper, lone, mn_node = self.nodes
         mn, withdrawal, pay, pay_txid, _ = self.locked_then_addressed(port, blocks_after_s=6)  # tip S + K - 2
         self.isolate_node(1)
@@ -313,12 +320,18 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.wait_for_instantlock(spend_txid, nodes=[node, mn_node])
         node.prioritisetransaction(spend_txid, -100000000)  # (the miner keeps it out of blocks for now)
         assert not self.locked_on(mn_node, pay_txid)
+        spend_lock = node.getislocks([spend_txid])[0]
+        # (the payment was signed in the epoch of its collateral, the spend of its other input in epoch 0)
+        assert "epoch" not in spend_lock
+        assert_equal(keeper.getislocks([pay_txid])[0]["epoch"], collateral_epoch(mn))
         keeper.setnetworkactive(True)  # (for the lock alone: no node is connected to it)
-        giver = keeper.add_p2p_connection(LockGiver(node.getislocks([spend_txid])[0]))
-        with keeper.assert_debug_log([f"txid={spend_txid}", "held until a ChainLock"], timeout=30):
+        giver = keeper.add_p2p_connection(LockGiver(spend_lock))
+        with keeper.assert_debug_log([f"ProcessInstantSendLock -- txid={spend_txid}"], unexpected_msgs=["dropped"]):
             giver.announce()
             giver.sync_with_ping()
+        # (it waits for its transaction, which conflicts with the payment's lock that still binds there)
         assert not self.locked_on(keeper, spend_txid) and self.locked_on(keeper, pay_txid)
+        assert_raises_rpc_error(-26, "tx-txlock-conflict", keeper.sendrawtransaction, spend)
         giver.peer_disconnect()
         self.reconnect_isolated_node(1, 0)
         self.reconnect_isolated_node(2, 0)
@@ -327,8 +340,8 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.bump_mocktime(1)
         self.generate(node, 1, sync_fun=self.sync_blocks)
         self.wait_for_chainlocked_block_all_nodes(node.getbestblockhash())
-        self.wait_until(lambda: self.locked_on(keeper, spend_txid))
-        assert not self.locked_on(keeper, pay_txid)
+        self.wait_until(lambda: not self.locked_on(keeper, pay_txid))
+        assert self.locked_on(keeper, spend_txid)
         self.log.info("... and a block that spends that input otherwise is refused by every node that has the lock")
         double = self.spend_of_fee_coin(pay, to=self.wallet.getnewaddress())
         for i, n in enumerate((node, keeper, mn_node)):
@@ -353,7 +366,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         # a node that had it forgot it at that ChainLock
         self.wait_until(lambda: not self.locked_on(keeper, pay_txid))
         giver = lone.add_p2p_connection(LockGiver(lock))
-        with lone.assert_debug_log([f"txid={pay_txid}", "binds nothing under the ChainLock, dropped"],
+        with lone.assert_debug_log([f"txid={pay_txid}", "forgotten, dropped"],
                                    unexpected_msgs=["invalidating block"], timeout=30):
             giver.announce()
             giver.sync_with_ping()
@@ -434,8 +447,8 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.wait_until(lambda: not self.locked_on(keeper, pay_txid))
 
     def signer_waits_for_the_chainlock(self, port):
-        self.log.info("The masternodes lock no spend of an input of a lock that binds nothing until a ChainLock ends it, "
-                      "and lock it then")
+        self.log.info("The masternodes lock no spend of an input of a lock that binds nothing until the lock is "
+                      "forgotten with its epoch, and lock it then")
         node, keeper, lone, mn_node = self.nodes
         mn, withdrawal, pay, pay_txid, _ = self.locked_then_addressed(port, blocks_after_s=8)  # tip S + K
         self.reconnect_isolated_node(2, 0)
@@ -496,6 +509,15 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         assert not self.locked_on(mn_node, child_txid)
         node.sporkupdate("SPORK_19_CHAINLOCKS_ENABLED", 0)
         self.wait_for_sporks_same()
+        self.log.info("... nor for a spend of two masternode collaterals: its lock would be signed under the epoch of one")
+        pair = [self.new_masternode(port + 50), self.new_masternode(port + 51)]
+        self.generate(node, 2)
+        both = spend_collaterals(self.bank, pair, {self.bank.getnewaddress(): 2000})
+        with mn_node.assert_debug_log([f"txid={txid_of(both)}: spends more than one masternode collateral"]):
+            both_txid = node.sendrawtransaction(both)
+            self.sync_mempools()
+            mn_node.syncwithvalidationinterfacequeue()
+        self.bury_tx(node, both_txid)
 
     def withdrawal_is_locked_once_mined(self, port):
         self.log.info("A spend of a collateral whose address is in force is locked once mined, its lock is kept though "
@@ -511,7 +533,7 @@ class PqmnInstantSendTest(NoClockJumpInFlight, DashTestFramework):
         self.sync_mempools()
         assert not self.locked_on(mn_node, withdraw_txid)
         with mn_node.assert_debug_log([f"ProcessInstantSendLock -- txid={withdraw_txid}"],
-                                      unexpected_msgs=["binds nothing under the ChainLock, dropped"]):
+                                      unexpected_msgs=["forgotten, dropped"]):
             # (only the miner's clock lets it in: for the others the spend is new)
             node.setmocktime(self.mocktime + 10 * 60 + 1)
             spent_at = self.generate(node, 1, sync_fun=self.sync_blocks)[0]

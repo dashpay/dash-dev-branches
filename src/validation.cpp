@@ -506,11 +506,10 @@ void Chainstate::MaybeUpdateMempoolForReorg(
 
     // We also need to remove any now-immature transactions
     m_mempool->removeForReorg(m_chain, filter_final_and_mature);
-    // A lock that bound nothing at the old tip may bind the next block again (below S + K, or
-    // where the block that ended an address in force is gone): what spends one of its inputs
-    // otherwise leaves, as on a lock's arrival
-    if (m_isman && m_chainman.GetConsensus().PqmnCanActivate()) {
-        const auto binds_nothing{m_special_tx.LockBindsNothingFilter(m_chain.Tip())};
+    // A lock that bound nothing at the old tip may bind the next block again (instantsend/epochs.h):
+    // what spends one of its inputs otherwise leaves, as on a lock's arrival
+    if (m_isman && m_isman->Rules().EpochsPossible()) {
+        const auto binds_nothing{m_isman->Rules().BindsNothingAfter(m_chain.Tip())};
         std::vector<CTransactionRef> conflicting;
         for (const CTxMemPoolEntry& entry : m_mempool->mapTx) {
             if (m_isman->ConflictingISLockIfAny(entry.GetTx(), binds_nothing)) conflicting.push_back(entry.GetSharedTx());
@@ -923,11 +922,9 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT, "txn-already-in-mempool");
     }
 
-    // An InstantSend lock with an input that is a masternode collateral whose withdrawal address
-    // binds the next block, or whose address a block of this chain ended in force, binds nothing
-    const auto binds_nothing{m_special_tx.LockBindsNothingFilter(m_active_chainstate.m_chain.Tip())};
-    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, binds_nothing) : std::nullopt;
-        conflictLockOpt.has_value()) {
+    // A lock that binds nothing in the next block is passed over (instantsend/epochs.h)
+    const auto disregard_lock{m_isman ? m_isman->Rules().BindsNothingAfter(m_active_chainstate.m_chain.Tip()) : nullptr};
+    if (auto conflictLockOpt = m_isman ? m_isman->ConflictingISLockIfAny(tx, disregard_lock) : std::nullopt; conflictLockOpt.has_value()) {
         auto& [_, conflict_txid] = conflictLockOpt.value();
 
         GetMainSignals().NotifyInstantSendDoubleSpendAttempt(ptx, m_pool.get(conflict_txid), conflict_txid);
@@ -935,10 +932,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         return state.Invalid(TxValidationResult::TX_CONFLICT_LOCK, "tx-txlock-conflict");
     }
 
-    // ... and a lock that waits for this transaction takes nothing out of the mempool for it if
-    // it binds nothing: which spend of such a collateral is valid is the block's to say
-    if (m_isman && m_isman->IsWaitingForTx(hash) &&
-        !(binds_nothing && std::ranges::any_of(tx.vin, [&](const CTxIn& in) { return binds_nothing(in.prevout); }))) {
+    if (m_isman && m_isman->IsWaitingForTx(hash, disregard_lock)) {
         m_pool.removeConflicts(tx);
         m_pool.removeProTxConflicts(tx, m_active_chainstate.m_chain.Tip());
         m_pool.removeAssetUnlockConflicts(tx);
@@ -3109,21 +3103,18 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
 
     // DASH : CHECK TRANSACTIONS FOR INSTANTSEND
 
-    // An InstantSend lock with an input that is a masternode collateral whose withdrawal address
-    // binds this block, or whose address a block of this chain ended while in force, binds nothing
-    // in this block. Such a lock is passed over here, and no block removes it: below the block
-    // from which it binds nothing a chain can still go until a ChainLock covers that block.
     if (m_isman != nullptr && !m_chainman.IsInitialBlockDownload()) {
-        const auto lock_exempt{m_special_tx.LockBindsNothingFilter(pindex->pprev)};
         // Require other nodes to comply, send them some data in case they are missing it.
         const bool has_chainlock = m_chainlocks.HasChainLock(pindex->nHeight, pindex->GetBlockHash());
+        // A lock that binds nothing in this block is passed over (instantsend/epochs.h)
+        const auto disregard_lock{m_isman->Rules().BindsNothingAfter(pindex->pprev)};
         for (const auto& tx : block.vtx) {
             if (!instantsend::HasLockInputs(*tx)) continue;
-            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, lock_exempt)) {
+            if (auto conflictLockOpt = m_isman->ConflictingISLockIfAny(*tx, disregard_lock)) {
                 auto [conflict_islock_hash, conflict_txid] = conflictLockOpt.value();
                 if (has_chainlock) {
                     LogPrint(BCLog::ALL, "ConnectBlock(DASH): chain-locked transaction %s overrides islock %s\n", tx->GetHash().ToString(), conflict_islock_hash.ToString());
-                    m_isman->RemoveConflictingISLocksByTx(*tx, lock_exempt);
+                    m_isman->RemoveConflictingISLocksByTx(*tx);
                 } else {
                     // The node which relayed this should switch to correct chain.
                     // TODO: relay instantsend data/proof.
