@@ -19,7 +19,7 @@ spend of a post-quantum output crosses the network with its witness.
 from decimal import Decimal
 
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_greater_than
 
 WINDOW = 10
 PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8"]
@@ -94,8 +94,9 @@ class PQWitnessRollTest(BitcoinTestFramework):
         with_witness = miner.getrawtransaction(spend, True)
         assert "txinwitness" in with_witness["vin"][0]
         block = self.generate(miner, 1, sync_fun=self.sync_blocks)[0]
-        assert_equal(far.getblock(block, 1)["witnesses"], True)
-        assert spend in far.getblock(block, 1)["tx"]
+        stored = far.getblock(block, 1)
+        assert_greater_than(stored["size"], stored["strippedsize"])
+        assert spend in stored["tx"]
 
 
 if __name__ == '__main__':

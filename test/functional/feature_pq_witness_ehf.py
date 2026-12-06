@@ -183,7 +183,8 @@ class PQWitnessEhfTest(DashTestFramework):
             assert_equal(other.submitblock(blocks_hex[big]), "duplicate")
             assert_equal([t["status"] for t in other.getchaintips()], ["active"])
             assert_equal(other.getpqinfo()["active"], True)
-            assert_equal(other.getblock(big, 1)["witnesses"], True)
+            stored = other.getblock(big, 1)
+            assert_greater_than(stored["size"], stored["strippedsize"])
 
 
 if __name__ == '__main__':

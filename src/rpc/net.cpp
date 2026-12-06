@@ -702,8 +702,6 @@ static RPCHelpMan getnetworkinfo()
     const NodeContext& node = EnsureAnyNodeContext(request.context);
     if (node.connman) {
         ServiceFlags services = node.connman->GetLocalServices();
-        // What a peer that connects now is told
-        if (node.chainman && !node.chainman->m_blockman.KeepsAllWitnesses()) services = ServiceFlags(services & ~NODE_WITNESS);
         obj.pushKV("localservices", strprintf("%016x", services));
         obj.pushKV("localservicesnames", GetServicesNames(services));
     }

@@ -1653,15 +1653,10 @@ void PeerManagerImpl::FindNextBlocksToDownload(const Peer& peer, bool peer_sends
                     }
                     return;
                 }
-                if (GetWitnessRule(pindex->pprev, m_chainman) != WitnessRule::INACTIVE) {
+                if (!peer_sends_witnesses && GetWitnessRule(pindex->pprev, m_chainman) != WitnessRule::INACTIVE) {
                     // The block has to come with its witnesses (or it is not known yet whether
-                    // it has any, which is treated alike). A peer that does not send
-                    // them is not asked for it, and one that does not keep them all
-                    // (NODE_WITNESS) has those of the blocks near its tip only.
-                    const bool near_tip{pindex->nHeight > state->pindexBestKnownBlock->nHeight - m_chainparams.MinBlocksToKeep() + 2};
-                    if (!peer_sends_witnesses || (!(peer.m_their_services & NODE_WITNESS) && !near_tip)) {
-                        return;
-                    }
+                    // it has any, which is treated alike), and this peer does not send them
+                    return;
                 }
                 vBlocks.push_back(pindex);
                 if (vBlocks.size() == count) {
@@ -1871,9 +1866,6 @@ void PeerManagerImpl::InitializeNode(CNode& node, ServiceFlags our_services) {
 
     if (NetPermissions::HasFlag(node.m_permission_flags, NetPermissionFlags::BloomFilter)) {
         our_services = static_cast<ServiceFlags>(our_services | NODE_BLOOM);
-    }
-    if (!m_chainman.m_blockman.KeepsAllWitnesses()) {
-        our_services = static_cast<ServiceFlags>(our_services & ~NODE_WITNESS);
     }
 
     PeerRef peer = std::make_shared<Peer>(nodeid, our_services);
@@ -2569,9 +2561,11 @@ void PeerManagerImpl::BlockChecked(const CBlock& block, const BlockValidationSta
     if (it != mapBlockSource.end())
         mapBlockSource.erase(it);
 
-    if (state.IsInvalid() && state.GetResult() == BlockValidationResult::BLOCK_MUTATED && state.GetRejectReason() == "bad-witness-missing") {
-        // What was stored of a block was not enough to connect it and has been given up. The
-        // block may lie below the point from which blocks are fetched from a peer: look again.
+    if (state.IsInvalid() && state.GetResult() == BlockValidationResult::BLOCK_MUTATED &&
+        (state.GetRejectReason() == "bad-witness-missing" || state.GetRejectReason() == "bad-witness-premature")) {
+        // What was stored of a block may have been given up to have it fetched again
+        // (ForgetBlockData). The block may lie below the point from which blocks are fetched
+        // from a peer: look again.
         for (auto& [_, node_state] : m_node_states) {
             node_state.pindexLastCommonBlock = nullptr;
         }
@@ -3071,19 +3065,7 @@ void PeerManagerImpl::ProcessGetBlockData(CNode& pfrom, Peer& peer, const CInv& 
             pfrom.fDisconnect = true;
             return;
         }
-        if ((want_witness || cmpct_witness) && !m_chainman.m_blockman.AttachBlockWitnesses(*pblockRead, *pindex)) {
-            LogError("Cannot load the witnesses of a block from disk, disconnect peer=%d\n", pfrom.GetId());
-            pfrom.fDisconnect = true;
-            return;
-        }
         pblock = pblockRead;
-    }
-    if ((want_witness || cmpct_witness) && !HasAllWitnesses(*pblock)) {
-        // This node has dropped the witnesses of the block, and does not say that it keeps them
-        // (NODE_WITNESS). As for a block that was pruned: the peer is not left waiting.
-        LogPrint(BCLog::NET, "Ignore request for block %s with witnesses, which are not kept, disconnect peer=%d\n", inv.hash.ToString(), pfrom.GetId());
-        pfrom.fDisconnect = true;
-        return;
     }
     if (pblock) {
         if (inv.IsMsgBlk()) {
@@ -4995,12 +4977,6 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
             // If height is above MAX_BLOCKTXN_DEPTH then this block cannot get
             // pruned after we release cs_main above, so this read should never fail.
             assert(hash && *hash == req.blockhash);
-            // The transactions of a compact block go with their witnesses, which are kept
-            // for far more blocks than these
-            if (!m_chainman.m_blockman.AttachBlockWitnesses(block, *pindex)) {
-                LogError("Cannot load the witnesses of block %s from disk\n", req.blockhash.ToString());
-                return;
-            }
 
             SendBlockTransactions(pfrom, *peer, block, req);
             return;

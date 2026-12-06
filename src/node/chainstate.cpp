@@ -125,6 +125,10 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
 
     if (options.check_interrupt && options.check_interrupt()) return {ChainstateLoadStatus::INTERRUPTED, {}};
 
+    if (pblocktree->HasSeparateWitnessFiles()) {
+        return {ChainstateLoadStatus::FAILURE_INCOMPATIBLE_DB, _("This data directory was written by a test version that kept the witnesses of post-quantum spends in files of their own (wit?????.dat). Restart with -reindex: the blocks whose witnesses were kept apart are downloaded again. The wit?????.dat files can then be deleted.")};
+    }
+
     // LoadBlockIndex will load m_have_pruned if we've ever removed a
     // block file from disk.
     // Note that it also sets fReindex global based on the disk flag!

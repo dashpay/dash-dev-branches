@@ -13,8 +13,6 @@
 #include <span.h>
 #include <uint256.h>
 
-#include <algorithm>
-
 bool CheckTransaction(const CTransaction& tx, TxValidationState& state)
 {
     bool allowEmptyTxIn = false;
@@ -106,10 +104,4 @@ WitnessForm GetWitnessForm(const CTransaction& tx)
         if (ComputeWitnessHash(txin.scriptWitness) != committed) return WitnessForm::MALFORMED;
     }
     return stripped ? WitnessForm::STRIPPED : WitnessForm::COMPLETE;
-}
-
-bool CommitsToWitness(const CTransaction& tx)
-{
-    if (tx.IsCoinBase()) return false;
-    return std::any_of(tx.vin.begin(), tx.vin.end(), [](const CTxIn& txin) { return txin.scriptSig.IsWitnessCommitment(); });
 }

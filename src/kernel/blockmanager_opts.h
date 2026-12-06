@@ -24,8 +24,6 @@ struct BlockManagerOpts {
     uint64_t prune_target{0};
     bool fast_prune{false};
     bool tiny_blk{false};
-    //! The number of blocks at the tip whose witnesses are kept; 0 keeps the witnesses of every block
-    int witness_prune_depth{0};
     //! zstd compression level for newly written block and undo records, 0 to store them uncompressed
     int block_compression{util::DefaultZstdLevel()};
     const fs::path blocks_dir;

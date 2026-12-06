@@ -105,7 +105,9 @@ void initialize_process_message_witness()
     {
         LOCK(::cs_main);
         g_witness_block = chainman.ActiveChain().Tip()->GetBlockHash();
-        Assert(chainman.ActiveChain().Tip()->nStatus & BLOCK_HAVE_WITNESS);
+        CBlock stored;
+        Assert(chainman.m_blockman.ReadBlockFromDisk(stored, *chainman.ActiveChain().Tip()));
+        Assert(stored.vtx.size() == 2 && stored.vtx[1]->HasWitness());
     }
     SyncWithValidationInterfaceQueue();
 }
@@ -127,8 +129,8 @@ FUZZ_TARGET(process_message_witness, .init = initialize_process_message_witness)
     const bool takes_witnesses{fuzzed_data_provider.ConsumeBool()};
     connman.Handshake(p2p_node,
                       /*successfully_connected=*/true,
-                      /*remote_services=*/ServiceFlags(NODE_NETWORK | NODE_BLOOM | (takes_witnesses ? NODE_WITNESS : NODE_NONE)),
-                      /*local_services=*/ServiceFlags(NODE_NETWORK | NODE_BLOOM | NODE_WITNESS),
+                      /*remote_services=*/ServiceFlags(NODE_NETWORK | NODE_BLOOM),
+                      /*local_services=*/ServiceFlags(NODE_NETWORK | NODE_BLOOM),
                       /*version=*/takes_witnesses ? PROTOCOL_VERSION : WITNESS_VERSION - 1,
                       /*relay_txs=*/true);
 

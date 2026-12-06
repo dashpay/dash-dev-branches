@@ -624,9 +624,6 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-prune=<n>", strprintf("Reduce storage requirements by enabling pruning (deleting) of old blocks. This allows the pruneblockchain RPC to be called to delete specific blocks, and enables automatic pruning of old blocks if a target size in MiB is provided. This mode is incompatible with -txindex, -addressindex and -spentindex. "
             "Warning: Reverting this setting requires re-downloading the entire blockchain. "
             "(default: 0 = disable pruning blocks, 1 = allow manual pruning via RPC, >%u = automatically prune block files to stay under the specified target size in MiB)", MIN_DISK_SPACE_FOR_BLOCK_FILES / 1024 / 1024), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
-    argsman.AddArg("-prunewitness=<n>", "Keep the witnesses (the signatures of post-quantum spends) of the last <n> blocks only, and delete those of older blocks once they are connected. "
-            "Blocks stay complete in everything that a transaction id or a block hash covers. A node with this setting does not serve old blocks with their witnesses and cannot verify them again without downloading them. "
-            "Not allowed for a masternode. (default: 0 = keep all witnesses; otherwise at least the number of blocks that block pruning keeps)", ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-settings=<file>", strprintf("Specify path to dynamic settings data file. Can be disabled with -nosettings. File is written at runtime and not meant to be edited by users (use %s instead for custom settings). Relative paths will be prefixed by datadir location. (default: %s)", BITCOIN_CONF_FILENAME, BITCOIN_SETTINGS_FILENAME), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
     argsman.AddArg("-syncmempool", strprintf("Sync mempool from other nodes on start (default: %u)", DEFAULT_SYNC_MEMPOOL), ArgsManager::ALLOW_ANY, OptionsCategory::OPTIONS);
 #if HAVE_SYSTEM
@@ -728,7 +725,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
     argsman.AddArg("-zmqpubrawtxlock=<address>", "Enable publish raw transaction (locked via InstantSend) in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubrawtxlocksig=<address>", "Enable publish raw transaction (locked via InstantSend) and ISLOCK in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubsequence=<address>", "Enable publish hash block and tx sequence in <address>", ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
-    argsman.AddArg("-zmqserialversion", strprintf("Sets the serialization of the transactions and blocks that the raw topics publish, on a chain whose transactions can have witnesses: without them (0), which is what software from before reads, or with them (1); a block whose witnesses the node does not have any more is published without them either way (default: %d)", DEFAULT_ZMQ_SERIALIZE_VERSION), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
+    argsman.AddArg("-zmqserialversion", strprintf("Sets the serialization of the transactions and blocks that the raw topics publish, on a chain whose transactions can have witnesses: without them (0), which is what software from before reads, or with them (1) (default: %d)", DEFAULT_ZMQ_SERIALIZE_VERSION), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubhashblockhwm=<n>", strprintf("Set publish hash block outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubhashchainlockhwm=<n>", strprintf("Set publish hash chain lock outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
     argsman.AddArg("-zmqpubhashgovernanceobjecthwm=<n>", strprintf("Set publish hash governance object outbound message high water mark (default: %d)", CZMQAbstractNotifier::DEFAULT_ZMQ_SNDHWM), ArgsManager::ALLOW_ANY, OptionsCategory::ZMQ);
@@ -1265,13 +1262,6 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         nLocalServices = ServiceFlags(nLocalServices | NODE_COMPACT_FILTERS);
     }
 
-    if (const int64_t depth{args.GetIntArg("-prunewitness", 0)}; depth > 0) {
-        const int min_depth{args.GetBoolArg("-fastprune", false) ? 1 : chainparams.MinBlocksToKeep()};
-        if (depth < min_depth) {
-            return InitError(strprintf(Untranslated("-prunewitness configured below the minimum of %d blocks."), min_depth));
-        }
-    }
-
     if (args.GetIntArg("-prune", 0)) {
         if (args.GetBoolArg("-txindex", DEFAULT_TXINDEX))
             return InitError(_("Prune mode is incompatible with -txindex."));
@@ -1410,9 +1400,6 @@ bool AppInitParameterInteraction(const ArgsManager& args)
         }
         if (args.GetIntArg("-prune", 0) > 0) {
             return InitError(Untranslated("Masternode must have no pruning enabled, set -prune=0"));
-        }
-        if (args.GetIntArg("-prunewitness", 0) > 0) {
-            return InitError(Untranslated("Masternode must keep the witnesses of all blocks, set -prunewitness=0"));
         }
         if (args.GetIntArg("-maxconnections", DEFAULT_MAX_PEER_CONNECTIONS) < DEFAULT_MAX_PEER_CONNECTIONS) {
             return InitError(strprintf(Untranslated("Masternode must be able to handle at least %d connections, set -maxconnections=%d"), DEFAULT_MAX_PEER_CONNECTIONS, DEFAULT_MAX_PEER_CONNECTIONS));
@@ -1990,10 +1977,7 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     g_zmq_notification_interface = CZMQNotificationInterface::Create(
         [&chainman = node.chainman](CBlock& block, const CBlockIndex& index) {
             assert(chainman);
-            if (!chainman->m_blockman.ReadBlockFromDisk(block, index)) return false;
-            // With its witnesses where those are asked for and the node has them
-            if (ZmqSerializationWithWitness()) chainman->m_blockman.AttachBlockWitnesses(block, index);
-            return true;
+            return chainman->m_blockman.ReadBlockFromDisk(block, index);
         },
         [&chainman = node.chainman, &mempool = node.mempool](const uint256& txid) {
             assert(chainman);
@@ -2449,11 +2433,6 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
     } else {
         LogPrintf("Setting NODE_NETWORK on non-prune mode\n");
         nLocalServices = ServiceFlags(nLocalServices | NODE_NETWORK);
-        if (IsTxWitnessKnown() && chainman.m_blockman.GetWitnessPruneDepth() == 0) {
-            // Said by a node that has every block and is to keep every witness, for as long as
-            // it has never been without one: BlockManager::KeepsAllWitnesses()
-            nLocalServices = ServiceFlags(nLocalServices | NODE_WITNESS);
-        }
     }
 
     // As PruneAndFlush can take several minutes, it's possible the user

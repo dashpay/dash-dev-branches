@@ -3,7 +3,6 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <consensus/tx_check.h>
 #include <consensus/validation.h>
 #include <index/txindex.h>
 #include <net.h>
@@ -139,11 +138,6 @@ CTransactionRef GetTransaction(const CBlockIndex* const block_index, const CTxMe
                 // The case where a transaction appears in multiple blocks (e.g. reorgs or
                 // BIP30) is handled by the block lookup below.
                 hashBlock = block_hash;
-                // The index points into a block file, which has transactions without witnesses
-                if (!CommitsToWitness(*tx)) return tx;
-                if (const CBlockIndex* index{WITH_LOCK(::cs_main, return blockman.LookupBlockIndex(block_hash))}) {
-                    return blockman.AttachTxWitnesses(tx, *index);
-                }
                 return tx;
             }
         }

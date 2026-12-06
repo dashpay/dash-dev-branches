@@ -198,11 +198,11 @@ static std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc)
                     {RPCResult::Type::STR, "asm", "Disassembly of the signature script"},
                     {RPCResult::Type::STR_HEX, "hex", "The raw signature script bytes, hex-encoded"},
                 }},
-                {RPCResult::Type::ARR, "txinwitness", /*optional=*/true, "The witness of the input, if it has one. An input whose scriptSig is OP_RETURN and 32 bytes commits to a witness; it is not shown if the node has dropped it",
+                {RPCResult::Type::ARR, "txinwitness", /*optional=*/true, "The witness of the input, if it has one. An input whose scriptSig is OP_RETURN and 32 bytes commits to a witness",
                 {
                     {RPCResult::Type::STR_HEX, "hex", "hex-encoded witness data (if any)"},
                 }},
-                {RPCResult::Type::BOOL, "witness_missing", /*optional=*/true, "true if the input commits to a witness that this copy of the transaction does not have: it was decoded from the form without witnesses, or the node has dropped the witness. Such a copy is not the whole transaction (only present if true)"},
+                {RPCResult::Type::BOOL, "witness_missing", /*optional=*/true, "true if the input commits to a witness that this copy of the transaction does not have: it was decoded from the form without witnesses. Such a copy is not the whole transaction (only present if true)"},
                 {RPCResult::Type::STR_AMOUNT, "value", /*optional=*/true, "The value of the spent output in " + CURRENCY_UNIT + " (only if spentindex is enabled)"},
                 {RPCResult::Type::NUM, "valueSat", /*optional=*/true, "The value of the spent output in duffs (only if spentindex is enabled)"},
                 {RPCResult::Type::STR, "address", /*optional=*/true, "The Dash address of the spent output (only if spentindex is enabled and a well-defined address exists)"},

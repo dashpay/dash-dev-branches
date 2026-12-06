@@ -1451,7 +1451,7 @@ BOOST_AUTO_TEST_CASE(a_refused_double_spend_shows_the_other_signer)
     BOOST_CHECK(not_a_second_signature(dest, with_witness(from_b.tx, other_leaf)));
     // nothing at all
     BOOST_CHECK(not_a_second_signature(dest, with_witness(from_b.tx, {})));
-    // the other copy's transaction without its witness, as a node that dropped it has it
+    // the other copy's transaction without its witness, as its form without witnesses has it
     {
         CMutableTransaction stripped{from_b.tx};
         stripped.vin[0].scriptWitness.SetNull();

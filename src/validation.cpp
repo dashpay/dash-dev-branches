@@ -354,7 +354,7 @@ static bool ContextualCheckTransaction(const CTransaction& tx, TxValidationState
  * that fails for its witnesses alone may be valid under the same txid with other bytes
  * around it: the result says so, and the caller must not remember the txid as invalid.
  */
-static bool CheckTransactionWitness(const CTransaction& tx, TxValidationState& state, bool witness_active, bool allow_stripped)
+static bool CheckTransactionWitness(const CTransaction& tx, TxValidationState& state, bool witness_active)
 {
     if (!witness_active) {
         if (tx.HasWitness()) return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-premature", "witness before witnesses are active");
@@ -364,8 +364,7 @@ static bool CheckTransactionWitness(const CTransaction& tx, TxValidationState& s
     case WitnessForm::COMPLETE:
         break;
     case WitnessForm::STRIPPED:
-        if (!allow_stripped) return state.Invalid(TxValidationResult::TX_WITNESS_STRIPPED, "bad-witness-missing", "an input commits to a witness that is not there");
-        break;
+        return state.Invalid(TxValidationResult::TX_WITNESS_STRIPPED, "bad-witness-missing", "an input commits to a witness that is not there");
     case WitnessForm::MALFORMED:
         return state.Invalid(TxValidationResult::TX_WITNESS_MUTATED, "bad-witness-commitment", "a witness does not match the commitment of its input");
     }
@@ -958,7 +957,7 @@ bool MemPoolAccept::PreChecks(ATMPArgs& args, Workspace& ws)
         // A peer whose tip is a block ahead may send it. It is looked at again when the tip moves.
         return state.Invalid(TxValidationResult::TX_RECENT_CONSENSUS_CHANGE, "bad-witness-premature", "witness before witnesses are active");
     }
-    if (!CheckTransactionWitness(tx, state, /*witness_active=*/pq_active, /*allow_stripped=*/false)) {
+    if (!CheckTransactionWitness(tx, state, /*witness_active=*/pq_active)) {
         return false;
     }
 
@@ -3440,13 +3439,13 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         }
     }
     if (pq_active && fScriptChecks) {
-        // The scripts cannot be run on a block that was stored without its witnesses, and they
-        // must not be taken from the cache of scripts that ran: its entries are found by txid,
-        // which is the same without the witnesses. The block is not invalid; its data is.
+        // The scripts cannot be run on a block without its witnesses, and they must not be
+        // taken from the cache of scripts that ran: its entries are found by txid, which is the
+        // same without the witnesses. The block is not invalid; its data is.
         for (const auto& tx : block.vtx) {
             if (GetWitnessForm(*tx) != WitnessForm::COMPLETE) {
                 return state.Invalid(BlockValidationResult::BLOCK_MUTATED, "bad-witness-missing",
-                                     strprintf("witnesses of %s are needed to connect the block and are not stored", tx->GetHash().ToString()));
+                                     strprintf("witnesses of %s are needed to connect the block and are not there", tx->GetHash().ToString()));
             }
         }
     }
@@ -3514,9 +3513,7 @@ bool Chainstate::ConnectBlock(const CBlock& block, BlockValidationState& state, 
         // GetTransactionSigOpCount counts 3 types of sigops:
         // * legacy (always)
         // * p2sh (when P2SH enabled in flags and excludes coinbase)
-        // * the witnesses of post-quantum spends (when post-quantum outputs are active). Where
-        //   a block is connected without its witnesses, which only happens below a block that
-        //   is assumed valid, that part of the count is assumed with the scripts.
+        // * the witnesses of post-quantum spends (when post-quantum outputs are active)
         nSigOps += GetTransactionSigOpCount(tx, view, flags);
         if (nSigOps > MaxBlockSigOps(fDIP0001Active_context)) {
             LogPrintf("ERROR: ConnectBlock(): too many sigops\n");
@@ -3780,7 +3777,6 @@ bool Chainstate::FlushStateToDisk(
     LOCK(cs_main);
     assert(this->CanFlushToDisk());
     std::set<int> setFilesToPrune;
-    std::set<int> witness_files_to_prune;
     bool full_flush_completed = false;
 
     const size_t coins_count = CoinsTip().GetCacheSize();
@@ -3829,23 +3825,6 @@ bool Chainstate::FlushStateToDisk(
                     m_blockman.m_block_tree_db->WriteFlag("prunedblockfiles", true);
                     m_blockman.m_have_pruned = true;
                 }
-            }
-        }
-        if (const int depth{m_blockman.GetWitnessPruneDepth()}; depth > 0 && !fReindex && !node::fImporting) {
-            // Witnesses are dropped below every chain that this node still connects blocks
-            // to: a block that is connected with its scripts needs them.
-            int lowest_tip{m_chain.Height()};
-            for (const Chainstate* chainstate : m_chainman.GetAll()) {
-                lowest_tip = std::min(lowest_tip, chainstate->m_chain.Height());
-            }
-            if (lowest_tip > depth) {
-                witness_files_to_prune = m_blockman.FindWitnessFilesToPrune(lowest_tip - depth + 1);
-            }
-            if (!witness_files_to_prune.empty()) {
-                // As for block files: what is on disk of blocks is flushed, then the index is
-                // written, then the files go
-                fFlushForPrune = true;
-                LogPrint(BCLog::PRUNE, "Dropping the witnesses of blocks below height %d\n", lowest_tip - depth + 1);
             }
         }
         const auto nNow{SteadyClock::now()};
@@ -3899,7 +3878,6 @@ bool Chainstate::FlushStateToDisk(
                 LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCHMARK);
 
                 m_blockman.UnlinkPrunedFiles(setFilesToPrune);
-                m_blockman.UnlinkPrunedWitnessFiles(witness_files_to_prune);
             }
             m_last_write = nNow;
         }
@@ -4352,9 +4330,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
     // Read block from disk.
     const auto time_1{SteadyClock::now()};
     std::shared_ptr<const CBlock> pthisBlock;
-    // A block that was read from a block file is at hand without its witnesses, which are
-    // stored apart: it is read again with them.
-    if (!pblock || (IsTxWitnessKnown() && !HasAllWitnesses(*pblock))) {
+    if (!pblock) {
         std::shared_ptr<CBlock> pblockNew = std::make_shared<CBlock>();
         if (!m_blockman.ReadBlockFromDisk(*pblockNew, *pindexNew)) {
             return FatalError(m_chainman.GetNotifications(), state, "Failed to read block");
@@ -4394,7 +4370,7 @@ bool Chainstate::ConnectTip(BlockValidationState& state, CBlockIndex* pindexNew,
             if (state.IsInvalid())
                 InvalidBlockFound(pindexNew, state);
             if (state.IsInvalid() && state.GetResult() == BlockValidationResult::BLOCK_MUTATED) {
-                // What is stored is not enough to connect the block. Have it fetched again.
+                // What is stored is not the block (bad-witness-premature or -missing). Have it fetched again.
                 m_blockman.ForgetBlockData(*pindexNew);
             }
             LogError("%s: ConnectBlock %s failed, %s\n", __func__, pindexNew->GetBlockHash().ToString(), state.ToString());
@@ -5535,7 +5511,7 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, BlockValidatio
  *  in ConnectBlock().
  *  Note that -reindex-chainstate skips the validation that happens here!
  */
-static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const ChainstateManager& chainman, const CBlockIndex* pindexPrev, bool allow_stripped = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
+static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& state, const ChainstateManager& chainman, const CBlockIndex* pindexPrev) EXCLUSIVE_LOCKS_REQUIRED(::cs_main)
 {
     // TODO: validate - why do we need this cs_main ?
     AssertLockHeld(::cs_main);
@@ -5575,7 +5551,7 @@ static bool ContextualCheckBlock(const CBlock& block, BlockValidationState& stat
     // came, not about the block, and a block that fails here is not marked invalid.
     for (const auto& tx : block.vtx) {
         TxValidationState tx_state;
-        if (!CheckTransactionWitness(*tx, tx_state, witness_active, allow_stripped)) {
+        if (!CheckTransactionWitness(*tx, tx_state, witness_active)) {
             const bool mutated{tx_state.GetResult() == TxValidationResult::TX_WITNESS_MUTATED || tx_state.GetResult() == TxValidationResult::TX_WITNESS_STRIPPED};
             return state.Invalid(mutated ? BlockValidationResult::BLOCK_MUTATED : consensus_if_known, tx_state.GetRejectReason(),
                                  strprintf("Witness check failed (tx hash %s) %s", tx->GetHash().ToString(), tx_state.GetDebugMessage()));
@@ -5859,10 +5835,8 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
 
     const CChainParams& params{GetParams()};
 
-    // A block read from this node's own files may lack witnesses that the node has dropped.
-    // Whether it can be connected without them is found out when it is connected.
     if (!CheckBlock(block, state, params.GetConsensus(), true, true, &hash) ||
-        !ContextualCheckBlock(block, state, *this, pindex->pprev, /*allow_stripped=*/dbp != nullptr)) {
+        !ContextualCheckBlock(block, state, *this, pindex->pprev)) {
         if (state.IsInvalid() && state.GetResult() != BlockValidationResult::BLOCK_MUTATED) {
             pindex->nStatus |= BLOCK_FAILED_VALID;
             m_blockman.m_dirty_blockindex.insert(pindex);
@@ -5882,10 +5856,6 @@ bool ChainstateManager::AcceptBlock(const std::shared_ptr<const CBlock>& pblock,
         FlatFilePos blockPos{m_blockman.SaveBlockToDisk(block, pindex->nHeight, dbp)};
         if (blockPos.IsNull()) {
             state.Error(strprintf("%s: Failed to find position to write new block to disk", __func__));
-            return false;
-        }
-        if (!m_blockman.SaveBlockWitnesses(block, *pindex, /*from_files=*/dbp != nullptr)) {
-            state.Error(strprintf("%s: Failed to write the witnesses of the new block to disk", __func__));
             return false;
         }
         ReceivedBlockTransactions(block, pindex, blockPos);
@@ -6130,12 +6100,6 @@ VerifyDBResult CVerifyDB::VerifyDB(
         if (!chainstate.m_blockman.ReadBlockFromDisk(block, *pindex)) {
             LogError("Verification error: ReadBlockFromDisk failed at %d, hash=%s\n", pindex->nHeight, pindex->GetBlockHash().ToString());
             return VerifyDBResult::CORRUPTED_BLOCK_DB;
-        }
-        if (nCheckLevel >= 4 && IsTxWitnessKnown() && !HasAllWitnesses(block)) {
-            // The scripts of this block cannot be run again: only go back as far as there are witnesses
-            LogPrintf("VerifyDB(): block verification stopping at height %d (the witnesses of the block were dropped).\n", pindex->nHeight);
-            skipped_no_block_data = true;
-            break;
         }
         // check level 1: verify block validity
         if (nCheckLevel >= 1 && !CheckBlock(block, state, consensus_params)) {
@@ -6495,7 +6459,7 @@ void ChainstateManager::LoadExternalBlockFile(
     int nLoaded = 0;
     int skipped_compressed{0};
     try {
-        unsigned int nMaxBlockSize = MaxBlockSize();
+        unsigned int nMaxBlockSize = node::MaxBlockRecordSize();
         BufferedFile blkdat{file_in, 2 * nMaxBlockSize, nMaxBlockSize + 8};
         // nRewind indicates where to resume scanning in case something goes wrong,
         // such as a block fails to deserialize.
@@ -6576,7 +6540,7 @@ void ChainstateManager::LoadExternalBlockFile(
                     if (!pindex || (pindex->nStatus & BLOCK_HAVE_DATA) == 0) {
                         // This block can be processed immediately; deserialize it.
                         pblock = std::make_shared<CBlock>();
-                        SpanReader{MakeUCharSpan(block_data)} >> TX_NO_WITNESS(*pblock);
+                        SpanReader{MakeUCharSpan(block_data)} >> TX_WITH_WITNESS(*pblock);
 
                         BlockValidationState state;
                         if (AcceptBlock(pblock, state, nullptr, true, dbp, nullptr, &hash)) {

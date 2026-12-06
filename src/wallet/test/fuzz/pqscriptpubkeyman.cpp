@@ -82,7 +82,7 @@ FUZZ_TARGET(pq_wallet_records, .init = initialize_pq_wallet_records)
     if (provider.ConsumeBool()) man.SetSeedGeneratedHere(ConsumeUInt256(provider));
 
     // An input as a wallet is shown it: with a witness and the scriptSig that commits to it,
-    // or without the witness, as a node that has dropped it has the transaction
+    // or without the witness, as a copy in the form without witnesses has it
     CTxIn spending_input;
     LIMITED_WHILE(provider.ConsumeBool(), 6)
     {

@@ -32,10 +32,4 @@ enum class WitnessForm {
  */
 WitnessForm GetWitnessForm(const CTransaction& tx);
 
-/**
- * Whether an input of the transaction commits to a witness. A coinbase does not: its
- * scriptSig is arbitrary data.
- */
-bool CommitsToWitness(const CTransaction& tx);
-
 #endif // BITCOIN_CONSENSUS_TX_CHECK_H

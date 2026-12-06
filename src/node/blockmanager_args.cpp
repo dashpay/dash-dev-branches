@@ -11,7 +11,6 @@
 #include <validation.h>
 
 #include <cstdint>
-#include <limits>
 #include <optional>
 
 namespace node {
@@ -38,12 +37,6 @@ std::optional<bilingual_str> ApplyArgsManOptions(const ArgsManager& args, BlockM
         }
     }
     opts.prune_target = nPruneTarget;
-
-    const int64_t witness_prune_depth{args.GetIntArg("-prunewitness", opts.witness_prune_depth)};
-    if (witness_prune_depth < 0 || witness_prune_depth > std::numeric_limits<int>::max()) {
-        return _("-prunewitness cannot be configured with a negative value.");
-    }
-    opts.witness_prune_depth = static_cast<int>(witness_prune_depth);
 
     if (auto value{args.GetBoolArg("-fastprune")}) opts.fast_prune = *value;
     if (auto value{args.GetBoolArg("-tinyblk")}) opts.tiny_blk = *value;

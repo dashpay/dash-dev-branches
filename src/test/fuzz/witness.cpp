@@ -4,7 +4,6 @@
 
 #include <consensus/tx_check.h>
 #include <consensus/validation.h>
-#include <node/blockstorage.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -16,6 +15,7 @@
 #include <test/fuzz/fuzz.h>
 #include <test/fuzz/util.h>
 
+#include <algorithm>
 #include <cassert>
 #include <ios>
 #include <optional>
@@ -72,7 +72,7 @@ void CheckWitnessTransaction(const CMutableTransaction& mtx)
     if (from_base) assert(from_base->GetHash() == tx.GetHash());
 
     const WitnessForm form{GetWitnessForm(tx)};
-    const bool commits{CommitsToWitness(tx)};
+    const bool commits{!tx.IsCoinBase() && std::any_of(tx.vin.begin(), tx.vin.end(), [](const CTxIn& txin) { return txin.scriptSig.IsWitnessCommitment(); })};
     assert(GetWitnessForm(CTransaction{stripped}) == (commits ? WitnessForm::STRIPPED : WitnessForm::COMPLETE));
     if (form == WitnessForm::COMPLETE && !tx.IsCoinBase()) {
         assert(tx.HasWitness() == commits);
@@ -124,47 +124,4 @@ FUZZ_TARGET(witness_block, .init = initialize_witness)
     assert(total_size >= base_size);
     assert(GetBlockWeight(block) == static_cast<int64_t>(3 * base_size + total_size));
     assert(GetBlockWitnessSize(block) == static_cast<int64_t>(total_size - base_size));
-
-    // The record of a block's witnesses gives a copy without them all of them back
-    const uint256 hash{block.GetHash()};
-    const node::BlockWitnesses record{block, hash};
-    CBlock stripped{block};
-    for (auto& tx : stripped.vtx) {
-        CMutableTransaction mtx{*tx};
-        for (CTxIn& txin : mtx.vin) txin.scriptWitness.SetNull();
-        tx = MakeTransactionRef(std::move(mtx));
-    }
-    assert(Bytes(TX_WITH_WITNESS(stripped)) == Bytes(TX_NO_WITNESS(block)));
-    assert(record.AttachTo(stripped));
-    assert(Bytes(TX_WITH_WITNESS(stripped)) == Bytes(TX_WITH_WITNESS(block)));
-}
-
-FUZZ_TARGET(witness_block_record, .init = initialize_witness)
-{
-    FuzzedDataProvider provider{buffer.data(), buffer.size()};
-    const std::vector<uint8_t> record_bytes{provider.ConsumeBytes<uint8_t>(provider.ConsumeIntegralInRange<size_t>(0, 4096))};
-    const std::vector<uint8_t> block_bytes{provider.ConsumeRemainingBytes<uint8_t>()};
-
-    node::BlockWitnesses record;
-    try {
-        DataStream stream{record_bytes};
-        stream >> record;
-    } catch (const std::ios_base::failure&) {
-        return;
-    }
-    CBlock block;
-    try {
-        DataStream stream{block_bytes};
-        stream >> TX_NO_WITNESS(block);
-    } catch (const std::ios_base::failure&) {
-        return;
-    }
-    const std::vector<uint8_t> before{Bytes(TX_WITH_WITNESS(block))};
-    if (!record.AttachTo(block)) {
-        // A record that does not fit leaves the block as it was
-        assert(Bytes(TX_WITH_WITNESS(block)) == before);
-        return;
-    }
-    // A record that fits changes nothing a block is named by
-    assert(Bytes(TX_NO_WITNESS(block)) == before);
 }

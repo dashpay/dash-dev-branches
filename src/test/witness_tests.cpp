@@ -2,7 +2,6 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <chain.h>
 #include <consensus/consensus.h>
 #include <consensus/tx_check.h>
 #include <consensus/validation.h>
@@ -10,7 +9,6 @@
 #include <crypto/sha256.h>
 #include <hash.h>
 #include <net.h>
-#include <node/blockstorage.h>
 #include <policy/policy.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
@@ -127,7 +125,6 @@ BOOST_AUTO_TEST_CASE(a_transaction_without_witnesses_is_serialized_as_before)
     BOOST_CHECK_EQUAL(GetVirtualTransactionSize(ctx), static_cast<int64_t>(expected_bytes.size()));
     BOOST_CHECK(ctx.GetHash().ToUint256() == Hash(expected_bytes));
     BOOST_CHECK(GetWitnessForm(ctx) == WitnessForm::COMPLETE);
-    BOOST_CHECK(!CommitsToWitness(ctx));
 
     // With or without witnesses known, it is read as it was written
     for (const bool known : {true, false}) {
@@ -187,7 +184,6 @@ BOOST_AUTO_TEST_CASE(the_extended_serialization_is_bip_144_with_the_payload_behi
         BOOST_CHECK(ss.empty());
         BOOST_CHECK(read.GetHash() == tx.GetHash());
         BOOST_CHECK(!read.HasWitness());
-        BOOST_CHECK(CommitsToWitness(read));
         BOOST_CHECK(GetWitnessForm(read) == WitnessForm::STRIPPED);
         // and a reader that knows no witnesses reads it the same
         SetTxWitnessKnown(false);
@@ -493,14 +489,6 @@ BOOST_AUTO_TEST_CASE(a_witness_of_more_items_than_a_stack_holds_is_not_read)
     ScriptError error;
     BOOST_CHECK(!VerifyScript(tx.vin[1].scriptSig, pq_output, &tx.vin[1].scriptWitness, STANDARD_PQ_SCRIPT_VERIFY_FLAGS, BaseSignatureChecker{}, &error));
     BOOST_CHECK_EQUAL(error, SCRIPT_ERR_STACK_SIZE);
-    // What a node stored of a block it took before this limit is still read: the record of
-    // the witnesses of a block is not a transaction
-    const node::BlockWitnesses record{block, block.GetHash()};
-    DataStream stored;
-    stored << record;
-    node::BlockWitnesses read_record;
-    stored >> read_record;
-    BOOST_CHECK(read_record.txs == record.txs);
 }
 
 BOOST_AUTO_TEST_CASE(only_what_carries_a_block_may_be_as_long_as_one)
@@ -594,20 +582,6 @@ BOOST_AUTO_TEST_CASE(orphans_are_bounded_as_standard_transactions_are)
     BOOST_CHECK(!legacy.AddTx(MakeTransactionRef(at_limit), /*peer=*/1));
 }
 
-BOOST_FIXTURE_TEST_CASE(a_node_that_builds_its_index_does_not_say_it_keeps_all_witnesses, TestingSetup)
-{
-    node::BlockManager& blockman{m_node.chainman->m_blockman};
-    BOOST_CHECK(blockman.KeepsAllWitnesses());
-    // It does not know what its files have until it has read them
-    node::fReindex = true;
-    BOOST_CHECK(!blockman.KeepsAllWitnesses());
-    node::fReindex = false;
-    BOOST_CHECK(blockman.KeepsAllWitnesses());
-    // and once it has been without a witness it does not say so again
-    WITH_LOCK(::cs_main, blockman.NoteWitnessesDropped());
-    BOOST_CHECK(!blockman.KeepsAllWitnesses());
-}
-
 BOOST_AUTO_TEST_CASE(the_commitment_to_a_witness)
 {
     const std::vector<valtype> stack{valtype(549, 0x44), valtype{1, 2, 3}, valtype{}, valtype{0xd1}};
@@ -655,7 +629,6 @@ BOOST_AUTO_TEST_CASE(what_the_inputs_say_about_the_witnesses)
 {
     const CMutableTransaction whole{LegacyAndWitnessInput()};
     BOOST_CHECK(GetWitnessForm(CTransaction{whole}) == WitnessForm::COMPLETE);
-    BOOST_CHECK(CommitsToWitness(CTransaction{whole}));
 
     CMutableTransaction stripped{whole};
     stripped.vin[1].scriptWitness.SetNull();
@@ -698,7 +671,6 @@ BOOST_AUTO_TEST_CASE(what_the_inputs_say_about_the_witnesses)
     coinbase.vout.emplace_back(COIN, P2PKH);
     BOOST_CHECK(CTransaction{coinbase}.IsCoinBase());
     BOOST_CHECK(GetWitnessForm(CTransaction{coinbase}) == WitnessForm::COMPLETE);
-    BOOST_CHECK(!CommitsToWitness(CTransaction{coinbase}));
     coinbase.vin[0].scriptWitness.stack = {valtype{1}};
     BOOST_CHECK(GetWitnessForm(CTransaction{coinbase}) == WitnessForm::MALFORMED);
 
@@ -765,7 +737,7 @@ BOOST_AUTO_TEST_CASE(weight_and_the_cost_of_a_block)
     BOOST_CHECK_EQUAL(MAX_STANDARD_TX_WEIGHT, 400'000);
 }
 
-BOOST_AUTO_TEST_CASE(the_witnesses_of_a_block_as_they_are_stored)
+BOOST_AUTO_TEST_CASE(a_block_without_its_witnesses_is_not_whole)
 {
     CMutableTransaction coinbase;
     coinbase.vin.emplace_back(COutPoint{}, CScript{} << 5 << OP_0);
@@ -782,48 +754,29 @@ BOOST_AUTO_TEST_CASE(the_witnesses_of_a_block_as_they_are_stored)
         block.vtx.push_back(MakeTransactionRef(tx));
     }
     const uint256 hash{block.GetHash()};
-    const node::BlockWitnesses witnesses{block, hash};
-    BOOST_CHECK(witnesses.block_hash == hash);
-    // The bit that says a block has such a record is no other bit of the block's status
-    BOOST_CHECK_EQUAL(BLOCK_HAVE_WITNESS & (BLOCK_VALID_MASK | BLOCK_HAVE_MASK | BLOCK_FAILED_MASK | BLOCK_CONFLICT_CHAINLOCK |
-                                            BLOCK_ASSUMED_VALID | BLOCK_PQ_TRIPWIRE | BLOCK_PQ_CHECKED), 0);
-    BOOST_REQUIRE_EQUAL(witnesses.txs.size(), 2U);
-    BOOST_CHECK_EQUAL(witnesses.txs[0].first, 1U);
-    BOOST_CHECK_EQUAL(witnesses.txs[1].first, 3U);
+    BOOST_CHECK(HasAllWitnesses(block));
 
-    // A block file has the block without them
+    // Without them the block has its hash, and is not whole
     DataStream stored;
     stored << TX_NO_WITNESS(block);
     CBlock read;
-    stored >> TX_NO_WITNESS(read);
-    BOOST_CHECK(!HasAllWitnesses(read));
+    stored >> TX_WITH_WITNESS(read);
     BOOST_CHECK(read.GetHash() == hash);
+    BOOST_CHECK(!HasAllWitnesses(read));
 
-    // and the record gives them back, through its own serialization
-    DataStream record;
-    record << witnesses;
-    node::BlockWitnesses record_read;
-    record >> record_read;
-    BOOST_CHECK(record.empty());
-    BOOST_CHECK(record_read.AttachTo(read));
-    BOOST_CHECK(HasAllWitnesses(read));
-    DataStream whole, whole_again;
+    // With them it is the block, byte for byte
+    DataStream whole;
     whole << TX_WITH_WITNESS(block);
-    whole_again << TX_WITH_WITNESS(read);
-    BOOST_CHECK(whole.str() == whole_again.str());
+    const std::string whole_bytes{whole.str()};
+    whole >> TX_WITH_WITNESS(read);
+    BOOST_CHECK(HasAllWitnesses(read));
+    DataStream again;
+    again << TX_WITH_WITNESS(read);
+    BOOST_CHECK(again.str() == whole_bytes);
 
-    // A record that does not fit the block changes nothing
-    CBlock shorter;
-    shorter.vtx = {block.vtx[0], block.vtx[1]};
-    BOOST_CHECK(!record_read.AttachTo(shorter));
-    BOOST_CHECK(!shorter.vtx[1]->vin.empty() && shorter.vtx[1] == block.vtx[1]);
-    CBlock other_order;
-    other_order.vtx = {block.vtx[0], block.vtx[2], block.vtx[1], block.vtx[3]};
-    BOOST_CHECK(!record_read.AttachTo(other_order));
-    // A block none of whose transactions has a witness has no record
+    // A block none of whose transactions has a witness is whole either way
     CBlock none;
     none.vtx = {block.vtx[0], block.vtx[2]};
-    BOOST_CHECK(node::BlockWitnesses(none, none.GetHash()).txs.empty());
     BOOST_CHECK(HasAllWitnesses(none));
 }
 

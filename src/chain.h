@@ -155,8 +155,6 @@ enum BlockStatus : uint32_t {
      * however often the block leaves and rejoins the active chain.
      */
     BLOCK_PQ_CHECKED         =  1024,
-
-    BLOCK_HAVE_WITNESS       =  2048, //!< witnesses of the block's transactions available in wit*.dat
 };
 
 /** The block chain is a tree shaped structure starting with the
@@ -187,11 +185,6 @@ public:
 
     //! Byte offset within rev?????.dat where this block's undo data is stored
     uint64_t nUndoPos GUARDED_BY(::cs_main){0};
-
-    //! Which # file the witnesses of this block are stored in (wit?????.dat), and the byte
-    //! offset of their record in it. Blocks are stored without witnesses.
-    int nWitnessFile GUARDED_BY(::cs_main){0};
-    uint64_t nWitnessPos GUARDED_BY(::cs_main){0};
 
     //! (memory only) Total amount of work (expected number of hashes) in the chain up to and including this block
     arith_uint256 nChainWork{};
@@ -438,7 +431,6 @@ public:
         if (obj.nStatus & (BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO)) READWRITE(VARINT_MODE(obj.nFile, VarIntMode::NONNEGATIVE_SIGNED));
         if (obj.nStatus & BLOCK_HAVE_DATA) READWRITE(VARINT(obj.nDataPos));
         if (obj.nStatus & BLOCK_HAVE_UNDO) READWRITE(VARINT(obj.nUndoPos));
-        if (obj.nStatus & BLOCK_HAVE_WITNESS) READWRITE(VARINT_MODE(obj.nWitnessFile, VarIntMode::NONNEGATIVE_SIGNED), VARINT(obj.nWitnessPos));
 
         // block hash
         READWRITE(obj.hash);

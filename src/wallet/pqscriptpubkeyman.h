@@ -429,9 +429,9 @@ public:
      * by another signer, which ends stateful signing here for good. The key is marked as
      * reused if it used a state for which another signature is known, and so is every key this
      * wallet signed statefully with: the other signer may have used the same states.
-     * A spend that comes without its witness (the node has dropped the witnesses of its
-     * block) is a signature this wallet cannot read: the key signs without a state from then
-     * on, and a file that holds the permission takes it for another signer's.
+     * A spend that comes without its witness (decoded from the form without witnesses) is a
+     * signature this wallet cannot read: the key signs without a state from then on, and a
+     * file that holds the permission takes it for another signer's.
      */
     void ObserveSpend(WalletBatch& batch, const CScript& spent_script, const CTxIn& txin);
     /**

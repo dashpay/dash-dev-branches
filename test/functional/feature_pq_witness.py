@@ -8,19 +8,16 @@ A post-quantum output is spent through a witness: the scriptSig of the input is
 OP_RETURN and the hash of the witness, so the transaction id covers the witness,
 and the witness travels as BIP 144 has it. This test funds such outputs, spends
 them, and follows the spends through the mempool, the peer-to-peer messages, a
-block, the block and witness files, a node that drops old witnesses, and a node
-that builds its index again.
+block, the block files, a node that prunes old blocks, and nodes that build
+their index or chain state again.
 
-Node 0 mines and has the wallet. Node 1 keeps everything. Node 2 drops the
-witnesses of all but the last blocks. Node 3 is started late and has to find
-the witnesses that node 2 no longer has.
+Node 0 mines and has the wallet. Node 1 keeps everything. Node 2 prunes old
+blocks. Node 3 is started late and takes the blocks with their witnesses.
 """
 
 from decimal import Decimal
 import http.client
 import os
-import re
-import time
 import urllib.parse
 
 from test_framework.key import ECKey, TaggedHash
@@ -42,7 +39,6 @@ from test_framework.messages import (
     MSG_TX,
     MSG_WITNESS_BLOCK,
     MSG_WITNESS_TX,
-    NODE_WITNESS,
     from_hex,
     hash256,
     msg_block,
@@ -77,9 +73,9 @@ from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error, p2p_port
 
 WINDOW = 10
-KEEP = 20  # blocks whose witnesses node 2 keeps
-MIN_BLOCKS_TO_KEEP = 288  # what a node that drops witnesses keeps at least, on regtest, without -fastprune
+MIN_BLOCKS_TO_KEEP = 288  # what a node that prunes blocks keeps at least, on regtest
 PQ_ARGS = [f"-pqvbparams=pq:0:9999999999:0:{WINDOW}:8", "-acceptnonstdtxn=1", "-txindex=1"]
+PRUNE_ARGS = [a for a in PQ_ARGS if a != "-txindex=1"] + ["-prune=1", "-fastprune"]
 # What a node tells of the chain in serialized form is without witnesses unless it is asked to
 WITH_WITNESSES = ["-rpcserialversion=1"]
 
@@ -111,7 +107,7 @@ def witness_stack(vin):
 
 
 def witness_files(node):
-    return sorted(f for f in os.listdir(node.blocks_path) if f.startswith("wit"))
+    return [f for f in os.listdir(node.blocks_path) if f.startswith("wit")]
 
 
 class TxAndBlockCollector(P2PInterface):
@@ -154,7 +150,7 @@ class PQWitnessTest(BitcoinTestFramework):
         self.extra_args = [
             PQ_ARGS + WITH_WITNESSES,
             PQ_ARGS + WITH_WITNESSES + ["-rest"],
-            PQ_ARGS + WITH_WITNESSES + [f"-prunewitness={KEEP}", "-fastprune"],
+            PRUNE_ARGS + WITH_WITNESSES,
             PQ_ARGS,
         ]
         self.rpc_timeout = 240
@@ -211,12 +207,6 @@ class PQWitnessTest(BitcoinTestFramework):
     def run_test(self):
         node, keeper, pruner, late = self.nodes
         self.dest_script = node.getaddressinfo(node.getnewaddress())["scriptPubKey"]
-
-        self.log.info("A node that keeps every witness says so; one that drops them does not")
-        assert node.getnetworkinfo()["localservicesnames"].count("WITNESS") == 1
-        assert keeper.getnetworkinfo()["localservicesnames"].count("WITNESS") == 1
-        assert "WITNESS" not in pruner.getnetworkinfo()["localservicesnames"]
-        assert_equal(int(node.getnetworkinfo()["localservices"], 16) & NODE_WITNESS, NODE_WITNESS)
 
         self.log.info("Before activation a transaction with a witness waits for the rule")
         utxo = node.listunspent()[0]
@@ -328,19 +318,17 @@ class PQWitnessTest(BitcoinTestFramework):
             block = n.getblock(block_hash, 2)
             in_block = next(tx for tx in block["tx"] if tx["txid"] == whole.hash)
             assert_equal(witness_stack(in_block["vin"][0]), whole.vin[0].scriptWitness.stack)
-            assert_equal(block["witnesses"], True)
             assert_equal(block["weight"], 3 * block["strippedsize"] + block["size"])
             assert_greater_than(block["size"], block["strippedsize"] + 5777 + 7856)
-            assert_equal(n.getrawtransaction(whole.hash), whole.serialize().hex())
+            assert_equal(n.getrawtransaction(whole.hash, False, block_hash), whole.serialize().hex())
             raw_block = from_hex(CBlock(), n.getblock(block_hash, 0))
             assert_equal(len(raw_block.serialize()), block["size"])
             assert_equal(len(raw_block.serialize(with_witness=False)), block["strippedsize"])
-        # On disk the block is in the block file without them, and they are in a file of their own
-        assert os.path.isfile(keeper.blocks_path / "wit00000.dat")
-        with open(keeper.blocks_path / "blk00000.dat", "rb") as block_file:
-            stored = block_file.read()
-        assert whole.serialize_without_witness() in stored
-        assert whole.vin[0].scriptWitness.stack[0][:64] not in stored
+            # There is no file for witnesses beside the block files
+            assert_equal(witness_files(n), [])
+        # and the transaction index points into it
+        for n in (node, keeper):
+            assert_equal(n.getrawtransaction(whole.hash), whole.serialize().hex())
 
         assert_equal(len(collector.asked(MSG_BLOCK, int(block_hash, 16)).serialize()), block["strippedsize"])
         assert_equal(collector.asked(MSG_WITNESS_BLOCK, int(block_hash, 16)).serialize().hex(), keeper.getblock(block_hash, 0))
@@ -408,9 +396,9 @@ class PQWitnessTest(BitcoinTestFramework):
         self.block_limits()
         self.signature_work_of_a_block()
         self.fees_follow_the_virtual_size()
-        self.old_witnesses_are_dropped()
+        self.old_blocks_are_pruned()
         self.what_the_raw_topics_give()
-        self.a_late_node_finds_the_witnesses()
+        self.a_late_node_takes_the_witnesses()
         self.an_index_built_again()
 
     def pay_drop_script(self, node, count, value):
@@ -494,7 +482,7 @@ class PQWitnessTest(BitcoinTestFramework):
         assert_greater_than(MAX_BLOCK_WEIGHT, big["weight"])
         assert_greater_than(big["weight"] + 4 * len(ballast[10]) // 2, MAX_BLOCK_WEIGHT)
         assert_equal(big["size"] - big["strippedsize"], used)
-        assert_equal(pruner.getblock(big_hash, 1)["witnesses"], True)
+        assert_equal(pruner.getblock(big_hash, 0), keeper.getblock(big_hash, 0))
         self.big_block = big_hash
 
         # The miner's own template keeps both limits
@@ -753,34 +741,27 @@ class PQWitnessTest(BitcoinTestFramework):
         assert_greater_than(decoded["size"] * 10, 2 * fee)
         self.mine()
 
-    def old_witnesses_are_dropped(self):
+    def old_blocks_are_pruned(self):
         node, keeper, pruner, _ = self.nodes
-        self.log.info("A node that was told to drops the witnesses of old blocks, and nothing else")
-        assert "wit00000.dat" in witness_files(pruner)
-        self.mine(KEEP + 5)
-        self.wait_until(lambda: "wit00000.dat" not in witness_files(pruner))
-        assert "wit00000.dat" in witness_files(keeper)
+        self.log.info("A node that prunes drops old blocks with their witnesses, and keeps every recent block whole")
         old_hash = self.first_witness_block
         whole = self.whole
-
-        # The block is there, without them, and says so
-        old = pruner.getblock(old_hash, 2)
-        assert_equal(old["witnesses"], False)
-        assert_equal(old["size"], old["strippedsize"])
-        in_block = next(tx for tx in old["tx"] if tx["txid"] == whole.hash)
-        assert "txinwitness" not in in_block["vin"][0]
-        assert_equal(in_block["vin"][0]["witness_missing"], True)
-        assert_equal(in_block["vin"][0]["scriptSig"]["hex"], whole.vin[0].scriptSig.hex())
-        assert_equal(pruner.getrawtransaction(whole.hash), whole.serialize_without_witness().hex())
-        assert_equal(keeper.getblock(old_hash, 1)["witnesses"], True)
-        assert_equal(keeper.getrawtransaction(whole.hash), whole.serialize().hex())
-        # Everything a txid proves is still proved
-        proof = pruner.gettxoutproof([whole.hash], old_hash)
-        assert_equal(keeper.verifytxoutproof(proof), [whole.hash])
+        self.mine(MIN_BLOCKS_TO_KEEP + 5)
+        assert_greater_than(pruner.pruneblockchain(pruner.getblockcount() - MIN_BLOCKS_TO_KEEP), self.first_witness_height)
+        assert_raises_rpc_error(-1, "Block not available (pruned data)", pruner.getblock, old_hash)
+        assert_equal(witness_files(pruner), [])
         assert_equal(pruner.gettxout(whole.hash, 0), keeper.gettxout(whole.hash, 0))
         assert pruner.gettxout(whole.hash, 0) is not None
-        # A recent block has them
-        assert_equal(pruner.getblock(pruner.getbestblockhash(), 1)["witnesses"], True)
+
+        # A recent block with witnesses is served with them to a peer that asks for them, and
+        # without them to one that does not
+        recent = self.drop_spend(self.drop_coins(1, 1), 100, 1)
+        node.sendrawtransaction(recent.serialize().hex())
+        recent_hash = self.mine()[0]
+        assert_equal(pruner.getblock(recent_hash, 0), keeper.getblock(recent_hash, 0))
+        reader = pruner.add_p2p_connection(TxAndBlockCollector())
+        assert_equal(reader.asked(MSG_WITNESS_BLOCK, int(recent_hash, 16)).serialize().hex(), keeper.getblock(recent_hash, 0))
+        assert_equal(len(reader.asked(MSG_BLOCK, int(recent_hash, 16)).serialize()), pruner.getblock(recent_hash, 1)["strippedsize"])
 
         # Asked for transactions of a block that is too deep for that, a node sends the block:
         # with its witnesses, to a peer that would have been sent the transactions with theirs
@@ -791,16 +772,6 @@ class PQWitnessTest(BitcoinTestFramework):
         asker.wait_until(lambda: len(asker.blocks) == 1)
         assert_equal(asker.blocks[0].serialize().hex(), keeper.getblock(old_hash, 0))
 
-        # To a peer that does not ask for witnesses the node serves every block; asked for the
-        # witnesses of an old one, it ends the connection
-        reader = pruner.add_p2p_connection(TxAndBlockCollector())
-        served = reader.asked(MSG_BLOCK, int(old_hash, 16))
-        served.rehash()
-        assert_equal((len(served.serialize()), served.hash), (old["strippedsize"], old_hash))
-        with pruner.assert_debug_log(["with witnesses, which are not kept"]):
-            reader.send_message(msg_getdata([CInv(MSG_WITNESS_BLOCK, int(old_hash, 16))]))
-            reader.wait_for_disconnect()
-
         # It still verifies every new spend
         coins = self.drop_coins(1, 1)
         bad = self.drop_spend(coins, 100, 1)
@@ -809,104 +780,44 @@ class PQWitnessTest(BitcoinTestFramework):
         bad.rehash()
         assert_equal(pruner.testmempoolaccept([bad.serialize().hex()])[0]["allowed"], False)
 
-    def a_late_node_finds_the_witnesses(self):
-        node, keeper, pruner, late = self.nodes
-        self.log.info("A new node cannot take old blocks from a node that dropped their witnesses, and takes them from one that kept them")
-        # The first blocks with witnesses are now deeper than a node that drops them must keep
-        # them (on this chain, 288 blocks)
-        self.mine(MIN_BLOCKS_TO_KEEP + 5)
-        self.connect_nodes(3, 2)
-        tip = node.getblockcount()
-        self.wait_until(lambda: late.getblockchaininfo()["headers"] == tip)
-        self.wait_until(lambda: late.getblockcount() == self.active_height - 1)
-        # It stops in front of the first block whose witnesses such a peer need not have, and
-        # does not ask for it: a peer that is asked for what it dropped ends the connection
-        time.sleep(3)
-        assert_equal(late.getblockcount(), self.active_height - 1)
-        assert_equal(len(late.getpeerinfo()), 1)
+    def a_late_node_takes_the_witnesses(self):
+        node, keeper, _, late = self.nodes
+        self.log.info("A new node takes the blocks with their witnesses")
         self.connect_nodes(3, 1)
         self.sync_blocks([node, keeper, late])
-        assert_equal(late.getblock(self.first_witness_block, 1)["witnesses"], True)
         found = late.getrawtransaction(self.whole.hash, True)["vin"][0]
         assert_equal(witness_stack(found), self.whole.vin[0].scriptWitness.stack)
+        assert_equal(late.getblock(self.big_block, 1)["size"], keeper.getblock(self.big_block, 1)["size"])
 
     def an_index_built_again(self):
-        node, keeper, pruner, late = self.nodes
-        self.log.info("A node that dropped witnesses builds its index again: what it lacks it fetches")
-        # One more spend with a witness, so that the node has a witness file that it keeps
-        # behind the ones it deleted
-        recent = self.drop_spend(self.drop_coins(1, 1), 100, 1)
-        node.sendrawtransaction(recent.serialize().hex())
-        self.mine()
+        node, keeper, pruner, _ = self.nodes
+        self.log.info("A node builds its index again from its own block files, witnesses and all")
         tip = node.getbestblockhash()
-        kept = witness_files(pruner)
-        assert "wit00000.dat" not in kept and len(kept) > 0
-        heights = range(self.active_height, node.getblockcount() + 1)
-        without = [h for h in heights if not pruner.getblock(node.getblockhash(h), 1)["witnesses"]]
-        assert_greater_than(len(without), 0)
-        log_before = os.path.getsize(pruner.debug_log_path)
-        # A block that needs its scripts run and has lost its witnesses is not an invalid block
-        with pruner.assert_debug_log(["bad-witness-missing"], timeout=240):
-            self.restart_node(2, extra_args=self.extra_args[2] + ["-reindex"])
-            self.connect_nodes(2, 1)
-            self.connect_nodes(2, 0)
-            self.wait_until(lambda: pruner.getbestblockhash() == tip, timeout=240)
-        assert_equal([t["status"] for t in pruner.getchaintips()], ["active"])
-        # It found the records of the files it still had, and fetched again the blocks whose
-        # witnesses it had dropped and no others
-        with open(pruner.debug_log_path, encoding="utf8") as log:
-            log.seek(log_before)
-            since = log.read()
-        scanned = re.search(r"ScanWitnessFiles: (\d+) witness records in (\d+) files", since)
-        assert_greater_than(int(scanned.group(1)), 0)
-        assert_equal(since.count("failed, bad-witness-missing"), len(without))
-        # A node that kept everything builds its index again from its own files alone
+        first = keeper.getblock(self.first_witness_block, 0)
+        big = keeper.getblock(self.big_block, 0)
         self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex"])
         self.wait_until(lambda: keeper.getbestblockhash() == tip, timeout=240)
-        assert_equal(keeper.getblock(self.first_witness_block, 1)["witnesses"], True)
+        assert_equal(keeper.getblock(self.first_witness_block, 0), first)
+        assert_equal(keeper.getblock(self.big_block, 0), big)
         assert_equal(keeper.getrawtransaction(self.whole.hash), self.whole.serialize().hex())
+
+        self.log.info("and its chain state, from blocks that have their witnesses")
+        self.restart_node(1, extra_args=self.extra_args[1] + ["-reindex-chainstate"])
+        self.wait_until(lambda: keeper.getbestblockhash() == tip, timeout=240)
+
+        self.log.info("Blocks with witnesses are disconnected with their undo data and connected again")
+        assert keeper.verifychain(4, keeper.getblockcount() - self.first_witness_height + 1)
+
+        self.log.info("A node that prunes builds its index again: it fetches the blocks it pruned, with their witnesses")
+        self.restart_node(2, extra_args=self.extra_args[2] + ["-reindex"])
+        self.connect_nodes(2, 1)
+        self.connect_nodes(2, 0)
+        self.wait_until(lambda: pruner.getbestblockhash() == tip, timeout=240)
+        assert_equal(pruner.getblock(tip, 0), keeper.getblock(tip, 0))
         self.connect_nodes(1, 0)
-        self.connect_nodes(1, 2)
         self.connect_nodes(3, 1)
         self.mine()
         self.sync_blocks(self.nodes)
-
-        self.log.info("A node says how deep it keeps witnesses; one that prunes blocks keeps them as deep as blocks")
-        assert_equal([(n.getblockchaininfo()["keepwitnesses"], n.getblockchaininfo()["allwitnesses"]) for n in self.nodes],
-                     [(0, True), (0, True), (KEEP, False), (0, True)])
-        self.restart_node(3, extra_args=[a for a in PQ_ARGS if not a.startswith("-txindex")] + ["-prune=1"])
-        info = late.getblockchaininfo()
-        assert_equal((info["pruned"], info["keepwitnesses"]), (True, MIN_BLOCKS_TO_KEEP))
-        assert "WITNESS" not in late.getnetworkinfo()["localservicesnames"]
-
-        self.log.info("A node says that it keeps every witness only when it has every witness")
-        # The one that built its index from files that had them all says so again
-        assert "WITNESS" in keeper.getnetworkinfo()["localservicesnames"]
-        assert_equal(keeper.add_p2p_connection(P2PInterface()).nServices & NODE_WITNESS, NODE_WITNESS)
-        # The one that dropped witnesses is told to keep them from now on, and to build its
-        # index again. The files do not have what it dropped: when it has read them it does
-        # not say that it has every witness (while it reads them it would not say so either,
-        # which the unit test of the rule checks)
-        keep_all = [a for a in self.extra_args[2] if not a.startswith("-prunewitness")]
-        with pruner.assert_debug_log(["bad-witness-missing"], timeout=240):
-            self.restart_node(2, extra_args=keep_all + ["-reindex"])
-        info = pruner.getblockchaininfo()
-        assert_equal((info["keepwitnesses"], info["allwitnesses"]), (0, False))
-        assert "WITNESS" not in pruner.getnetworkinfo()["localservicesnames"]
-        assert_equal(pruner.add_p2p_connection(P2PInterface()).nServices & NODE_WITNESS, 0)
-        # nor after it has fetched them again: it would take another index built from files
-        # that have every one
-        self.connect_nodes(2, 1)
-        self.connect_nodes(2, 0)
-        self.sync_blocks(self.net())
-        self.restart_node(2, extra_args=keep_all)
-        assert_equal(pruner.getblockchaininfo()["allwitnesses"], False)
-        assert "WITNESS" not in pruner.getnetworkinfo()["localservicesnames"]
-        self.restart_node(2, extra_args=keep_all + ["-reindex"])
-        self.wait_until(lambda: pruner.getbestblockhash() == node.getbestblockhash(), timeout=240)
-        assert_equal(pruner.getblockchaininfo()["allwitnesses"], True)
-        assert "WITNESS" in pruner.getnetworkinfo()["localservicesnames"]
-
 
 if __name__ == '__main__':
     PQWitnessTest().main()
