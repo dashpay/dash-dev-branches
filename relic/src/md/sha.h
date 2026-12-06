@@ -3,6 +3,7 @@
 #ifndef _SHA_H_
 #define _SHA_H_
 
+#include "relic_label.h"
 #include "sha_private.h"
 
 /*

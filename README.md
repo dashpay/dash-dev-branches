@@ -72,15 +72,21 @@ point that comes in is decoded in full: flags, coordinates below the modulus,
 on the curve, in the group of prime order. The functions that read a secret are
 the ones named `bls24_secret_*`.
 
-Neither interface has a source of randomness. Keys are drawn by the caller: 52
-random bytes with the seven highest bits cleared, drawn again until the number
-is in `[1, r - 1]`. No derivation of a key from a seed is defined.
+Neither interface has a source of randomness. A secret key is made from a seed
+of at least 32 bytes that the caller draws, by `KeyGen` of the IETF BLS
+signature draft (section 2.3) with SHA-384 in place of SHA-256 and this curve's
+`r`: HKDF-SHA-384 with the draft's salt, 77 bytes of output, an empty
+`key_info`, the output reduced modulo `r` (`bls24::KeyGen`,
+`bls24_secret_key_from_seed`). Where no seed is kept, as for the coefficients of
+a secret polynomial, the caller may draw the key itself: 52 random bytes with
+the seven highest bits cleared, drawn again until the number is in `[1, r - 1]`.
 
 **What runs in constant time, and what does not.**
 
 | Operation | |
 |---|---|
 | Sums of secret keys, the polynomial a secret share is a value of (`fr.h`) | Constant time: the same instructions on the same number of words whatever the values; intermediates are wiped |
+| A secret key from a seed | HMAC-SHA-384 by RELIC's code, which does not wipe its copies of the key on the stack; the library wipes its own buffers. The reduction modulo `r` as the line above |
 | A point times a secret: public key, signature, proof of possession | A fixed sequence of point operations (RELIC's regular recoding) on field arithmetic that is not constant time; RELIC's temporaries are not wiped |
 | Everything else: decoding, verification, sums with public factors, recovery, the check of revealed shares | Variable time, on public values only |
 
@@ -88,9 +94,18 @@ is in `[1, r - 1]`. No derivation of a key from a seed is defined.
 property is that a batch is accepted exactly when each of its members is, up to
 the chance of guessing a weight.
 
+**Symbols.** Every external symbol the library defines is `bls24_` or in the
+namespace `bls24`: RELIC is built with the label `bls24_relic`
+(`RLC_LABEL` in `config/relic_conf.h`), so that it can share a process with
+another copy of RELIC or of the hash code it carries. `contrib/check-symbols.sh`
+checks a built library.
+
 **Threads.** Every function may be called from any thread. RELIC keeps its
 state in a context per thread of about 258 kB; the library allocates it at a
-thread's first call and releases it when the thread ends.
+thread's first call and keeps it as the value of a POSIX thread key, whose
+destructor wipes and frees it when the thread ends. No object with a destructor
+is `thread_local`. The library needs POSIX threads, which a MinGW-w64 build has
+through winpthreads.
 
 ## Building
 

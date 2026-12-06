@@ -154,6 +154,13 @@ void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b);
 //! The polynomial with the given coefficients, lowest first, at the id. The numbers are secrets.
 [[nodiscard]] bool SecretKeyShare(uint8_t* out, std::span<const uint8_t* const> coefficients, const Bytes32& id);
 
+//! The fewest bytes of a seed that KeyGen takes
+inline constexpr size_t SEED_MIN_SIZE{32};
+//! The secret key of a seed, by KeyGen of the IETF BLS signature draft with SHA-384 and this curve's group order:
+//! HKDF-SHA-384 with the draft's salt, an output of 77 bytes and an empty key_info, reduced modulo the group order.
+//! False, and nothing written, for a seed shorter than SEED_MIN_SIZE. The seed and the key are secrets.
+[[nodiscard]] bool KeyGen(uint8_t* secret, std::span<const uint8_t> seed);
+
 //! The public key of a secret key: the generator of G2 times it
 [[nodiscard]] G2 PublicKeyOf(const uint8_t* secret);
 //! A message as a point of G1, by the hash_to_curve construction of RFC 9380 with

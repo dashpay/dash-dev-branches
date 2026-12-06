@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -17,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
 #include <relic.h>
 
 #if defined(NDEBUG)
@@ -94,32 +96,51 @@ bool GeneratorsAreSpecified()
            Is(g2.y[1][0], G2_GENERATOR_XY[6]) && Is(g2.y[1][1], G2_GENERATOR_XY[7]);
 }
 
-//! The context of one thread, released when the thread ends
-struct ThreadContext {
-    std::unique_ptr<ctx_t> ctx;
-    ~ThreadContext()
-    {
-        if (ctx) core_clean();
-    }
-};
+// With RELIC's numbers on the stack, a context owns no memory but itself
+static_assert(RLC_ALLOC == RLC_AUTO);
+
+//! Run by the thread key when a thread that has a context ends. It touches no thread-local
+//! storage, which may already be gone.
+void ReleaseContext(void* ctx)
+{
+    Cleanse(ctx, sizeof(ctx_t));
+    delete static_cast<ctx_t*>(ctx);
+}
+
+//! The key under which each thread keeps its context
+pthread_key_t ContextKey()
+{
+    static const pthread_key_t key{[] {
+        pthread_key_t made;
+        // Without a key no thread can have a context
+        if (pthread_key_create(&made, ReleaseContext) != 0) std::abort();
+        return made;
+    }()};
+    return key;
+}
 
 /**
  * RELIC keeps its curve parameters and its error state in a context of the thread, of about
  * 258 kB. Every entry point of this file goes through here first, which gives the thread a
  * context when it has none and clears a stale error. A thread that never gets here has none.
+ * The context is the value of a thread key, which frees it when the thread ends; RELIC's own
+ * pointer to it is set again on every entry, so that the two never disagree.
  */
 void Enter()
 {
-    thread_local ThreadContext context;
-    if (!context.ctx) {
-        auto ctx{std::make_unique<ctx_t>()};
-        core_set(ctx.get());
+    const pthread_key_t key{ContextKey()};
+    auto* ctx{static_cast<ctx_t*>(pthread_getspecific(key))};
+    if (!ctx) {
+        auto made{std::make_unique<ctx_t>()};
+        core_set(made.get());
         const bool ok{core_init() == RLC_OK && ep_param_set_any_pairf() == RLC_OK && ep_param_get() == B24_P509 &&
                       ep_curve_embed() == 24 && GeneratorsAreSpecified()};
         // Without the curve nothing below is defined
         assert(ok);
-        context.ctx = std::move(ctx);
+        if (pthread_setspecific(key, made.get()) != 0) std::abort();
+        ctx = made.release();
     }
+    core_set(ctx);
     (void)err_get_code();
 }
 
@@ -557,6 +578,51 @@ bool IsSecretScalar(const uint8_t* scalar)
 }
 
 void ScalarAdd(uint8_t* out, const uint8_t* a, const uint8_t* b) { fr::Native::AddBytes(out, a, b); }
+
+bool KeyGen(uint8_t* secret, std::span<const uint8_t> seed)
+{
+    if (seed.size() < SEED_MIN_SIZE) return false;
+    Enter();
+    static_assert(RLC_MD_LEN == 48, "KeyGen is HKDF over SHA-384, which is RELIC's MD_MAP here");
+    constexpr size_t LENGTH{77};
+    constexpr uint8_t INFO[]{0x00, LENGTH};
+    static constexpr char SALT[]{"BLS-SIG-KEYGEN-SALT-"};
+
+    std::vector<uint8_t> ikm(seed.size() + 1, 0);
+    std::copy(seed.begin(), seed.end(), ikm.begin());
+    std::array<uint8_t, RLC_MD_LEN> salt, prk, block;
+    std::array<uint8_t, 2 * RLC_MD_LEN> okm;
+    std::array<uint8_t, RLC_MD_LEN + sizeof(INFO) + 1> input;
+    md_map_sh384(salt.data(), reinterpret_cast<const uint8_t*>(SALT), sizeof(SALT) - 1);
+    bool zero{true};
+    while (zero) {
+        md_hmac(prk.data(), ikm.data(), ikm.size(), salt.data(), salt.size());
+        // T(1) = HMAC(PRK, info || 1), T(2) = HMAC(PRK, T(1) || info || 2)
+        std::copy(std::begin(INFO), std::end(INFO), input.begin());
+        input[sizeof(INFO)] = 1;
+        md_hmac(block.data(), input.data(), sizeof(INFO) + 1, prk.data(), prk.size());
+        std::copy(block.begin(), block.end(), okm.begin());
+        std::copy(block.begin(), block.end(), input.begin());
+        std::copy(std::begin(INFO), std::end(INFO), input.begin() + RLC_MD_LEN);
+        input[RLC_MD_LEN + sizeof(INFO)] = 2;
+        md_hmac(block.data(), input.data(), input.size(), prk.data(), prk.size());
+        std::copy(block.begin(), block.end(), okm.begin() + RLC_MD_LEN);
+        fr::Native::Store(secret, fr::Native::LoadWide(okm.data(), LENGTH));
+        uint8_t any{0};
+        for (size_t i{0}; i < SCALAR_SIZE; i++) any |= secret[i];
+        zero = any == 0;
+        // Each round hashes the salt once more, the first one included
+        md_map_sh384(salt.data(), salt.data(), salt.size());
+    }
+    Cleanse(ikm.data(), ikm.size());
+    Cleanse(prk.data(), prk.size());
+    Cleanse(block.data(), block.size());
+    Cleanse(okm.data(), okm.size());
+    Cleanse(input.data(), input.size());
+    // RELIC reported no error: its hash functions fail on no input
+    assert(Ok());
+    return true;
+}
 
 bool SecretKeyShare(uint8_t* out, std::span<const uint8_t* const> coefficients, const Bytes32& id)
 {

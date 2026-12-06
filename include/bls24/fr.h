@@ -186,6 +186,21 @@ struct Field {
         return MontgomeryMul(ToMontgomery(raw), one);
     }
 
+    //! The number of `size` bytes, big-endian, modulo ORDER, for `size` up to 104: the high part times 2^416 plus
+    //! the low 52 bytes. `size` is public.
+    static Element LoadWide(const uint8_t* bytes, size_t size)
+    {
+        if (size <= BYTES) return Load(bytes, size);
+        const size_t high{size - BYTES};
+        // 2^408, which is below ORDER, and 2^8: 2^416 is their product
+        std::array<uint8_t, BYTES> two_408{};
+        two_408[0] = 1;
+        const uint8_t two_8[]{1, 0};
+        const Element times_2_408{MontgomeryMul(ToMontgomery(Load(bytes, high)), Load(two_408.data(), two_408.size()))};
+        const Element times_2_416{MontgomeryMul(ToMontgomery(times_2_408), Load(two_8, sizeof(two_8)))};
+        return Add(times_2_416, Load(bytes + high, BYTES));
+    }
+
     //! The 52 bytes of a number below ORDER, big-endian
     static void Store(uint8_t* out, const Element& a)
     {

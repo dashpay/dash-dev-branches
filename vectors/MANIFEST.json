@@ -2,7 +2,7 @@
   "suite": "bls24-509",
   "format": 1,
   "generator": "reference/reference.py --vectors",
-  "generator_sha256": "c634b3438f98d3b188fe8438cbfe36df3403b145449cc640ccbaeae920489fdb",
+  "generator_sha256": "200a9e6f0a84e02518e6bb1ee6fc454e7948efe92fb1289acd1502552b53bce2",
   "reasons": [
     "wrong_size",
     "not_compressed",
@@ -17,7 +17,8 @@
     "id_zero",
     "id_repeated",
     "message_repeated",
-    "not_verified"
+    "not_verified",
+    "seed_too_short"
   ],
   "files": {
     "curve.json": {
@@ -33,8 +34,8 @@
       "cases": 10
     },
     "keys.json": {
-      "sha256": "c59be7066b6024af1072af30c53e39578ece1c649505055161395fafa9cbf550",
-      "cases": 11
+      "sha256": "175f06aecfa02e65726278180d2683850ed7ce15a629f0afe868d769d8c5cd2c",
+      "cases": 16
     },
     "signatures.json": {
       "sha256": "0da35d526370e3b33b8af8ab7fc5a80ce74964e729af9005b9f1774135cc222d",

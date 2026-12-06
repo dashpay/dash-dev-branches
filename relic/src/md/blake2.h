@@ -15,6 +15,8 @@
 #ifndef BLAKE2_H
 #define BLAKE2_H
 
+#include "relic_label.h"
+
 #include <stddef.h>
 #include <stdint.h>
 

@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <numeric>
 #include <set>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -307,6 +309,57 @@ BOOST_AUTO_TEST_CASE(group_order_and_sizes)
     // r of BLS24-509 with x = -2^51 - 2^28 + 2^11 - 1, r = x^8 - x^4 + 1: 409 bits
     BOOST_CHECK_EQUAL(HexStr(bls24::GroupOrder()),
                       "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe001");
+}
+
+BOOST_AUTO_TEST_CASE(key_generation_from_a_seed)
+{
+    // The three known answers of the wire-format freeze, section 3.2
+    std::vector<uint8_t> seed_0_to_31(32), seed_0_to_47(48);
+    std::iota(seed_0_to_31.begin(), seed_0_to_31.end(), 0);
+    std::iota(seed_0_to_47.begin(), seed_0_to_47.end(), 0);
+    const std::vector<uint8_t> seed_ff(32, 0xff);
+    const std::pair<const std::vector<uint8_t>&, const char*> known[]{
+        {seed_0_to_31, "002d7d77db334a02d88c92a56ba732e5fbe17f8e1ba76170857f01bb0726bfb7afe6613ff26f0a68006e822e62fef5b30be64bdb"},
+        {seed_ff, "0077ec01f787a36540f7c5ed8a4dddc242efb4e9517ac0ab90b606eeb8b7a672f00b1781b151bf3da104d538cec71daac2d8cc70"},
+        {seed_0_to_47, "00683f1b8d386eeb84ad44ecced22adcd2de10d0597d8ed7252eb26b0ac84608715421ddfdb308b197e0a61d4b1d41d79e830c4d"},
+    };
+    for (const auto& [seed, expected] : known) {
+        Secret secret{};
+        BOOST_REQUIRE(bls24::KeyGen(secret.data(), seed));
+        BOOST_CHECK_EQUAL(HexStr(secret), expected);
+        BOOST_CHECK(bls24::IsSecretScalar(secret.data()));
+    }
+
+    Secret untouched;
+    untouched.fill(0xa5);
+    BOOST_CHECK(!bls24::KeyGen(untouched.data(), std::span{seed_0_to_31}.first(bls24::SEED_MIN_SIZE - 1)));
+    BOOST_CHECK(std::all_of(untouched.begin(), untouched.end(), [](uint8_t b) { return b == 0xa5; }));
+    BOOST_CHECK(!bls24::KeyGen(untouched.data(), {}));
+
+    // A seed longer than the minimum is used whole: one more byte gives another key
+    Secret shorter, longer;
+    BOOST_REQUIRE(bls24::KeyGen(shorter.data(), std::span{seed_0_to_47}.first(40)));
+    BOOST_REQUIRE(bls24::KeyGen(longer.data(), std::span{seed_0_to_47}.first(41)));
+    BOOST_CHECK(shorter != longer);
+}
+
+BOOST_AUTO_TEST_CASE(wide_numbers_are_reduced)
+{
+    // (2^616 - 1) mod r, the largest output KeyGen can reduce
+    const std::vector<uint8_t> all_ones(77, 0xff);
+    Secret reduced;
+    bls24::fr::Native::Store(reduced.data(), bls24::fr::Native::LoadWide(all_ones.data(), all_ones.size()));
+    BOOST_CHECK_EQUAL(HexStr(reduced), "00ba61616000615236c83a09e006406d4f2ab9376eaa480a504a8c135faaa77d238e5b4cfdf7595eeb1aca5d0c869cdd9bfffb7f");
+
+    // r itself, with zeros above it, is zero; r + 1 is one
+    std::vector<uint8_t> order(77, 0);
+    const Secret r{bls24::GroupOrder()};
+    std::copy(r.begin(), r.end(), order.end() - r.size());
+    bls24::fr::Native::Store(reduced.data(), bls24::fr::Native::LoadWide(order.data(), order.size()));
+    BOOST_CHECK(std::all_of(reduced.begin(), reduced.end(), [](uint8_t b) { return b == 0; }));
+    order.back() += 1;
+    bls24::fr::Native::Store(reduced.data(), bls24::fr::Native::LoadWide(order.data(), order.size()));
+    BOOST_CHECK(reduced.back() == 1 && std::all_of(reduced.begin(), reduced.end() - 1, [](uint8_t b) { return b == 0; }));
 }
 
 BOOST_AUTO_TEST_CASE(reference_vectors)
@@ -879,6 +932,28 @@ BOOST_AUTO_TEST_CASE(recovery_rejects_bad_shares)
     BOOST_CHECK(!bls24::Verify(quorum.PublicKey(), hash, recovered));
     BOOST_REQUIRE(bls24::Recover(recovered, pointers, std::vector{quorum.ids[0], quorum.ids[1], quorum.ids[2]}));
     BOOST_CHECK(bls24::Verify(quorum.PublicKey(), hash, recovered));
+}
+
+BOOST_AUTO_TEST_CASE(threads_have_their_own_contexts)
+{
+    // Points made in one thread are used in others, which come and go: each gets a context on
+    // its first call and frees it when it ends, which the leak checker of the sanitizer job sees
+    FastRandomContext rng{uint256{9}};
+    const Secret secret{RandomSecret(rng)};
+    const uint256 hash{rng.rand256()};
+    const bls24::G2 pk{bls24::PublicKeyOf(secret.data())};
+    const bls24::G1 sig{bls24::Sign(secret.data(), hash)};
+    for (int round{0}; round < 3; round++) {
+        std::vector<std::thread> threads;
+        std::vector<char> verified(4, 0);
+        for (size_t i{0}; i < verified.size(); i++) {
+            threads.emplace_back([&, i] {
+                verified[i] = bls24::Verify(pk, hash, sig) && bls24::Sign(secret.data(), hash) == sig;
+            });
+        }
+        for (std::thread& thread : threads) thread.join();
+        BOOST_CHECK(std::all_of(verified.begin(), verified.end(), [](char v) { return v == 1; }));
+    }
 }
 
 BOOST_AUTO_TEST_CASE(proof_of_possession)

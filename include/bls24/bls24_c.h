@@ -53,6 +53,7 @@ extern "C" {
 #define BLS24_PUBLIC_KEY_SIZE BLS24_G2_SIZE
 #define BLS24_HASH_SIZE 32
 #define BLS24_ID_SIZE 32
+#define BLS24_SEED_MIN_SIZE 32
 
 typedef enum bls24_status {
     BLS24_OK = 0,
@@ -77,7 +78,9 @@ typedef enum bls24_status {
     BLS24_NOT_VERIFIED = 13,
 
     BLS24_BAD_ARGUMENT = 14,  /* a null pointer, a count of zero, a tag of no or of more than 255 bytes */
-    BLS24_INTERNAL_ERROR = 15 /* out of memory, or an error of the arithmetic library */
+    BLS24_INTERNAL_ERROR = 15, /* out of memory, or an error of the arithmetic library */
+
+    BLS24_SEED_TOO_SHORT = 16 /* a seed of fewer than BLS24_SEED_MIN_SIZE bytes */
 } bls24_status;
 
 /* The name of a status in lower case ("ok", "not_compressed", ...), as the test vectors give the
@@ -118,6 +121,11 @@ bls24_status bls24_g2_weighted_sum(uint8_t out[BLS24_G2_SIZE], const uint8_t* po
 
 /* ---- Secret keys ---- */
 
+/* The secret key of a seed of at least BLS24_SEED_MIN_SIZE bytes: KeyGen of the IETF BLS
+ * signature draft (section 2.3) with SHA-384 in place of SHA-256 and this curve's group order,
+ * that is HKDF-SHA-384 with the draft's salt, 77 bytes of output and an empty key_info, reduced
+ * modulo the group order. The seed is a secret. */
+bls24_status bls24_secret_key_from_seed(uint8_t secret[BLS24_SECRET_KEY_SIZE], const uint8_t* seed, size_t seed_size);
 /* Whether the number can be a secret key: above zero and below the group order. */
 bls24_status bls24_secret_key_check(const uint8_t secret[BLS24_SECRET_KEY_SIZE]);
 /* The public key of a secret key: the generator of G2 times it. */

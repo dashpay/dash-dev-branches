@@ -627,7 +627,7 @@
 /** Chosen timer. */
 
 /** Prefix to identity this build of the library. */
-/* #undef RLC_LABEL */
+#define RLC_LABEL bls24_relic
 
 #ifndef ASM
 #include <relic_label.h>
