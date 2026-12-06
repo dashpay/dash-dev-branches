@@ -1059,10 +1059,13 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
         BOOST_CHECK(sign_hash.Get() == hash_of(vector["sign_hash"]));
         BOOST_CHECK(signature.VerifyInsecure(quorum_key, sign_hash.Get()));
     }
-    {
-        const UniValue& vector{vectors["instantsend_lock"]};
+    // The lock of one transaction in epochs 0, 1 and a per-event epoch: version 3, the epoch, the signature
+    BOOST_REQUIRE_EQUAL(vectors["instantsend_locks"].size(), 3U);
+    for (const UniValue& vector : vectors["instantsend_locks"].getValues()) {
         instantsend::InstantSendLock lock;
-        lock.nVersion = instantsend::InstantSendLock::BLS24_VERSION;
+        lock.nVersion = vector["version"].getInt<uint8_t>();
+        BOOST_CHECK_EQUAL(lock.nVersion, instantsend::InstantSendLock::BLS24_VERSION);
+        lock.epoch = vector["epoch"].getInt<uint32_t>();
         for (const UniValue& input : vector["inputs"].getValues()) {
             lock.inputs.emplace_back(Txid::FromUint256(hash_of(input["txid"])), input["index"].getInt<uint32_t>());
         }
@@ -1070,19 +1073,11 @@ BOOST_AUTO_TEST_CASE(reference_vectors_of_messages)
         lock.cycleHash = hash_of(vector["cycle_hash"]);
         const CBLSSignature signature{signature_of(vector["signature"])};
         lock.sig.Set(signature);
-        // A vector of the version this lock had before version 3 (2: no epoch) is that lock of epoch 0 without its
-        // epoch: the same fields, the request id and the signature
-        std::string expected{vector["isdlock"].get_str()};
-        const bool before_version_3{expected.starts_with("02")};
-        if (before_version_3) {
-            const size_t cycle_hash_end{expected.size() - 2 * SIG};
-            expected = "03" + expected.substr(2, cycle_hash_end - 2) + "00000000" + expected.substr(cycle_hash_end);
-        }
-        BOOST_CHECK_EQUAL(HexStr(Bytes(lock)), expected);
-        if (!before_version_3) BOOST_CHECK(::SerializeHash(lock) == hash_of(vector["inventory_hash"]));
+        BOOST_CHECK_EQUAL(HexStr(Bytes(lock)), vector["isdlock"].get_str());
+        BOOST_CHECK(::SerializeHash(lock) == hash_of(vector["inventory_hash"]));
         BOOST_CHECK(lock.GetRequestId() == hash_of(vector["request_id"]));
         for (size_t i{0}; i < lock.inputs.size(); i++) {
-            BOOST_CHECK(instantsend::GenInputLockRequestId(lock.inputs[i]) == hash_of(vector["input_request_ids"][i]));
+            BOOST_CHECK(instantsend::GenInputLockRequestId(lock.inputs[i], lock.epoch) == hash_of(vector["input_request_ids"][i]));
         }
         const llmq::SignHash sign_hash{type_of(vector), quorum_hash, lock.GetRequestId(), lock.txid};
         BOOST_CHECK(sign_hash.Get() == hash_of(vector["sign_hash"]));
