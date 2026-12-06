@@ -159,7 +159,7 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, const  CTxMemPool
         }
     }
 
-    bool fLocked = isman.IsLocked(txid);
+    bool fLocked = isman.CountsAsLocked(txid);
     entry.pushKV("instantlock", fLocked || chainLock);
     entry.pushKV("instantlock_internal", fLocked);
     entry.pushKV("chainlock", chainLock);
@@ -636,6 +636,7 @@ static RPCHelpMan getislocks()
                     }},
                     {RPCResult::Type::STR_HEX, "id", "Request ID"},
                     {RPCResult::Type::STR_HEX, "cycleHash", "The Cycle Hash"},
+                    {RPCResult::Type::NUM, "epoch", /*optional=*/true, "The lock's epoch, if it is not 0 (a version 2 lock)"},
                     {RPCResult::Type::STR_HEX, "signature", "The InstantSend's BLS signature"},
                     {RPCResult::Type::STR_HEX, "hex", "The serialized, hex-encoded data for 'txid'"},
                 },
@@ -674,6 +675,7 @@ static RPCHelpMan getislocks()
             objIS.pushKV("inputs", inputs);
             objIS.pushKV("id", islock->GetRequestId().ToString());
             objIS.pushKV("cycleHash", islock->cycleHash.ToString());
+            if (islock->epoch != instantsend::EPOCH_DEVELOP) objIS.pushKV("epoch", static_cast<int64_t>(islock->epoch));
             objIS.pushKV("signature", islock->sig.ToString());
             {
                 DataStream ssTx{};
@@ -889,7 +891,7 @@ static RPCHelpMan getassetunlockstatuses()
                    !mempooled.empty() && !nSpecificCoreHeight.has_value()) {
             obj.pushKV("status", "mempooled");
             obj.pushKV("instantlock", std::any_of(mempooled.begin(), mempooled.end(),
-                                                  [&](const uint256& txid) { return isman.IsLocked(txid); }));
+                                                  [&](const uint256& txid) { return isman.CountsAsLocked(txid); }));
         } else {
             obj.pushKV("status", "unknown");
         }

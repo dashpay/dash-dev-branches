@@ -283,9 +283,17 @@ class InstantSendTest(DashTestFramework):
             forger.send_message(forged)
         assert_equal(target.getislocks([txid]), ["None"])
 
-        honest.send_message(genuine)
-        self.wait_until(lambda: target.getrawtransaction(txid, True)["instantlock"], timeout=20)
+        # Where no rule gives locks epochs, a lock of another epoch is dropped before anything is
+        # done with it, as any lock of an unknown version is
+        of_an_epoch = msg_isdlock(2, genuine.inputs, genuine.txid, genuine.cycleHash, genuine.sig, epoch=1)
+        of_an_epoch_hash = hash256(of_an_epoch.serialize())[::-1].hex()
+        genuine_hash = hash256(genuine.serialize())[::-1].hex()
+        with target.assert_debug_log([f"islock={genuine_hash}: received islock"], unexpected_msgs=[of_an_epoch_hash], timeout=20):
+            honest.send_message(of_an_epoch)
+            honest.send_message(genuine)
+            self.wait_until(lambda: target.getrawtransaction(txid, True)["instantlock"], timeout=20)
         assert_equal(target.getislocks([txid])[0]["hex"], genuine.serialize().hex())
+        assert honest.is_connected
 
         target.disconnect_p2ps()
         self.reconnect_isolated_node(self.isolated_idx, 0)

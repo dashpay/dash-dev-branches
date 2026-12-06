@@ -1,0 +1,108 @@
+// Copyright (c) 2026 The Dash Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <instantsend/epochs.h>
+
+#include <algorithm>
+#include <cassert>
+
+namespace instantsend {
+
+void LockRules::Register(std::shared_ptr<const LockEpochRule> rule, std::shared_ptr<const ForgetRule> forget)
+{
+    assert(rule && forget);
+    LOCK(m_mutex);
+    m_rules.push_back({std::move(rule), std::move(forget)});
+}
+
+std::vector<LockRules::Registered> LockRules::GetRules() const
+{
+    LOCK(m_mutex);
+    return m_rules;
+}
+
+std::vector<std::shared_ptr<const ForgetView>> LockRules::GetViews() const
+{
+    LOCK(m_mutex);
+    return m_views;
+}
+
+bool LockRules::EpochsPossible() const
+{
+    return std::ranges::any_of(GetRules(), [](const auto& r) { return r.rule->CanGiveEpochs(); });
+}
+
+bool LockRules::Admits(uint32_t epoch) const
+{
+    if (epoch == EPOCH_DEVELOP) return true;
+    return std::ranges::any_of(GetRules(), [&](const auto& r) { return r.rule->CanGiveEpochs() && r.rule->Admits(epoch); });
+}
+
+bool LockRules::Binds(const InstantSendLock& lock, const CBlockIndex* pindexPrev) const
+{
+    return std::ranges::all_of(GetRules(), [&](const auto& r) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
+        return !r.rule->CanGiveEpochs() || r.rule->Binds(lock, pindexPrev);
+    });
+}
+
+LockRules::DisregardLock LockRules::BindsNothingAfter(const CBlockIndex* pindexPrev) const
+{
+    if (!EpochsPossible()) return {};
+    return [this, pindexPrev](const InstantSendLock& lock) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) { return !Binds(lock, pindexPrev); };
+}
+
+std::vector<EpochCandidate> LockRules::SignEpochs(const CTransaction& tx, const CBlockIndex* tip) const
+{
+    for (const auto& r : GetRules()) {
+        if (!r.rule->CanGiveEpochs()) continue;
+        if (auto candidates{r.rule->SignEpochs(tx, tip)}; !candidates.empty()) return candidates;
+    }
+    return {EpochCandidate{EPOCH_DEVELOP, {}}};
+}
+
+bool LockRules::Refresh(const CBlockIndex* tip, const CBlockIndex* best_chainlocked)
+{
+    std::vector<std::shared_ptr<const ForgetView>> views;
+    std::vector<uint256> states;
+    for (const auto& r : GetRules()) {
+        if (!r.rule->CanGiveEpochs()) continue;
+        views.push_back(r.forget->MakeView(tip, best_chainlocked));
+        states.push_back(views.back()->SigningState());
+    }
+    LOCK(m_mutex);
+    const bool changed{states != m_signing_states};
+    m_views = std::move(views);
+    m_signing_states = std::move(states);
+    return changed;
+}
+
+bool LockRules::Forgotten(const InstantSendLock& lock) const
+{
+    return std::ranges::any_of(GetViews(), [&](const auto& view) { return view->Forgotten(lock); });
+}
+
+bool LockRules::BindsNext(const InstantSendLock& lock) const
+{
+    return std::ranges::all_of(GetViews(), [&](const auto& view) { return view->BindsNext(lock); });
+}
+
+bool LockRules::EpochForgotten(uint32_t epoch) const
+{
+    return std::ranges::any_of(GetViews(), [&](const auto& view) { return view->EpochForgotten(epoch); });
+}
+
+std::vector<uint32_t> LockRules::LiveEpochs() const
+{
+    const auto views{GetViews()};
+    const auto forgotten = [&](uint32_t epoch) { return std::ranges::any_of(views, [&](const auto& view) { return view->EpochForgotten(epoch); }); };
+    std::vector<uint32_t> epochs;
+    if (!forgotten(EPOCH_DEVELOP)) epochs.push_back(EPOCH_DEVELOP);
+    for (const auto& view : views) {
+        for (const uint32_t epoch : view->LiveEpochs()) {
+            if (epoch != EPOCH_DEVELOP && !forgotten(epoch) && std::ranges::find(epochs, epoch) == epochs.end()) epochs.push_back(epoch);
+        }
+    }
+    return epochs;
+}
+} // namespace instantsend

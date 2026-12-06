@@ -1532,7 +1532,7 @@ public:
     bool isInstantSendLockedTx(const uint256& hash) override
     {
         if (m_node.isman == nullptr) return false;
-        return m_node.isman->IsLocked(hash);
+        return m_node.isman->CountsAsLocked(hash);
     }
     bool hasChainLock(int height, const uint256& hash) override
     {
