@@ -88,6 +88,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(consensus_sources
   arith_uint256.cpp
   bls/bls.cpp
+  bls/bls24_enabled.cpp
   bls/legacy.cpp
   consensus/merkle.cpp
   consensus/tx_check.cpp
@@ -109,6 +110,7 @@ target_link_libraries(bitcoin_consensus
   PRIVATE
     core_interface
     bitcoin_crypto
+    bls24
     blst
     secp256k1
     $<TARGET_NAME_IF_EXISTS:Boost::headers>
@@ -136,6 +138,7 @@ if(BUILD_CONSENSUS_LIB)
   target_link_libraries(dashconsensus
     PRIVATE
       core_interface
+      bls24
       blst
       secp256k1
   )
@@ -259,6 +262,7 @@ target_link_libraries(bitcoin_common
     bitcoin_consensus
     bitcoin_util
     univalue
+    bls24
     dash_pqmn
     blst
     secp256k1
@@ -285,6 +289,7 @@ if(ENABLE_WALLET)
       bitcoin_common
       bitcoin_util
       univalue
+      bls24
       blst
       Boost::headers
     )
@@ -477,6 +482,7 @@ target_link_libraries(bitcoin_node
     bitcoin_util
     dash_pqmn
     $<TARGET_NAME_IF_EXISTS:bitcoin_zmq>
+    bls24
     blst
     leveldb
     minisketch
@@ -499,6 +505,7 @@ if(BUILD_DAEMON)
   target_link_libraries(bitcoind
     core_interface
     bitcoin_node
+    bls24
     blst
     $<TARGET_NAME_IF_EXISTS:bitcoin_wallet>
   )
@@ -514,6 +521,7 @@ if(ENABLE_IPC)
     core_interface
     bitcoin_node
     bitcoin_ipc
+    bls24
     blst
     $<TARGET_NAME_IF_EXISTS:bitcoin_wallet>
   )
