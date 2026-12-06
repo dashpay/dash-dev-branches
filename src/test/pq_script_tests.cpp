@@ -1295,10 +1295,9 @@ BOOST_FIXTURE_TEST_CASE(the_freeze_applies_per_input_above_100_dash, TestingSetu
         return CTransaction{spend};
     };
     constexpr unsigned int flags{SCRIPT_VERIFY_P2SH | SCRIPT_VERIFY_DERSIG};
-    const auto check = [&](const CTransaction& tx, const EcdsaFreeze* freeze, bool cache_store = false) {
+    const auto check = [&](const CTransaction& tx, const EcdsaFreeze* freeze, bool cache_store = false) EXCLUSIVE_LOCKS_REQUIRED(::cs_main) {
         TxValidationState state;
         PrecomputedTransactionData txdata;
-        LOCK(cs_main);
         const bool ok{CheckInputScripts(tx, state, view, flags, /*cacheSigStore=*/true, cache_store, txdata, /*pvChecks=*/nullptr, freeze)};
         BOOST_CHECK_EQUAL(!ok, state.GetResult() == TxValidationResult::TX_RECENT_CONSENSUS_CHANGE);
         return ok;
@@ -1327,7 +1326,7 @@ BOOST_FIXTURE_TEST_CASE(the_freeze_applies_per_input_above_100_dash, TestingSetu
         std::vector<CScriptCheck> checks;
         TxValidationState state;
         PrecomputedTransactionData txdata;
-        BOOST_REQUIRE(WITH_LOCK(cs_main, return CheckInputScripts(both, state, view, flags, true, false, txdata, &checks, &freeze)));
+        BOOST_REQUIRE(CheckInputScripts(both, state, view, flags, true, false, txdata, &checks, &freeze));
         BOOST_REQUIRE_EQUAL(checks.size(), 2U);
         BOOST_CHECK(checks[0]());
         BOOST_CHECK(!checks[1]());
@@ -1339,7 +1338,7 @@ BOOST_FIXTURE_TEST_CASE(the_freeze_applies_per_input_above_100_dash, TestingSetu
     std::vector<COutPoint> recorded;
     TxValidationState state;
     PrecomputedTransactionData txdata;
-    BOOST_REQUIRE(WITH_LOCK(cs_main, return CheckInputScripts(both, state, view, flags, true, false, txdata, nullptr, &exempt_above, &recorded)));
+    BOOST_REQUIRE(CheckInputScripts(both, state, view, flags, true, false, txdata, nullptr, &exempt_above, &recorded));
     BOOST_CHECK(recorded == std::vector<COutPoint>{above});
 }
 

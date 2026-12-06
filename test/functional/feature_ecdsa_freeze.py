@@ -299,14 +299,22 @@ class EcdsaFreezeTest(AssetLocksMixin, DashTestFramework):
         return mn
 
     def collateral_exemption(self):
-        from test_framework.pqmn import spend_collaterals
         node = self.nodes[0]
         mn = self.collateral_mn
         withdrawal, elsewhere = node.getnewaddress(), node.getnewaddress()
+        # (the fee comes from a coin of no more than 100 DASH, which the freeze does not apply to)
+        fee_coin = next(u for u in node.listunspent() if 1 < u["amount"] <= 100 and u["spendable"])
+        node.lockunspent(False, [{"txid": fee_coin["txid"], "vout": fee_coin["vout"]}])
 
         def pay(address):
-            # (the fee comes from the collateral: no other coin that the freeze could apply to)
-            return spend_collaterals(node, [mn], {address: Decimal("999.999")}, fee_input=False)
+            """The whole collateral to `address`, signed with the collateral's key"""
+            raw = node.createrawtransaction(
+                [{"txid": mn.collateral_txid, "vout": mn.collateral_vout}, {"txid": fee_coin["txid"], "vout": fee_coin["vout"]}],
+                {address: 1000, node.pqgetnewaddress(): fee_coin["amount"] - Decimal("0.001")})
+            raw = node.signrawtransactionwithkey(raw, [mn.collateral_wif])["hex"]
+            signed = node.signrawtransactionwithwallet(raw)
+            assert signed["complete"]
+            return signed["hex"]
 
         def verdict(raw_tx):
             result = node.testmempoolaccept([raw_tx])[0]
