@@ -694,15 +694,15 @@ std::optional<CBLSRevealedShares> CBLSRevealedShares::Make(Span<const CBLSPublic
 
 size_t CBLSRevealedShares::Points() const { return m_data->points.size(); }
 
-CBLSRevealedShares::Sum CBLSRevealedShares::SumOf(size_t begin, size_t end) const
+CBLSRevealedShares::Sum CBLSRevealedShares::SumOf(size_t first, size_t last) const
 {
-    assert(begin <= end && end <= m_data->points.size());
+    assert(first <= last && last <= m_data->points.size());
     std::vector<const bls24::G2*> points;
-    points.reserve(end - begin);
-    for (size_t i{begin}; i < end; i++) {
+    points.reserve(last - first);
+    for (size_t i{first}; i < last; i++) {
         points.push_back(m_data->points[i].get());
     }
-    return std::make_shared<const bls24::G2>(bls24::WeightedSum(points, Span{m_data->factors}.subspan(begin, end - begin)));
+    return std::make_shared<const bls24::G2>(bls24::WeightedSum(points, Span{m_data->factors}.subspan(first, last - first)));
 }
 
 bool CBLSRevealedShares::Holds(Span<const Sum> sums)
