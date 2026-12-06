@@ -1,0 +1,133 @@
+{
+  "file": "keys",
+  "description": "Secret keys to public keys, and sums of secret keys. No derivation of a secret key from a seed is defined yet: a secret key is 52 random bytes drawn again until they are a number in [1, r - 1].",
+  "groups": [
+    {
+      "name": "public_key",
+      "operation": "secret_key_public_key",
+      "description": "The public key of a secret key: the generator of G2 times it",
+      "cases": [
+        {
+          "id": "keys/public_key/00",
+          "description": "one: the generator",
+          "input": {
+            "secret": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+          },
+          "output": {
+            "public_key": "aeff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230e4744d30aa22dd5c826606f4770590b2122dbc587bbf831b166c137a1d87a5b3236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e7511382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea06277c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f0927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1854ef3dc869fc9d41939ff7a1a3b90bb"
+          }
+        },
+        {
+          "id": "keys/public_key/01",
+          "description": "two",
+          "input": {
+            "secret": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+          },
+          "output": {
+            "public_key": "801e22ffbc2a0b8ff2730c9fb270478a10fb72d318b902dff000d15180e9dbc225c335fe765cd2c30d2f030a8830750787caf9b5803c943dc15a617dc9b0cd7005d4610c38570afdac7021b49efe298271ab7d6b990241aa7145c3bcee27395fe35d59cf156df880fbf59f171b203bc1c6a319891e8204a24553e1bb8d35ac3400b6a4af688ba0f47b91a562d840a649a986e64d510373cfc574a31615607cd25564b3fe8cbc89fe2c2ff3eb2c3113e1a6931d4d5866fc6fc3a396ae7e26607c03460e5d16846ca302ac2c5f6d144aafebea2ec1d31d2b2c1f6f1cba510374ee3c0d0c4c3fedfa96a8653292c577c414ca6d01c494424bdc28a177d619ed4921"
+          }
+        },
+        {
+          "id": "keys/public_key/02",
+          "description": "the group order less one: the generator's negative",
+          "input": {
+            "secret": "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe000"
+          },
+          "output": {
+            "public_key": "8eff036115647bc93867f07af4b118021e1a6f14b13133571643b1066e1528811644e97e22cc6b9da44b6bba7d573230e4744d30aa22dd5c826606f4770590b2122dbc587bbf831b166c137a1d87a5b3236f3a14022bbf90ca7ed890d3fd516e5b5196c7cbb4d77f10ceb26e17a6c9b6bb259bdb5dccf3a5c4bd8cda65154e7511382fdd19d128c8c8c5cee368ef3897d40035d21bc430b57262479dc3ea06277c7680ace462dc3780e9140845d431e550106f15748785d7796a1063cff2ca7f0927879267500f31e123685dfe56521992d6d0eede96f7efa385466503c9ac6bb88ba1fa43b53e8b98e9e7834feb83e1854ef3dc869fc9d41939ff7a1a3b90bb"
+          }
+        },
+        {
+          "id": "keys/public_key/03",
+          "description": "SHA-512(\"dash bls24 test secret\") mod r",
+          "input": {
+            "secret": "00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328f7a9e613"
+          },
+          "output": {
+            "public_key": "ad6702972dbb60a941fda39b9e22b26da648c748501e8ac6860ace5bc6ceb97bd8eb8a1f898eb87cc638e62d92d8af40f37f05724c2d2d8d0b21f70d07cb35ef06ed184b5af9057ae4d09911ad07e60b6a0af8db046643e2698cb9c4ac15662e12540f40d25f1872b94632684649f4c938eddaad3ac341fded8b61637de3a6c513b767779b46a874a0c01c64d4762575dbdb0c2e8b8149cb8d3b0b1b8605d1f2645271a75a130b565cd5ef05c51807702b3f07a2042a149c61add5fc6c3ebe3f1294b105be9bc19c2cfefc76552a1b6edde50a0ce111f0aa70a1608516a8a63933e4e6aca988bde5ff93c14a88bbb1a008231ddc1077fdf85e89e7b0115e1d84"
+          }
+        },
+        {
+          "id": "keys/public_key/04",
+          "description": "zero is no secret key",
+          "input": {
+            "secret": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "valid": false,
+          "reason": "secret_zero"
+        },
+        {
+          "id": "keys/public_key/05",
+          "description": "the group order is no secret key",
+          "input": {
+            "secret": "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe001"
+          },
+          "valid": false,
+          "reason": "secret_not_below_r"
+        }
+      ]
+    },
+    {
+      "name": "sum",
+      "operation": "secret_key_add",
+      "description": "a + b modulo the group order. The inputs need not be below the group order.",
+      "cases": [
+        {
+          "id": "keys/sum/00",
+          "description": "two secret keys",
+          "input": {
+            "a": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002",
+            "b": "00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328f7a9e613"
+          },
+          "output": {
+            "sum": "00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328f7a9e615"
+          }
+        },
+        {
+          "id": "keys/sum/01",
+          "description": "(r - 1) + 2",
+          "input": {
+            "a": "0100000ffff870ff91ce195db5b6f3ebd1e08c94c9e193b724ed58b907ff7c311a80d7cabc647746ae3ecb627c943998457fe000",
+            "b": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+          },
+          "output": {
+            "sum": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+          }
+        },
+        {
+          "id": "keys/sum/02",
+          "description": "a key and its negative",
+          "input": {
+            "a": "00d4ddd14bee191aecceab6ad208a8fcb31bea4b0b71925a15c7de5d448fc9d22f35c51843171825ca4fa88b88f04328f7a9e613",
+            "b": "002b223eb40a57e4a4ff6df2e3ae4aef1ec4a249be70015d0f257a5bc36fb25eeb4b12b2794d5f20e3ef22d6f3a3f66f4dd5f9ee"
+          },
+          "output": {
+            "sum": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          }
+        },
+        {
+          "id": "keys/sum/03",
+          "description": "(2^416 - 1) + 0",
+          "input": {
+            "a": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "b": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "output": {
+            "sum": "00fff0100787716dc3b4bba7fec30819f153f7cae84ddc9237949fb108834b1699a90d0e57ed30986f7368e5e85aa152c59fdf00"
+          }
+        },
+        {
+          "id": "keys/sum/04",
+          "description": "(2^416 - 1) + (2^416 - 1)",
+          "input": {
+            "a": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "b": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          },
+          "output": {
+            "sum": "00ffe0100f1671dbf59b5df247cf1c4810c7630106ba256d4a3be6a9090719fc18d14251f375e9ea30a806695421090d45bfddff"
+          }
+        }
+      ]
+    }
+  ]
+}
