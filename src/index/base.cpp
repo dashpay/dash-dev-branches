@@ -171,32 +171,64 @@ bool BaseIndex::Init()
 std::optional<BaseIndex::PQTip> BaseIndex::PQTipAt(const CBlockIndex* block) const
 {
     if (!ArePQOutputsKnown()) return std::nullopt;
-    return PQTip{block->GetBlockHash(), block->nHeight, PQOutputsActiveSince(block->pprev, m_chainstate->m_chainman).value_or(-1)};
+    const ChainstateManager& chainman{m_chainstate->m_chainman};
+    // No index holds anything of the genesis block
+    const auto active_since{block->nHeight > 0 ? PQOutputsActiveSince(block->pprev, chainman) : std::nullopt};
+    return PQTip{block->GetBlockHash(), block->nHeight, active_since.value_or(-1), PQOutputsSchedule(chainman)};
 }
 
-bool BaseIndex::CheckPQTip(const CBlockIndex* resume) const
+bool BaseIndex::CheckPQTip(const CBlockIndex* resume)
 {
     AssertLockHeld(::cs_main);
     if (!ArePQOutputsKnown() || !resume) return true;
 
+    const auto rebuild{[&](const std::string& why) {
+        return InitError(
+            strprintf(Untranslated("%s: %s Rebuild it: delete the directory %s and start again."), GetName(), why,
+                      fs::quoted(fs::PathToString(gArgs.GetDataDirNet() / "indexes" / fs::u8path(GetName())))));
+    }};
+    const auto refuse{[&] {
+        return rebuild(
+            "this index was written, for blocks in which post-quantum outputs are active, by a version that does "
+            "not index them, or on a start without their schedule or with another. What it holds for post-quantum "
+            "addresses is not right.");
+    }};
     const auto recorded{GetDB().ReadPQTip()};
     const CBlockIndex* const tip{recorded ? m_chainstate->m_blockman.LookupBlockIndex(recorded->hash) : nullptr};
-    // No index holds anything of the genesis block
-    const auto active_at{[&](const CBlockIndex* block) {
-        return block && block->nHeight > 0 && PQTipAt(block)->active_since >= 0;
-    }};
-    // The entries of a block are on disk before anything says the index is synced to it. A recorded block that
-    // the block index lost was never flushed, and is above everything that was.
-    const bool resumes_where_it_ended{tip ? tip->GetAncestor(resume->nHeight) == resume : recorded && resume->nHeight < recorded->height};
-    const bool same_schedule{!tip || PQTipAt(tip)->active_since == recorded->active_since};
-    if (resumes_where_it_ended && same_schedule) return true;
-    if (!active_at(resume) && !active_at(tip) && (!recorded || recorded->active_since < 0)) return true;
+    const auto active_at{[&](const CBlockIndex* block) { return block && PQTipAt(block)->active_since >= 0; }};
+    const bool held_active{recorded && recorded->active_since >= 0};
 
-    return InitError(strprintf(Untranslated("%s: this index was written, for blocks in which post-quantum outputs are active, by a version "
-                                            "that does not index them, or on a start without their schedule or with another. What "
-                                            "it holds for post-quantum addresses is not right. Rebuild it: delete the directory %s "
-                                            "and start again."),
-                               GetName(), fs::quoted(fs::PathToString(gArgs.GetDataDirNet() / "indexes" / fs::u8path(GetName())))));
+    // Nothing that files the outputs wrote to the index
+    if (!recorded) return active_at(resume) ? refuse() : true;
+    // Along one chain the outputs stay active once they are, so the same activation height at the recorded block means
+    // the same filing of every block up to it. Without the block only the schedule can say so.
+    const bool same_filing{tip ? PQTipAt(tip)->active_since == recorded->active_since
+                               : recorded->schedule == PQOutputsSchedule(m_chainstate->m_chainman)};
+    if (!same_filing && (held_active || active_at(resume) || active_at(tip))) return refuse();
+    if (tip && tip->GetAncestor(resume->nHeight) == resume) {
+        for (const CBlockIndex* block{tip}; block != resume; block = block->pprev) {
+            if ((block->nStatus & BLOCK_HAVE_DATA) && (block->nStatus & BLOCK_HAVE_UNDO)) continue;
+            if (m_chainstate->m_blockman.IsBlockPruned(*block)) {
+                return rebuild(
+                    strprintf("the blocks above height %d that it holds entries for are pruned.", resume->nHeight));
+            }
+            // Connected after the block index was last written, and lost with it in a kill: no start that took the
+            // block back can have run, since that reads its undo data. As when the recorded block itself is lost.
+            return true;
+        }
+        if (tip == resume) return true;
+        LogPrintf("%s: takes back the %d blocks above height %d that it holds entries for\n", GetName(),
+                  tip->nHeight - resume->nHeight, resume->nHeight);
+        if (!Rewind(tip, resume)) {
+            return rebuild(strprintf("the blocks above height %d could not be taken back.", resume->nHeight));
+        }
+        return true;
+    }
+    // A recorded block that the block index lost in a kill was never flushed, and is above everything that was.
+    // Whatever replaces it is connected again.
+    if (!tip && resume->nHeight < recorded->height) return true;
+    // Something that does not file the outputs added blocks
+    return held_active || active_at(resume) || active_at(tip) ? refuse() : true;
 }
 
 static const CBlockIndex* NextSyncBlock(const CBlockIndex* pindex_prev, CChain& chain) EXCLUSIVE_LOCKS_REQUIRED(cs_main)

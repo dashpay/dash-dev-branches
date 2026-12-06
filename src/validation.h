@@ -1454,6 +1454,9 @@ pqsig::RetirementState GetPQRetirementState(const CBlockIndex* pindexPrev, const
  */
 std::optional<int> PQOutputsActiveSince(const CBlockIndex* pindexPrev, const ChainstateManager& chainman);
 
+/** Identifies the parameters from which PQOutputsActiveSince() follows on any chain. */
+uint256 PQOutputsSchedule(const ChainstateManager& chainman);
+
 template<typename DEP>
 bool DeploymentActiveAfter(const CBlockIndex* pindexPrev, const ChainstateManager& chainman, DEP dep)
 {

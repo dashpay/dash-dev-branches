@@ -33,7 +33,7 @@ from test_framework.script_util import (
     keyhash_to_p2pkh_script,
     scripthash_to_p2sh_script,
 )
-from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error
+from test_framework.util import assert_equal, assert_greater_than, assert_raises_rpc_error, initialize_datadir
 from test_framework.wallet import MiniWallet, getnewdestination
 
 PQ_WINDOW = 10
@@ -851,6 +851,93 @@ class AddressIndexTest(BitcoinTestFramework):
         self.wait_indexes_synced([node2])
         assert_equal(settled(node2), final)
         assert_equal(node2.getrawtransaction(spends["hybrid"], 1, spend_block)["vin"][0]["address"], addresses["hybrid"])
+
+        self.log.info("A block that a start without the schedule took back is taken back again by this code")
+        spent_address = wallet.pqgetnewaddress("", "slhdsa")
+        paid_address = wallet.pqgetnewaddress("", "shrincs")
+        funding = payer.sendtoaddress(spent_address, 3)
+        funding_vout = next(o["n"] for o in payer.gettransaction(funding, True, True)["decoded"]["vout"] if o["scriptPubKey"].get("address") == spent_address)
+        mine()
+        signed = wallet.signrawtransactionwithwallet(wallet.createrawtransaction([{"txid": funding, "vout": funding_vout}], {paid_address: Decimal("2.999")}))
+        assert signed["complete"], signed
+        node0.sendrawtransaction(signed["hex"])
+        taken_back = mine()[0]
+        self.wait_indexes_synced(indexed)
+        touched = (spent_address, paid_address)
+        with_block = {address: self.answers(node1, [address], mempool=False) for address in touched}
+        assert_equal(with_block[paid_address]["getaddressbalance"]["balance"], 2999 * COIN // 1000)
+        # Node 1 alone, without the schedule, takes the block back, and is started with it again
+        following.remove(node1)
+        self.restart_node(1, ["-addressindex"])
+        node1.invalidateblock(taken_back)
+        self.wait_index_synced(node1)
+        # (at the default check level a start reconsiders an invalid block right above the tip)
+        self.restart_node(1, index_args[1] + ["-checklevel=2"])
+        self.wait_index_synced(node1)
+        assert_equal(node1.getblockcount(), node0.getblockcount() - 1)
+        assert_equal(self.answers(node1, [paid_address], mempool=False), {rpc: NOTHING[rpc] for rpc in ADDRESS_RPCS[:-1]})
+        assert_equal([(u["txid"], u["satoshis"]) for u in node1.getaddressutxos(spent_address)], [(funding, 3 * COIN)])
+        assert_equal(node1.getaddressbalance(spent_address)["balance"], 3 * COIN)
+        node1.reconsiderblock(taken_back)
+        following.append(node1)
+        connect(1)
+        assert_equal({address: self.answers(node1, [address], mempool=False) for address in touched}, with_block)
+
+        self.log.info("A kill that loses the last blocks does not hide another schedule")
+        mine(2)
+        self.wait_index_synced(node1)
+        lost = node1.getbestblockhash()
+        following.remove(node1)
+        node1.kill_process()
+        node1.assert_start_raises_init_error(never_active, PQ_INDEX_REFUSED % "addressindex", match=ErrorMatch.PARTIAL_REGEX)
+        self.start_node(1, index_args[1])
+        # (the precondition: the block index lost the last block, which the index had recorded)
+        assert_raises_rpc_error(-5, "Block not found", node1.getblockheader, lost)
+        following.append(node1)
+        connect(1)
+        everything += list(touched)
+        assert_equal(settled(node1), settled(node2))
+
+        self.log.info("Nor does it make an index rebuilt whose last blocks the block index knows only as headers")
+        following.remove(node1)
+        self.disconnect_nodes(0, 1)
+        new_blocks = mine(2)
+        for block in new_blocks:
+            node1.submitheader(node0.getblockheader(block, False))
+        # The block index is written with the headers, and then the blocks are connected
+        node1.gettxoutsetinfo()
+        for block in new_blocks:
+            node1.submitblock(node0.getblock(block, 0))
+        self.wait_index_synced(node1)
+        height = node1.getblockcount()
+        node1.kill_process()
+        self.start_node(1, index_args[1])
+        # (the precondition: the headers are known, the blocks were lost)
+        assert_equal(node1.getblockcount(), height - 2)
+        assert_equal(node1.getblockheader(new_blocks[-1])["height"], height)
+        following.append(node1)
+        connect(1)
+        assert_equal(settled(node1), settled(node2))
+
+        self.log.info("An index is kept when the schedule changes but not the activation height")
+        self.restart_node(1, ["-addressindex", f"-pqvbparams=pq:0:9999999998:0:{PQ_WINDOW}:8"])
+        connect(1)
+        assert_equal(settled(node1), settled(node2))
+        self.restart_node(1, index_args[1])
+        connect(1)
+
+        self.log.info("An index that ends at the genesis block holds nothing, whatever the schedule")
+        initialize_datadir(self.options.tmpdir, len(self.nodes), self.chain)
+        self.add_nodes(1)
+        fresh = self.nodes[-1]
+        self.start_node(len(self.nodes) - 1, ["-addressindex", f"-pqvbparams=pq:-1:9999999999:0:{PQ_WINDOW}:8"])
+        first_block = self.generate(fresh, 1, sync_fun=self.no_op)[0]
+        self.wait_index_synced(fresh)
+        fresh.invalidateblock(first_block)
+        self.wait_index_synced(fresh)
+        fresh_index = len(self.nodes) - 1
+        self.restart_node(fresh_index, index_args[1] + ["-checklevel=2"])
+        assert_equal(fresh.getindexinfo()["addressindex"], {"synced": True, "best_block_height": 0})
 
 
 if __name__ == '__main__':

@@ -4039,6 +4039,15 @@ std::optional<int> PQOutputsActiveSince(const CBlockIndex* pindexPrev, const Cha
     return chainman.VersionBitsCacheFor(pindexPrev).StateSinceHeight(pindexPrev, chainman.GetConsensus(), Consensus::DEPLOYMENT_PQ);
 }
 
+uint256 PQOutputsSchedule(const ChainstateManager& chainman)
+{
+    const Consensus::BIP9Deployment& deployment{chainman.GetConsensus().vDeployments[Consensus::DEPLOYMENT_PQ]};
+    return (HashWriter{} << deployment.bit << deployment.nStartTime << deployment.nTimeout
+                         << deployment.min_activation_height << deployment.nWindowSize << deployment.nThresholdStart
+                         << deployment.nThresholdMin << deployment.nFalloffCoeff << deployment.useEHF)
+        .GetSHA256();
+}
+
 bool ChainstateManager::DropStalePQTripwireMarks(bilingual_str& error)
 {
     AssertLockHeld(::cs_main);
