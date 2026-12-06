@@ -123,6 +123,8 @@ public:
 
     bool IsLocked(const uint256& txHash) const;
     /** Whether a lock binds nothing where it is asked about (see ISLockBindsBlockAfter): it is passed over. */
+    //! A lock to pass over. It may run while cs_pendingLocks is held, so it takes cs_main only
+    //! where its caller does not hold it already.
     using DisregardLock = std::function<bool(const instantsend::InstantSendLock& islock)>;
     bool IsWaitingForTx(const uint256& txHash, const DisregardLock& disregard = {}) const EXCLUSIVE_LOCKS_REQUIRED(!cs_pendingLocks);
     instantsend::InstantSendLockPtr GetConflictingLock(const CTransaction& tx, const DisregardLock& disregard = {}) const;

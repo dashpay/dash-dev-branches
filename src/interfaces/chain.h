@@ -187,7 +187,8 @@ public:
     //! or std::nullopt if the block filter for this block couldn't be found.
     virtual std::optional<bool> blockFilterMatchesAny(BlockFilterType filter_type, const uint256& block_hash, const GCSFilter::ElementSet& filter_set) = 0;
 
-    //! Check if transaction is locked by InstantSendManager
+    //! Check if transaction is locked by InstantSendManager. Once ECDSA is retired, only a lock
+    //! that binds the block after the tip counts.
     virtual bool isInstantSendLockedTx(const uint256& hash) = 0;
 
     //! Check if block is chainlocked.
