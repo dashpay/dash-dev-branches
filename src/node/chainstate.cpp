@@ -331,8 +331,9 @@ ChainstateLoadResult LoadChainstate(ChainstateManager& chainman, const CacheSize
     // too risky to do in the middle of normal runtime.
     const auto snapshot_completion = chainman.MaybeCompleteSnapshotValidation();
 
-    if (snapshot_completion == SnapshotCompletionResult::SKIPPED) {
-        // Do nothing; expected case.
+    if (snapshot_completion == SnapshotCompletionResult::SKIPPED ||
+        snapshot_completion == SnapshotCompletionResult::EVO_DATA_UNAVAILABLE) {
+        // Do nothing; expected case, or completion is retried once the data is there.
     } else if (snapshot_completion == SnapshotCompletionResult::SUCCESS) {
         LogPrintf("[snapshot] cleaning up unneeded background chainstate, then reinitializing\n");
         if (!chainman.ValidatedSnapshotCleanup()) {
@@ -359,6 +360,9 @@ ChainstateLoadResult LoadChainstate(ChainstateManager& chainman, const CacheSize
         if (!FinishSnapshotEvoCleanup(chainman, snapshot_error)) {
             return {ChainstateLoadStatus::FAILURE, snapshot_error};
         }
+    } else if (snapshot_completion == SnapshotCompletionResult::EVO_LOCAL_FAILURE ||
+               snapshot_completion == SnapshotCompletionResult::EVO_INTERNAL_ERROR) {
+        return {ChainstateLoadStatus::FAILURE, SnapshotCompletionStopMessage(snapshot_completion, "see debug.log")};
     } else {
         // The UTXO hashing inside completion takes minutes and aborts with
         // STATS_FAILED when shutdown is requested mid-way. That says nothing

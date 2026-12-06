@@ -270,6 +270,25 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1797292800;     // Tuesday, December 15, 2026 0:00:00
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = 1860451200;       // Friday, December 15, 2028 0:00:00
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 4032;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 3226;     // 80% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 2420;       // 60% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 4032;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 3226;     // 80% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 2420;       // 60% of 4032
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000c15981a81af44a6abe1a"); // 2563000
         consensus.defaultAssumeValid = uint256S("0x000000000000000346a1804da4832b0b69dd9a7f96b14c7cb54585a9ac6ae98f"); // 2563000
@@ -486,6 +505,25 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1796601600;     // Monday, December 7, 2026 0:00:00
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 100;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 80;       // 80% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 60;         // 60% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 100;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 80;       // 80% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 60;         // 60% of 100
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
 
         consensus.nMinimumChainWork = uint256S("0x00000000000000000000000000000000000000000000000003ed573a939487fc"); // 1550000
         consensus.defaultAssumeValid = uint256S("0x000000116cd3c11d44c88cbc0a26804bd277a5d790f684ec3a8aaa820690318c"); // 1550000
@@ -675,6 +713,25 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].useEHF = true;
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = 1751328000;    // July 1, 2025
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 120;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 96;       // 80% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 72;         // 60% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 120;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 96;       // 80% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 72;         // 60% of 120
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;          // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -981,6 +1038,25 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nThresholdMin = 250 / 5 * 3;       // 60% of window size
         consensus.vDeployments[Consensus::DEPLOYMENT_ADAPTIVE_BLOCKSIZE].nFalloffCoeff = 5;                 // this corresponds to 10 periods
+        // Masternodes sign the EHF signal of relay_fee from the start time on. The mempool's default minimum relay
+        // fee rises in the block that has the signal. What miners signal afterwards activates nothing.
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].bit = 15;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE; // tests open the window with -vbparams
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].nFalloffCoeff = 5;
+        consensus.vDeployments[Consensus::DEPLOYMENT_RELAY_FEE].useEHF = true;
+
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].bit = 16;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nStartTime = 0;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nWindowSize = 250;
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdStart = 250 / 5 * 4;     // 80% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nThresholdMin = 250 / 5 * 3;       // 60% of window size
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].nFalloffCoeff = 5;                 // this corresponds to 10 periods
+        consensus.vDeployments[Consensus::DEPLOYMENT_PQAI].useEHF = true;
 
         consensus.nMinimumChainWork = uint256{};
         consensus.defaultAssumeValid = uint256{};
@@ -1042,6 +1118,15 @@ public:
                 {AssumeutxoHash{uint256S("0x16e00a64db4fa48dd989dce86d8677f41797d52044e5fc86021aa88cc22b665b")}, EvoSnapshotHash{uint256{}}, 200},
             },
         };
+        for (const auto& [height, data] : opts.assumeutxo_data) {
+            const bool duplicate_block{std::ranges::any_of(m_assumeutxo_data, [&](const auto& entry) {
+                return entry.second.blockhash == data.blockhash;
+            })};
+            if (duplicate_block || !m_assumeutxo_data.emplace(height, data).second) {
+                throw std::runtime_error(strprintf("Duplicate height or block hash in -assumeutxodata (%d:%s)", height,
+                                                   data.blockhash.ToString()));
+            }
+        }
 
         chainTxData = ChainTxData{
             0,
