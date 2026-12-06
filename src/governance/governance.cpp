@@ -49,13 +49,13 @@ bool UsesVotingKey(const CGovernanceVote& vote)
 }
 
 bool InsertOrphanVote(CacheMultiMap<uint256, governance::OrphanVote>& cache, const CDeterministicMNList& tip_mn_list,
-                      const governance::OrphanVote& orphan_vote)
+                      bool bls24_signing, const governance::OrphanVote& orphan_vote)
 {
     const auto& parent = orphan_vote.vote.GetParentHash();
     if (const auto cached{cache.Find(parent, orphan_vote)}) {
         // Only an unexpired vote that still verifies against the current key may suppress a new one
         const bool usable{cached->expiration >= Now<NodeSeconds>() &&
-                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote))};
+                          cached->vote.IsValid(tip_mn_list, UsesVotingKey(cached->vote), bls24_signing)};
         if (usable && cached->vote.GetTimestamp() >= orphan_vote.vote.GetTimestamp()) return false;
         cache.Erase(parent, *cached);
     }
@@ -334,7 +334,7 @@ void CGovernanceManager::CheckOrphanVotes(const std::shared_ptr<CGovernanceObjec
         CGovernanceException e;
         if (orphan_vote.expiration < now) {
             fRemove = true;
-        } else if (govobj->ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, vote, e)) {
+        } else if (govobj->ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, m_chainman.Bls24SigningAtTip(), vote, e)) {
             if (cmapVoteToObject.Insert(vote.GetHash(), govobj)) {
                 RelayVote(vote);
             }
@@ -706,6 +706,7 @@ std::vector<CInv> CGovernanceManager::GetSyncableVoteInvs(const uint256& nProp, 
 
     std::vector<CInv> invs;
     const auto tip_mn_list = m_dmnman.GetListAtChainTip();
+    const bool bls24_signing{m_chainman.Bls24SigningAtTip()};
 
     const auto& govobj = *Assert(it->second);
     LOCK(govobj.cs);
@@ -718,7 +719,7 @@ std::vector<CInv> CGovernanceManager::GetSyncableVoteInvs(const uint256& nProp, 
 
         bool onlyVotingKeyAllowed = govobj.GetObjectType() == GovernanceObject::PROPOSAL && vote.GetSignal() == VOTE_SIGNAL_FUNDING;
 
-        if (filter.contains(nVoteHash) || !vote.IsValid(tip_mn_list, onlyVotingKeyAllowed)) {
+        if (filter.contains(nVoteHash) || !vote.IsValid(tip_mn_list, onlyVotingKeyAllowed, bls24_signing)) {
             return;
         }
         invs.emplace_back(MSG_GOVERNANCE_OBJECT_VOTE, nVoteHash);
@@ -874,7 +875,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
 
     auto it = mapObjects.find(nHashGovobj);
     if (it == mapObjects.end()) {
-        if (!vote.IsValidForUnknownParent(tip_mn_list)) {
+        if (!vote.IsValidForUnknownParent(tip_mn_list, m_chainman.Bls24SigningAtTip())) {
             std::string msg{strprintf("CGovernanceManager::%s -- Invalid vote for unknown parent object %s, MN outpoint = %s, vote hash = %s",
                 __func__, nHashGovobj.ToString(), vote.GetMasternodeOutpoint().ToStringShort(), nHashVote.ToString())};
             LogPrint(BCLog::GOBJECT, "%s\n", msg);
@@ -886,7 +887,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         // No penalty: the vote is signed by a masternode, it just arrived before its parent object,
         // which routinely happens during governance sync. Misbehaviour scores never decay.
         exception = CGovernanceException(msg, GOVERNANCE_EXCEPTION_WARNING);
-        if (InsertOrphanVote(cmmapOrphanVotes, tip_mn_list,
+        if (InsertOrphanVote(cmmapOrphanVotes, tip_mn_list, m_chainman.Bls24SigningAtTip(),
                              governance::OrphanVote{vote, Now<NodeSeconds>() + GOVERNANCE_ORPHAN_EXPIRATION_TIME})) {
             hashToRequest = nHashGovobj; // Caller should request this object
         }
@@ -902,7 +903,7 @@ bool CGovernanceManager::ProcessVote(const CGovernanceVote& vote, CGovernanceExc
         return false;
     }
 
-    bool fOk = govobj.ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, vote, exception);
+    bool fOk = govobj.ProcessVote(m_mn_metaman, fRateChecksEnabled, tip_mn_list, m_chainman.Bls24SigningAtTip(), vote, exception);
     if (fOk) {
         fOk = cmapVoteToObject.Insert(nHashVote, it->second);
     }
@@ -997,6 +998,8 @@ CBloomFilter CGovernanceManager::GetVoteBloomFilter(const uint256& nHash) const
 }
 
 CDeterministicMNManager& CGovernanceManager::GetMNManager() { return m_dmnman; }
+
+bool CGovernanceManager::IsBls24SigningAtTip() const { return m_chainman.Bls24SigningAtTip(); }
 
 bool CGovernanceManager::IsBls24Active() const
 {
@@ -1257,7 +1260,7 @@ void CGovernanceManager::RemoveInvalidVotes()
 
     for (const auto& outpoint : changedKeyMNs) {
         for (auto& [_, govobj] : mapObjects) {
-            auto removed = Assert(govobj)->RemoveInvalidVotes(tip_mn_list, outpoint);
+            auto removed = Assert(govobj)->RemoveInvalidVotes(tip_mn_list, m_chainman.Bls24SigningAtTip(), outpoint);
             if (removed.empty()) {
                 continue;
             }

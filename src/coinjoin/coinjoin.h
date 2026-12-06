@@ -553,7 +553,9 @@ namespace CoinJoin
      *                     so duplicates are dropped without a BLS check. Returning true rejects
      *                     the queue without a penalty.
      */
-    DSQueueValidation ValidateDSQueue(CCoinJoinQueue& dsq, const CDeterministicMNList& mn_list,
+    //! bls24_signing: whether the quorums on BLS24-509 sign the block after mn_list's
+    //! (CDeterministicMNState::OperatorSigningKey)
+    DSQueueValidation ValidateDSQueue(CCoinJoinQueue& dsq, const CDeterministicMNList& mn_list, bool bls24_signing,
                                       const std::function<bool(const CCoinJoinQueue&)>& is_duplicate);
 }
 

@@ -3425,6 +3425,7 @@ void Chainstate::UpdateTip(const CBlockIndex* pindexNew)
     if (m_mempool) {
         m_mempool->AddTransactionsUpdated(1);
     }
+    m_chainman.NoteBls24SigningAtTip(pindexNew);
 
     {
         LOCK(g_best_block_mutex);

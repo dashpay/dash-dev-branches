@@ -390,6 +390,8 @@ public:
     //! Whether the deployment of BLS24-509 is active for the next block: until then a signature of that
     //! curve's size is the malformed one it is without the curve
     [[nodiscard]] bool IsBls24Active() const;
+    //! Whether the quorums on BLS24-509 sign the next block (CDeterministicMNState::OperatorSigningKey)
+    [[nodiscard]] bool IsBls24SigningAtTip() const;
     /** Process a governance vote. Returns true on success.
      *  If the vote is for an unknown object (orphan), hashToRequest is set to the object hash. */
     bool ProcessVote(const CGovernanceVote& vote, CGovernanceException& exception, uint256& hashToRequest)

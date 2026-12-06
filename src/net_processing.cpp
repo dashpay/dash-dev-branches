@@ -3870,11 +3870,12 @@ static DSTXValidationResult ValidateDSTX(CDeterministicMNManager& dmnman, CDSTXM
         // we have no idea about (e.g we were offline)? How to handle them?
     }
 
-    if (!dstx.CheckSignature(dmn->pdmnState->OperatorAuthKey())) {
+    const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(chainman.Bls24SigningAtTip())};
+    if (operator_key == nullptr || !dstx.CheckSignature(*operator_key)) {
         LogPrint(BCLog::COINJOIN, "DSTX -- CheckSignature() failed for %s\n", hashTx.ToString());
         // The higher score where a verification on BLS24-509 ran. A signature of BLS12-381 for a masternode
         // that has since registered a key on BLS24-509 was refused by its size, and its sender may be a block behind
-        const bool verified_on_bls24{dmn->pdmnState->OperatorAuthKey().IsBls24() && dstx.vchSig.size() == BLS24_SIG_SIZE};
+        const bool verified_on_bls24{operator_key != nullptr && operator_key->IsBls24() && dstx.vchSig.size() == BLS24_SIG_SIZE};
         return {verified_on_bls24 ? DSTXValidationScore::INVALID_BLS24 : DSTXValidationScore::INVALID, true};
     }
 
@@ -6051,7 +6052,7 @@ void PeerManagerImpl::ProcessMessage(CNode& pfrom, const std::string& msg_type, 
         if (m_cj_walletman) {
             PostProcessMessage(m_cj_walletman->processMessage(pfrom, m_chainman.ActiveChainstate(), m_connman, m_mempool, msg_type, vRecv), pfrom.GetId());
         }
-        PostProcessMessage(CMNAuth::ProcessMessage(pfrom, peer->m_their_services, m_connman, m_mn_metaman, m_nodeman, m_mn_sync, m_chainman.ActiveEvo().dmnman->GetListAtChainTip(), msg_type, vRecv), pfrom.GetId());
+        PostProcessMessage(CMNAuth::ProcessMessage(pfrom, peer->m_their_services, m_connman, m_mn_metaman, m_nodeman, m_mn_sync, m_chainman.ActiveEvo().dmnman->GetListAtChainTip(), m_chainman.Bls24SigningAtTip(), msg_type, vRecv), pfrom.GetId());
         // Where the deployment is active: until then a hand-added peer is dealt with as without the curve
         const bool bls24_commitment{
             msg_type == NetMsgType::QFCOMMITMENT && bls24::Enabled() && vRecv.size() > 2 &&

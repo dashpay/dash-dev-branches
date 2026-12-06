@@ -238,6 +238,7 @@ static ChainstateLoadResult CompleteChainstateInitialization(ChainstateManager& 
             if (bilingual_str error; !chainman.CheckBls24Decisions(*chainstate, error)) {
                 return {ChainstateLoadStatus::FAILURE, error};
             }
+            if (chainstate == &chainman.ActiveChainstate()) chainman.NoteBls24SigningAtTip(&tip);
         }
     }
 

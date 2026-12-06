@@ -139,7 +139,7 @@ void CCoinJoinServer::ProcessDSQUEUE(NodeId from, DataStream& vRecv)
     WITH_LOCK(cs_main, m_peer_manager->PeerEraseObjectRequest(from, CInv{MSG_DSQ, dsq.GetHash()}));
 
     const auto tip_mn_list = m_dmnman.GetListAtChainTip();
-    const auto [dmn, misbehavior] = CoinJoin::ValidateDSQueue(dsq, tip_mn_list, [this, from](const CCoinJoinQueue& q) {
+    const auto [dmn, misbehavior] = CoinJoin::ValidateDSQueue(dsq, tip_mn_list, m_chainman.Bls24SigningAtTip(), [this, from](const CCoinJoinQueue& q) {
         const auto isDup = m_queueman.TryCheckDuplicate(q);
         if (!isDup.has_value()) return true;
         if (*isDup) {

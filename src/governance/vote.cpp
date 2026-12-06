@@ -210,7 +210,7 @@ bool CGovernanceVote::CheckSignature(const CBLSPublicKey& pubKey) const
     return valid;
 }
 
-bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey) const
+bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey, bool bls24_signing) const
 {
     const auto max_time{std::chrono::time_point_cast<std::chrono::seconds>(NodeClock::now() + 1h)};
     if (Time() > max_time) {
@@ -239,16 +239,17 @@ bool CGovernanceVote::IsValid(const CDeterministicMNList& tip_mn_list, bool useV
     if (useVotingKey) {
         return CheckSignature(dmn->pdmnState->keyIDVoting);
     } else {
-        return CheckSignature(dmn->pdmnState->OperatorAuthKey());
+        const CBLSPublicKey* const operator_key{dmn->pdmnState->OperatorSigningKey(bls24_signing)};
+        return operator_key != nullptr && CheckSignature(*operator_key);
     }
 }
 
-bool CGovernanceVote::IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list) const
+bool CGovernanceVote::IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, bool bls24_signing) const
 {
-    if (nVoteSignal == VOTE_SIGNAL_FUNDING && IsValid(tip_mn_list, /*useVotingKey=*/true)) {
+    if (nVoteSignal == VOTE_SIGNAL_FUNDING && IsValid(tip_mn_list, /*useVotingKey=*/true, bls24_signing)) {
         return true;
     }
-    return IsValid(tip_mn_list, /*useVotingKey=*/false);
+    return IsValid(tip_mn_list, /*useVotingKey=*/false, bls24_signing);
 }
 
 

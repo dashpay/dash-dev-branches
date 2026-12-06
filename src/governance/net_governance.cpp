@@ -289,8 +289,10 @@ void NetGovernance::ProcessMessage(CNode& peer, const std::string& msg_type, Dat
                 // Only where the signature was verified and refused: a vote of a masternode that this node does
                 // not know yet, or with a signal it does not take, cost no verification, and an honest peer relays one
                 const auto voter{tip_mn_list.GetMNByCollateral(vote.GetMasternodeOutpoint())};
-                if (bls24_vote && voter != nullptr &&
-                    vote.GetMemoisedVerdict(voter->pdmnState->OperatorAuthKey()) == std::optional<bool>{false}) {
+                const CBLSPublicKey* const operator_key{
+                    voter != nullptr ? voter->pdmnState->OperatorSigningKey(m_gov_manager.IsBls24SigningAtTip()) : nullptr};
+                if (bls24_vote && operator_key != nullptr &&
+                    vote.GetMemoisedVerdict(*operator_key) == std::optional<bool>{false}) {
                     m_peer_manager->PeerDiscreditBls24(peer.GetId());
                 }
             }

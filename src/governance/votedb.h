@@ -78,7 +78,8 @@ public:
         for (const auto& vote : listVotes) fn(vote);
     }
 
-    std::set<uint256> RemoveInvalidVotes(const CDeterministicMNList& tip_mn_list, const COutPoint& outpointMasternode, bool fProposal);
+    std::set<uint256> RemoveInvalidVotes(const CDeterministicMNList& tip_mn_list, bool bls24_signing,
+                                          const COutPoint& outpointMasternode, bool fProposal);
 
     SERIALIZE_METHODS(CGovernanceObjectVoteFile, obj)
     {

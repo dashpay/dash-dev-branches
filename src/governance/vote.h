@@ -160,7 +160,9 @@ public:
 
     bool CheckSignature(const CKeyID& keyID) const;
     bool CheckSignature(const CBLSPublicKey& pubKey) const;
-    bool IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey) const;
+    //! bls24_signing: whether the quorums on BLS24-509 sign the block after tip_mn_list's: a vote by an operator key
+    //! is then valid only from a masternode with a key on that curve (CDeterministicMNState::OperatorSigningKey)
+    bool IsValid(const CDeterministicMNList& tip_mn_list, bool useVotingKey, bool bls24_signing) const;
     /**
      * Validation for a vote whose parent object is unknown, so the exact key
      * requirement cannot be derived yet. Only a funding vote can ever be
@@ -169,7 +171,7 @@ public:
      * key for every object type, and a funding vote on a non-proposal will be
      * re-checked against the operator-key requirement when its parent arrives.
      */
-    bool IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list) const;
+    bool IsValidForUnknownParent(const CDeterministicMNList& tip_mn_list, bool bls24_signing) const;
 
     /** The memoised verdict for this key, or nullopt if the next CheckSignature
      *  with it would have to run the cryptography. */

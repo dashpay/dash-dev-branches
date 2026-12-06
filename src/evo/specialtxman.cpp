@@ -1393,24 +1393,21 @@ template <typename ProTx>
 static bool CheckOperatorSig(const ProTx& proTx, const CDeterministicMNState& mn_state, const SpecialTxRules& rules,
                              TxValidationState& state, bool check_sigs)
 {
-    const bool has_bls24_key{rules.bls24 && mn_state.HasBls24OperatorKey()};
+    if (proTx.fSigBls24 && !rules.bls24) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payload");
+    }
+    const CBLSPublicKey* const key{mn_state.OperatorSigningKey(rules.bls24_signing)};
+    if (key == nullptr || key->IsBls24() != proTx.fSigBls24) {
+        return state.Invalid(TxValidationResult::TX_CONSENSUS, proTx.fSigBls24 ? "bad-protx-sig" : "bad-protx-bls24-key-required");
+    }
+    if (!check_sigs) return true;
     if (proTx.fSigBls24) {
-        if (!rules.bls24) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-payload");
-        }
-        if (!has_bls24_key) {
-            return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-sig");
-        }
-        if (check_sigs &&
-            !proTx.sigBls24.Get().VerifyInsecure(mn_state.pubKeyOperatorBls24.Get(), ::SerializeSigHash(proTx))) {
+        if (!proTx.sigBls24.Get().VerifyInsecure(*key, ::SerializeSigHash(proTx))) {
             return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-sig");
         }
         return true;
     }
-    if (has_bls24_key || rules.bls24_signing) {
-        return state.Invalid(TxValidationResult::TX_CONSENSUS, "bad-protx-bls24-key-required");
-    }
-    return !check_sigs || CheckHashSig(proTx, mn_state.pubKeyOperator.Get(), rules.bls_scheme, state);
+    return CheckHashSig(proTx, *key, rules.bls_scheme, state);
 }
 
 template <typename ProTx>

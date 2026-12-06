@@ -2625,12 +2625,18 @@ BOOST_AUTO_TEST_CASE(masternode_state_with_operator_key)
     state.keyIDOwner = CKeyID{uint160{std::vector<uint8_t>(20, 7)}};
     state.keyIDVoting = state.keyIDOwner;
     BOOST_CHECK(!state.HasBls24OperatorKey());
+    // What signs for the operator: its key on BLS12-381 until the quorums on BLS24-509 sign, then nothing
+    BOOST_CHECK(*Assert(state.OperatorSigningKey(/*bls24_signing=*/false)) == state.pubKeyOperator.Get());
+    BOOST_CHECK(state.OperatorSigningKey(/*bls24_signing=*/true) == nullptr);
     const auto without_key{Bytes(state)};
     BOOST_CHECK(Bytes(Read<CDeterministicMNState>(without_key)) == without_key);
 
     const CBLSPublicKey key{NewKey().GetPublicKey()};
     state.pubKeyOperatorBls24.Set(key);
     BOOST_CHECK(state.HasBls24OperatorKey());
+    // and with a key on BLS24-509 that key, before the switch and after it
+    for (const bool bls24_signing : {false, true})
+        BOOST_CHECK(*Assert(state.OperatorSigningKey(bls24_signing)) == key);
     const auto with_key{Bytes(state)};
     // The key is what is added, after everything a state without one has
     BOOST_CHECK_EQUAL(with_key.size(), without_key.size() + PK);

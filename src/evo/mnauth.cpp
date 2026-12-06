@@ -58,7 +58,8 @@ void CMNAuth::PushMNAUTH(CNode& peer, CConnman& connman, const CActiveMasternode
 
 MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_services, CConnman& connman, CMasternodeMetaMan& mn_metaman,
                                                 const CActiveMasternodeManager* const mn_activeman, const CMasternodeSync& mn_sync,
-                                                const CDeterministicMNList& tip_mn_list, std::string_view msg_type, DataStream& vRecv)
+                                                const CDeterministicMNList& tip_mn_list, bool bls24_signing, std::string_view msg_type,
+                                                DataStream& vRecv)
 {
     assert(mn_metaman.IsValid());
 
@@ -105,14 +106,21 @@ MessageProcessingResult CMNAuth::ProcessMessage(CNode& peer, ServiceFlags node_s
         return MisbehavingError{10, "missing mnauth masternode"};
     }
 
-    // The key the masternode is known by: its key on BLS24-509 if it has registered one, and
-    // then no signature of its key of BLS12-381 says anything
-    const bool bls24{dmn->pdmnState->HasBls24OperatorKey()};
+    // The key the masternode is known by: its key on BLS24-509 if it has registered one, and then no signature
+    // of its key of BLS12-381 says anything. Without one it has none once the quorums on that curve sign: it stays
+    // connected as any peer
+    const CBLSPublicKey* const key{dmn->pdmnState->OperatorSigningKey(bls24_signing)};
+    if (key == nullptr) {
+        LogPrint(BCLog::NET_NETCONN, "CMNAuth::%s -- masternode %s has no operator key on BLS24-509, peer=%d\n", __func__,
+                 mnauth.proRegTxHash.ToString(), peer.GetId());
+        return {};
+    }
+    const bool bls24{key->IsBls24()};
     if (bls24) peer.m_mnauth_named_bls24_key = true;
     if (bls24 && !mnauth.sigBls24.IsValid()) {
         return MisbehavingError{10, "mnauth without a signature of the registered key on BLS24-509"};
     }
-    const CBLSPublicKey pubKey(dmn->pdmnState->OperatorAuthKey());
+    const CBLSPublicKey& pubKey{*key};
     // See comment in PushMNAUTH (fInbound is negated here as we're on the other side of the connection)
     const uint256 signHash{bls24 ? ::SerializeHash(std::make_tuple(BLSEncoded(pubKey, BLSScheme::Bls24), peer.GetSentMNAuthChallenge(),
                                                                    !peer.IsInboundConn(), peer.nVersion.load()))

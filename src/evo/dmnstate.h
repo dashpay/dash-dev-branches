@@ -73,10 +73,15 @@ public:
     {
         return {pubKeyOperatorBls24, BLSScheme::Bls24};
     }
-    //! The key the operator is known by wherever it signs as itself (a connection to a peer, a
-    //! governance object or vote, a CoinJoin queue): its key on BLS24-509 once it has registered
-    //! one, and then that key alone
-    [[nodiscard]] const CBLSPublicKey& OperatorAuthKey() const { return QuorumOperatorKey(HasBls24OperatorKey()); }
+    //! The key that signs for the operator wherever it signs as itself: ProUpServTx, ProUpRevTx, mnauth,
+    //! governance objects and votes, CoinJoin queue and broadcast messages. Its key on BLS24-509 once it has
+    //! registered one; its key on BLS12-381 until then; none for a masternode without a key on BLS24-509 where
+    //! the quorums on that curve sign (bls24_signing): it then has no operator signature.
+    [[nodiscard]] const CBLSPublicKey* OperatorSigningKey(bool bls24_signing) const
+    {
+        if (HasBls24OperatorKey()) return &pubKeyOperatorBls24.Get();
+        return bls24_signing ? nullptr : &pubKeyOperator.Get();
+    }
     //! The operator key of a quorum's curve
     [[nodiscard]] const CBLSPublicKey& QuorumOperatorKey(bool bls24) const
     {
