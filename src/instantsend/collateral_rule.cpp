@@ -126,6 +126,14 @@ public:
     {
         return m_spent_above_final.contains(lock.txid) || BindsNext(lock);
     }
+    bool CanForgetAnything() const override { return !m_nothing_after_final.empty(); }
+    std::optional<uint256> ForgetState() const override
+    {
+        HashWriter hasher{};
+        for (const COutPoint& collateral : m_nothing_after_final) hasher << collateral;
+        for (const uint256& txid : m_spent_above_final) hasher << txid;
+        return hasher.GetHash();
+    }
     //! (an event epoch of another rule may have the value of one of these: liveness alone says which are not)
     bool EpochForgotten(uint32_t epoch) const override { return false; }
     //! (one epoch per collateral: listed by none, asked of one at a time)
