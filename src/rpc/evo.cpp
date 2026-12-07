@@ -81,7 +81,8 @@ UniValue CDeterministicMN::ToJson() const
             if (ExtractLegacyDestination(collateral_script, dest)) {
                 obj.pushKV("collateralAddress", EncodeDestination(dest));
             } else if (collateral_script.IsPayToMerkleRoot() && ExtractDestination(collateral_script, dest)) {
-                // Not in collateralAddress, which other software parses as a 20-byte address
+                // (holds whatever address type the script has)
+                obj.pushKV("collateralAddress", EncodeDestination(dest));
                 obj.pushKV("pqCollateralAddress", EncodeDestination(dest));
             }
         }

@@ -87,7 +87,7 @@ class PQProviderTxsTest(BitcoinTestFramework):
         assert_equal(info["state"]["payoutAddress"], legacy_payout)
         assert "pqPayoutAddress" not in info["state"]
 
-        self.log.info("From that height they can, and the address fields other software reads keep their meaning")
+        self.log.info("From that height they can, and the address fields other software reads hold them too")
         reorg_funds = self.funded_address(1001)
         fee_source = self.funded_address(1)
         fee_coin = [{"txid": u["txid"], "vout": u["vout"]} for u in node.listunspent(1, 9999999, [fee_source, reorg_funds])]
@@ -143,10 +143,11 @@ class PQProviderTxsTest(BitcoinTestFramework):
         pq_mn, pq_mn_bls = self.register(pq_collateral, pq_payout, self.funded_address(1001), port=20002)
         self.generate(node, 1)
         info = node.protx("info", pq_mn)
+        # (the fields that always held the address hold this one too, and others repeat it)
         assert_equal(info["state"]["pqPayoutAddress"], pq_payout)
-        assert "payoutAddress" not in info["state"]
+        assert_equal(info["state"]["payoutAddress"], pq_payout)
         assert_equal(info["pqCollateralAddress"], pq_collateral)
-        assert "collateralAddress" not in info
+        assert_equal(info["collateralAddress"], pq_collateral)
         assert_equal(info["state"]["ownerAddress"], node.protx("info", pq_mn)["state"]["ownerAddress"])
         # The registered masternode with legacy scripts is reported as before
         info = node.protx("info", legacy_mn)
@@ -158,11 +159,11 @@ class PQProviderTxsTest(BitcoinTestFramework):
         self.generate(node, 1)
         info = node.protx("info", legacy_mn)
         assert_equal(info["state"]["pqPayoutAddress"], second_payout)
-        assert "payoutAddress" not in info["state"]
+        assert_equal(info["state"]["payoutAddress"], second_payout)
         diff = node.protx("listdiff", node.getblockcount() - 1, node.getblockcount())
         updated = next(mn for mn in diff["updatedMNs"] if legacy_mn in mn)[legacy_mn]
         assert_equal(updated["pqPayoutAddress"], second_payout)
-        assert "payoutAddress" not in updated
+        assert_equal(updated["payoutAddress"], second_payout)
 
         self.log.info("Blocks pay masternodes at post-quantum addresses")
         paid = set()
