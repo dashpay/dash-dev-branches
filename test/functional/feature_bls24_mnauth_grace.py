@@ -82,6 +82,12 @@ class Bls24MnauthGraceTest(NoClockJumpInFlight, DashTestFramework):
             self.start_node(mn.nodeIdx, extra_args=self._masternode_start_args(mn, [f"-masternodebls24privkey={keys[mn.proTxHash][form]}"]))
             force_finish_mnsync(mn.get_node(self))
             self.connect_nodes(mn.nodeIdx, 0)
+        for mn in keyed:
+            assert_equal(mn.get_node(self).masternode("status")["bls24OperatorKey"],
+                         {"registeredPubKey": keys[mn.proTxHash]["public"], "configuredPubKey": keys[mn.proTxHash]["public"], "missing": False})
+        for mn in bls12_alone:
+            assert_equal(mn.get_node(self).masternode("status")["bls24OperatorKey"],
+                         {"registeredPubKey": keys[mn.proTxHash]["public"], "missing": True})
         reconnected = bls12_alone[0]
         with reconnected.get_node(self).assert_debug_log(["Sending MNAUTH by the key of BLS12-381 alone"]):
             self.disconnect_nodes(reconnected.nodeIdx, 0)

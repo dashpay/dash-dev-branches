@@ -203,6 +203,17 @@ static RPCHelpMan masternode_status()
                      {RPCResult::Type::BOOL, "missing", "Whether the entry names a key the node does not hold"},
                      {RPCResult::Type::STR, "status", "The same in words"},
                  }},
+                {RPCResult::Type::OBJ,
+                 "bls24OperatorKey",
+                 /*optional=*/true,
+                 "The operator's key on BLS24-509: present when the masternode's entry names one or the node was "
+                 "started with one",
+                 {
+                     {RPCResult::Type::STR_HEX, "registeredPubKey", /*optional=*/true, "The key the masternode's entry names"},
+                     {RPCResult::Type::STR_HEX, "configuredPubKey", /*optional=*/true,
+                      "The key the node was started with (-masternodebls24privkey)"},
+                     {RPCResult::Type::BOOL, "missing", "Whether the entry names a key the node does not hold"},
+                 }},
                 {RPCResult::Type::STR, "state", "Masternode state (human-readable string)"},
                 {RPCResult::Type::STR, "status", "Masternode status (human-readable string, based on current state)"},
             }
@@ -239,6 +250,17 @@ static RPCHelpMan masternode_status()
                 pq.pushKV("missing", pq_status.Missing());
                 pq.pushKV("status", pq_status.ToString());
                 mnObj.pushKV("pqOperatorKey", pq);
+            }
+            const CBLSPublicKey configured_bls24{mn_activeman.GetPubKey(/*bls24=*/true)};
+            const CBLSPublicKey* const registered_bls24{dmn && dmn->pdmnState->HasBls24OperatorKey()
+                                                            ? &dmn->pdmnState->Bls24OperatorKey()
+                                                            : nullptr};
+            if (registered_bls24 != nullptr || configured_bls24.IsValid()) {
+                UniValue bls24(UniValue::VOBJ);
+                if (registered_bls24 != nullptr) bls24.pushKV("registeredPubKey", registered_bls24->ToString());
+                if (configured_bls24.IsValid()) bls24.pushKV("configuredPubKey", configured_bls24.ToString());
+                bls24.pushKV("missing", registered_bls24 != nullptr && *registered_bls24 != configured_bls24);
+                mnObj.pushKV("bls24OperatorKey", bls24);
             }
             mnObj.pushKV("state", mn_activeman.GetStateString());
             mnObj.pushKV("status", mn_activeman.GetStatus());
