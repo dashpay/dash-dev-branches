@@ -70,10 +70,16 @@ class Bls24MnauthGraceTest(NoClockJumpInFlight, DashTestFramework):
             assert_equal(self.bls24_operator_key(node, mn.proTxHash), keys[mn.proTxHash]["public"])
         assert_equal(self.verified_at(node), everyone)
 
-        self.log.info("Half the masternodes restart with their keys; the other half authenticates by its key of BLS12-381")
+        self.log.info("Half the masternodes restart with their keys, by secret and by seed; the other half authenticates by its key of BLS12-381")
         keyed, bls12_alone = self.mninfo[:2], self.mninfo[2:]
-        for mn in keyed:
-            self.restart_node(mn.nodeIdx, extra_args=self._masternode_start_args(mn, [f"-masternodebls24privkey={keys[mn.proTxHash]['secret']}"]))
+        for mn, form in zip(keyed, ["secret", "seed"]):
+            self.stop_node(mn.nodeIdx)
+            if form == "secret":
+                for bad in ["ab" * 31, "zz" * 32]:
+                    self.nodes[mn.nodeIdx].assert_start_raises_init_error(
+                        self._masternode_start_args(mn, [f"-masternodebls24privkey={bad}"]),
+                        "Error: Invalid masternodebls24privkey: neither a 32-byte seed nor a secret key of BLS24-509.")
+            self.start_node(mn.nodeIdx, extra_args=self._masternode_start_args(mn, [f"-masternodebls24privkey={keys[mn.proTxHash][form]}"]))
             force_finish_mnsync(mn.get_node(self))
             self.connect_nodes(mn.nodeIdx, 0)
         reconnected = bls12_alone[0]

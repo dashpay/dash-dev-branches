@@ -862,7 +862,7 @@ void SetupServerArgs(ArgsManager& argsman, bool can_listen_ipc)
 
     argsman.AddArg("-llmq-data-recovery=<n>", strprintf("Enable automated quorum data recovery (default: %u)", llmq::DEFAULT_ENABLE_QUORUM_DATA_RECOVERY), ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
     argsman.AddArg("-llmq-qvvec-sync=<quorum_name>:<mode>", strprintf("Defines from which LLMQ type the masternode should sync quorum verification vectors. Can be used multiple times with different LLMQ types. <mode>: %d (sync always from all quorums of the type defined by <quorum_name>), %d (sync from all quorums of the type defined by <quorum_name> if a member of any of the quorums)", (int32_t)llmq::QvvecSyncMode::Always, (int32_t)llmq::QvvecSyncMode::OnlyIfTypeMember), ArgsManager::ALLOW_ANY, OptionsCategory::MASTERNODE);
-    argsman.AddArg("-masternodebls24privkey=<hex>", "Set the masternode's operator private key on BLS24-509, registered as role 4 of its key entries (\"protx pq_register_operator\", \"protx pq_register\"). Without it the masternode takes no part in the quorums on BLS24-509. Needs -masternodeblsprivkey.", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
+    argsman.AddArg("-masternodebls24privkey=<hex>", "Set the masternode's operator key on BLS24-509: its 32-byte seed (as \"protx pq_keygen operatorBls24\" makes) or its 52-byte secret key, registered as role 4 of its key entries (\"protx pq_register_operator\", \"protx pq_register\"). Without it the masternode takes no part in the quorums on BLS24-509. Needs -masternodeblsprivkey.", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
     argsman.AddArg("-masternodeblsprivkey=<hex>", "Set the masternode BLS private key and enable the client to act as a masternode", ArgsManager::ALLOW_ANY | ArgsManager::SENSITIVE, OptionsCategory::MASTERNODE);
     argsman.AddArg("-masternodepqkey=<hex>",
                    "Set the 32-byte seed (in hex) of the masternode operator's lattice (ML-DSA-65) key, see \"protx "
@@ -2360,8 +2360,13 @@ bool AppInitMain(NodeContext& node, interfaces::BlockAndHeaderTipInfo* tip_info)
         RegisterValidationInterface(node.active_ctx.get());
         if (const auto bls24_sk_str = args.GetArg("-masternodebls24privkey", ""); !bls24_sk_str.empty()) {
             CBLSSecretKey bls24_sk;
-            if (!bls24_sk.SetHexStr(bls24_sk_str, BLSCurve::Bls24_509)) {
-                return InitError(Untranslated("Invalid masternodebls24privkey: not a secret key of BLS24-509."));
+            if (const auto key{pqmn::SecretKeyFromHex(pqmn::Role::BLS24_OPERATOR, bls24_sk_str)}) {
+                bls24_sk.SetBytes(key->SecretKey(), BLSCurve::Bls24_509);
+            } else {
+                bls24_sk.SetHexStr(bls24_sk_str, BLSCurve::Bls24_509);
+            }
+            if (!bls24_sk.IsValid()) {
+                return InitError(Untranslated("Invalid masternodebls24privkey: neither a 32-byte seed nor a secret key of BLS24-509."));
             }
             node.active_ctx->nodeman->SetBls24OperatorKey(bls24_sk);
         }
